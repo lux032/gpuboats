@@ -19,6 +19,7 @@ from colab_casa.models import (
 )
 from colab_casa.object_store import ArtifactObjectStore, LocalArtifactStore
 from colab_casa.providers.base import ComputeProvider
+from colab_casa.providers.registry import ProviderRegistry
 from colab_casa.security import safe_resolve_under
 from colab_casa.storage import LeaseLostError, Storage
 
@@ -32,13 +33,19 @@ class Scheduler:
         self,
         settings: Settings,
         storage: Storage,
-        provider: ComputeProvider,
+        provider: ComputeProvider | ProviderRegistry,
         *,
         artifact_store: ArtifactObjectStore | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
-        self.provider = provider
+        if isinstance(provider, ProviderRegistry):
+            self.providers = provider
+        else:
+            reg = ProviderRegistry({provider.capabilities().name: provider})
+            if not reg.has("colab"):
+                reg.register("colab", provider)
+            self.providers = reg
         self.artifact_store: ArtifactObjectStore = (
             artifact_store or LocalArtifactStore(settings.artifact_dir)
         )
@@ -47,6 +54,16 @@ class Scheduler:
         self._worker_task: asyncio.Task[None] | None = None
         self._reconcile_task: asyncio.Task[None] | None = None
         self._usage_task: asyncio.Task[None] | None = None
+
+    async def _provider_for_account(self, account_id: str) -> ComputeProvider:
+        acc = await self.storage.get_account(account_id)
+        if acc is None:
+            raise RuntimeError(f"Account '{account_id}' not found during provider resolution")
+        if not self.providers.has(acc.provider):
+            raise RuntimeError(
+                f"Compute provider '{acc.provider}' for account '{account_id}' is not registered"
+            )
+        return self.providers.get(acc.provider)
 
     def notify_cancel(self, job_id: str) -> None:
         ev = self._cancel_events.get(job_id)
@@ -101,7 +118,10 @@ class Scheduler:
                     if acc.status != AccountStatus.ACTIVE:
                         continue
                     try:
-                        usage = await self.provider.get_usage(acc.id)
+                        prov = await self._provider_for_account(acc.id)
+                        if not prov.capabilities().supports_usage_query:
+                            continue
+                        usage = await prov.get_usage(acc.id)
                         await self.storage.record_usage_snapshot(
                             account_id=acc.id,
                             cu_balance=usage.cu_balance,
@@ -160,6 +180,7 @@ class Scheduler:
         error_message: str | None = None
 
         try:
+            prov = await self._provider_for_account(job.account_id)
             rt = await self.storage.write_ahead_runtime(
                 account_id=job.account_id,
                 job_id=job.id,
@@ -173,7 +194,7 @@ class Scheduler:
                 job.id, "runtime_creating", {"attempt_token": attempt_token}
             )
 
-            endpoint_id = await self.provider.create_runtime(
+            endpoint_id = await prov.create_runtime(
                 job.account_id,
                 attempt_token,
                 accelerator,
@@ -238,7 +259,7 @@ class Scheduler:
                                 error_code = "ARTIFACT_INTEGRITY_ERROR"
                                 error_message = f"SHA256 mismatch for input {item.get('filename')}"
                                 return
-                        up_res = await self.provider.upload(
+                        up_res = await prov.upload(
                             job.account_id,
                             attempt_token,
                             local_file,
@@ -275,7 +296,7 @@ class Scheduler:
             script_path = job_work_dir / "job_script.py"
             script_path.write_text(script_content, encoding="utf-8")
 
-            res = await self.provider.execute_script(
+            res = await prov.execute_script(
                 job.account_id,
                 attempt_token,
                 script_path,
@@ -316,7 +337,7 @@ class Scheduler:
                         rpath = str(out_item["remote_path"])
                         rel = f"{job.id}/outputs/{fname}"
                         local_out = safe_resolve_under(self.settings.artifact_dir, rel)
-                        dl_res = await self.provider.download(
+                        dl_res = await prov.download(
                             job.account_id, attempt_token, rpath, local_out, job_id=job.id
                         )
                         if dl_res.returncode != 0 or not local_out.exists():
@@ -440,7 +461,8 @@ class Scheduler:
         """Stop confirmed remote session (up to 3 retries) and verify absence."""
         target = endpoint_id or attempt_token
         try:
-            remote_sessions = await self.provider.list_sessions(account_id)
+            prov = await self._provider_for_account(account_id)
+            remote_sessions = await prov.list_sessions(account_id)
         except Exception:
             return CleanupState.CLEANUP_UNKNOWN
 
@@ -463,12 +485,12 @@ class Scheduler:
         target = matched[0].endpoint_id
         for _ in range(3):
             try:
-                res = await self.provider.stop_runtime(account_id, target, job_id=job_id)
+                res = await prov.stop_runtime(account_id, target, job_id=job_id)
             except Exception:
                 res = None
             if res is not None and res.returncode == 0:
                 try:
-                    after = await self.provider.list_sessions(account_id)
+                    after = await prov.list_sessions(account_id)
                 except Exception:
                     return CleanupState.CLEANUP_UNKNOWN
                 still_there = any(s.endpoint_id == target for s in after)
@@ -514,7 +536,8 @@ class Scheduler:
                 continue
 
             try:
-                remote_sessions = await self.provider.list_sessions(job.account_id)
+                prov = await self._provider_for_account(job.account_id)
+                remote_sessions = await prov.list_sessions(job.account_id)
             except Exception:
                 await self.storage.update_account_status(
                     job.account_id, status=AccountStatus.FROZEN

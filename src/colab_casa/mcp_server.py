@@ -68,8 +68,19 @@ def build_mcp_server(
 
     @mcp.tool()
     async def list_providers() -> Any:
-        """List configured compute providers and their supported accelerators."""
+        """List all registered compute providers (Colab, SSH, RunPod) and capabilities."""
         return await _api_call("GET", "/api/v1/providers", base_url=base_url, api_key=api_key)
+
+    @mcp.tool()
+    async def list_job_checkpoints(job_id: str) -> Any:
+        """List persisted checkpoints (step, sha256, metadata) for a compute job."""
+        jid = _safe_segment(job_id, "job_id")
+        return await _api_call(
+            "GET",
+            f"/api/v1/jobs/{jid}/checkpoints",
+            base_url=base_url,
+            api_key=api_key,
+        )
 
     @mcp.tool()
     async def list_accounts() -> Any:

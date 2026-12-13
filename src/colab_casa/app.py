@@ -12,7 +12,14 @@ from fastapi.staticfiles import StaticFiles
 from colab_casa.api import router, service_error_handler
 from colab_casa.config import Settings
 from colab_casa.object_store import build_artifact_store
-from colab_casa.providers import ColabProvider, ComputeProvider, MockProvider
+from colab_casa.providers import (
+    ColabProvider,
+    ComputeProvider,
+    MockProvider,
+    ProviderRegistry,
+    RunPodProvider,
+    SSHProvider,
+)
 from colab_casa.scheduler import Scheduler
 from colab_casa.security import AuthCrypto, CredentialVault, SingleInstanceLock
 from colab_casa.services import ControlPlaneServices, ServiceError
@@ -24,6 +31,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     provider: ComputeProvider | None = None,
+    providers: ProviderRegistry | None = None,
     start_scheduler: bool = True,
 ) -> FastAPI:
     cfg = settings or Settings()
@@ -50,26 +58,44 @@ def create_app(
                     scopes=["admin"],
                 )
 
-        active_provider: ComputeProvider
-        if provider is not None:
-            active_provider = provider
-        elif cfg.provider_mode == "mock":
-            active_provider = MockProvider(cfg.log_dir)
+        registry: ProviderRegistry
+        if providers is not None:
+            registry = providers
+        elif provider is not None:
+            registry = ProviderRegistry()
+            registry.register(provider.capabilities().name, provider)
+            if cfg.provider_mode == "mock" and not registry.has("colab"):
+                registry.register("colab", provider)
+            if not registry.has("ssh"):
+                registry.register("ssh", SSHProvider(vault, cfg.log_dir))
+            if not registry.has("runpod"):
+                registry.register("runpod", RunPodProvider(vault, cfg.log_dir))
         else:
-            active_provider = ColabProvider(vault, cfg.log_dir, colab_bin=cfg.colab_bin)
+            registry = ProviderRegistry()
+            if cfg.provider_mode == "mock":
+                mock_prov = MockProvider(cfg.log_dir)
+                registry.register("mock", mock_prov)
+                registry.register("colab", mock_prov)
+            else:
+                registry.register(
+                    "colab", ColabProvider(vault, cfg.log_dir, colab_bin=cfg.colab_bin)
+                )
+            registry.register("ssh", SSHProvider(vault, cfg.log_dir))
+            registry.register("runpod", RunPodProvider(vault, cfg.log_dir))
 
         templates = TemplateRegistry(cfg.templates_dir)
         templates.reload()
 
         artifact_store = build_artifact_store(cfg)
-        scheduler = Scheduler(cfg, storage, active_provider, artifact_store=artifact_store)
+        scheduler = Scheduler(cfg, storage, registry, artifact_store=artifact_store)
         services = ControlPlaneServices(
             cfg,
             storage,
-            active_provider,
+            registry,
             scheduler,
             templates,
             artifact_store=artifact_store,
+            vault=vault,
         )
 
         fastapi_app.state.settings = cfg

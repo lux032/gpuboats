@@ -1,3 +1,13 @@
+export interface ProviderInfo {
+  name: string;
+  supports_usage_query: boolean;
+  supports_session_list: boolean;
+  supports_named_sessions: boolean;
+  supports_gpu_selection: boolean;
+  supports_file_transfer: boolean;
+  accelerators: string[];
+}
+
 export interface AccountRecord {
   id: string;
   provider: string;
@@ -109,14 +119,27 @@ export class ApiClient {
     return (await resp.json()) as T;
   }
 
+  listProviders(): Promise<ProviderInfo[]> {
+    return this.request('/api/v1/providers');
+  }
+
   listAccounts(): Promise<AccountRecord[]> {
     return this.request('/api/v1/accounts');
   }
 
-  createAccount(id: string, label: string): Promise<AccountRecord> {
+  createAccount(
+    id: string,
+    label: string,
+    provider = 'colab',
+    credentials?: Record<string, unknown>
+  ): Promise<AccountRecord> {
+    const body: Record<string, unknown> = { id, label, provider };
+    if (credentials) {
+      body.credentials = credentials;
+    }
     return this.request('/api/v1/accounts', {
       method: 'POST',
-      body: JSON.stringify({ id, label, provider: 'colab' }),
+      body: JSON.stringify(body),
     });
   }
 

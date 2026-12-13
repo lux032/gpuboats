@@ -73,15 +73,20 @@ def create_account(
     account_id: str,
     label: str,
     provider: str = "colab",
+    credentials_file: Annotated[Path | None, typer.Option("--credentials-file")] = None,
     base_url: Annotated[str, typer.Option(envvar="COLAB_CASA_URL")] = "http://127.0.0.1:8000",
     api_key: Annotated[str, typer.Option(envvar="COLAB_CASA_API_KEY")] = "",
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
+    payload: dict[str, Any] = {"id": account_id, "provider": provider, "label": label}
+    if credentials_file is not None:
+        try:
+            payload["credentials"] = json.loads(credentials_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _emit({"error": f"Failed to read credentials file: {exc}"}, as_json)
+            raise typer.Exit(code=2) from exc
     with _client(base_url, api_key) as c:
-        resp = c.post(
-            "/api/v1/accounts",
-            json={"id": account_id, "provider": provider, "label": label},
-        )
+        resp = c.post("/api/v1/accounts", json=payload)
         _handle_response(resp, as_json)
 
 

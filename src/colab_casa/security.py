@@ -6,14 +6,16 @@ import asyncio
 import fcntl
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
 import shutil
+import tempfile
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -25,7 +27,11 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
     re.compile(r"ya29\.[A-Za-z0-9\-_]+"),
     re.compile(r"1//[A-Za-z0-9\-_]{20,}"),
-    re.compile(r"(?i)(refresh_token|access_token|client_secret|cookie)\s*[:=]\s*['\"]?[^\s'\",}]+"),
+    re.compile(r"rpa_[A-Za-z0-9]{16,}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(
+        r"(?i)(refresh_token|access_token|client_secret|cookie|api_key|private_key)\s*[:=]\s*['\"]?[^\s'\",}]+"
+    ),
 )
 _RUN_DIR_PID_RE = re.compile(r"^[a-zA-Z0-9_-]+-(\d+)-[0-9a-f]+$")
 
@@ -70,7 +76,15 @@ class LogSanitizer:
     """Fail-closed streaming sanitizer that redacts secrets before writing to disk."""
 
     def __init__(self, extra_secrets: list[str] | None = None) -> None:
-        self._extra = [s for s in (extra_secrets or []) if len(s) >= 8]
+        extras: list[str] = []
+        for s in extra_secrets or []:
+            if len(s) >= 8:
+                extras.append(s)
+            for line in s.splitlines():
+                stripped = line.strip()
+                if len(stripped) >= 8 and stripped not in extras:
+                    extras.append(stripped)
+        self._extra = extras
 
     def sanitize_line(self, line: str) -> str:
         out = line
@@ -177,6 +191,105 @@ class CredentialVault:
     def _account_lock_file(self, account_id: str) -> Path:
         safe = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
         return self.vault_dir / f"{safe}.lock"
+
+    def _secret_blob_path(self, account_id: str, namespace: str) -> Path:
+        safe_acc = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
+        safe_ns = re.sub(r"[^a-zA-Z0-9_-]", "_", namespace)
+        return self.vault_dir / f"{safe_acc}.{safe_ns}.enc"
+
+    def save_account_secret_json(
+        self,
+        account_id: str,
+        namespace: str,
+        payload: dict[str, Any],
+        *,
+        overwrite: bool = True,
+    ) -> Path:
+        """Encrypt a provider credential JSON dict into the vault with AES-256-GCM + AAD."""
+        self.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        safe_acc = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
+        safe_ns = re.sub(r"[^a-zA-Z0-9_-]", "_", namespace)
+        aad = f"colab-casa:secret:v1:{safe_ns}:{safe_acc}".encode()
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        enc = self.encrypt_bytes(raw, aad=aad)
+        target = self._secret_blob_path(account_id, namespace)
+        if not overwrite and target.exists():
+            raise FileExistsError(
+                f"Encrypted {namespace} credentials already exist for account '{account_id}'"
+            )
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=self.vault_dir, prefix=".sec_", delete=False
+            ) as fp:
+                tmp_path = Path(fp.name)
+                os.chmod(tmp_path, 0o600)
+                fp.write(enc)
+                fp.flush()
+                os.fsync(fp.fileno())
+            if not overwrite:
+                try:
+                    os.link(tmp_path, target)
+                except FileExistsError:
+                    raise FileExistsError(
+                        f"Encrypted {namespace} credentials already exist for '{account_id}'"
+                    ) from None
+                tmp_path.unlink(missing_ok=True)
+                tmp_path = None
+            else:
+                os.replace(tmp_path, target)
+                tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return target
+
+    def delete_account_secret_json(self, account_id: str, namespace: str) -> None:
+        """Securely wipe and remove an encrypted provider secret file."""
+        target = self._secret_blob_path(account_id, namespace)
+        if target.exists():
+            self._secure_rmtree(target)
+
+    def load_account_secret_json(self, account_id: str, namespace: str) -> dict[str, Any]:
+        """Decrypt a provider credential JSON dict from the vault."""
+        safe_acc = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
+        safe_ns = re.sub(r"[^a-zA-Z0-9_-]", "_", namespace)
+        aad = f"colab-casa:secret:v1:{safe_ns}:{safe_acc}".encode()
+        target = self._secret_blob_path(account_id, namespace)
+        if not target.exists():
+            raise FileNotFoundError(
+                f"No encrypted {namespace} credentials found in vault for account '{account_id}'"
+            )
+        pt = self.decrypt_bytes(target.read_bytes(), aad=aad)
+        data = json.loads(pt.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Vault secret payload must be a JSON object")
+        return data
+
+    @asynccontextmanager
+    async def unseal_secret_files(
+        self, account_id: str, files: dict[str, bytes]
+    ) -> AsyncGenerator[dict[str, Path]]:
+        """Materialize temporary 0600 secret files in tmpfs and zero-wipe them on exit."""
+        self.run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.run_root, 0o700)
+        safe_acc = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
+        run_dir = self.run_root / f"{safe_acc}-{os.getpid()}-{secrets.token_hex(6)}"
+        run_dir.mkdir(mode=0o700)
+        try:
+            paths: dict[str, Path] = {}
+            for name, content in files.items():
+                if not name or "/" in name or "\\" in name or ".." in name:
+                    raise ValueError(f"Invalid tmpfs secret filename: {name!r}")
+                p = run_dir / name
+                with p.open("wb") as fp:
+                    os.chmod(p, 0o600)
+                    fp.write(content)
+                    fp.flush()
+                paths[name] = p
+            yield paths
+        finally:
+            self._secure_rmtree(run_dir)
 
     @asynccontextmanager
     async def isolated_env(self, account_id: str) -> AsyncGenerator[tuple[Path, dict[str, str]]]:

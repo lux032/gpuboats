@@ -412,6 +412,8 @@ export const App: React.FC = () => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [newAccId, setNewAccId] = useState('');
   const [newAccLabel, setNewAccLabel] = useState('');
+  const [newAccProvider, setNewAccProvider] = useState('colab');
+  const [newAccApiKey, setNewAccApiKey] = useState('');
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -430,6 +432,11 @@ export const App: React.FC = () => {
   const client = useMemo(() => new ApiClient(apiKey), [apiKey]);
   const enabled = Boolean(apiKey);
 
+  const providersQ = useQuery({
+    queryKey: ['providers', apiKey],
+    queryFn: () => client.listProviders(),
+    enabled,
+  });
   const accountsQ = useQuery({
     queryKey: ['accounts', apiKey],
     queryFn: () => client.listAccounts(),
@@ -471,6 +478,7 @@ export const App: React.FC = () => {
     enabled: Boolean(enabled && selectedJobId),
   });
 
+  const providers = providersQ.data ?? [];
   const accounts = accountsQ.data ?? [];
   const templates = templatesQ.data ?? [];
   const jobs = jobsQ.data ?? [];
@@ -1078,40 +1086,126 @@ export const App: React.FC = () => {
         {/* ACCOUNTS */}
         {nav === 'accounts' && (
           <div className="space-y-6">
+            {providers.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {providers.map((p) => (
+                  <div
+                    key={p.name}
+                    className="rounded-2xl border border-hairline bg-surface p-4 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
+                        {p.name}
+                      </span>
+                      <span className="rounded-full border border-ok/25 bg-ok/10 px-2 py-0.5 font-mono text-[10px] text-ok">
+                        {p.supports_usage_query ? 'Metered' : 'Self-Hosted'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {p.accelerators.map((accName) => (
+                        <span
+                          key={accName}
+                          className="rounded-md border border-hairline bg-canvas px-2 py-0.5 font-mono text-[10px] text-muted"
+                        >
+                          {accName}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <form
-              className="rounded-2xl border border-hairline bg-surface p-5 flex flex-col sm:flex-row gap-3"
+              className="rounded-2xl border border-hairline bg-surface p-5 space-y-3"
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!newAccId.trim() || !newAccLabel.trim()) return;
+                if (newAccProvider === 'runpod' && !newAccApiKey.trim()) {
+                  notify(
+                    'danger',
+                    locale === 'zh'
+                      ? 'RunPod 账号需要填写 API Key（将加密存入本地 Vault）'
+                      : 'RunPod accounts require an API key (encrypted into local Vault)'
+                  );
+                  return;
+                }
                 try {
-                  await client.createAccount(newAccId.trim(), newAccLabel.trim());
+                  const creds =
+                    newAccProvider === 'runpod'
+                      ? { api_key: newAccApiKey.trim() }
+                      : undefined;
+                  await client.createAccount(
+                    newAccId.trim(),
+                    newAccLabel.trim(),
+                    newAccProvider,
+                    creds
+                  );
                   setNewAccId('');
                   setNewAccLabel('');
-                  notify('ok', 'Account registered');
+                  setNewAccApiKey('');
+                  notify('ok', `Account registered (${newAccProvider})`);
                   await refreshAll();
                 } catch (err) {
                   notify('danger', err instanceof Error ? err.message : String(err));
                 }
               }}
             >
-              <input
-                value={newAccId}
-                onChange={(e) => setNewAccId(e.target.value)}
-                placeholder="Account ID (e.g. acc-primary)"
-                className="rounded-xl border border-hairline bg-canvas px-3 py-2 font-mono text-xs"
-              />
-              <input
-                value={newAccLabel}
-                onChange={(e) => setNewAccLabel(e.target.value)}
-                placeholder="Label (e.g. Google AI Ultra)"
-                className="flex-1 rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs"
-              />
-              <button
-                type="submit"
-                className="rounded-xl bg-signal px-4 py-2 text-xs font-semibold text-white"
-              >
-                {locale === 'zh' ? '登记账号' : 'Register Account'}
-              </button>
+              <div className="flex flex-col sm:flex-row gap-3">
+                <select
+                  value={newAccProvider}
+                  onChange={(e) => setNewAccProvider(e.target.value)}
+                  aria-label="Compute Provider"
+                  className="rounded-xl border border-hairline bg-canvas px-3 py-2 font-mono text-xs text-ink"
+                >
+                  {(providers.length > 0
+                    ? providers.map((p) => p.name)
+                    : ['colab', 'ssh', 'runpod']
+                  ).map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={newAccId}
+                  onChange={(e) => setNewAccId(e.target.value)}
+                  placeholder="Account ID (e.g. acc-primary)"
+                  className="rounded-xl border border-hairline bg-canvas px-3 py-2 font-mono text-xs"
+                />
+                <input
+                  value={newAccLabel}
+                  onChange={(e) => setNewAccLabel(e.target.value)}
+                  placeholder="Label (e.g. Google AI Ultra / Local GPU)"
+                  className="flex-1 rounded-xl border border-hairline bg-canvas px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-signal px-4 py-2 text-xs font-semibold text-white"
+                >
+                  {locale === 'zh' ? '登记账号' : 'Register Account'}
+                </button>
+              </div>
+              {newAccProvider === 'runpod' && (
+                <input
+                  type="password"
+                  value={newAccApiKey}
+                  onChange={(e) => setNewAccApiKey(e.target.value)}
+                  placeholder={
+                    locale === 'zh'
+                      ? 'RunPod API Key（rpa_...，加密写入 AES-256-GCM Vault，不入库）'
+                      : 'RunPod API Key (rpa_..., encrypted into AES-256-GCM Vault)'
+                  }
+                  className="w-full rounded-xl border border-hairline bg-canvas px-3 py-2 font-mono text-xs"
+                />
+              )}
+              {newAccProvider === 'ssh' && (
+                <p className="font-mono text-[11px] text-muted">
+                  {locale === 'zh'
+                    ? '提示：为避免私钥经过浏览器，SSH 私钥与 known_hosts 请使用 CLI：colab-casa accounts create <id> <label> --provider ssh --credentials-file ssh.json'
+                    : 'Tip: To avoid pasting private keys in the browser, register SSH credentials via CLI: colab-casa accounts create <id> <label> --provider ssh --credentials-file ssh.json'}
+                </p>
+              )}
             </form>
 
             <div className="rounded-2xl border border-hairline bg-surface divide-y divide-hairline">
@@ -1127,6 +1221,9 @@ export const App: React.FC = () => {
                       <div className="flex items-center gap-2.5">
                         <span className="font-mono text-sm font-semibold text-ink">
                           {acc.id}
+                        </span>
+                        <span className="rounded-md border border-hairline bg-canvas px-2 py-0.5 font-mono text-[10px] uppercase text-muted">
+                          {acc.provider}
                         </span>
                         <span className="text-sm text-muted">{acc.label}</span>
                       </div>

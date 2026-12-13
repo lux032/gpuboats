@@ -25,9 +25,20 @@ from colab_casa.models import (
     UsageSnapshot,
 )
 from colab_casa.object_store import ArtifactObjectStore, LocalArtifactStore
-from colab_casa.providers.base import ComputeProvider, ProviderCapabilities
+from colab_casa.providers import (
+    ComputeProvider,
+    ProviderCapabilities,
+    ProviderRegistry,
+    validate_runpod_credentials,
+    validate_ssh_credentials,
+)
 from colab_casa.scheduler import Scheduler
-from colab_casa.security import AuthCrypto, LogSanitizer, safe_resolve_under
+from colab_casa.security import (
+    AuthCrypto,
+    CredentialVault,
+    LogSanitizer,
+    safe_resolve_under,
+)
 from colab_casa.storage import IdempotencyConflictError, Storage
 from colab_casa.templates import (
     TemplateBudgetError,
@@ -72,25 +83,45 @@ class ControlPlaneServices:
         self,
         settings: Settings,
         storage: Storage,
-        provider: ComputeProvider,
+        provider: ComputeProvider | ProviderRegistry,
         scheduler: Scheduler,
         templates: TemplateRegistry,
         *,
         artifact_store: ArtifactObjectStore | None = None,
+        vault: CredentialVault | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
-        self.provider = provider
+        if isinstance(provider, ProviderRegistry):
+            self.providers = provider
+        else:
+            reg = ProviderRegistry({provider.capabilities().name: provider})
+            if not reg.has("colab"):
+                reg.register("colab", provider)
+            self.providers = reg
         self.scheduler = scheduler
         self.templates = templates
         self.artifact_store: ArtifactObjectStore = (
             artifact_store or LocalArtifactStore(settings.artifact_dir)
         )
+        self.vault = vault
+
+    def _resolve_provider(self, provider_name: str) -> ComputeProvider:
+        if self.providers.has(provider_name):
+            return self.providers.get(provider_name)
+        raise ServiceError(
+            "PROVIDER_NOT_AVAILABLE",
+            f"Compute provider '{provider_name}' is not enabled",
+            status_code=400,
+        )
 
     # --- Providers ---
 
     def list_providers(self) -> list[ProviderCapabilities]:
-        return [self.provider.capabilities()]
+        seen: dict[str, ProviderCapabilities] = {}
+        for cap in self.providers.list_capabilities():
+            seen.setdefault(cap.name, cap)
+        return list(seen.values())
 
     # --- Auth & API Keys ---
 
@@ -128,12 +159,51 @@ class ControlPlaneServices:
             raise ServiceError(
                 "ACCOUNT_EXISTS", f"Account '{req.id}' already exists", status_code=409
             )
-        return await self.storage.create_account(
-            account_id=req.id,
-            provider=req.provider,
-            label=req.label,
-            max_monthly_cu=req.max_monthly_cu,
-        )
+        if not self.providers.has(req.provider):
+            raise ServiceError(
+                "PROVIDER_NOT_AVAILABLE",
+                f"Compute provider '{req.provider}' is not enabled",
+                status_code=400,
+            )
+        if req.credentials is not None:
+            if req.provider == "ssh":
+                try:
+                    validate_ssh_credentials(req.credentials)
+                except (TypeError, ValueError) as exc:
+                    raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
+            elif req.provider == "runpod":
+                try:
+                    validate_runpod_credentials(req.credentials)
+                except (TypeError, ValueError) as exc:
+                    raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
+            if self.vault is None:
+                raise ServiceError(
+                    "VAULT_NOT_CONFIGURED",
+                    "CredentialVault is required to store encrypted provider credentials",
+                    status_code=500,
+                )
+        try:
+            account = await self.storage.create_account(
+                account_id=req.id,
+                provider=req.provider,
+                label=req.label,
+                max_monthly_cu=req.max_monthly_cu,
+            )
+        except Exception as exc:
+            if "UNIQUE constraint failed" in str(exc):
+                raise ServiceError(
+                    "ACCOUNT_EXISTS", f"Account '{req.id}' already exists", status_code=409
+                ) from exc
+            raise
+        if req.credentials is not None and self.vault is not None:
+            try:
+                self.vault.save_account_secret_json(
+                    req.id, req.provider, req.credentials, overwrite=False
+                )
+            except Exception:
+                await self.storage.update_account_status(req.id, status=AccountStatus.DISABLED)
+                raise
+        return account
 
     async def list_accounts(self) -> list[AccountRecord]:
         return await self.storage.list_accounts()
@@ -144,8 +214,9 @@ class ControlPlaneServices:
             raise ServiceError(
                 "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
             )
+        prov = self._resolve_provider(acc.provider)
         try:
-            usage = await self.provider.get_usage(account_id)
+            usage = await prov.get_usage(account_id)
         except Exception as exc:
             clean_msg = LogSanitizer().sanitize_line(str(exc))[:300]
             raise ServiceError(
@@ -167,8 +238,9 @@ class ControlPlaneServices:
             raise ServiceError(
                 "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
             )
+        prov = self._resolve_provider(acc.provider)
         try:
-            remote_sessions = await self.provider.list_sessions(account_id)
+            remote_sessions = await prov.list_sessions(account_id)
         except Exception as exc:
             clean_msg = LogSanitizer().sanitize_line(str(exc))[:300]
             raise ServiceError(
@@ -225,6 +297,14 @@ class ControlPlaneServices:
                 "ACCOUNT_NOT_ACTIVE",
                 f"Account '{req.account_id}' is '{acc.status.value}'; new jobs blocked",
                 status_code=409,
+            )
+
+        prov = self._resolve_provider(acc.provider)
+        if req.accelerator not in prov.capabilities().accelerators:
+            raise ServiceError(
+                "UNSUPPORTED_ACCELERATOR",
+                f"Accelerator '{req.accelerator}' is not supported by provider '{acc.provider}'",
+                status_code=422,
             )
 
         timeout_s = (
@@ -466,6 +546,14 @@ class ControlPlaneServices:
                 status_code=409,
             )
 
+        prov = self._resolve_provider(acc.provider)
+        if req.accelerator not in prov.capabilities().accelerators:
+            raise ServiceError(
+                "UNSUPPORTED_ACCELERATOR",
+                f"Accelerator '{req.accelerator}' is not supported by provider '{acc.provider}'",
+                status_code=422,
+            )
+
         rate = ESTIMATED_CU_PER_HOUR.get(req.accelerator, 2.0)
         estimated_cu = round(rate * (req.timeout_seconds / 3600.0), 4)
         if estimated_cu > req.max_cu_budget:
@@ -542,8 +630,10 @@ class ControlPlaneServices:
             raise ServiceError(
                 "RUNTIME_NOT_FOUND", f"Runtime '{runtime_id}' not found", status_code=404
             )
+        acc = await self.storage.get_account(rt.account_id)
+        prov = self._resolve_provider(acc.provider if acc is not None else "colab")
         target = rt.provider_runtime_id or rt.attempt_token
-        res = await self.provider.stop_runtime(rt.account_id, target, job_id=rt.job_id)
+        res = await prov.stop_runtime(rt.account_id, target, job_id=rt.job_id)
         if res.returncode != 0:
             raise ServiceError(
                 "STOP_RUNTIME_FAILED",

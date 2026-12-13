@@ -135,15 +135,19 @@ class ErrorResponse(BaseModel):
 
 class CreateAccountRequest(BaseModel):
     id: str = Field(min_length=2, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
-    provider: Literal["colab", "mock"] = "colab"
+    provider: Literal["colab", "mock", "ssh", "runpod"] = "colab"
     label: str = Field(min_length=1, max_length=128)
     max_monthly_cu: float | None = Field(default=None, gt=0)
+    credentials: dict[str, Any] | None = Field(default=None)
+
+
+_ACCELERATOR_PATTERN = r"^(CPU|T4|L4|G4|A40|L40S|A100|H100|H200|V5E1|V6E1|RTX3090|RTX4090|MPS)$"
 
 
 class SubmitJobRequest(BaseModel):
     account_id: str = Field(min_length=2, max_length=64)
     idempotency_key: str = Field(min_length=1, max_length=128)
-    accelerator: str = Field(default="CPU", pattern=r"^(CPU|T4|L4|G4|A100|H100|V5E1|V6E1)$")
+    accelerator: str = Field(default="CPU", pattern=_ACCELERATOR_PATTERN)
     script_content: str = Field(min_length=1, max_length=262_144)
     template_name: str | None = None
     env_vars: dict[str, str] = Field(default_factory=dict)
@@ -212,7 +216,7 @@ class CheckpointRecord(BaseModel):
 class RunTemplateRequest(BaseModel):
     account_id: str = Field(min_length=2, max_length=64)
     idempotency_key: str = Field(min_length=1, max_length=128)
-    accelerator: str = Field(default="T4", pattern=r"^(CPU|T4|L4|G4|A100|H100|V5E1|V6E1)$")
+    accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
     params: dict[str, Any] = Field(default_factory=dict)
     timeout_seconds: int | None = Field(default=None, ge=10, le=7200)
     max_cu_budget: float = Field(default=2.0, gt=0, le=500.0)

@@ -74,7 +74,10 @@ async def list_providers(
         {
             "name": cap.name,
             "supports_usage_query": cap.supports_usage_query,
+            "supports_session_list": cap.supports_session_list,
             "supports_named_sessions": cap.supports_named_sessions,
+            "supports_gpu_selection": cap.supports_gpu_selection,
+            "supports_file_transfer": cap.supports_file_transfer,
             "accelerators": list(cap.accelerators),
         }
         for cap in services.list_providers()
