@@ -7,6 +7,7 @@ import secrets
 from pathlib import Path
 
 from colab_casa.config import Settings
+from colab_casa.estimator import estimate_model_fit, list_model_presets
 from colab_casa.models import (
     AccountRecord,
     AccountStatus,
@@ -16,7 +17,10 @@ from colab_casa.models import (
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
+    EstimateFitRequest,
+    EstimateFitResponse,
     JobRecord,
+    ModelPresetInfo,
     RunTemplateRequest,
     RuntimeRecord,
     RuntimeState,
@@ -122,6 +126,17 @@ class ControlPlaneServices:
         for cap in self.providers.list_capabilities():
             seen.setdefault(cap.name, cap)
         return list(seen.values())
+
+    # --- VRAM & CU Estimator ---
+
+    def list_model_presets(self) -> list[ModelPresetInfo]:
+        return list_model_presets()
+
+    async def estimate_model_fit(self, req: EstimateFitRequest) -> EstimateFitResponse:
+        try:
+            return await estimate_model_fit(req)
+        except ValueError as exc:
+            raise ServiceError("INVALID_ESTIMATE_REQUEST", str(exc), status_code=422) from exc
 
     # --- Auth & API Keys ---
 

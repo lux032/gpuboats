@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
+import { SimpleWizard } from './components/SimpleWizard';
 import {
   type A2UIActionEvent,
   type A2UIComponentNode,
@@ -393,6 +394,9 @@ function buildTemplateA2UISurface(
 export const App: React.FC = () => {
   const qc = useQueryClient();
   const [nav, setNav] = useState<NavKey>('overview');
+  const [uiMode, setUiMode] = useState<'simple' | 'expert'>(() =>
+    localStorage.getItem('colab_casa_ui_mode') === 'expert' ? 'expert' : 'simple'
+  );
   const [locale, setLocale] = useState<Locale>('zh');
   const [dark, setDark] = useState(false);
   const [apiKey, setApiKey] = useState<string>(
@@ -432,6 +436,11 @@ export const App: React.FC = () => {
   const client = useMemo(() => new ApiClient(apiKey), [apiKey]);
   const enabled = Boolean(apiKey);
 
+  const presetsQ = useQuery({
+    queryKey: ['model-presets', apiKey],
+    queryFn: () => client.listModelPresets(),
+    enabled,
+  });
   const providersQ = useQuery({
     queryKey: ['providers', apiKey],
     queryFn: () => client.listProviders(),
@@ -478,6 +487,7 @@ export const App: React.FC = () => {
     enabled: Boolean(enabled && selectedJobId),
   });
 
+  const presets = presetsQ.data ?? [];
   const providers = providersQ.data ?? [];
   const accounts = accountsQ.data ?? [];
   const templates = templatesQ.data ?? [];
@@ -628,9 +638,13 @@ export const App: React.FC = () => {
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => setNav(item.key)}
+                  onClick={() => {
+                    setNav(item.key);
+                    setUiMode('expert');
+                    localStorage.setItem('colab_casa_ui_mode', 'expert');
+                  }}
                   className={`flex items-center gap-2.5 lg:gap-3 rounded-xl px-3 py-2 lg:px-3.5 lg:py-2.5 text-xs lg:text-sm font-medium whitespace-nowrap transition-colors ${
-                    active
+                    uiMode === 'expert' && active
                       ? 'bg-signal-soft text-signal'
                       : 'text-muted hover:bg-subtle hover:text-ink'
                   }`}
@@ -755,22 +769,71 @@ export const App: React.FC = () => {
         )}
 
         {/* Top Page Header (No kickers/eyebrows — heading carries its own weight) */}
-        <header className="mb-8 flex items-end justify-between gap-4 border-b border-hairline pb-5">
+        <header className="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-hairline pb-5">
           <h1 className="font-display text-4xl lg:text-[42px] tracking-[-0.025em] leading-none text-ink">
-            {t.titles[nav]}
+            {uiMode === 'simple'
+              ? locale === 'zh'
+                ? '小白向导'
+                : 'Guided Wizard'
+              : t.titles[nav]}
           </h1>
-          {enabled && (
-            <button
-              type="button"
-              onClick={() => void refreshAll()}
+          <div className="flex items-center gap-2.5">
+            <div className="inline-flex rounded-xl border border-hairline bg-surface p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setUiMode('simple');
+                  localStorage.setItem('colab_casa_ui_mode', 'simple');
+                }}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  uiMode === 'simple'
+                    ? 'bg-signal text-white'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                {locale === 'zh' ? '小白向导' : 'Simple'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUiMode('expert');
+                  localStorage.setItem('colab_casa_ui_mode', 'expert');
+                }}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  uiMode === 'expert'
+                    ? 'bg-signal text-white'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                {locale === 'zh' ? '专业模式' : 'Expert'}
+              </button>
+            </div>
+            {enabled && (
+              <button
+                type="button"
+                onClick={() => void refreshAll()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-muted hover:text-ink transition-colors"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               {t.actions.refresh}
             </button>
           )}
+          </div>
         </header>
 
+        {uiMode === 'simple' ? (
+          <SimpleWizard
+            client={client}
+            locale={locale}
+            accounts={accounts}
+            presets={presets}
+            recentJobs={jobs}
+            onNotify={notify}
+            onRefresh={refreshAll}
+            onInspectJob={(jid) => setSelectedJobId(jid)}
+          />
+        ) : (
+        <>
         {/* OVERVIEW */}
         {nav === 'overview' && (
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
@@ -1277,6 +1340,8 @@ export const App: React.FC = () => {
               )}
             </div>
           </div>
+        )}
+        </>
         )}
       </main>
 

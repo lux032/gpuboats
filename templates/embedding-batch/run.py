@@ -24,6 +24,8 @@ model_name = os.environ.get("CASA_MODEL_NAME", "BAAI/bge-small-zh-v1.5")
 model_revision = os.environ.get("CASA_MODEL_REVISION") or None
 batch_size = int(os.environ.get("CASA_BATCH_SIZE", "16"))
 normalize = os.environ.get("CASA_NORMALIZE", "true").lower() == "true"
+chunk_size = int(os.environ.get("CASA_CHUNK_SIZE", "0"))
+chunk_overlap = int(os.environ.get("CASA_CHUNK_OVERLAP", "64"))
 
 t0 = time.time()
 try:
@@ -38,11 +40,35 @@ import torch
 from sentence_transformers import SentenceTransformer
 
 input_path = Path("/content/input.jsonl")
-records = [
-    json.loads(line)
-    for line in input_path.read_text(encoding="utf-8").splitlines()
-    if line.strip()
-]
+raw_text = input_path.read_text(encoding="utf-8")
+raw_records: list[dict[str, object]] = []
+for idx, line in enumerate(raw_text.splitlines(), start=1):
+    s = line.strip()
+    if not s:
+        continue
+    if s.startswith("{"):
+        raw_records.append(json.loads(s))
+    else:
+        raw_records.append({"id": f"line-{idx}", "text": s})
+
+records: list[dict[str, object]] = []
+if chunk_size > 0:
+    eff_overlap = min(max(0, chunk_overlap), chunk_size // 2)
+    step = max(1, chunk_size - eff_overlap)
+    for rec in raw_records:
+        text = str(rec["text"])
+        if len(text) <= chunk_size:
+            records.append(rec)
+        else:
+            for c_idx, start in enumerate(range(0, len(text), step)):
+                chunk = text[start : start + chunk_size].strip()
+                if chunk:
+                    records.append({"id": f"{rec['id']}#c{c_idx}", "text": chunk})
+                if start + chunk_size >= len(text):
+                    break
+else:
+    records = raw_records
+
 texts = [str(r["text"]) for r in records]
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Loading {model_name} (rev={model_revision}) on {device} for {len(texts)} rows...", flush=True)

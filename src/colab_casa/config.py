@@ -8,6 +8,14 @@ from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _default_templates_dir() -> Path:
+    repo_tpl = Path(__file__).resolve().parent.parent.parent / "templates"
+    if repo_tpl.is_dir():
+        return repo_tpl
+    bundled = Path(__file__).resolve().parent / "_bundled_templates"
+    return bundled if bundled.is_dir() else repo_tpl
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="COLAB_CASA_", env_file=".env", extra="ignore")
 
@@ -32,7 +40,7 @@ class Settings(BaseSettings):
     s3_prefix: str = "colab-casa/"
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None
-    templates_dir: Path = Path(__file__).resolve().parent.parent.parent / "templates"
+    templates_dir: Path = _default_templates_dir()
     gpu_kill_switch: bool = False
     bootstrap_api_key: str | None = None
 

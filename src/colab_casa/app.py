@@ -119,6 +119,8 @@ def create_app(
     fastapi_app.include_router(router)
 
     web_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+    if not web_dist.is_dir():
+        web_dist = Path(__file__).resolve().parent / "_bundled_web"
     if web_dist.is_dir():
         fastapi_app.mount("/", StaticFiles(directory=str(web_dist), html=True), name="web")
     return fastapi_app

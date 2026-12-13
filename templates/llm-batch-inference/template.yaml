@@ -1,0 +1,66 @@
+name: llm-batch-inference
+version: "1.0.0"
+description: Offline batched LLM generation via vLLM (Qwen / Llama / Mistral AWQ & FP8) with auto-release.
+entrypoint: run.py
+recommended_accelerators:
+  - L4
+  - A100
+  - G4
+default_timeout_seconds: 900
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+  G4: 10.50
+  H100: 22.00
+inputs:
+  - filename: prompts.jsonl
+    remote_path: /content/prompts.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: responses.jsonl
+    remote_path: /content/responses.jsonl
+parameters:
+  type: object
+  required:
+    - model_name
+  properties:
+    model_name:
+      type: string
+      minLength: 3
+      maxLength: 200
+    model_revision:
+      type: string
+      minLength: 4
+      maxLength: 64
+    quantization:
+      type: string
+      enum: ["auto", "awq", "fp8", "none"]
+      default: "auto"
+    max_model_len:
+      type: integer
+      minimum: 256
+      maximum: 32768
+      default: 4096
+    max_tokens:
+      type: integer
+      minimum: 16
+      maximum: 8192
+      default: 512
+    temperature:
+      type: number
+      minimum: 0.0
+      maximum: 2.0
+      default: 0.3
+    gpu_memory_utilization:
+      type: number
+      minimum: 0.5
+      maximum: 0.95
+      default: 0.85
+    system_prompt:
+      type: string
+      maxLength: 2000
+      default: ""
+  additionalProperties: false

@@ -1,0 +1,60 @@
+name: llm-eval-arena
+version: "1.0.0"
+description: Side-by-side offline evaluation of two open-source LLMs on your own prompt set.
+entrypoint: run.py
+recommended_accelerators:
+  - L4
+  - A100
+  - G4
+default_timeout_seconds: 1200
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+  G4: 10.50
+  H100: 22.00
+inputs:
+  - filename: eval_prompts.jsonl
+    remote_path: /content/eval_prompts.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: eval_report.md
+    remote_path: /content/eval_report.md
+  - filename: eval_results.jsonl
+    remote_path: /content/eval_results.jsonl
+parameters:
+  type: object
+  required:
+    - model_a
+    - model_b
+  properties:
+    model_a:
+      type: string
+      minLength: 3
+      maxLength: 200
+    model_b:
+      type: string
+      minLength: 3
+      maxLength: 200
+    quantization:
+      type: string
+      enum: ["auto", "awq", "fp8", "none"]
+      default: "auto"
+    max_model_len:
+      type: integer
+      minimum: 256
+      maximum: 16384
+      default: 4096
+    max_tokens:
+      type: integer
+      minimum: 16
+      maximum: 4096
+      default: 512
+    temperature:
+      type: number
+      minimum: 0.0
+      maximum: 2.0
+      default: 0.2
+  additionalProperties: false

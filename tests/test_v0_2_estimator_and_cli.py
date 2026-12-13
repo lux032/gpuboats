@@ -1,0 +1,183 @@
+"""v0.2.0 tests: VRAM/CU estimator, new LLM recipes, zero-Docker CLI doctor & key bootstrap."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from colab_casa.app import create_app
+from colab_casa.cli import _collect_doctor_report, _ensure_local_bootstrap_key
+from colab_casa.config import Settings
+from colab_casa.estimator import estimate_model_fit, fetch_hf_model_metadata, list_model_presets
+from colab_casa.models import EstimateFitRequest
+from colab_casa.providers.mock import MockProvider
+from colab_casa.templates import TemplateRegistry, TemplateValidationError
+
+REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
+
+
+@pytest.mark.asyncio
+async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
+    presets = list_model_presets()
+    assert len(presets) >= 5
+    assert any(p.id == "BAAI/bge-m3" for p in presets)
+
+    # 1. Preset embedding model fits T4 easily
+    res_emb = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="BAAI/bge-m3",
+            quantization="fp16",
+            task_type="embedding",
+            estimated_minutes=30,
+            fetch_hf=False,
+        )
+    )
+    assert res_emb.source == "preset"
+    assert res_emb.recommended_accelerator == "T4"
+    assert res_emb.total_vram_gb < 16.0
+
+    # 2. T4 lacks native FP8 & BF16 Tensor Cores -> incompatible_arch, recommends L4
+    res_fp8 = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="Qwen/Qwen3-8B-AWQ",
+            params_b=8.0,
+            quantization="fp8",
+            task_type="llm",
+            context_length=4096,
+            estimated_minutes=60,
+            fetch_hf=False,
+        )
+    )
+    t4_fit = next(a for a in res_fp8.accelerators if a.accelerator == "T4")
+    assert t4_fit.status == "incompatible_arch"
+    assert res_fp8.recommended_accelerator == "L4"
+
+    res_bf16 = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="Qwen/Qwen3-8B-AWQ",
+            params_b=8.0,
+            quantization="bf16",
+            task_type="llm",
+            context_length=4096,
+            estimated_minutes=60,
+            fetch_hf=False,
+        )
+    )
+    t4_bf16 = next(a for a in res_bf16.accelerators if a.accelerator == "T4")
+    assert t4_bf16.status == "incompatible_arch"
+    assert res_bf16.recommended_accelerator == "L4"
+
+    # 3. 35B class model via mocked HF Hub API (zero network)
+    def _hf_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "huggingface.co"
+        if request.url.path == "/api/models/Qwen/Qwen4-35B-Instruct":
+            return httpx.Response(
+                200,
+                json={"sha": "abcdef123456", "safetensors": {"total": 35_000_000_000}},
+            )
+        if request.url.path == "/Qwen/Qwen4-35B-Instruct/raw/main/config.json":
+            return httpx.Response(
+                200,
+                json={
+                    "num_hidden_layers": 64,
+                    "num_attention_heads": 64,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                },
+            )
+        return httpx.Response(404)
+
+    res_35b = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="Qwen/Qwen4-35B-Instruct",
+            quantization="awq-4bit",
+            task_type="llm",
+            context_length=4096,
+            estimated_minutes=30,
+            fetch_hf=True,
+        ),
+        transport=httpx.MockTransport(_hf_handler),
+    )
+    assert res_35b.source == "hf_hub"
+    assert res_35b.params_b == 35.0
+    assert res_35b.detected_revision == "abcdef123456"
+    assert res_35b.recommended_accelerator in {"A100", "G4", "H100"}
+
+    # 4. Invalid repo_id blocked before any HTTP call
+    with pytest.raises(ValueError, match="Invalid Hugging Face model_id"):
+        await fetch_hf_model_metadata("http://127.0.0.1/evil")
+
+
+def test_v0_2_llm_recipes_and_rest_estimator_endpoints(tmp_path: Path) -> None:
+    reg = TemplateRegistry(REPO_TEMPLATES)
+    assert reg.reload() == 8
+
+    llm_batch = reg.get("llm-batch-inference")
+    assert llm_batch is not None
+    validated = llm_batch.validate_params(
+        {"model_name": "Qwen/Qwen3-8B-AWQ", "quantization": "awq"}
+    )
+    assert validated["quantization"] == "awq"
+    with pytest.raises(TemplateValidationError):
+        llm_batch.validate_params({"model_name": "Qwen/Qwen3-8B-AWQ", "trust_remote_code": True})
+
+    arena = reg.get("llm-eval-arena")
+    assert arena is not None
+    arena.validate_params(
+        {"model_a": "Qwen/Qwen3-8B-AWQ", "model_b": "Qwen/Qwen2.5-7B-Instruct-AWQ"}
+    )
+
+    admin_key = "cc_v02admin_supersecretbootstrapkey020202"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "shm",
+        provider_mode="mock",
+        templates_dir=REPO_TEMPLATES,
+        bootstrap_api_key=admin_key,
+    )
+    app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
+    with TestClient(app) as client:
+        hdr = {"Authorization": f"Bearer {admin_key}"}
+        r_pre = client.get("/api/v1/estimator/presets", headers=hdr)
+        assert r_pre.status_code == 200
+        assert len(r_pre.json()) >= 5
+
+        r_chk = client.post(
+            "/api/v1/estimator/check",
+            headers=hdr,
+            json={
+                "model_id": "Qwen/Qwen3-32B-AWQ",
+                "quantization": "awq-4bit",
+                "task_type": "llm",
+                "context_length": 4096,
+                "estimated_minutes": 30,
+                "fetch_hf": False,
+            },
+        )
+        assert r_chk.status_code == 200
+        body = r_chk.json()
+        assert body["source"] == "preset"
+        assert body["recommended_accelerator"] is not None
+
+
+def test_zero_docker_doctor_and_bootstrap_key(tmp_path: Path) -> None:
+    data_dir = tmp_path / "local-casa"
+    k1, created1 = _ensure_local_bootstrap_key(data_dir)
+    assert created1 is True
+    assert k1.startswith("cc_local000_")
+    key_file = data_dir / ".bootstrap_api_key"
+    assert (os.stat(key_file).st_mode & 0o777) == 0o600
+
+    k2, created2 = _ensure_local_bootstrap_key(data_dir)
+    assert created2 is False
+    assert k2 == k1
+
+    report = _collect_doctor_report(data_dir)
+    assert "python_version" in report
+    assert "colab_cli" in report
+    assert isinstance(json.dumps(report), str)

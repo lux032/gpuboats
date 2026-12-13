@@ -72,6 +72,36 @@ def build_mcp_server(
         return await _api_call("GET", "/api/v1/providers", base_url=base_url, api_key=api_key)
 
     @mcp.tool()
+    async def estimate_model_fit(
+        model_id: str | None = None,
+        params_b: float | None = None,
+        quantization: str = "awq-4bit",
+        task_type: str = "llm",
+        context_length: int = 4096,
+        estimated_minutes: int = 30,
+        fetch_hf: bool = True,
+    ) -> Any:
+        """Estimate GPU VRAM, compatible Colab accelerators (T4/L4/A100/G4/H100), and CU cost."""
+        body: dict[str, Any] = {
+            "quantization": quantization,
+            "task_type": task_type,
+            "context_length": context_length,
+            "estimated_minutes": estimated_minutes,
+            "fetch_hf": fetch_hf,
+        }
+        if model_id is not None:
+            body["model_id"] = model_id
+        if params_b is not None:
+            body["params_b"] = params_b
+        return await _api_call(
+            "POST",
+            "/api/v1/estimator/check",
+            json_body=body,
+            base_url=base_url,
+            api_key=api_key,
+        )
+
+    @mcp.tool()
     async def list_job_checkpoints(job_id: str) -> Any:
         """List persisted checkpoints (step, sha256, metadata) for a compute job."""
         jid = _safe_segment(job_id, "job_id")

@@ -41,4 +41,14 @@ parameters:
     normalize:
       type: boolean
       default: true
+    chunk_size:
+      type: integer
+      minimum: 0
+      maximum: 8192
+      default: 0
+    chunk_overlap:
+      type: integer
+      minimum: 0
+      maximum: 2048
+      default: 64
   additionalProperties: false

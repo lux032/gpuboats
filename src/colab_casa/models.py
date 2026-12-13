@@ -221,3 +221,50 @@ class RunTemplateRequest(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=10, le=7200)
     max_cu_budget: float = Field(default=2.0, gt=0, le=500.0)
     input_artifact_ids: list[str] = Field(default_factory=list, max_length=16)
+
+
+class ModelPresetInfo(BaseModel):
+    id: str
+    display_name: str
+    category: Literal["rag", "llm", "audio", "document", "benchmark"]
+    params_b: float
+    default_quant: Literal["fp32", "fp16", "bf16", "fp8", "awq-4bit", "q4"]
+    recommended_template: str
+    notes: str
+
+
+class EstimateFitRequest(BaseModel):
+    model_id: str | None = Field(default=None, max_length=256)
+    params_b: float | None = Field(default=None, gt=0.01, le=2000.0)
+    quantization: Literal["fp32", "fp16", "bf16", "fp8", "awq-4bit", "q4"] = "awq-4bit"
+    task_type: Literal["llm", "embedding", "rerank", "audio", "ocr"] = "llm"
+    context_length: int = Field(default=4096, ge=128, le=131_072)
+    batch_size: int = Field(default=1, ge=1, le=256)
+    estimated_minutes: int = Field(default=30, ge=1, le=1440)
+    fetch_hf: bool = True
+
+
+class AcceleratorFit(BaseModel):
+    accelerator: str
+    vram_gb: float
+    status: Literal["recommended", "fits", "incompatible_arch", "oom"]
+    estimated_cu_per_hour: float
+    estimated_job_cu: float
+    runs_per_100_cu: int
+    reason: str
+
+
+class EstimateFitResponse(BaseModel):
+    model_id: str | None = None
+    source: Literal["preset", "hf_hub", "manual", "name_heuristic"]
+    params_b: float
+    quantization: Literal["fp32", "fp16", "bf16", "fp8", "awq-4bit", "q4"]
+    weights_gb: float
+    kv_cache_gb: float
+    overhead_gb: float
+    total_vram_gb: float
+    recommended_accelerator: str | None = None
+    detected_revision: str | None = None
+    accelerators: list[AcceleratorFit]
+    suggestion: str | None = None
+    notes: list[str] = Field(default_factory=list)

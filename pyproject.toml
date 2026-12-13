@@ -1,6 +1,6 @@
 [project]
 name = "colab-casa"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted AI Native GPU Compute Control Plane for Google Colab and beyond"
 readme = "PROJECT_PLAN.md"
 license = { text = "Apache-2.0" }
@@ -43,6 +43,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/colab_casa"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"templates" = "colab_casa/_bundled_templates"
 
 [tool.ruff]
 line-length = 100

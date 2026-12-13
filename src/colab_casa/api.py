@@ -21,7 +21,10 @@ from colab_casa.models import (
     CreateApiKeyRequest,
     CreateApiKeyResponse,
     ErrorResponse,
+    EstimateFitRequest,
+    EstimateFitResponse,
     JobRecord,
+    ModelPresetInfo,
     RunTemplateRequest,
     RuntimeRecord,
     SubmitJobRequest,
@@ -134,6 +137,23 @@ async def list_templates(
     _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
 ) -> list[TemplateInfo]:
     return services.list_templates()
+
+
+@router.get("/api/v1/estimator/presets", response_model=list[ModelPresetInfo])
+async def list_estimator_presets(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> list[ModelPresetInfo]:
+    return services.list_model_presets()
+
+
+@router.post("/api/v1/estimator/check", response_model=EstimateFitResponse)
+async def check_model_fit(
+    req: EstimateFitRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> EstimateFitResponse:
+    return await services.estimate_model_fit(req)
 
 
 @router.get("/api/v1/templates/{name}", response_model=TemplateInfo)

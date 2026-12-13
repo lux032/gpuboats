@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import shutil
+import subprocess
 import sys
+import threading
+import time
 import uuid
+import webbrowser
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -250,3 +256,198 @@ def serve_mcp(
         raise typer.Exit(code=2)
     server = build_mcp_server(base_url=base_url, api_key=api_key)
     server.run(transport="stdio")
+
+
+@app.command("estimate")
+def estimate_fit(
+    model_id: Annotated[str | None, typer.Option("--model")] = None,
+    params_b: Annotated[float | None, typer.Option("--params-b")] = None,
+    quantization: Annotated[str, typer.Option("--quant")] = "awq-4bit",
+    task_type: Annotated[str, typer.Option("--task")] = "llm",
+    context_length: Annotated[int, typer.Option("--context")] = 4096,
+    minutes: Annotated[int, typer.Option("--minutes")] = 30,
+    fetch_hf: Annotated[bool, typer.Option("--fetch-hf/--offline")] = True,
+    base_url: Annotated[str, typer.Option(envvar="COLAB_CASA_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="COLAB_CASA_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Estimate model VRAM requirements, compatible GPUs, and Colab CU cost."""
+    body: dict[str, Any] = {
+        "quantization": quantization,
+        "task_type": task_type,
+        "context_length": context_length,
+        "estimated_minutes": minutes,
+        "fetch_hf": fetch_hf,
+    }
+    if model_id is not None:
+        body["model_id"] = model_id
+    if params_b is not None:
+        body["params_b"] = params_b
+    with _client(base_url, api_key) as c:
+        _handle_response(c.post("/api/v1/estimator/check", json=body), as_json)
+
+
+def _collect_doctor_report(data_dir: Path) -> dict[str, Any]:
+    colab_path = shutil.which("colab")
+    colab_ver: str | None = None
+    if colab_path:
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [colab_path, "version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            colab_ver = (proc.stdout or proc.stderr).strip()[:120] or None
+        except OSError:
+            colab_ver = None
+    ssh_path = shutil.which("ssh")
+    scp_path = shutil.which("scp")
+    granian_path = shutil.which("granian")
+    shm_ok = Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)  # noqa: S108
+    recommendations: list[str] = []
+    if not colab_path:
+        recommendations.append(
+            "Install official Colab CLI: "
+            "uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 google-colab-cli==0.8.1"
+        )
+    if not ssh_path or not scp_path:
+        recommendations.append("Install openssh-client to enable SSH & RunPod Pod SSH execution.")
+    return {
+        "python_version": sys.version.split()[0],
+        "data_dir": str(data_dir),
+        "shm_writable": shm_ok,
+        "colab_cli": {"installed": bool(colab_path), "path": colab_path, "version": colab_ver},
+        "openssh": {"ssh": bool(ssh_path), "scp": bool(scp_path)},
+        "granian_installed": bool(granian_path),
+        "recommendations": recommendations,
+    }
+
+
+_DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "colab-casa"
+
+
+@app.command("doctor")
+def doctor(
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Check local runtime prerequisites (Python, google-colab-cli, OpenSSH, /dev/shm)."""
+    report = _collect_doctor_report(data_dir)
+    _emit(report, as_json)
+
+
+def _ensure_local_bootstrap_key(data_dir: Path) -> tuple[str, bool]:
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(data_dir, 0o700)
+    key_file = data_dir / ".bootstrap_api_key"
+    if key_file.is_symlink():
+        raise RuntimeError(f"Refusing symlink for bootstrap key file: {key_file}")
+
+    new_key = f"cc_local000_{secrets.token_urlsafe(32)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(key_file, flags, 0o600)
+    except FileExistsError:
+        read_flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+        rfd = os.open(key_file, read_flags)
+        try:
+            st = os.fstat(rfd)
+            if (st.st_mode & 0o170000) != 0o100000:
+                msg = f"Bootstrap key path is not a regular file: {key_file}"
+                raise RuntimeError(msg) from None
+            with os.fdopen(rfd, "r", encoding="utf-8") as fp:
+                existing = fp.read().strip()
+        except Exception:
+            raise
+        if not existing:
+            raise RuntimeError(f"Bootstrap key file is empty: {key_file}") from None
+        return existing, False
+    try:
+        os.write(fd, (new_key + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return new_key, True
+
+
+@app.command("up")
+def launch_local(
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1024, max=65535)] = 8000,
+    provider_mode: Annotated[str, typer.Option("--provider-mode")] = "colab",
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    open_browser: Annotated[bool, typer.Option("--open/--no-open")] = True,
+) -> None:
+    """Zero-Docker single-command launcher for local Colab.casa Control Plane + Web UI."""
+    if provider_mode not in {"colab", "mock"}:
+        typer.echo("Invalid --provider-mode; expected 'colab' or 'mock'.", err=True)
+        raise typer.Exit(code=2)
+
+    key, created = _ensure_local_bootstrap_key(data_dir)
+    report = _collect_doctor_report(data_dir)
+    url = f"http://{host}:{port}"
+
+    typer.echo(f"Colab.casa Control Plane starting at {url} (provider_mode={provider_mode})")
+    key_path = data_dir / ".bootstrap_api_key"
+    if created:
+        typer.echo(f"Generated local Admin API Key (saved 0600 at {key_path}):")
+        typer.echo(f"  {key}")
+    else:
+        typer.echo(f"Using saved Admin API Key from {key_path}")
+
+    if provider_mode == "colab" and not report["colab_cli"]["installed"]:
+        typer.echo(
+            "Note: google-colab-cli is not detected on PATH. To run real Colab GPUs:\n"
+            "  1) uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 "
+            "google-colab-cli==0.8.1\n"
+            "  2) Run OAuth2 login (colab --auth oauth2 whoami) or use "
+            "--provider-mode mock to try UI."
+        )
+
+    env = dict(os.environ)
+    env["COLAB_CASA_DATA_DIR"] = str(data_dir)
+    env["COLAB_CASA_HOST"] = host
+    env["COLAB_CASA_PORT"] = str(port)
+    env["COLAB_CASA_PROVIDER_MODE"] = provider_mode
+    env["COLAB_CASA_BOOTSTRAP_API_KEY"] = key
+
+    proc = subprocess.Popen(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "granian",
+            "--interface",
+            "asgi",
+            "--workers",
+            "1",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "colab_casa.app:app",
+        ],
+        env=env,
+    )
+
+    if open_browser:
+        def _open_when_ready() -> None:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    return
+                try:
+                    resp = httpx.get(f"{url}/healthz", timeout=1.0)
+                    if resp.status_code == 200:
+                        webbrowser.open(url)
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.3)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
+
+    raise typer.Exit(code=proc.wait())

@@ -1,3 +1,39 @@
+export interface ModelPresetInfo {
+  id: string;
+  display_name: string;
+  category: 'rag' | 'llm' | 'audio' | 'document' | 'benchmark';
+  params_b: number;
+  default_quant: 'fp32' | 'fp16' | 'bf16' | 'fp8' | 'awq-4bit' | 'q4';
+  recommended_template: string;
+  notes: string;
+}
+
+export interface AcceleratorFit {
+  accelerator: string;
+  vram_gb: number;
+  status: 'recommended' | 'fits' | 'incompatible_arch' | 'oom';
+  estimated_cu_per_hour: number;
+  estimated_job_cu: number;
+  runs_per_100_cu: number;
+  reason: string;
+}
+
+export interface EstimateFitResponse {
+  model_id: string | null;
+  source: 'preset' | 'hf_hub' | 'manual' | 'name_heuristic';
+  params_b: number;
+  quantization: string;
+  weights_gb: number;
+  kv_cache_gb: number;
+  overhead_gb: number;
+  total_vram_gb: number;
+  recommended_accelerator: string | null;
+  detected_revision: string | null;
+  accelerators: AcceleratorFit[];
+  suggestion: string | null;
+  notes: string[];
+}
+
 export interface ProviderInfo {
   name: string;
   supports_usage_query: boolean;
@@ -123,6 +159,25 @@ export class ApiClient {
     return this.request('/api/v1/providers');
   }
 
+  listModelPresets(): Promise<ModelPresetInfo[]> {
+    return this.request('/api/v1/estimator/presets');
+  }
+
+  estimateModelFit(body: {
+    model_id?: string;
+    params_b?: number;
+    quantization: string;
+    task_type: string;
+    context_length: number;
+    estimated_minutes: number;
+    fetch_hf?: boolean;
+  }): Promise<EstimateFitResponse> {
+    return this.request('/api/v1/estimator/check', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
   listAccounts(): Promise<AccountRecord[]> {
     return this.request('/api/v1/accounts');
   }
@@ -168,6 +223,7 @@ export class ApiClient {
       params: Record<string, unknown>;
       timeout_seconds: number;
       max_cu_budget: number;
+      input_artifact_ids?: string[];
     }
   ): Promise<JobRecord> {
     return this.request(`/api/v1/templates/${encodeURIComponent(name)}/run`, {

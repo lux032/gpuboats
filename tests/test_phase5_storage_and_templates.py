@@ -57,7 +57,7 @@ class _FakeS3Client:
 
 def test_phase5_templates_schema_and_guardrails() -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
-    assert reg.reload() == 6
+    assert reg.reload() == 8
 
     whisper = reg.get("whisper-transcription")
     assert whisper is not None
