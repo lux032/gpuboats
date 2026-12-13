@@ -10,7 +10,7 @@ RUN npm run build
 FROM debian:trixie-slim AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends curl ca-certificates git \
+    && apt-get install -y -qq --no-install-recommends curl ca-certificates git openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 -s /bin/bash casa \
     && mkdir -p /app /data \
