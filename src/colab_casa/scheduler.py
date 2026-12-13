@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import logging
 import secrets
+from pathlib import Path
 
 from colab_casa.config import Settings
 from colab_casa.models import (
@@ -16,6 +17,7 @@ from colab_casa.models import (
     JobStatus,
     RuntimeState,
 )
+from colab_casa.object_store import ArtifactObjectStore, LocalArtifactStore
 from colab_casa.providers.base import ComputeProvider
 from colab_casa.security import safe_resolve_under
 from colab_casa.storage import LeaseLostError, Storage
@@ -31,10 +33,15 @@ class Scheduler:
         settings: Settings,
         storage: Storage,
         provider: ComputeProvider,
+        *,
+        artifact_store: ArtifactObjectStore | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.provider = provider
+        self.artifact_store: ArtifactObjectStore = (
+            artifact_store or LocalArtifactStore(settings.artifact_dir)
+        )
         self._stop_event = asyncio.Event()
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._worker_task: asyncio.Task[None] | None = None
@@ -204,31 +211,48 @@ class Scheduler:
                     return
                 current_stage = JobStatus.UPLOADING
                 for item in input_artifacts:
-                    local_file = safe_resolve_under(
-                        self.settings.artifact_dir, str(item["rel_path"])
-                    )
-                    expected_sha = item.get("sha256")
-                    if expected_sha is not None:
-                        actual_sha, _ = await asyncio.to_thread(
-                            self._stream_sha256_and_size, local_file
+                    rel_path = str(item["rel_path"])
+                    staged_tmp: Path | None = None
+                    if self.settings.artifact_backend == "local":
+                        local_file = safe_resolve_under(self.settings.artifact_dir, rel_path)
+                    else:
+                        raw_bytes = await self.artifact_store.get_bytes(
+                            rel_path, max_bytes=self.settings.max_artifact_bytes
                         )
-                        if actual_sha != expected_sha:
+                        stage_dir = safe_resolve_under(
+                            self.settings.artifact_dir, f"{job.id}/_staging"
+                        )
+                        stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        stage_name = f"{secrets.token_hex(8)}_{item.get('filename', 'in')}"
+                        staged_tmp = stage_dir / stage_name
+                        await asyncio.to_thread(staged_tmp.write_bytes, raw_bytes)
+                        local_file = staged_tmp
+                    try:
+                        expected_sha = item.get("sha256")
+                        if expected_sha is not None:
+                            actual_sha, _ = await asyncio.to_thread(
+                                self._stream_sha256_and_size, local_file
+                            )
+                            if actual_sha != expected_sha:
+                                final_status = JobStatus.FAILED
+                                error_code = "ARTIFACT_INTEGRITY_ERROR"
+                                error_message = f"SHA256 mismatch for input {item.get('filename')}"
+                                return
+                        up_res = await self.provider.upload(
+                            job.account_id,
+                            attempt_token,
+                            local_file,
+                            str(item["remote_path"]),
+                            job_id=job.id,
+                        )
+                        if up_res.returncode != 0:
                             final_status = JobStatus.FAILED
-                            error_code = "ARTIFACT_INTEGRITY_ERROR"
-                            error_message = f"SHA256 mismatch for input {item.get('filename')}"
+                            error_code = "UPLOAD_FAILED"
+                            error_message = (up_res.stderr or "Input upload failed")[:500]
                             return
-                    up_res = await self.provider.upload(
-                        job.account_id,
-                        attempt_token,
-                        local_file,
-                        str(item["remote_path"]),
-                        job_id=job.id,
-                    )
-                    if up_res.returncode != 0:
-                        final_status = JobStatus.FAILED
-                        error_code = "UPLOAD_FAILED"
-                        error_message = (up_res.stderr or "Input upload failed")[:500]
-                        return
+                    finally:
+                        if staged_tmp is not None:
+                            staged_tmp.unlink(missing_ok=True)
 
             moved = await self.storage.fenced_transition(
                 job.id,
@@ -310,6 +334,10 @@ class Scheduler:
                         digest, size_bytes = await asyncio.to_thread(
                             self._stream_sha256_and_size, local_out
                         )
+                        if self.settings.artifact_backend == "s3":
+                            out_bytes = await asyncio.to_thread(local_out.read_bytes)
+                            size_bytes, digest = await self.artifact_store.put_bytes(rel, out_bytes)
+                            local_out.unlink(missing_ok=True)
                         await self.storage.create_artifact(
                             job_id=job.id,
                             direction="output",

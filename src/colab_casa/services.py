@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import secrets
 from pathlib import Path
 
@@ -13,6 +12,7 @@ from colab_casa.models import (
     AccountStatus,
     ApiKeyRecord,
     ArtifactRecord,
+    CheckpointRecord,
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
@@ -24,6 +24,7 @@ from colab_casa.models import (
     TemplateInfo,
     UsageSnapshot,
 )
+from colab_casa.object_store import ArtifactObjectStore, LocalArtifactStore
 from colab_casa.providers.base import ComputeProvider, ProviderCapabilities
 from colab_casa.scheduler import Scheduler
 from colab_casa.security import AuthCrypto, LogSanitizer, safe_resolve_under
@@ -74,12 +75,17 @@ class ControlPlaneServices:
         provider: ComputeProvider,
         scheduler: Scheduler,
         templates: TemplateRegistry,
+        *,
+        artifact_store: ArtifactObjectStore | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.provider = provider
         self.scheduler = scheduler
         self.templates = templates
+        self.artifact_store: ArtifactObjectStore = (
+            artifact_store or LocalArtifactStore(settings.artifact_dir)
+        )
 
     # --- Providers ---
 
@@ -298,34 +304,129 @@ class ControlPlaneServices:
                 f"Artifact exceeds max size of {self.settings.max_artifact_bytes} bytes",
                 status_code=413,
             )
-        if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or '"' in filename
+            or "\r" in filename
+            or "\n" in filename
+        ):
             raise ServiceError("INVALID_FILENAME", "Invalid artifact filename", status_code=400)
         # Immutable path keyed by random token so repeated uploads never overwrite prior artifacts
         rel_path = f"{job_id}/inputs/{secrets.token_hex(8)}_{filename}"
         try:
-            target = safe_resolve_under(self.settings.artifact_dir, rel_path)
+            size_bytes, digest = await self.artifact_store.put_bytes(rel_path, data)
         except ValueError as exc:
             raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
 
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
-        digest = hashlib.sha256(data).hexdigest()
         return await self.storage.create_artifact(
             job_id=job_id,
             direction="input",
             filename=filename,
             rel_path=rel_path,
-            size_bytes=len(data),
+            size_bytes=size_bytes,
             sha256=digest,
         )
 
     async def list_job_artifacts(self, job_id: str) -> list[ArtifactRecord]:
         await self.get_job(job_id)
         return await self.storage.list_job_artifacts(job_id)
+
+    async def list_job_checkpoints(self, job_id: str) -> list[CheckpointRecord]:
+        await self.get_job(job_id)
+        return await self.storage.list_job_checkpoints(job_id)
+
+    async def upload_job_checkpoint(
+        self, job_id: str, step: int, filename: str, data: bytes
+    ) -> CheckpointRecord:
+        await self.get_job(job_id)
+        if step < 0 or step > 9_223_372_036_854_775_807:
+            raise ServiceError(
+                "INVALID_CHECKPOINT_STEP",
+                "step must be between 0 and 9223372036854775807",
+                status_code=400,
+            )
+        if len(data) > self.settings.max_artifact_bytes:
+            raise ServiceError(
+                "ARTIFACT_TOO_LARGE",
+                f"Checkpoint exceeds max size of {self.settings.max_artifact_bytes} bytes",
+                status_code=413,
+            )
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or '"' in filename
+            or "\r" in filename
+            or "\n" in filename
+        ):
+            raise ServiceError("INVALID_FILENAME", "Invalid checkpoint filename", status_code=400)
+        rel_path = f"{job_id}/checkpoints/step_{step}_{secrets.token_hex(8)}_{filename}"
+        try:
+            size_bytes, digest = await self.artifact_store.put_bytes(rel_path, data)
+        except ValueError as exc:
+            raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
+        try:
+            return await self.storage.create_checkpoint(
+                job_id=job_id,
+                step=step,
+                rel_path=rel_path,
+                sha256=digest,
+                metadata={"size_bytes": size_bytes, "filename": filename},
+            )
+        except Exception:
+            await self.artifact_store.delete(rel_path)
+            raise
+
+    async def get_checkpoint_bytes(self, checkpoint_id: str) -> tuple[CheckpointRecord, bytes]:
+        ckpt = await self.storage.get_checkpoint(checkpoint_id)
+        if ckpt is None:
+            raise ServiceError(
+                "CHECKPOINT_NOT_FOUND",
+                f"Checkpoint '{checkpoint_id}' not found",
+                status_code=404,
+            )
+        try:
+            data = await self.artifact_store.get_bytes(
+                ckpt.rel_path, max_bytes=self.settings.max_artifact_bytes
+            )
+        except FileNotFoundError as exc:
+            raise ServiceError(
+                "CHECKPOINT_MISSING",
+                "Checkpoint payload missing from storage",
+                status_code=404,
+            ) from exc
+        except ValueError as exc:
+            raise ServiceError("INVALID_CHECKPOINT_PATH", str(exc), status_code=400) from exc
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if actual_sha != ckpt.sha256:
+            raise ServiceError(
+                "CHECKPOINT_INTEGRITY_ERROR",
+                "Checkpoint SHA256 verification failed",
+                status_code=500,
+            )
+        return ckpt, data
+
+    async def get_artifact_bytes(self, artifact_id: str) -> tuple[ArtifactRecord, bytes]:
+        art = await self.storage.get_artifact(artifact_id)
+        if art is None:
+            raise ServiceError(
+                "ARTIFACT_NOT_FOUND", f"Artifact '{artifact_id}' not found", status_code=404
+            )
+        try:
+            data = await self.artifact_store.get_bytes(
+                art.rel_path, max_bytes=self.settings.max_artifact_bytes
+            )
+        except FileNotFoundError as exc:
+            raise ServiceError(
+                "ARTIFACT_MISSING_ON_DISK", "Artifact file missing from storage", status_code=404
+            ) from exc
+        except ValueError as exc:
+            raise ServiceError("INVALID_ARTIFACT_PATH", str(exc), status_code=400) from exc
+        return art, data
 
     async def get_artifact_file(self, artifact_id: str) -> tuple[ArtifactRecord, Path]:
         art = await self.storage.get_artifact(artifact_id)

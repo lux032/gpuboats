@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -24,6 +25,13 @@ class Settings(BaseSettings):
     usage_sync_interval_seconds: float = 300.0
     max_usage_staleness_seconds: int = 900
     max_artifact_bytes: int = 50 * 1024 * 1024
+    artifact_backend: Literal["local", "s3"] = "local"
+    s3_endpoint_url: str | None = None
+    s3_bucket: str | None = None
+    s3_region: str = "auto"
+    s3_prefix: str = "colab-casa/"
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
     templates_dir: Path = Path(__file__).resolve().parent.parent.parent / "templates"
     gpu_kill_switch: bool = False
     bootstrap_api_key: str | None = None

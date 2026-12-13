@@ -199,6 +199,16 @@ class ArtifactRecord(BaseModel):
     expires_at: int | None = None
 
 
+class CheckpointRecord(BaseModel):
+    id: str
+    job_id: str
+    step: int
+    rel_path: str
+    sha256: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: int
+
+
 class RunTemplateRequest(BaseModel):
     account_id: str = Field(min_length=2, max_length=64)
     idempotency_key: str = Field(min_length=1, max_length=128)

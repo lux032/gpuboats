@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from colab_casa.api import router, service_error_handler
 from colab_casa.config import Settings
+from colab_casa.object_store import build_artifact_store
 from colab_casa.providers import ColabProvider, ComputeProvider, MockProvider
 from colab_casa.scheduler import Scheduler
 from colab_casa.security import AuthCrypto, CredentialVault, SingleInstanceLock
@@ -60,8 +61,16 @@ def create_app(
         templates = TemplateRegistry(cfg.templates_dir)
         templates.reload()
 
-        scheduler = Scheduler(cfg, storage, active_provider)
-        services = ControlPlaneServices(cfg, storage, active_provider, scheduler, templates)
+        artifact_store = build_artifact_store(cfg)
+        scheduler = Scheduler(cfg, storage, active_provider, artifact_store=artifact_store)
+        services = ControlPlaneServices(
+            cfg,
+            storage,
+            active_provider,
+            scheduler,
+            templates,
+            artifact_store=artifact_store,
+        )
 
         fastapi_app.state.settings = cfg
         fastapi_app.state.storage = storage

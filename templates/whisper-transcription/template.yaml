@@ -1,0 +1,52 @@
+name: whisper-transcription
+version: "1.0.0"
+description: Batch audio/video transcription on Colab GPU using pinned faster-whisper with JSONL and SRT output.
+entrypoint: run.py
+recommended_accelerators:
+  - T4
+  - L4
+default_timeout_seconds: 900
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  CPU: 0.10
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+inputs:
+  - filename: input.mp3
+    remote_path: /content/input.mp3
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: transcript.jsonl
+    remote_path: /content/transcript.jsonl
+  - filename: transcript.srt
+    remote_path: /content/transcript.srt
+parameters:
+  type: object
+  required:
+    - model_size
+  properties:
+    model_size:
+      type: string
+      enum:
+        - tiny
+        - base
+        - small
+        - medium
+        - large-v3
+        - large-v3-turbo
+      default: large-v3-turbo
+    language:
+      type: string
+      minLength: 2
+      maxLength: 8
+    beam_size:
+      type: integer
+      minimum: 1
+      maximum: 10
+      default: 5
+    vad_filter:
+      type: boolean
+      default: true
+  additionalProperties: false

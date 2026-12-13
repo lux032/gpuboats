@@ -17,6 +17,7 @@ from colab_casa.models import (
     AccountStatus,
     ApiKeyRecord,
     ArtifactRecord,
+    CheckpointRecord,
     CleanupState,
     JobRecord,
     JobStatus,
@@ -123,6 +124,19 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at INTEGER NOT NULL,
     expires_at INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    step INTEGER NOT NULL,
+    rel_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkpoints_job_step
+    ON checkpoints(job_id, step DESC);
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
@@ -945,6 +959,89 @@ class Storage:
                 sha256=str(r[6]),
                 created_at=int(r[7]),
                 expires_at=int(r[8]) if r[8] is not None else None,
+            )
+            for r in rows
+        ]
+
+    # --- Checkpoints ---
+
+    async def create_checkpoint(
+        self,
+        *,
+        job_id: str,
+        step: int,
+        rel_path: str,
+        sha256: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> CheckpointRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        cp_id = new_uuid()
+        meta_str = json.dumps(metadata or {}, sort_keys=True, ensure_ascii=False)
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO checkpoints (
+                    id, job_id, step, rel_path, sha256, metadata_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (cp_id, job_id, step, rel_path, sha256, meta_str, ts),
+            )
+            await conn.commit()
+        return CheckpointRecord(
+            id=cp_id,
+            job_id=job_id,
+            step=step,
+            rel_path=rel_path,
+            sha256=sha256,
+            metadata=metadata or {},
+            created_at=ts,
+        )
+
+    async def get_checkpoint(self, checkpoint_id: str) -> CheckpointRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, job_id, step, rel_path, sha256, metadata_json, created_at
+            FROM checkpoints WHERE id = ?
+            """,
+            (checkpoint_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return CheckpointRecord(
+            id=str(row[0]),
+            job_id=str(row[1]),
+            step=int(row[2]),
+            rel_path=str(row[3]),
+            sha256=str(row[4]),
+            metadata=json.loads(str(row[5])),
+            created_at=int(row[6]),
+        )
+
+    async def list_job_checkpoints(self, job_id: str) -> list[CheckpointRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, job_id, step, rel_path, sha256, metadata_json, created_at
+            FROM checkpoints WHERE job_id = ? ORDER BY step DESC, created_at DESC
+            """,
+            (job_id,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [
+            CheckpointRecord(
+                id=str(r[0]),
+                job_id=str(r[1]),
+                step=int(r[2]),
+                rel_path=str(r[3]),
+                sha256=str(r[4]),
+                metadata=dict(json.loads(str(r[5]))),
+                created_at=int(r[6]),
             )
             for r in rows
         ]

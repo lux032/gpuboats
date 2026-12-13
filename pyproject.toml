@@ -8,6 +8,7 @@ requires-python = ">=3.15.3,<3.16"
 dependencies = [
     "aiosqlite>=0.22.1",
     "argon2-cffi>=23.1.0",
+    "boto3>=1.37.0",
     "cryptography>=51.0.0",
     "fastapi>=0.168.0",
     "fastmcp>=4.2.0",
@@ -62,3 +63,4 @@ known_first_party = ["colab_casa"]
 
 [tool.deptry.per_rule_ignores]
 DEP002 = ["granian", "python-multipart"]
+DEP003 = ["botocore"]

@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from typing import Annotated, Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Header, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
@@ -15,6 +16,7 @@ from colab_casa.models import (
     AccountRecord,
     ApiKeyRecord,
     ArtifactRecord,
+    CheckpointRecord,
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
@@ -187,14 +189,80 @@ async def list_job_artifacts(
     return await services.list_job_artifacts(job_id)
 
 
+def _content_disposition_attachment(filename: str) -> str:
+    clean = filename.replace('"', "").replace("\r", "").replace("\n", "") or "download.bin"
+    ascii_fallback = clean.encode("ascii", "ignore").decode("ascii").strip() or "download.bin"
+    encoded = quote(clean, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
+@router.post("/api/v1/jobs/{job_id}/checkpoints", response_model=CheckpointRecord, status_code=201)
+async def upload_job_checkpoint(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
+    file: Annotated[UploadFile, File(...)],
+    step: Annotated[int, Query(ge=0, le=9_223_372_036_854_775_807)] = 0,
+) -> CheckpointRecord:
+    max_bytes = services.settings.max_artifact_bytes
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65_536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ServiceError(
+                "ARTIFACT_TOO_LARGE",
+                f"Checkpoint exceeds max size of {max_bytes} bytes",
+                status_code=413,
+            )
+        chunks.append(chunk)
+    return await services.upload_job_checkpoint(
+        job_id, step, file.filename or "checkpoint.bin", b"".join(chunks)
+    )
+
+
+@router.get("/api/v1/jobs/{job_id}/checkpoints", response_model=list[CheckpointRecord])
+async def list_job_checkpoints(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> list[CheckpointRecord]:
+    return await services.list_job_checkpoints(job_id)
+
+
+@router.get("/api/v1/checkpoints/{checkpoint_id}/download")
+async def download_checkpoint(
+    checkpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> Response:
+    ckpt, data = await services.get_checkpoint_bytes(checkpoint_id)
+    fname = str(ckpt.metadata.get("filename") or f"checkpoint_{ckpt.step}.bin")
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": _content_disposition_attachment(fname)},
+    )
+
+
 @router.get("/api/v1/artifacts/{artifact_id}/download")
 async def download_artifact(
     artifact_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
-) -> FileResponse:
-    art, path = await services.get_artifact_file(artifact_id)
-    return FileResponse(path=path, filename=art.filename, media_type="application/octet-stream")
+) -> Response:
+    if services.settings.artifact_backend == "local":
+        art, path = await services.get_artifact_file(artifact_id)
+        return FileResponse(path=path, filename=art.filename, media_type="application/octet-stream")
+    art, data = await services.get_artifact_bytes(artifact_id)
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": _content_disposition_attachment(art.filename)},
+    )
 
 
 @router.post("/api/v1/jobs", response_model=JobRecord, status_code=202)

@@ -1,0 +1,40 @@
+name: ocr-pdf-parsing
+version: "1.0.0"
+description: Parse PDF pages into structured JSONL and Markdown using pinned PyMuPDF and RapidOCR.
+entrypoint: run.py
+recommended_accelerators:
+  - CPU
+  - T4
+default_timeout_seconds: 600
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  CPU: 0.10
+  T4: 1.96
+  L4: 4.82
+inputs:
+  - filename: input.pdf
+    remote_path: /content/input.pdf
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: parsed.jsonl
+    remote_path: /content/parsed.jsonl
+  - filename: document.md
+    remote_path: /content/document.md
+parameters:
+  type: object
+  properties:
+    dpi:
+      type: integer
+      minimum: 72
+      maximum: 300
+      default: 150
+    ocr_fallback:
+      type: boolean
+      default: true
+    max_pages:
+      type: integer
+      minimum: 1
+      maximum: 2000
+      default: 500
+  additionalProperties: false
