@@ -20,6 +20,7 @@ import {
   type Locale,
 } from '../lib/i18n';
 import { RECIPES } from './QuickStartView';
+import { useFocusTrap } from '../lib/useFocusTrap';
 import { Badge, Button, ErrorNotice, statusToTone } from './ui/primitives';
 
 const MAX_LOG_BUFFER_CHARS = 262_144; // 256 KB display cap
@@ -69,9 +70,11 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
 
   const offsetRef = useRef(0);
   const logPreRef = useRef<HTMLPreElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const prevTerminalRef = useRef<boolean>(false);
 
   const jobId = job?.id ?? null;
+  useFocusTrap(drawerRef, Boolean(jobId));
   const isTerminal = job ? TERMINAL_JOB_STATUSES.has(job.status) : false;
 
   // Reset incremental log state whenever (jobId, apiKey) changes
@@ -187,7 +190,10 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-2xl bg-surface border-l border-hairline h-full flex flex-col animate-panel">
+      <div
+        ref={drawerRef}
+        className="w-full max-w-2xl bg-surface border-l border-hairline h-full flex flex-col animate-panel"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-hairline flex items-center justify-between gap-3">
           <div className="min-w-0">

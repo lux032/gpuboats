@@ -6,6 +6,7 @@ import {
   Cpu,
   Cube,
   Key,
+  Keyboard,
   List,
   ListBullets,
   MagnifyingGlass,
@@ -62,6 +63,7 @@ import {
   formatRuntimeState,
   type Locale,
 } from './lib/i18n';
+import { useFocusTrap } from './lib/useFocusTrap';
 
 type NavKey = 'quickstart' | 'overview' | 'jobs' | 'templates' | 'runtimes' | 'accounts';
 
@@ -473,7 +475,10 @@ export const App: React.FC = () => {
   const [jobStatusFilter, setJobStatusFilter] = useState<string>('all');
   const [jobAccountFilter, setJobAccountFilter] = useState<string>('all');
   const [jobTemplateFilter, setJobTemplateFilter] = useState<string>('all');
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const jobSearchRef = useRef<HTMLInputElement | null>(null);
+  const shortcutsRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(shortcutsRef, shortcutsOpen);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -507,18 +512,48 @@ export const App: React.FC = () => {
     }
   };
 
-  useEffect(() => {
-    if (!selectedJobId) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedJobId(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [selectedJobId]);
-
   const t = copy[locale];
   const client = useMemo(() => new ApiClient(apiKey), [apiKey]);
   const enabled = connectionState === 'connected' && Boolean(apiKey);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+          return;
+        }
+        if (selectedJobId) {
+          setSelectedJobId(null);
+          return;
+        }
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      } else if (e.key === '/' && enabled) {
+        e.preventDefault();
+        setNav('jobs');
+        window.requestAnimationFrame(() => jobSearchRef.current?.focus());
+      } else if (e.key === 'r' && enabled && !connModalOpen && !selectedJobId && !shortcutsOpen) {
+        e.preventDefault();
+        void qc.invalidateQueries();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedJobId, shortcutsOpen, enabled, connModalOpen, qc]);
 
   // Startup verification when a remembered API key exists in localStorage
   useEffect(() => {
@@ -946,7 +981,15 @@ export const App: React.FC = () => {
       <div className="border-t border-hairline px-4 py-3 text-[11px] text-muted">
         <div className="flex items-center justify-between font-mono">
           <span>TLS 1.3 · WAL</span>
-          <span>A2UI v1.0</span>
+          <button
+            type="button"
+            onClick={() => setShortcutsOpen(true)}
+            className="inline-flex items-center gap-1 rounded border border-hairline px-1.5 py-0.5 text-[10px] text-muted hover:text-ink hover:border-border-strong cursor-pointer"
+            title={locale === 'zh' ? '键盘快捷键 (?)' : 'Keyboard Shortcuts (?)'}
+          >
+            <Keyboard className="h-3 w-3" />
+            <span>?</span>
+          </button>
         </div>
       </div>
     </div>
@@ -1071,7 +1114,8 @@ export const App: React.FC = () => {
 
         {/* Main Workspace Canvas */}
         <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 py-5 lg:px-6 lg:py-6 space-y-5">
-          {/* Toast Notification */}
+          {/* Toast Notification (aria-live polite) */}
+          <div aria-live="polite" aria-atomic="true">
           {toast && (
             <div
               className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs font-medium animate-panel ${
@@ -1091,12 +1135,14 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setToast(null)}
+                aria-label={locale === 'zh' ? '关闭提示' : 'Dismiss notification'}
                 className="rounded p-0.5 hover:opacity-75 cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
+          </div>
 
           {/* Persistent Inline Operational Error (copyable & dismissible) */}
           {opError && (
@@ -1623,67 +1669,102 @@ export const App: React.FC = () => {
                         }
                       />
                     ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs">
-                          <thead className="border-b border-hairline bg-subtle/60 text-muted">
-                            <tr>
-                              <th className="px-4 py-2.5 font-medium">Job ID</th>
-                              <th className="px-4 py-2.5 font-medium">
-                                {locale === 'zh' ? '模板' : 'Template'}
-                              </th>
-                              <th className="px-4 py-2.5 font-medium">
-                                {locale === 'zh' ? '加速器' : 'Accelerator'}
-                              </th>
-                              <th className="px-4 py-2.5 font-medium">
-                                {locale === 'zh' ? '状态' : 'Status'}
-                              </th>
-                              <th className="px-4 py-2.5 font-medium">
-                                {locale === 'zh' ? '释放审计' : 'Cleanup'}
-                              </th>
-                              <th className="px-4 py-2.5 font-medium text-right">
-                                {locale === 'zh' ? '预估 CU' : 'Est. CU'}
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-hairline">
-                            {filteredJobs.map((job) => (
-                              <tr
-                                key={job.id}
-                                className="hover:bg-subtle/60 transition-colors"
-                              >
-                                <td className="px-4 py-3 font-mono font-medium">
-                                  <button
-                                    type="button"
-                                    onClick={() => setSelectedJobId(job.id)}
-                                    className="text-brand hover:underline cursor-pointer"
-                                  >
-                                    {job.id.slice(0, 8)}
-                                  </button>
-                                </td>
-                                <td className="px-4 py-3 font-medium text-secondary">
-                                  {job.template_name ?? 'custom-script'}
-                                </td>
-                                <td className="px-4 py-3 font-mono text-muted">
-                                  {String(job.payload.accelerator ?? 'CPU')}
-                                </td>
-                                <td className="px-4 py-3">
-                                  <Badge tone={statusToTone(job.status)} mono={false}>
-                                    {formatJobStatus(job.status, locale)}
-                                  </Badge>
-                                </td>
-                                <td className="px-4 py-3">
-                                  <Badge tone={statusToTone(job.runtime_cleanup_state)} mono={false}>
-                                    {formatCleanupState(job.runtime_cleanup_state, locale)}
-                                  </Badge>
-                                </td>
-                                <td className="px-4 py-3 text-right font-mono text-ink tabular">
-                                  {job.estimated_cu.toFixed(3)}
-                                </td>
+                      <>
+                        {/* Mobile Vertical Card List (< md) */}
+                        <div className="divide-y divide-hairline md:hidden">
+                          {filteredJobs.map((job) => (
+                            <div key={job.id} className="p-4 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedJobId(job.id)}
+                                  className="font-mono text-xs font-semibold text-brand hover:underline cursor-pointer"
+                                >
+                                  {job.id.slice(0, 8)} · {job.template_name ?? 'custom-script'}
+                                </button>
+                                <Badge tone={statusToTone(job.status)} mono={false}>
+                                  {formatJobStatus(job.status, locale)}
+                                </Badge>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted font-mono tabular">
+                                <span>
+                                  {String(job.payload.accelerator ?? 'CPU')} ·{' '}
+                                  {job.estimated_cu.toFixed(3)} CU
+                                </span>
+                                <Badge tone={statusToTone(job.runtime_cleanup_state)} mono={false}>
+                                  {formatCleanupState(job.runtime_cleanup_state, locale)}
+                                </Badge>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Desktop Table (>= md) */}
+                        <div className="hidden md:block overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="border-b border-hairline bg-subtle/60 text-muted">
+                              <tr>
+                                <th className="px-4 py-2.5 font-medium">Job ID</th>
+                                <th className="px-4 py-2.5 font-medium">
+                                  {locale === 'zh' ? '模板' : 'Template'}
+                                </th>
+                                <th className="px-4 py-2.5 font-medium">
+                                  {locale === 'zh' ? '加速器' : 'Accelerator'}
+                                </th>
+                                <th className="px-4 py-2.5 font-medium">
+                                  {locale === 'zh' ? '状态' : 'Status'}
+                                </th>
+                                <th className="px-4 py-2.5 font-medium">
+                                  {locale === 'zh' ? '释放审计' : 'Cleanup'}
+                                </th>
+                                <th className="px-4 py-2.5 font-medium text-right">
+                                  {locale === 'zh' ? '预估 CU' : 'Est. CU'}
+                                </th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
+                            </thead>
+                            <tbody className="divide-y divide-hairline">
+                              {filteredJobs.map((job) => (
+                                <tr
+                                  key={job.id}
+                                  className="hover:bg-subtle/60 transition-colors"
+                                >
+                                  <td className="px-4 py-3 font-mono font-medium">
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedJobId(job.id)}
+                                      className="text-brand hover:underline cursor-pointer"
+                                    >
+                                      {job.id.slice(0, 8)}
+                                    </button>
+                                  </td>
+                                  <td className="px-4 py-3 font-medium text-secondary">
+                                    {job.template_name ?? 'custom-script'}
+                                  </td>
+                                  <td className="px-4 py-3 font-mono text-muted">
+                                    {String(job.payload.accelerator ?? 'CPU')}
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <Badge tone={statusToTone(job.status)} mono={false}>
+                                      {formatJobStatus(job.status, locale)}
+                                    </Badge>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <Badge
+                                      tone={statusToTone(job.runtime_cleanup_state)}
+                                      mono={false}
+                                    >
+                                      {formatCleanupState(job.runtime_cleanup_state, locale)}
+                                    </Badge>
+                                  </td>
+                                  <td className="px-4 py-3 text-right font-mono text-ink tabular">
+                                    {job.estimated_cu.toFixed(3)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
                     )}
                   </Card>
                 </div>
@@ -2068,6 +2149,64 @@ export const App: React.FC = () => {
         onVerifiedConnect={handleVerifiedConnect}
         onDisconnect={handleDisconnect}
       />
+
+      {/* Lightweight Shortcuts Help Modal */}
+      {shortcutsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="shortcuts-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShortcutsOpen(false);
+          }}
+        >
+          <div
+            ref={shortcutsRef}
+            className="w-full max-w-sm rounded-lg border border-hairline bg-surface animate-panel"
+          >
+            <div className="flex items-center justify-between border-b border-hairline px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Keyboard className="h-4 w-4 text-brand" weight="duotone" />
+                <h2 id="shortcuts-modal-title" className="text-sm font-semibold text-ink">
+                  {locale === 'zh' ? '键盘快捷键' : 'Keyboard Shortcuts'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShortcutsOpen(false)}
+                aria-label={locale === 'zh' ? '关闭快捷键弹窗' : 'Close shortcuts'}
+                className="rounded-md p-1 text-muted hover:bg-subtle hover:text-ink cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-2.5 text-xs">
+              {[
+                { key: '/', desc: locale === 'zh' ? '跳转任务列表并聚焦搜索' : 'Jump to Jobs & focus search' },
+                { key: 'r', desc: locale === 'zh' ? '刷新当前页面数据' : 'Refresh current data' },
+                { key: '?', desc: locale === 'zh' ? '打开 / 关闭快捷键说明' : 'Toggle shortcuts help' },
+                { key: 'Esc', desc: locale === 'zh' ? '关闭当前弹窗或抽屉' : 'Close active modal or drawer' },
+              ].map((item) => (
+                <div
+                  key={item.key}
+                  className="flex items-center justify-between gap-4 py-1 border-b border-hairline/60 last:border-b-0"
+                >
+                  <span className="text-secondary">{item.desc}</span>
+                  <kbd className="rounded border border-hairline bg-subtle px-2 py-0.5 font-mono text-[11px] font-semibold text-ink">
+                    {item.key}
+                  </kbd>
+                </div>
+              ))}
+              <p className="pt-1 text-[11px] text-muted">
+                {locale === 'zh'
+                  ? '输入框聚焦时自动禁用快捷键；计费确认与危险操作不设单键触发。'
+                  : 'Disabled while typing in inputs; cost-bearing & destructive actions have no single-key triggers.'}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Slide-Over Job Inspector Drawer (Incremental Logs + Terminal Artifact Refresh + Safe Reuse) */}
       <JobInspectorDrawer

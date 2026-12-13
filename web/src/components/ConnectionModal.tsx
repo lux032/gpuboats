@@ -6,9 +6,10 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ApiClient, ApiError, type ConnectionProbeResult } from '../lib/api';
 import { copy, type Locale } from '../lib/i18n';
+import { useFocusTrap } from '../lib/useFocusTrap';
 import { Badge, Button } from './ui/primitives';
 
 export type ConnectionState =
@@ -52,6 +53,8 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
     title: string;
     detail: string;
   } | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, open);
   const t = copy[locale];
 
   useEffect(() => {
@@ -151,7 +154,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
         if (e.target === e.currentTarget && !verifying) onClose();
       }}
     >
-      <div className="w-full max-w-md rounded-lg border border-hairline bg-surface animate-panel">
+      <div
+        ref={dialogRef}
+        className="w-full max-w-md rounded-lg border border-hairline bg-surface animate-panel"
+      >
         <div className="flex items-center justify-between border-b border-hairline px-5 py-4">
           <div className="flex items-center gap-2">
             {connected ? (

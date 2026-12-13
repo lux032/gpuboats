@@ -75,7 +75,10 @@ export const Button: React.FC<
           ? 'bg-transparent text-muted border border-transparent hover:bg-subtle hover:text-ink'
           : 'bg-surface text-ink border border-hairline hover:bg-subtle hover:border-border-strong';
 
-  const sizeCls = size === 'sm' ? 'h-7 px-2.5 text-xs gap-1.5' : 'h-8 px-3 text-xs gap-1.5';
+  const sizeCls =
+    size === 'sm'
+      ? 'h-8 sm:h-7 px-2.5 text-xs gap-1.5'
+      : 'h-9 sm:h-8 px-3 text-xs gap-1.5';
 
   return (
     <button
