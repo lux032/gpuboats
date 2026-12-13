@@ -1,5 +1,11 @@
+import {
+  CaretDown,
+  CheckCircle,
+  Info,
+  ShieldCheck,
+  Warning,
+} from '@phosphor-icons/react';
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, Info, ShieldCheck } from 'lucide-react';
 import {
   type A2UIActionEvent,
   type A2UISurfaceState,
@@ -14,6 +20,7 @@ interface A2UISurfaceProps {
   onDataChange: (key: string, value: unknown) => void;
   onAction: (event: A2UIActionEvent) => Promise<void> | void;
   busyActionId?: string | null;
+  borderless?: boolean;
 }
 
 export const A2UISurface: React.FC<A2UISurfaceProps> = ({
@@ -21,6 +28,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
   onDataChange,
   onAction,
   busyActionId,
+  borderless = false,
 }) => {
   const [pendingConfirm, setPendingConfirm] = useState<{
     actionId: string;
@@ -49,35 +57,30 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
 
     switch (node.type) {
       case 'Column': {
-        const gap = props.gap === 'sm' ? 'gap-2.5' : props.gap === 'lg' ? 'gap-6' : 'gap-4';
+        const gap = props.gap === 'sm' ? 'gap-2.5' : props.gap === 'lg' ? 'gap-5' : 'gap-3.5';
         return <div className={`flex flex-col ${gap}`}>{children}</div>;
       }
       case 'Row': {
-        const justify =
-          props.justify === 'between' ? 'justify-between' : 'justify-start';
+        const justify = props.justify === 'between' ? 'justify-between' : 'justify-start';
         return (
-          <div className={`flex flex-wrap items-center gap-3 ${justify}`}>
-            {children}
-          </div>
+          <div className={`flex flex-wrap items-center gap-2.5 ${justify}`}>{children}</div>
         );
       }
       case 'Heading': {
         const text = String(resolveBinding(props.text, surface.dataModel) ?? '');
         const level = props.level === 2 ? 2 : 3;
         return level === 2 ? (
-          <h2 className="font-display text-2xl tracking-[-0.02em] text-ink leading-tight">
+          <h2 className="text-base font-semibold tracking-tight text-ink leading-snug">
             {text}
           </h2>
         ) : (
-          <h3 className="text-sm font-semibold tracking-[-0.01em] text-ink">
-            {text}
-          </h3>
+          <h3 className="text-sm font-semibold tracking-tight text-ink">{text}</h3>
         );
       }
       case 'Text': {
         const text = String(resolveBinding(props.text, surface.dataModel) ?? '');
-        const tone = props.tone === 'muted' ? 'text-muted' : 'text-ink';
-        const mono = props.mono ? 'font-mono text-xs tabular' : 'text-sm leading-relaxed';
+        const tone = props.tone === 'muted' ? 'text-muted' : 'text-secondary';
+        const mono = props.mono ? 'font-mono text-xs tabular' : 'text-xs leading-relaxed';
         return <p className={`${tone} ${mono}`}>{text}</p>;
       }
       case 'Divider':
@@ -87,17 +90,17 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
         const tone = String(props.tone ?? 'neutral');
         const cls =
           tone === 'ok'
-            ? 'bg-ok/10 text-ok border-ok/25'
+            ? 'bg-ok-soft text-ok border-ok/25'
             : tone === 'warn'
-              ? 'bg-warn/10 text-warn border-warn/25'
+              ? 'bg-warn-soft text-warn border-warn/25'
               : tone === 'danger'
-                ? 'bg-danger/10 text-danger border-danger/25'
-                : tone === 'signal'
-                  ? 'bg-signal-soft text-signal border-signal/25'
-                  : 'bg-subtle text-muted border-hairline';
+                ? 'bg-danger-soft text-danger border-danger/25'
+                : tone === 'signal' || tone === 'brand'
+                  ? 'bg-brand-soft text-brand border-brand-border'
+                  : 'bg-subtle text-secondary border-hairline';
         return (
           <span
-            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium ${cls}`}
+            className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none ${cls}`}
           >
             {label}
           </span>
@@ -108,23 +111,19 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
         const title = String(resolveBinding(props.title, surface.dataModel) ?? '');
         const body = String(resolveBinding(props.body, surface.dataModel) ?? '');
         const Icon =
-          tone === 'danger'
-            ? AlertTriangle
-            : tone === 'ok'
-              ? CheckCircle2
-              : Info;
+          tone === 'danger' ? Warning : tone === 'ok' ? CheckCircle : Info;
         const borderCls =
           tone === 'danger'
-            ? 'border-danger/35 bg-danger/5 text-danger'
+            ? 'border-danger/30 bg-danger-soft text-danger'
             : tone === 'ok'
-              ? 'border-ok/35 bg-ok/5 text-ok'
-              : 'border-hairline bg-subtle/60 text-ink';
+              ? 'border-ok/30 bg-ok-soft text-ok'
+              : 'border-hairline bg-subtle text-ink';
         return (
-          <div className={`flex items-start gap-3 rounded-xl border p-3.5 ${borderCls}`}>
-            <Icon className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
-            <div className="min-w-0 space-y-1">
-              <div className="text-sm font-semibold">{title}</div>
-              {body && <p className="text-xs leading-relaxed opacity-85">{body}</p>}
+          <div className={`flex items-start gap-2.5 rounded-md border p-3 ${borderCls}`}>
+            <Icon className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-xs font-semibold">{title}</div>
+              {body && <p className="text-xs leading-relaxed opacity-90">{body}</p>}
             </div>
           </div>
         );
@@ -134,14 +133,14 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
           ? (props.items as Array<{ label: string; value: string; unit?: string }>)
           : [];
         return (
-          <div className="grid grid-cols-2 divide-x divide-hairline rounded-xl border border-hairline bg-canvas/60">
+          <div className="grid grid-cols-2 divide-x divide-hairline rounded-md border border-hairline bg-canvas">
             {items.map((it, idx) => (
-              <div key={idx} className="px-3.5 py-2.5">
+              <div key={idx} className="px-3 py-2.5">
                 <div className="text-[11px] font-medium text-muted">{it.label}</div>
-                <div className="mt-0.5 font-mono text-base font-medium text-ink tabular">
+                <div className="mt-0.5 font-mono text-sm font-semibold text-ink tabular">
                   {String(resolveBinding(it.value, surface.dataModel) ?? '')}
                   {it.unit && (
-                    <span className="ml-1 text-xs font-normal text-muted">{it.unit}</span>
+                    <span className="ml-1 text-[11px] font-normal text-muted">{it.unit}</span>
                   )}
                 </div>
               </div>
@@ -154,10 +153,10 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
           ? (props.rows as Array<{ key: string; value: string }>)
           : [];
         return (
-          <dl className="divide-y divide-hairline rounded-xl border border-hairline text-xs">
+          <dl className="divide-y divide-hairline rounded-md border border-hairline bg-canvas text-xs">
             {rows.map((r, i) => (
-              <div key={i} className="flex items-center justify-between gap-4 px-3.5 py-2">
-                <dt className="text-muted">{r.key}</dt>
+              <div key={i} className="flex items-center justify-between gap-4 px-3 py-2">
+                <dt className="shrink-0 text-muted">{r.key}</dt>
                 <dd className="truncate font-mono text-ink tabular">
                   {String(resolveBinding(r.value, surface.dataModel) ?? '')}
                 </dd>
@@ -176,13 +175,13 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
 
         if (fieldType === 'boolean') {
           return (
-            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-hairline bg-canvas/50 px-3.5 py-2.5 text-sm">
+            <label className="flex cursor-pointer items-center justify-between rounded-md border border-hairline bg-canvas px-3 py-2 text-xs">
               <span className="font-medium text-ink">{label}</span>
               <input
                 type="checkbox"
                 checked={Boolean(current)}
                 onChange={(e) => onDataChange(bindKey, e.target.checked)}
-                className="h-4 w-4 accent-signal"
+                className="h-3.5 w-3.5 accent-brand"
               />
             </label>
           );
@@ -190,13 +189,13 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
 
         if (fieldType === 'select') {
           return (
-            <label className="block space-y-1.5">
-              <span className="block text-xs font-medium text-muted">{label}</span>
+            <label className="block space-y-1">
+              <span className="block text-xs font-medium text-secondary">{label}</span>
               <div className="relative">
                 <select
                   value={String(current ?? options[0] ?? '')}
                   onChange={(e) => onDataChange(bindKey, e.target.value)}
-                  className="w-full appearance-none rounded-xl border border-hairline bg-surface py-2 pl-3 pr-9 font-mono text-xs text-ink transition-colors hover:border-muted/60"
+                  className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink transition-colors hover:border-border-strong focus:border-brand focus:outline-none"
                 >
                   {options.map((opt) => (
                     <option key={opt} value={opt}>
@@ -204,18 +203,15 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                     </option>
                   ))}
                 </select>
-                <ChevronDown
-                  className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
-                  strokeWidth={1.75}
-                />
+                <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               </div>
             </label>
           );
         }
 
         return (
-          <label className="block space-y-1.5">
-            <span className="block text-xs font-medium text-muted">{label}</span>
+          <label className="block space-y-1">
+            <span className="block text-xs font-medium text-secondary">{label}</span>
             <input
               type={fieldType === 'number' ? 'number' : 'text'}
               value={current === undefined || current === null ? '' : String(current)}
@@ -228,7 +224,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                   onDataChange(bindKey, e.target.value);
                 }
               }}
-              className="w-full rounded-xl border border-hairline bg-surface px-3 py-2 font-mono text-xs text-ink placeholder:text-muted/60 transition-colors hover:border-muted/60"
+              className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-muted/60 transition-colors hover:border-border-strong focus:border-brand focus:outline-none"
             />
           </label>
         );
@@ -236,7 +232,9 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
       case 'ActionButton': {
         const actionId = String(props.actionId ?? node.id);
         const label = String(props.label ?? 'Execute');
-        const confirmLabel = String(props.confirmLabel ?? 'Confirm execution');
+        const confirmLabel = String(
+          props.confirmLabel ?? props.confirmMessage ?? 'Confirm execution'
+        );
         const requiresConfirmation =
           Boolean(props.requiresConfirmation) || COST_BEARING_ACTIONS.has(actionId);
         const variant = String(props.variant ?? 'primary');
@@ -249,41 +247,45 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
 
         const baseCls =
           variant === 'secondary'
-            ? 'border border-hairline bg-surface text-ink hover:bg-subtle'
+            ? 'border border-hairline bg-surface text-ink hover:bg-subtle hover:border-border-strong'
             : variant === 'danger'
               ? 'bg-danger text-white hover:opacity-90'
-              : 'bg-signal text-white hover:opacity-95';
+              : 'bg-brand text-white hover:bg-brand-hover';
 
         if (requiresConfirmation && isConfirming) {
           return (
-            <div className="flex items-center gap-2 rounded-xl border border-signal/35 bg-signal-soft/70 p-2">
-              <ShieldCheck className="h-4 w-4 shrink-0 text-signal" />
-              <span className="flex-1 text-xs font-medium text-ink">{confirmLabel}</span>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => {
-                  const frozen = pendingConfirm.snapshot;
-                  setPendingConfirm(null);
-                  void onAction({
-                    surfaceId: surface.surfaceId,
-                    actionId,
-                    requiresConfirmation,
-                    payload,
-                    dataModel: frozen,
-                  });
-                }}
-                className="rounded-lg bg-signal px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-              >
-                {isBusy ? '...' : 'Confirm'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setPendingConfirm(null)}
-                className="rounded-lg px-2 py-1.5 text-xs text-muted hover:text-ink"
-              >
-                Cancel
-              </button>
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-brand-border bg-brand-soft p-2.5">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-brand" weight="duotone" />
+              <span className="flex-1 min-w-[160px] text-xs font-medium text-ink leading-snug">
+                {confirmLabel}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    const frozen = pendingConfirm.snapshot;
+                    setPendingConfirm(null);
+                    void onAction({
+                      surfaceId: surface.surfaceId,
+                      actionId,
+                      requiresConfirmation,
+                      payload,
+                      dataModel: frozen,
+                    });
+                  }}
+                  className="h-7 rounded-md bg-brand px-3 text-xs font-medium text-white transition-colors hover:bg-brand-hover disabled:opacity-50 cursor-pointer"
+                >
+                  {isBusy ? '...' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingConfirm(null)}
+                  className="h-7 rounded-md px-2 text-xs text-muted hover:text-ink cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           );
         }
@@ -310,7 +312,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                 });
               }
             }}
-            className={`inline-flex items-center justify-center rounded-xl px-4 py-2 text-xs font-semibold tracking-wide transition-all duration-200 disabled:opacity-50 ${baseCls}`}
+            className={`inline-flex h-8 items-center justify-center rounded-md px-3.5 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer ${baseCls}`}
           >
             {isBusy ? 'Running...' : label}
           </button>
@@ -325,7 +327,11 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
     <div
       data-a2ui-surface={surface.surfaceId}
       data-a2ui-catalog={surface.catalogVersion}
-      className="animate-surface rounded-2xl border border-hairline bg-surface p-5"
+      className={
+        borderless
+          ? 'animate-panel'
+          : 'animate-panel rounded-lg border border-hairline bg-surface p-5'
+      }
     >
       {renderNode(surface.rootId, 0)}
     </div>
