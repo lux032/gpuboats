@@ -5,10 +5,10 @@ import {
   Copy,
   Cpu,
   Cube,
-  DownloadSimple,
   Key,
   List,
   ListBullets,
+  MagnifyingGlass,
   Moon,
   Plugs,
   PlugsConnected,
@@ -17,18 +17,19 @@ import {
   ShieldCheck,
   SquaresFour,
   Sun,
-  TerminalWindow,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
 import { ConnectionModal, type ConnectionState } from './components/ConnectionModal';
+import { JobInspectorDrawer } from './components/JobInspectorDrawer';
 import {
   DEFAULT_QUICKSTART_DRAFT,
   type QuickStartDraft,
   QuickStartView,
+  RECIPES,
 } from './components/QuickStartView';
 import {
   Badge,
@@ -48,14 +49,12 @@ import {
 import {
   ApiClient,
   ApiError,
-  type ArtifactRecord,
   type ConnectionProbeResult,
   type JobRecord,
   type TemplateInfo,
   type UsageSnapshot,
 } from './lib/api';
 import {
-  CANCELLABLE_JOB_STATUSES,
   copy,
   formatAccountStatus,
   formatCleanupState,
@@ -470,6 +469,11 @@ export const App: React.FC = () => {
   const [newAccLabel, setNewAccLabel] = useState('');
   const [newAccProvider, setNewAccProvider] = useState('colab');
   const [newAccApiKey, setNewAccApiKey] = useState('');
+  const [jobSearch, setJobSearch] = useState('');
+  const [jobStatusFilter, setJobStatusFilter] = useState<string>('all');
+  const [jobAccountFilter, setJobAccountFilter] = useState<string>('all');
+  const [jobTemplateFilter, setJobTemplateFilter] = useState<string>('all');
+  const jobSearchRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -571,15 +575,17 @@ export const App: React.FC = () => {
   });
   const jobsQ = useQuery({
     queryKey: ['jobs', apiKey],
-    queryFn: () => client.listJobs(),
+    queryFn: () => client.listJobs(100),
     enabled,
     refetchInterval: 4000,
+    refetchIntervalInBackground: false,
   });
   const runtimesQ = useQuery({
     queryKey: ['runtimes', apiKey],
     queryFn: () => client.listRuntimes(),
     enabled,
     refetchInterval: 4000,
+    refetchIntervalInBackground: false,
   });
 
   const selectedJob = useMemo(
@@ -587,25 +593,52 @@ export const App: React.FC = () => {
     [jobsQ.data, selectedJobId]
   );
 
-  const jobLogsQ = useQuery({
-    queryKey: ['job-logs', selectedJobId, apiKey],
-    queryFn: () => client.getJobLogs(selectedJobId!),
-    enabled: Boolean(enabled && selectedJobId),
-    refetchInterval: 2000,
-  });
-
-  const jobArtifactsQ = useQuery({
-    queryKey: ['job-artifacts', selectedJobId, apiKey],
-    queryFn: () => client.listJobArtifacts(selectedJobId!),
-    enabled: Boolean(enabled && selectedJobId),
-  });
-
   const presets = presetsQ.data ?? [];
   const providers = providersQ.data ?? [];
   const accounts = accountsQ.data ?? [];
   const templates = templatesQ.data ?? [];
   const jobs = jobsQ.data ?? [];
   const runtimes = runtimesQ.data ?? [];
+
+  const filteredJobs = useMemo(() => {
+    const q = jobSearch.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (jobStatusFilter !== 'all' && job.status !== jobStatusFilter) return false;
+      if (jobAccountFilter !== 'all' && job.account_id !== jobAccountFilter) return false;
+      if (jobTemplateFilter !== 'all' && (job.template_name ?? '') !== jobTemplateFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${job.id} ${job.template_name ?? ''} ${job.account_id}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [jobs, jobSearch, jobStatusFilter, jobAccountFilter, jobTemplateFilter]);
+
+  const handleReuseJobTemplate = (job: JobRecord) => {
+    const rec = RECIPES.find((r) => r.template === job.template_name);
+    if (!rec) return;
+    const acc = String(job.payload.accelerator ?? 'T4');
+    const mins = Math.max(2, Math.min(120, Math.round(job.timeout_seconds / 60)));
+    updateQsDraft({
+      step: 1,
+      template: rec.template,
+      modelId: rec.defaultModel,
+      quant: rec.defaultQuant,
+      accountId: job.account_id,
+      accelerator: acc,
+      acceleratorTouched: true,
+      maxCu: Math.max(0.5, Math.min(25, job.max_cu_budget)),
+      minutes: mins,
+      reuseNotice:
+        locale === 'zh'
+          ? `已从任务 ${job.id.slice(0, 8)} 复用模板（${rec.template}）、账号、卡型与预算；具体模板参数已重置为默认值，请核对后重新体检并确认。`
+          : `Duplicated template (${rec.template}), account, GPU, and budget from job ${job.id.slice(0, 8)}; template parameters were reset to defaults—please verify before launching.`,
+    });
+    setSelectedJobId(null);
+    setNav('quickstart');
+  };
 
   useEffect(() => {
     if (providers.length > 0 && !providers.some((p) => p.name === newAccProvider)) {
@@ -1449,82 +1482,211 @@ export const App: React.FC = () => {
 
               {/* JOBS */}
               {nav === 'jobs' && (
-                <Card className="overflow-hidden animate-panel">
-                  {jobsQ.isLoading ? (
-                    <div className="p-5 space-y-2.5">
-                      <div className="h-10 rounded bg-subtle animate-pulse" />
-                      <div className="h-10 rounded bg-subtle animate-pulse" />
-                    </div>
-                  ) : jobs.length === 0 ? (
-                    <EmptyState
-                      icon={<ListBullets className="h-5 w-5" />}
-                      title={locale === 'zh' ? '暂无计算任务' : 'No Compute Jobs'}
-                      description={t.empty.jobs}
-                      action={
-                        <Button variant="primary" onClick={() => setNav('quickstart')}>
-                          {t.nav.quickstart}
-                        </Button>
-                      }
-                    />
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="border-b border-hairline bg-subtle/60 text-muted">
-                          <tr>
-                            <th className="px-4 py-2.5 font-medium">Job ID</th>
-                            <th className="px-4 py-2.5 font-medium">
-                              {locale === 'zh' ? '模板' : 'Template'}
-                            </th>
-                            <th className="px-4 py-2.5 font-medium">
-                              {locale === 'zh' ? '加速器' : 'Accelerator'}
-                            </th>
-                            <th className="px-4 py-2.5 font-medium">
-                              {locale === 'zh' ? '状态' : 'Status'}
-                            </th>
-                            <th className="px-4 py-2.5 font-medium">
-                              {locale === 'zh' ? '释放审计' : 'Cleanup'}
-                            </th>
-                            <th className="px-4 py-2.5 font-medium text-right">
-                              {locale === 'zh' ? '预估 CU' : 'Est. CU'}
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-hairline">
-                          {jobs.map((job) => (
-                            <tr
-                              key={job.id}
-                              onClick={() => setSelectedJobId(job.id)}
-                              className="cursor-pointer hover:bg-subtle/60 transition-colors"
-                            >
-                              <td className="px-4 py-3 font-mono font-medium text-ink">
-                                {job.id.slice(0, 8)}
-                              </td>
-                              <td className="px-4 py-3 font-medium text-secondary">
-                                {job.template_name ?? 'custom-script'}
-                              </td>
-                              <td className="px-4 py-3 font-mono text-muted">
-                                {String(job.payload.accelerator ?? 'CPU')}
-                              </td>
-                              <td className="px-4 py-3">
-                                <Badge tone={statusToTone(job.status)} mono={false}>
-                                  {formatJobStatus(job.status, locale)}
-                                </Badge>
-                              </td>
-                              <td className="px-4 py-3">
-                                <Badge tone={statusToTone(job.runtime_cleanup_state)} mono={false}>
-                                  {formatCleanupState(job.runtime_cleanup_state, locale)}
-                                </Badge>
-                              </td>
-                              <td className="px-4 py-3 text-right font-mono text-ink tabular">
-                                {job.estimated_cu.toFixed(3)}
-                              </td>
-                            </tr>
+                <div className="space-y-4 animate-panel">
+                  {/* Filter & Search Bar */}
+                  <Card className="p-3.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="relative flex-1 min-w-[180px]">
+                        <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        <input
+                          ref={jobSearchRef}
+                          value={jobSearch}
+                          onChange={(e) => setJobSearch(e.target.value)}
+                          placeholder={
+                            locale === 'zh'
+                              ? '搜索 Job ID / 模板 / 账号（按 / 聚焦）'
+                              : 'Search Job ID, template, account (press /)'
+                          }
+                          aria-label={locale === 'zh' ? '搜索计算任务' : 'Search jobs'}
+                          className="h-8 w-full rounded-md border border-hairline bg-canvas pl-8 pr-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="relative">
+                        <select
+                          value={jobStatusFilter}
+                          onChange={(e) => setJobStatusFilter(e.target.value)}
+                          aria-label={locale === 'zh' ? '按状态筛选' : 'Filter by status'}
+                          className="h-8 appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 text-xs text-ink focus:border-brand focus:outline-none"
+                        >
+                          <option value="all">{locale === 'zh' ? '全部状态' : 'All Status'}</option>
+                          {[
+                            'queued',
+                            'provisioning',
+                            'running',
+                            'succeeded',
+                            'failed',
+                            'cancelled',
+                            'interrupted',
+                            'unknown',
+                          ].map((st) => (
+                            <option key={st} value={st}>
+                              {formatJobStatus(st, locale)}
+                            </option>
                           ))}
-                        </tbody>
-                      </table>
+                        </select>
+                        <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                      </div>
+
+                      <div className="relative">
+                        <select
+                          value={jobAccountFilter}
+                          onChange={(e) => setJobAccountFilter(e.target.value)}
+                          aria-label={locale === 'zh' ? '按账号筛选' : 'Filter by account'}
+                          className="h-8 appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                        >
+                          <option value="all">{locale === 'zh' ? '全部账号' : 'All Accounts'}</option>
+                          {accounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.id}
+                            </option>
+                          ))}
+                        </select>
+                        <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                      </div>
+
+                      <div className="relative">
+                        <select
+                          value={jobTemplateFilter}
+                          onChange={(e) => setJobTemplateFilter(e.target.value)}
+                          aria-label={locale === 'zh' ? '按模板筛选' : 'Filter by template'}
+                          className="h-8 appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                        >
+                          <option value="all">{locale === 'zh' ? '全部模板' : 'All Templates'}</option>
+                          {templates.map((tpl) => (
+                            <option key={tpl.name} value={tpl.name}>
+                              {tpl.name}
+                            </option>
+                          ))}
+                        </select>
+                        <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                      </div>
+
+                      <span className="ml-auto font-mono text-[11px] text-muted tabular">
+                        {filteredJobs.length}/{jobs.length}
+                        {jobsQ.dataUpdatedAt > 0 &&
+                          ` · ${new Date(jobsQ.dataUpdatedAt).toLocaleTimeString()}`}
+                      </span>
                     </div>
-                  )}
-                </Card>
+                    {jobs.length >= 100 && (
+                      <p className="mt-2 text-[11px] text-muted">
+                        {locale === 'zh'
+                          ? '当前仅拉取最近 100 条任务记录。'
+                          : 'Showing the most recent 100 jobs.'}
+                      </p>
+                    )}
+                  </Card>
+
+                  <Card className="overflow-hidden">
+                    {jobsQ.isLoading ? (
+                      <div className="p-5 space-y-2.5">
+                        <div className="h-10 rounded bg-subtle animate-pulse" />
+                        <div className="h-10 rounded bg-subtle animate-pulse" />
+                      </div>
+                    ) : filteredJobs.length === 0 ? (
+                      <EmptyState
+                        icon={<ListBullets className="h-5 w-5" />}
+                        title={
+                          jobs.length === 0
+                            ? locale === 'zh'
+                              ? '暂无计算任务'
+                              : 'No Compute Jobs'
+                            : locale === 'zh'
+                              ? '无匹配的任务记录'
+                              : 'No Matching Jobs'
+                        }
+                        description={
+                          jobs.length === 0
+                            ? t.empty.jobs
+                            : locale === 'zh'
+                              ? '请调整上方筛选条件或清空搜索关键词。'
+                              : 'Adjust your filters or clear the search query.'
+                        }
+                        action={
+                          jobs.length === 0 ? (
+                            <Button variant="primary" onClick={() => setNav('quickstart')}>
+                              {t.nav.quickstart}
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="secondary"
+                              onClick={() => {
+                                setJobSearch('');
+                                setJobStatusFilter('all');
+                                setJobAccountFilter('all');
+                                setJobTemplateFilter('all');
+                              }}
+                            >
+                              {locale === 'zh' ? '重置筛选' : 'Reset Filters'}
+                            </Button>
+                          )
+                        }
+                      />
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="border-b border-hairline bg-subtle/60 text-muted">
+                            <tr>
+                              <th className="px-4 py-2.5 font-medium">Job ID</th>
+                              <th className="px-4 py-2.5 font-medium">
+                                {locale === 'zh' ? '模板' : 'Template'}
+                              </th>
+                              <th className="px-4 py-2.5 font-medium">
+                                {locale === 'zh' ? '加速器' : 'Accelerator'}
+                              </th>
+                              <th className="px-4 py-2.5 font-medium">
+                                {locale === 'zh' ? '状态' : 'Status'}
+                              </th>
+                              <th className="px-4 py-2.5 font-medium">
+                                {locale === 'zh' ? '释放审计' : 'Cleanup'}
+                              </th>
+                              <th className="px-4 py-2.5 font-medium text-right">
+                                {locale === 'zh' ? '预估 CU' : 'Est. CU'}
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-hairline">
+                            {filteredJobs.map((job) => (
+                              <tr
+                                key={job.id}
+                                className="hover:bg-subtle/60 transition-colors"
+                              >
+                                <td className="px-4 py-3 font-mono font-medium">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedJobId(job.id)}
+                                    className="text-brand hover:underline cursor-pointer"
+                                  >
+                                    {job.id.slice(0, 8)}
+                                  </button>
+                                </td>
+                                <td className="px-4 py-3 font-medium text-secondary">
+                                  {job.template_name ?? 'custom-script'}
+                                </td>
+                                <td className="px-4 py-3 font-mono text-muted">
+                                  {String(job.payload.accelerator ?? 'CPU')}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <Badge tone={statusToTone(job.status)} mono={false}>
+                                    {formatJobStatus(job.status, locale)}
+                                  </Badge>
+                                </td>
+                                <td className="px-4 py-3">
+                                  <Badge tone={statusToTone(job.runtime_cleanup_state)} mono={false}>
+                                    {formatCleanupState(job.runtime_cleanup_state, locale)}
+                                  </Badge>
+                                </td>
+                                <td className="px-4 py-3 text-right font-mono text-ink tabular">
+                                  {job.estimated_cu.toFixed(3)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </Card>
+                </div>
               )}
 
               {/* RUNTIMES */}
@@ -1907,129 +2069,17 @@ export const App: React.FC = () => {
         onDisconnect={handleDisconnect}
       />
 
-      {/* Slide-Over Job Inspector Drawer */}
-      {selectedJob && (
-        <div
-          className="fixed inset-0 z-50 flex justify-end bg-black/45"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setSelectedJobId(null);
-          }}
-        >
-          <div className="w-full max-w-xl bg-surface border-l border-hairline h-full flex flex-col animate-panel">
-            <div className="px-5 py-4 border-b border-hairline flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <h2 className="font-mono text-xs font-semibold text-ink truncate">
-                  {selectedJob.id}
-                </h2>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <Badge tone={statusToTone(selectedJob.status)} mono={false}>
-                    {formatJobStatus(selectedJob.status, locale)}
-                  </Badge>
-                  <Badge tone={statusToTone(selectedJob.runtime_cleanup_state)} mono={false}>
-                    {formatCleanupState(selectedJob.runtime_cleanup_state, locale)}
-                  </Badge>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedJobId(null)}
-                aria-label="Close inspector"
-                className="rounded-md p-1.5 text-muted hover:bg-subtle hover:text-ink cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {selectedJob.error_message && (
-                <div className="rounded-md border border-danger/30 bg-danger-soft p-3 text-xs text-danger">
-                  <div className="font-mono font-semibold">{selectedJob.error_code}</div>
-                  <div className="mt-1">{selectedJob.error_message}</div>
-                </div>
-              )}
-
-              {/* Live Log Terminal */}
-              <div className="space-y-2">
-                <div className="flex items-center gap-2 text-xs font-medium text-secondary">
-                  <TerminalWindow className="h-3.5 w-3.5 text-muted" />
-                  <span>
-                    {locale === 'zh' ? '脱敏执行日志' : 'Sanitized Execution Logs'}
-                  </span>
-                </div>
-                <pre className="h-64 overflow-auto rounded-md border border-hairline bg-canvas p-3.5 font-mono text-[11px] leading-relaxed text-ink">
-                  {jobLogsQ.data?.content ||
-                    (locale === 'zh' ? '等待日志输出...' : 'Waiting for log output...')}
-                </pre>
-              </div>
-
-              {/* Artifacts */}
-              <div className="space-y-2">
-                <div className="text-xs font-medium text-secondary">
-                  {locale === 'zh'
-                    ? '任务产物（SHA-256 校验）'
-                    : 'Artifacts (SHA-256 Verified)'}
-                </div>
-                {(jobArtifactsQ.data ?? []).length === 0 ? (
-                  <p className="text-xs text-muted">
-                    {locale === 'zh' ? '暂无产物记录。' : 'No artifacts recorded.'}
-                  </p>
-                ) : (
-                  <div className="divide-y divide-hairline rounded-md border border-hairline bg-canvas">
-                    {(jobArtifactsQ.data as ArtifactRecord[]).map((art) => (
-                      <div
-                        key={art.id}
-                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-mono font-medium text-ink truncate">
-                            {art.filename}
-                          </div>
-                          <div className="font-mono text-[10px] text-muted tabular">
-                            {art.direction} · {art.size_bytes} B · {art.sha256.slice(0, 12)}
-                          </div>
-                        </div>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={async () => {
-                            try {
-                              await client.downloadArtifact(art.id, art.filename);
-                            } catch (err) {
-                              notify('danger', err instanceof Error ? err.message : String(err));
-                            }
-                          }}
-                        >
-                          <DownloadSimple className="h-3.5 w-3.5" />
-                          {t.actions.download}
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {CANCELLABLE_JOB_STATUSES.has(selectedJob.status) && (
-              <div className="px-5 py-3.5 border-t border-hairline flex justify-end">
-                <Button
-                  variant="danger"
-                  onClick={async () => {
-                    try {
-                      await client.cancelJob(selectedJob.id);
-                      notify('ok', 'Cancel requested');
-                      await refreshAll();
-                    } catch (err) {
-                      notify('danger', err instanceof Error ? err.message : String(err));
-                    }
-                  }}
-                >
-                  {t.actions.cancel}
-                </Button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {/* Slide-Over Job Inspector Drawer (Incremental Logs + Terminal Artifact Refresh + Safe Reuse) */}
+      <JobInspectorDrawer
+        job={selectedJob}
+        apiKey={apiKey}
+        client={client}
+        locale={locale}
+        onClose={() => setSelectedJobId(null)}
+        onReuseTemplate={handleReuseJobTemplate}
+        onNotify={notify}
+        onRefresh={refreshAll}
+      />
     </div>
   );
 };
