@@ -20,6 +20,7 @@ web/dist/
 *.db-wal
 *.sqlite*
 *.lock
+!uv.lock
 data/
 poc_data/
 *.log
