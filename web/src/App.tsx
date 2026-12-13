@@ -32,6 +32,7 @@ import { IntegrationsView } from './components/IntegrationsView';
 import { JobInspectorDrawer } from './components/JobInspectorDrawer';
 import {
   DEFAULT_QUICKSTART_DRAFT,
+  type EndpointPrefill,
   type QuickStartDraft,
   QuickStartView,
   RECIPES,
@@ -487,6 +488,7 @@ export const App: React.FC = () => {
   const [jobStatusFilter, setJobStatusFilter] = useState<string>('all');
   const [jobAccountFilter, setJobAccountFilter] = useState<string>('all');
   const [jobTemplateFilter, setJobTemplateFilter] = useState<string>('all');
+  const [endpointPrefill, setEndpointPrefill] = useState<EndpointPrefill | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const jobSearchRef = useRef<HTMLInputElement | null>(null);
   const shortcutsRef = useRef<HTMLDivElement | null>(null);
@@ -1342,6 +1344,10 @@ export const App: React.FC = () => {
                   onNotify={notify}
                   onRefresh={refreshAll}
                   onInspectJob={(jid) => setSelectedJobId(jid)}
+                  onDeployAsEndpoint={(pf) => {
+                    setEndpointPrefill(pf);
+                    setNav('endpoints');
+                  }}
                 />
               )}
 
@@ -1353,6 +1359,8 @@ export const App: React.FC = () => {
                   hasAdminScope={hasAdminScope}
                   accounts={accounts}
                   endpoints={endpoints}
+                  prefill={endpointPrefill}
+                  onConsumePrefill={() => setEndpointPrefill(null)}
                   isLoading={endpointsQ.isLoading}
                   onNotify={notify}
                   onRefresh={refreshAll}

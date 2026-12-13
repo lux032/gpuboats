@@ -1,0 +1,54 @@
+name: image-design-gen
+version: "1.0.0"
+description: Batch design & poster image generation via Ming-Image-0.2-Design / Qwen-Image on L4/A100.
+entrypoint: run.py
+recommended_accelerators:
+  - L4
+  - A100
+  - G4
+default_timeout_seconds: 900
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+  G4: 10.50
+  H100: 22.00
+inputs:
+  - filename: prompts.jsonl
+    remote_path: /content/prompts.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: gallery.json
+    remote_path: /content/gallery.json
+parameters:
+  type: object
+  required:
+    - model_name
+  properties:
+    model_name:
+      type: string
+      minLength: 3
+      maxLength: 200
+      default: "inclusionAI/Ming-Image-0.2-Design"
+    model_revision:
+      type: string
+      minLength: 4
+      maxLength: 64
+    width:
+      type: integer
+      minimum: 512
+      maximum: 2048
+      default: 1024
+    height:
+      type: integer
+      minimum: 512
+      maximum: 2048
+      default: 1024
+    num_inference_steps:
+      type: integer
+      minimum: 4
+      maximum: 60
+      default: 24
+  additionalProperties: false

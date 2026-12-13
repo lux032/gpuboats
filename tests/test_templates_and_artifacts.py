@@ -24,7 +24,7 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 def test_template_registry_and_security_guards() -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
     count = reg.reload()
-    assert count == 8
+    assert count == 10
     names = {t.name for t in reg.list_templates()}
     assert names == {
         "gpu-smoke-test",
@@ -35,6 +35,8 @@ def test_template_registry_and_security_guards() -> None:
         "embedding-benchmark",
         "llm-batch-inference",
         "llm-eval-arena",
+        "translation-batch",
+        "image-design-gen",
     }
 
     emb = reg.get("embedding-batch")
@@ -83,7 +85,7 @@ def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) ->
         # 1. List templates via REST
         r_tpls = client.get("/api/v1/templates", headers=hdr)
         assert r_tpls.status_code == 200
-        assert len(r_tpls.json()) == 8
+        assert len(r_tpls.json()) == 10
 
         # 2. Create account
         assert (

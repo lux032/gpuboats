@@ -6,41 +6,72 @@ import {
   Plus,
   Trash,
 } from '@phosphor-icons/react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type {
   AccountRecord,
   ApiClient,
   ModelEndpointRecord,
 } from '../lib/api';
 import { formatEndpointState, type Locale } from '../lib/i18n';
+import type { EndpointPrefill } from './QuickStartView';
 import { Badge, Button, Card, EmptyState, ErrorNotice } from './ui/primitives';
 
 const ENDPOINT_PRESETS = [
   {
-    id: 'ep-bge-m3',
-    name: 'BGE-M3 Embedding',
+    id: 'ep-embeddinggemma-2',
+    name: 'EmbeddingGemma 2 (T4)',
     capability: 'embedding' as const,
-    model_name: 'BAAI/bge-m3',
+    model_name: 'google/embeddinggemma-2',
     quantization: 'fp16',
     accelerator: 'T4',
     idle_ttl_seconds: 300,
     max_daily_cu: 4.0,
   },
   {
-    id: 'ep-bge-rerank',
-    name: 'BGE Reranker v2-m3',
+    id: 'ep-jina-rerank-35',
+    name: 'Jina Reranker v3.5 (T4)',
     capability: 'rerank' as const,
-    model_name: 'BAAI/bge-reranker-v2-m3',
+    model_name: 'jinaai/jina-reranker-v3.5',
     quantization: 'fp16',
     accelerator: 'T4',
     idle_ttl_seconds: 300,
     max_daily_cu: 4.0,
   },
   {
-    id: 'ep-qwen-27b',
-    name: 'Qwen 27B AWQ Chat',
+    id: 'ep-lfm3-1-7b',
+    name: 'LFM3-1.7B (T4)',
     capability: 'llm' as const,
-    model_name: 'Qwen/Qwen3-27B-AWQ',
+    model_name: 'LiquidAI/LFM3-1.7B',
+    quantization: 'fp16',
+    accelerator: 'T4',
+    idle_ttl_seconds: 300,
+    max_daily_cu: 5.0,
+  },
+  {
+    id: 'ep-hy-mt3-7b',
+    name: 'Hy-MT3-7B 翻译 (T4)',
+    capability: 'llm' as const,
+    model_name: 'tencent/Hy-MT3-7B',
+    quantization: 'awq',
+    accelerator: 'T4',
+    idle_ttl_seconds: 300,
+    max_daily_cu: 5.0,
+  },
+  {
+    id: 'ep-sensenova-9b',
+    name: 'SenseNova-Loop-9B (L4)',
+    capability: 'llm' as const,
+    model_name: 'sensenova/SenseNova-Loop-9B',
+    quantization: 'awq',
+    accelerator: 'L4',
+    idle_ttl_seconds: 300,
+    max_daily_cu: 8.0,
+  },
+  {
+    id: 'ep-qwen38-27b',
+    name: 'Qwen3.8-27B (L4)',
+    capability: 'llm' as const,
+    model_name: 'Qwen/Qwen3.8-27B',
     quantization: 'awq',
     accelerator: 'L4',
     idle_ttl_seconds: 300,
@@ -61,6 +92,8 @@ interface EndpointsViewProps {
   hasAdminScope: boolean;
   accounts: AccountRecord[];
   endpoints: ModelEndpointRecord[];
+  prefill?: EndpointPrefill | null;
+  onConsumePrefill?: () => void;
   isLoading: boolean;
   onNotify: (tone: 'ok' | 'danger', msg: string) => void;
   onRefresh: () => Promise<void>;
@@ -72,19 +105,34 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   hasAdminScope,
   accounts,
   endpoints,
+  prefill,
+  onConsumePrefill,
   isLoading,
   onNotify,
   onRefresh,
 }) => {
-  const [epId, setEpId] = useState('ep-bge-m3');
-  const [epName, setEpName] = useState('BGE-M3 Embedding');
+  const [epId, setEpId] = useState('ep-embeddinggemma-2');
+  const [epName, setEpName] = useState('EmbeddingGemma 2 (T4)');
   const [capability, setCapability] = useState<'embedding' | 'rerank' | 'llm'>('embedding');
   const [accountId, setAccountId] = useState(accounts[0]?.id ?? '');
-  const [modelName, setModelName] = useState('BAAI/bge-m3');
+  const [modelName, setModelName] = useState('google/embeddinggemma-2');
   const [quantization, setQuantization] = useState('fp16');
   const [accelerator, setAccelerator] = useState('T4');
   const [idleTtl, setIdleTtl] = useState(300);
-  const [maxDailyCu, setMaxDailyCu] = useState(5.0);
+  const [maxDailyCu, setMaxDailyCu] = useState(4.0);
+
+  useEffect(() => {
+    if (!prefill) return;
+    setEpId(prefill.id);
+    setEpName(prefill.name);
+    setCapability(prefill.capability);
+    setModelName(prefill.model_name);
+    setQuantization(prefill.quantization);
+    setAccelerator(prefill.accelerator);
+    setIdleTtl(prefill.idle_ttl_seconds);
+    setMaxDailyCu(prefill.max_daily_cu);
+    onConsumePrefill?.();
+  }, [prefill, onConsumePrefill]);
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 

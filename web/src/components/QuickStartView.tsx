@@ -9,10 +9,14 @@ import {
   Database,
   FileText,
   Gauge,
+  Image as ImageIcon,
+  Lightning,
   Plus,
   Scales,
   SlidersHorizontal,
+  Sparkle,
   TerminalWindow,
+  Translate,
   Trash,
   UploadSimple,
   Waveform,
@@ -59,7 +63,7 @@ interface RecipeCard {
   formatHintZh?: string;
   formatHintEn?: string;
   defaultModel: string;
-  defaultQuant: 'fp16' | 'awq-4bit' | 'fp8';
+  defaultQuant: 'fp16' | 'bf16' | 'awq-4bit' | 'fp8';
   icon: React.ElementType;
   tags: string[];
   recommendedStarter?: boolean;
@@ -76,20 +80,231 @@ const WHISPER_PARAMS_B: Record<string, number> = {
   small: 0.24,
 };
 
+export interface EndpointPrefill {
+  id: string;
+  name: string;
+  capability: 'embedding' | 'rerank' | 'llm';
+  model_name: string;
+  quantization: string;
+  accelerator: string;
+  idle_ttl_seconds: number;
+  max_daily_cu: number;
+}
+
+interface FeaturedModelCard {
+  rank: number;
+  id: string;
+  shortName: string;
+  vendor: string;
+  released: string;
+  category: 'rag' | 'llm' | 'translation' | 'ocr_vision' | 'image';
+  paramsLabel: string;
+  defaultQuant: 'fp16' | 'bf16' | 'awq-4bit' | 'fp8';
+  preferredGpu: 'T4' | 'L4';
+  gpuRating: string;
+  licenseNote?: string;
+  template: string;
+  endpointCap?: 'embedding' | 'rerank' | 'llm';
+  endpointSlug?: string;
+  icon: React.ElementType;
+  descZh: string;
+  descEn: string;
+}
+
+const FEATURED_2026_H2_MODELS: FeaturedModelCard[] = [
+  {
+    rank: 1,
+    id: 'google/embeddinggemma-2',
+    shortName: 'EmbeddingGemma 2',
+    vendor: 'Google DeepMind',
+    released: '2026-10',
+    category: 'rag',
+    paramsLabel: '740M · FP16 ~1.5GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    gpuRating: 'T4 ★★★★★',
+    template: 'embedding-batch',
+    endpointCap: 'embedding',
+    endpointSlug: 'ep-embeddinggemma-2',
+    icon: Database,
+    descZh: '多模态统一向量空间（文本/图/音/视，768 维支持截断），T4 首选。',
+    descEn: '740M multimodal unified vector space (768d); #1 pick for T4.',
+  },
+  {
+    rank: 2,
+    id: 'tencent/Hy-MT3-7B',
+    shortName: 'Hy-MT3-7B',
+    vendor: 'Tencent',
+    released: '2026-11',
+    category: 'translation',
+    paramsLabel: '7B · Q4 ~4.5GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'T4',
+    gpuRating: 'T4 ★★★★★ · L4 ★★★★★',
+    template: 'translation-batch',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-hy-mt3-7b',
+    icon: Translate,
+    descZh: '第三代混元专业翻译模型，批量将英文技术文档翻译为中/德/韩/西语。',
+    descEn: 'Specialized multilingual document translator preserving Markdown & terms.',
+  },
+  {
+    rank: 3,
+    id: 'LiquidAI/LFM3-1.7B',
+    shortName: 'LFM3-1.7B',
+    vendor: 'Liquid AI',
+    released: '2026-10',
+    category: 'llm',
+    paramsLabel: '1.73B · FP16 ~3.5GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    gpuRating: 'T4 ★★★★★',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-lfm3-1-7b',
+    icon: Sparkle,
+    descZh: '面向轻量 Agent、工具调用与结构化高吞吐输出，T4 极速运行。',
+    descEn: 'Ultra-fast 1.73B model for lightweight agents & structured extraction.',
+  },
+  {
+    rank: 4,
+    id: 'sensenova/SenseNova-Loop-9B',
+    shortName: 'SenseNova-Loop-9B',
+    vendor: 'SenseTime',
+    released: '2026-11',
+    category: 'llm',
+    paramsLabel: '9B (14.6B-eq) · Q4 ~4.9GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'L4',
+    gpuRating: 'T4 ★★★★ · L4 ★★★★★',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-sensenova-9b',
+    icon: Cpu,
+    descZh: '循环复用层架构，9B 权重等效 14.6B 能力，支持中英文、视觉与 Agent。',
+    descEn: 'Looped-layer 9B (14.6B equiv) with bilingual, vision & agent strengths.',
+  },
+  {
+    rank: 5,
+    id: 'Qwen/Qwen3.8-27B',
+    shortName: 'Qwen3.8-27B',
+    vendor: 'Alibaba Qwen',
+    released: '2026-08',
+    category: 'llm',
+    paramsLabel: '27B · Q4 ~17GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'L4',
+    gpuRating: 'L4 ★★★★★',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-qwen38-27b',
+    icon: Cpu,
+    descZh: '单张 L4 24GB 可尝试的高能力推理、代码分析与工具调用旗舰模型。',
+    descEn: 'Flagship single-L4 27B model for complex reasoning & code analysis.',
+  },
+  {
+    rank: 6,
+    id: 'jinaai/jina-reranker-v3.5',
+    shortName: 'Jina Reranker v3.5',
+    vendor: 'Jina AI',
+    released: '2026-07',
+    category: 'rag',
+    paramsLabel: '0.6B · FP16 ~1.2GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'CC BY-NC 4.0',
+    template: 'rerank-batch',
+    endpointCap: 'rerank',
+    endpointSlug: 'ep-jina-rerank-35',
+    icon: Scales,
+    descZh: '超低显存搜索精排模型，极适合搭配 EmbeddingGemma 2 在 T4 共存。',
+    descEn: 'Ultra-compact 0.6B reranker; pairs effortlessly with EmbeddingGemma 2.',
+  },
+  {
+    rank: 7,
+    id: 'jinaai/jina-ocr-v1',
+    shortName: 'jina-ocr-v1',
+    vendor: 'Jina AI',
+    released: '2026-09',
+    category: 'ocr_vision',
+    paramsLabel: '3.4B-A0.57B · BF16 ~6.8GB',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    gpuRating: 'T4 ★★★★ · L4 ★★★★★',
+    template: 'ocr-pdf-parsing',
+    icon: FileText,
+    descZh: 'MoE 架构高速 PDF/Markdown 文档解析，L4 实测最高 185 tok/s。',
+    descEn: 'High-speed MoE PDF & Markdown parser (up to 185 tok/s on L4).',
+  },
+  {
+    rank: 8,
+    id: 'openbmb/MiniCPM5-2B',
+    shortName: 'MiniCPM5-2B',
+    vendor: 'OpenBMB',
+    released: '2026-09',
+    category: 'llm',
+    paramsLabel: '2.52B · FP16 ~5GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    gpuRating: 'T4 ★★★★★',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-minicpm5-2b',
+    icon: Sparkle,
+    descZh: '适合中文内容分类、摘要、信息提取与多模型同卡共存的轻量主力。',
+    descEn: '2.52B model tailored for Chinese summarization, tagging & extraction.',
+  },
+  {
+    rank: 9,
+    id: 'inclusionAI/Ming-Image-0.2-Design',
+    shortName: 'Ming-Image-0.2-Design',
+    vendor: 'Ant inclusionAI',
+    released: '2026-11',
+    category: 'image',
+    paramsLabel: '6B · BF16 + Offload',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    gpuRating: 'L4 ★★★★',
+    template: 'image-design-gen',
+    icon: ImageIcon,
+    descZh: '专注海报、UI 设计、PPT 视觉与图层拆解的开源设计生成模型。',
+    descEn: '6B design generator for posters, UI graphics, and slide visuals.',
+  },
+  {
+    rank: 10,
+    id: 'allenai/Molmo-3-4B',
+    shortName: 'Molmo 3 4B',
+    vendor: 'AI2',
+    released: '2026-12',
+    category: 'ocr_vision',
+    paramsLabel: '4B · FP16 ~8GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'L4',
+    gpuRating: 'T4 ★★★★ · L4 ★★★★★',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-molmo3-4b',
+    icon: ImageIcon,
+    descZh: '新一代开源多模态视觉与空间理解模型，T4/L4 均可流畅运行。',
+    descEn: 'Open vision & spatial reasoning 4B model running smoothly on T4/L4.',
+  },
+];
+
 export const RECIPES: RecipeCard[] = [
   {
     template: 'embedding-benchmark',
     taskType: 'embedding',
     requiresInput: false,
-    defaultModel: 'BAAI/bge-m3',
+    defaultModel: 'google/embeddinggemma-2',
     defaultQuant: 'fp16',
     icon: ChartBar,
-    tags: ['Zero-Input', 'FP16', 'T4 / L4'],
+    tags: ['Zero-Input', 'EmbeddingGemma 2', 'T4'],
     recommendedStarter: true,
     titleZh: 'Embedding 吞吐与显存基准',
     titleEn: 'Embedding Benchmark',
-    descZh: '无需准备数据文件，一键在远端 GPU 实测多语言向量模型的吞吐量与显存占用。',
-    descEn: 'Zero-input benchmark for multilingual embedding throughput and VRAM footprint.',
+    descZh: '无需准备数据文件，一键在远端 GPU 实测 EmbeddingGemma 2 吞吐量与显存占用。',
+    descEn: 'Zero-input benchmark for EmbeddingGemma 2 throughput and VRAM footprint.',
   },
   {
     template: 'embedding-batch',
@@ -99,14 +314,31 @@ export const RECIPES: RecipeCard[] = [
     acceptedExtensions: ['.jsonl'],
     formatHintZh: 'UTF-8 JSONL，每行一个对象，如 {"id":"1","text":"示例文本"}',
     formatHintEn: 'UTF-8 JSONL, one JSON object per line e.g. {"id":"1","text":"sample"}',
-    defaultModel: 'BAAI/bge-m3',
+    defaultModel: 'google/embeddinggemma-2',
     defaultQuant: 'fp16',
     icon: Database,
-    tags: ['JSONL', 'Chunked', 'T4'],
+    tags: ['JSONL', '768d', 'T4'],
     titleZh: '知识库批量向量化',
     titleEn: 'Knowledge Base Embedding',
-    descZh: '将文档或 JSONL 语料批量编码为多语言向量，支持断点分片与高性价比 T4 执行。',
-    descEn: 'Encode JSONL corpora into multilingual embeddings with chunked recovery on T4.',
+    descZh: '使用 EmbeddingGemma 2 将语料批量编码为多模态统一向量，支持断点分片。',
+    descEn: 'Encode JSONL corpora into unified vectors with EmbeddingGemma 2 on T4.',
+  },
+  {
+    template: 'translation-batch',
+    taskType: 'llm',
+    requiresInput: true,
+    expectedInputName: 'texts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 text 字段，如 {"id":"doc-1","text":"Linux epoll..."}',
+    formatHintEn: 'UTF-8 JSONL with text field e.g. {"id":"doc-1","text":"Linux epoll..."}',
+    defaultModel: 'tencent/Hy-MT3-7B',
+    defaultQuant: 'awq-4bit',
+    icon: Translate,
+    tags: ['Hy-MT3-7B', '多语言站群', 'T4 / L4'],
+    titleZh: '多语言文档批量翻译 (Hy-MT3)',
+    titleEn: 'Multilingual Batch Translation',
+    descZh: '基于腾讯混元 Hy-MT3 批量翻译英文技术文档为中/德/韩/西语，保留 Markdown 格式。',
+    descEn: 'Batch translate technical Markdown docs with Tencent Hy-MT3-7B.',
   },
   {
     template: 'llm-batch-inference',
@@ -116,31 +348,65 @@ export const RECIPES: RecipeCard[] = [
     acceptedExtensions: ['.jsonl'],
     formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段，如 {"id":"1","prompt":"总结以下内容"}',
     formatHintEn: 'UTF-8 JSONL with a prompt field e.g. {"id":"1","prompt":"Summarize..."}',
-    defaultModel: 'Qwen/Qwen3-8B-AWQ',
-    defaultQuant: 'awq-4bit',
+    defaultModel: 'LiquidAI/LFM3-1.7B',
+    defaultQuant: 'fp16',
     icon: Cpu,
-    tags: ['vLLM', 'AWQ / FP8', 'L4 / A100'],
-    titleZh: '开源大模型离线批处理',
+    tags: ['vLLM', 'LFM3 / Qwen3.8', 'T4 / L4'],
+    titleZh: '轻量 Agent 与大模型批处理',
     titleEn: 'Open LLM Batch Inference',
-    descZh: '基于 vLLM 离线批量推理 Qwen / Llama 系列摘要、翻译或数据清洗，完成后尝试自动释放 GPU。',
-    descEn: 'Offline vLLM batch inference for summarization or extraction with auto GPU release.',
+    descZh: '离线批量跑 LFM3-1.7B、SenseNova-Loop-9B 或 Qwen3.8-27B，完成后尝试自动释放 GPU。',
+    descEn: 'Offline vLLM batch inference for LFM3, SenseNova-Loop, or Qwen3.8-27B.',
   },
   {
-    template: 'llm-eval-arena',
-    taskType: 'llm',
+    template: 'ocr-pdf-parsing',
+    taskType: 'ocr',
     requiresInput: true,
-    expectedInputName: 'eval_prompts.jsonl',
+    expectedInputName: 'input.pdf',
+    acceptedExtensions: ['.pdf'],
+    formatHintZh: '标准 .pdf 文档（扫描件或混合版面，单文件 ≤ 50 MB）',
+    formatHintEn: 'Standard .pdf document (scanned or mixed layout, max 50 MB)',
+    defaultModel: 'jinaai/jina-ocr-v1',
+    defaultQuant: 'bf16',
+    icon: FileText,
+    tags: ['jina-ocr-v1', 'PyMuPDF', 'Markdown'],
+    titleZh: '扫描 PDF 解析转 Markdown',
+    titleEn: 'PDF OCR to Markdown',
+    descZh: '批量渲染扫描版 PDF 页面并提取版面文字，输出结构化 Markdown 文档。',
+    descEn: 'Render scanned PDFs and extract structured text into clean Markdown.',
+  },
+  {
+    template: 'image-design-gen',
+    taskType: 'ocr',
+    requiresInput: true,
+    expectedInputName: 'prompts.jsonl',
     acceptedExtensions: ['.jsonl'],
-    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段用于双模型同题对比评测',
-    formatHintEn: 'UTF-8 JSONL with a prompt field for side-by-side model evaluation',
-    defaultModel: 'Qwen/Qwen3-8B-AWQ',
-    defaultQuant: 'awq-4bit',
+    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段，如 {"id":"poster-1","prompt":"Minimalist dark tech poster..."}',
+    formatHintEn: 'UTF-8 JSONL with prompt field for batch design image generation',
+    defaultModel: 'inclusionAI/Ming-Image-0.2-Design',
+    defaultQuant: 'bf16',
+    icon: ImageIcon,
+    tags: ['Ming-Image-0.2', '海报/PPT', 'L4'],
+    titleZh: 'AI 设计与海报批量生图',
+    titleEn: 'AI Design Image Generation',
+    descZh: '基于 Ming-Image-0.2-Design 批量生成海报、UI 设计与 PPT 视觉配图。',
+    descEn: 'Batch generate posters, UI assets, and PPT visuals with Ming-Image-0.2.',
+  },
+  {
+    template: 'rerank-batch',
+    taskType: 'rerank',
+    requiresInput: true,
+    expectedInputName: 'pairs.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 query 与 documents 字段用于批量重排',
+    formatHintEn: 'UTF-8 JSONL with query and documents fields for batch reranking',
+    defaultModel: 'jinaai/jina-reranker-v3.5',
+    defaultQuant: 'fp16',
     icon: Scales,
-    tags: ['vLLM', 'A/B Eval', 'Markdown'],
-    titleZh: '双模型横向对比评测',
-    titleEn: 'Side-by-Side Model Eval',
-    descZh: '使用同一批业务提示词顺序评测两个开源模型输出质量与延迟，导出 Markdown 报告。',
-    descEn: 'Evaluate two open models on identical prompts and export a Markdown report.',
+    tags: ['Jina v3.5', '0.6B', 'T4'],
+    titleZh: '搜索结果批量精排 (Rerank)',
+    titleEn: 'Search Batch Reranking',
+    descZh: '使用 0.6B Jina Reranker v3.5 在 T4 上高速重排检索候选（注意 CC BY-NC 4.0 许可）。',
+    descEn: 'Fast 0.6B cross-encoder reranking on T4 (CC BY-NC 4.0 license note).',
   },
   {
     template: 'whisper-transcription',
@@ -158,23 +424,6 @@ export const RECIPES: RecipeCard[] = [
     titleEn: 'Audio to Subtitles',
     descZh: '高速 GPU 语音识别，直接产出带精确时间戳的 JSONL 与标准 SRT 字幕文件。',
     descEn: 'Accelerated GPU speech-to-text outputting timestamped JSONL and SRT subtitles.',
-  },
-  {
-    template: 'ocr-pdf-parsing',
-    taskType: 'ocr',
-    requiresInput: true,
-    expectedInputName: 'input.pdf',
-    acceptedExtensions: ['.pdf'],
-    formatHintZh: '标准 .pdf 文档（扫描件或混合版面，单文件 ≤ 50 MB）',
-    formatHintEn: 'Standard .pdf document (scanned or mixed layout, max 50 MB)',
-    defaultModel: 'rapidocr-onnxruntime',
-    defaultQuant: 'fp16',
-    icon: FileText,
-    tags: ['PyMuPDF', 'RapidOCR', 'Markdown'],
-    titleZh: '扫描 PDF 解析转 Markdown',
-    titleEn: 'PDF OCR to Markdown',
-    descZh: '批量渲染扫描版 PDF 页面并提取版面文字，输出结构化 Markdown 文档。',
-    descEn: 'Render scanned PDFs and extract structured text into clean Markdown.',
   },
 ];
 
@@ -237,6 +486,7 @@ interface QuickStartViewProps {
   onNotify: (tone: 'ok' | 'danger', msg: string) => void;
   onRefresh: () => Promise<void>;
   onInspectJob: (jobId: string) => void;
+  onDeployAsEndpoint?: (prefill: EndpointPrefill) => void;
 }
 
 export const QuickStartView: React.FC<QuickStartViewProps> = ({
@@ -259,8 +509,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   onNotify,
   onRefresh,
   onInspectJob,
+  onDeployAsEndpoint,
 }) => {
   const t = copy[locale];
+  const [catalogView, setCatalogView] = useState<'models' | 'recipes'>('models');
+  const [modelFilter, setModelFilter] = useState<string>('all');
   const step = draft.step;
   const setStep = (s: 1 | 2 | 3) => onDraftChange({ step: s });
   const selectedRecipe = useMemo(
@@ -861,17 +1114,141 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       {/* STEP 1: Template Cards + Dynamic Config & VRAM/CU Preflight */}
       {step === 1 && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* Left: Recipe Cards */}
+          {/* Left: 2026 H2 TOP 10 Models OR Task Recipes */}
           <div className="xl:col-span-7 space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-muted">
-                {locale === 'zh' ? '计算任务模板' : 'Compute Recipes'}
-              </h2>
-              <span className="font-mono text-[11px] text-muted">
-                {RECIPES.length} {locale === 'zh' ? '个开箱配方' : 'recipes'}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-md border border-hairline bg-surface p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCatalogView('models')}
+                  className={`rounded px-2.5 py-1 font-medium cursor-pointer transition-colors ${
+                    catalogView === 'models'
+                      ? 'bg-brand text-white'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {locale === 'zh' ? '2026 H2 热门模型 TOP 10' : '2026 H2 TOP 10 Models'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCatalogView('recipes')}
+                  className={`rounded px-2.5 py-1 font-medium cursor-pointer transition-colors ${
+                    catalogView === 'recipes'
+                      ? 'bg-brand text-white'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {locale === 'zh' ? '按任务场景' : 'By Task Recipe'}
+                </button>
+              </div>
+
+              {catalogView === 'models' && (
+                <div className="flex flex-wrap gap-1">
+                  {[
+                    { id: 'all', zh: '全部', en: 'All' },
+                    { id: 'rag', zh: '向量/精排', en: 'RAG' },
+                    { id: 'llm', zh: 'Agent/LLM', en: 'LLM' },
+                    { id: 'translation', zh: '翻译', en: 'Translate' },
+                    { id: 'ocr_vision', zh: 'OCR/视觉', en: 'Vision' },
+                    { id: 'image', zh: '设计生图', en: 'Image' },
+                  ].map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setModelFilter(cat.id)}
+                      className={`rounded border px-2 py-0.5 text-[11px] cursor-pointer ${
+                        modelFilter === cat.id
+                          ? 'border-brand bg-brand-soft text-brand font-medium'
+                          : 'border-hairline bg-surface text-muted hover:text-ink'
+                      }`}
+                    >
+                      {locale === 'zh' ? cat.zh : cat.en}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
+            {catalogView === 'models' ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {FEATURED_2026_H2_MODELS.filter(
+                  (m) => modelFilter === 'all' || m.category === modelFilter
+                ).map((m) => {
+                  const Icon = m.icon;
+                  const active = modelId === m.id && selectedRecipe.template === m.template;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        onDraftChange({
+                          template: m.template,
+                          modelId: m.id,
+                          quant: m.defaultQuant,
+                          accelerator: m.preferredGpu,
+                          acceleratorTouched: false,
+                        });
+                        setEstimate(null);
+                        setEstimateNote(null);
+                        setEstimateStale(false);
+                        invalidateEstimate();
+                      }}
+                      className={`group flex flex-col justify-between text-left rounded-lg border p-3.5 transition-colors cursor-pointer ${
+                        active
+                          ? 'border-brand bg-brand-soft/45'
+                          : 'border-hairline bg-surface hover:border-border-strong hover:bg-subtle/40'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div
+                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border ${
+                                active
+                                  ? 'border-brand-border bg-brand-soft text-brand'
+                                  : 'border-hairline bg-subtle text-secondary group-hover:text-ink'
+                              }`}
+                            >
+                              <Icon className="h-4 w-4" weight="duotone" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-[10px] text-muted">
+                                  #{m.rank}
+                                </span>
+                                <h3 className="truncate text-xs font-semibold text-ink">
+                                  {m.shortName}
+                                </h3>
+                              </div>
+                              <div className="text-[10px] text-muted">
+                                {m.vendor} · {m.released}
+                              </div>
+                            </div>
+                          </div>
+                          {m.licenseNote ? (
+                            <Badge tone="warn" mono={false}>
+                              {m.licenseNote}
+                            </Badge>
+                          ) : active ? (
+                            <Badge tone="brand" mono={false}>
+                              {locale === 'zh' ? '已选' : 'Active'}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <p className="mt-2 text-xs text-muted leading-relaxed">
+                          {locale === 'zh' ? m.descZh : m.descEn}
+                        </p>
+                      </div>
+
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-hairline/70 font-mono text-[10px]">
+                        <span className="text-secondary">{m.paramsLabel}</span>
+                        <span className="text-brand font-medium">{m.gpuRating}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {RECIPES.map((rec) => {
                 const Icon = rec.icon;
@@ -942,6 +1319,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 );
               })}
             </div>
+            )}
           </div>
 
           {/* Right: Dynamic Configuration + VRAM & CU Preflight */}
@@ -1113,7 +1491,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Button
                   variant="secondary"
                   disabled={estimating}
@@ -1130,10 +1508,46 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       : 'Run VRAM & CU Check'}
                 </Button>
                 <Button variant="primary" onClick={() => setStep(2)}>
-                  {locale === 'zh' ? '下一步' : 'Continue'}
+                  {locale === 'zh' ? '批处理下一步' : 'Batch Next'}
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Button>
               </div>
+
+              {onDeployAsEndpoint &&
+                ['embedding', 'rerank', 'llm'].includes(selectedRecipe.taskType) && (
+                  <Button
+                    variant="secondary"
+                    className="w-full"
+                    onClick={() => {
+                      const featured = FEATURED_2026_H2_MODELS.find((m) => m.id === modelId);
+                      const cap =
+                        featured?.endpointCap ??
+                        (selectedRecipe.taskType === 'embedding'
+                          ? 'embedding'
+                          : selectedRecipe.taskType === 'rerank'
+                            ? 'rerank'
+                            : 'llm');
+                      const slug =
+                        featured?.endpointSlug ??
+                        `ep-${modelId.split('/').pop()?.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) ?? 'model'}`;
+                      onDeployAsEndpoint({
+                        id: slug,
+                        name: featured?.shortName ?? modelId.split('/').pop() ?? 'Model Endpoint',
+                        capability: cap,
+                        model_name: modelId,
+                        quantization: quant === 'awq-4bit' ? 'awq' : quant,
+                        accelerator,
+                        idle_ttl_seconds: 300,
+                        max_daily_cu: accelerator === 'L4' ? 10.0 : 5.0,
+                      });
+                    }}
+                  >
+                    <Lightning className="h-3.5 w-3.5 text-brand" weight="duotone" />
+                    {locale === 'zh'
+                      ? '一键部署为 Scale-to-Zero 按需 API 端点'
+                      : 'Deploy as Scale-to-Zero API Endpoint'}
+                  </Button>
+                )}
             </div>
 
             {/* Dynamic Preflight Estimate Result */}

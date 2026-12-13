@@ -115,7 +115,9 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
 
 def test_v0_2_llm_recipes_and_rest_estimator_endpoints(tmp_path: Path) -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
-    assert reg.reload() == 8
+    assert reg.reload() == 10
+    assert reg.get("translation-batch") is not None
+    assert reg.get("image-design-gen") is not None
 
     llm_batch = reg.get("llm-batch-inference")
     assert llm_batch is not None
