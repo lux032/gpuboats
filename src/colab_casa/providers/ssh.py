@@ -323,15 +323,21 @@ class SSHProvider:
         cfg = self._load_config(account_id)
         safe_session = _validate_session_name(session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        env_assignments: list[str] = []
+        env_assignments: list[str] = [f"CASA_WORKDIR={shlex.quote(session_dir)}"]
         for k, v in (env_vars or {}).items():
             if not _SAFE_ENV_KEY_RE.match(k):
                 raise ValueError(f"Unsafe environment variable key for SSH execution: {k!r}")
+            if k == "CASA_WORKDIR":
+                continue
             env_assignments.append(f"{k}={shlex.quote(v)}")
-        env_prefix = ("env " + " ".join(env_assignments) + " ") if env_assignments else ""
+        env_prefix = "env " + " ".join(env_assignments) + " "
+        pgid_dir = f"{cfg.remote_root}/.pgids"
+        pgid_file = f"{pgid_dir}/{safe_session}.pgid"
         remote_cmd = (
+            f"mkdir -p {shlex.quote(pgid_dir)} && chmod 700 {shlex.quote(pgid_dir)} && "
             f"cd {shlex.quote(session_dir)} && "
-            f"exec {env_prefix}{shlex.quote(cfg.python_bin)} -u "
+            f"setsid sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' _ "
+            f"{shlex.quote(pgid_file)} {env_prefix}{shlex.quote(cfg.python_bin)} -u "
             f"{shlex.quote(f'{session_dir}/run.py')}"
         )
         return await self._run_ssh(
@@ -383,9 +389,16 @@ class SSHProvider:
         session_dir = f"{cfg.remote_root}/{safe_session}"
         qdir = shlex.quote(session_dir)
         qpat = shlex.quote(f"{session_dir}/run.py")
+        qpgid = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}.pgid")
         cmd = (
+            f"if [ -f {qpgid} ]; then "
+            f"pgid=$(cat {qpgid}); "
+            f"kill -TERM -\"$pgid\" 2>/dev/null || true; sleep 1; "
+            f"kill -KILL -\"$pgid\" 2>/dev/null || true; "
+            f"if kill -0 -\"$pgid\" 2>/dev/null; then "
+            f"echo 'REMOTE_PGID_STILL_ALIVE' >&2; exit 1; fi; "
+            f"rm -f {qpgid}; fi; "
             f"pkill -TERM -u $(id -u) -f {qpat} 2>/dev/null || true; "
-            f"sleep 1; "
             f"pkill -KILL -u $(id -u) -f {qpat} 2>/dev/null || true; "
             f"if pgrep -u $(id -u) -f {qpat} >/dev/null 2>&1; then "
             f"echo 'REMOTE_PROCESS_STILL_ALIVE' >&2; exit 1; fi; "

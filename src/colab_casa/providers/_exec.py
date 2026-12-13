@@ -13,6 +13,8 @@ from colab_casa.providers.base import ExecResult
 from colab_casa.security import LogSanitizer
 
 _MAX_LINE_BUFFER = 65_536
+_MAX_CAPTURE_CHARS = 262_144
+_MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
 
 
 async def run_sanitized_subprocess(
@@ -26,27 +28,50 @@ async def run_sanitized_subprocess(
 ) -> ExecResult:
     """Execute argv without a shell, streaming sanitized output to disk with bounded kill."""
     log_fp: IO[str] | None = None
+    log_written = 0
     if job_id is not None:
         await asyncio.to_thread(log_dir.mkdir, 0o700, True, True)
         log_path = log_dir / f"{job_id}.log"
+        if log_path.exists():
+            log_written = log_path.stat().st_size
         log_fp = log_path.open("a", encoding="utf-8")
 
     proc: asyncio.subprocess.Process | None = None
     pumps: asyncio.Future[tuple[None, None]] | None = None
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
+    capture_sizes = {"out": 0, "err": 0}
+    log_truncated = log_written >= _MAX_LOG_FILE_BYTES
     timed_out = False
     cancelled = False
+    # Dedicated stateful sanitizer per stream so stderr cannot reset stdout PEM state
+    stream_sanitizers = {
+        "out": LogSanitizer(list(sanitizer._extra)),
+        "err": LogSanitizer(list(sanitizer._extra)),
+    }
 
-    def _emit_line(line: str, bucket: list[str], prefix: str) -> None:
-        clean = sanitizer.sanitize_line(line)
-        bucket.append(clean)
-        if log_fp is not None:
-            log_fp.write(f"{prefix}{clean}")
-            log_fp.flush()
+    def _emit_line(line: str, bucket: list[str], prefix: str, key: str) -> None:
+        nonlocal log_written, log_truncated
+        clean = stream_sanitizers[key].sanitize_line(line)
+        if capture_sizes[key] < _MAX_CAPTURE_CHARS:
+            rem = _MAX_CAPTURE_CHARS - capture_sizes[key]
+            piece = clean[:rem]
+            bucket.append(piece)
+            capture_sizes[key] += len(piece)
+        if log_fp is not None and not log_truncated:
+            out_line = f"{prefix}{clean}"
+            encoded_len = len(out_line.encode("utf-8", errors="replace"))
+            if log_written + encoded_len > _MAX_LOG_FILE_BYTES:
+                log_fp.write("\n[LOG_TRUNCATED_MAX_BYTES]\n")
+                log_fp.flush()
+                log_truncated = True
+            else:
+                log_fp.write(out_line)
+                log_fp.flush()
+                log_written += encoded_len
 
     async def _pump(
-        stream: asyncio.StreamReader | None, bucket: list[str], prefix: str
+        stream: asyncio.StreamReader | None, bucket: list[str], prefix: str, key: str
     ) -> None:
         if stream is None:
             return
@@ -61,15 +86,17 @@ async def run_sanitized_subprocess(
                 if nl != -1:
                     raw_line = bytes(buf[: nl + 1])
                     del buf[: nl + 1]
-                    _emit_line(raw_line.decode("utf-8", errors="replace"), bucket, prefix)
+                    _emit_line(raw_line.decode("utf-8", errors="replace"), bucket, prefix, key)
                 elif len(buf) >= _MAX_LINE_BUFFER:
-                    raw_part = bytes(buf[:_MAX_LINE_BUFFER])
-                    del buf[:_MAX_LINE_BUFFER]
-                    _emit_line(raw_part.decode("utf-8", errors="replace"), bucket, prefix)
+                    # Retain a 256-byte overlap so tokens spanning the buffer boundary are caught
+                    cut = _MAX_LINE_BUFFER - 256
+                    raw_part = bytes(buf[:cut])
+                    del buf[:cut]
+                    _emit_line(raw_part.decode("utf-8", errors="replace"), bucket, prefix, key)
                 else:
                     break
         if buf:
-            _emit_line(bytes(buf).decode("utf-8", errors="replace"), bucket, prefix)
+            _emit_line(bytes(buf).decode("utf-8", errors="replace"), bucket, prefix, key)
 
     async def _terminate_group() -> None:
         if proc is None:
@@ -94,8 +121,8 @@ async def run_sanitized_subprocess(
             start_new_session=True,
         )
         pumps = asyncio.gather(
-            _pump(proc.stdout, stdout_lines, ""),
-            _pump(proc.stderr, stderr_lines, "[stderr] "),
+            _pump(proc.stdout, stdout_lines, "", "out"),
+            _pump(proc.stderr, stderr_lines, "[stderr] ", "err"),
         )
         wait_task = asyncio.create_task(proc.wait())
         if cancel_event is not None:

@@ -402,6 +402,9 @@ export const App: React.FC = () => {
   const [apiKey, setApiKey] = useState<string>(
     () => localStorage.getItem('colab_casa_api_key') ?? ''
   );
+  const [rememberDevice, setRememberDevice] = useState<boolean>(() =>
+    Boolean(localStorage.getItem('colab_casa_api_key'))
+  );
   const [keyInput, setKeyInput] = useState(apiKey);
   const [toast, setToast] = useState<{ tone: 'ok' | 'danger'; msg: string } | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -489,6 +492,12 @@ export const App: React.FC = () => {
 
   const presets = presetsQ.data ?? [];
   const providers = providersQ.data ?? [];
+
+  useEffect(() => {
+    if (providers.length > 0 && !providers.some((p) => p.name === newAccProvider)) {
+      setNewAccProvider(providers[0].name);
+    }
+  }, [providers, newAccProvider]);
   const accounts = accountsQ.data ?? [];
   const templates = templatesQ.data ?? [];
   const jobs = jobsQ.data ?? [];
@@ -726,28 +735,45 @@ export const App: React.FC = () => {
                 : 'Authenticate with your Bearer API Key. All compute requests flow strictly through the Control Plane.'}
             </p>
             <form
-              className="flex flex-col sm:flex-row gap-2.5"
+              className="space-y-2.5"
               onSubmit={(e) => {
                 e.preventDefault();
                 const trimmed = keyInput.trim();
                 if (!trimmed) return;
-                localStorage.setItem('colab_casa_api_key', trimmed);
+                if (rememberDevice) {
+                  localStorage.setItem('colab_casa_api_key', trimmed);
+                } else {
+                  localStorage.removeItem('colab_casa_api_key');
+                }
                 setApiKey(trimmed);
               }}
             >
-              <input
-                type="password"
-                value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value)}
-                placeholder={t.auth.placeholder}
-                className="flex-1 rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 font-mono text-xs text-ink"
-              />
-              <button
-                type="submit"
-                className="rounded-xl bg-signal px-5 py-2.5 text-xs font-semibold text-white hover:opacity-95"
-              >
-                {t.auth.connect}
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="password"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder={t.auth.placeholder}
+                  className="flex-1 rounded-xl border border-hairline bg-canvas px-3.5 py-2.5 font-mono text-xs text-ink"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-signal px-5 py-2.5 text-xs font-semibold text-white hover:opacity-95"
+                >
+                  {t.auth.connect}
+                </button>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-muted cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={rememberDevice}
+                  onChange={(e) => setRememberDevice(e.target.checked)}
+                  className="rounded border-hairline accent-signal"
+                />
+                {locale === 'zh'
+                  ? '在此设备记住 API Key（不勾选则仅保留在当前内存会话）'
+                  : 'Remember API key on this device (unchecked = memory-only session)'}
+              </label>
             </form>
           </div>
         )}

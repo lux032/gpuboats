@@ -80,10 +80,11 @@ result = {
     "peak_vram_mb": peak_vram_mb,
     "total_elapsed_seconds": round(time.time() - t_start, 3),
 }
-Path("/content/benchmark.json").write_text(
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+(WORKDIR / "benchmark.json").write_text(
     json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
 )
-Path("/content/manifest.json").write_text(
+(WORKDIR / "manifest.json").write_text(
     json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(result, ensure_ascii=False), flush=True)

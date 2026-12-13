@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 from pathlib import Path
@@ -146,6 +147,37 @@ class ControlPlaneServices:
             name=req.name, key_prefix=prefix, key_hash=key_hash, scopes=req.scopes
         )
         return CreateApiKeyResponse(api_key=rec, plaintext_key=plaintext)
+
+    async def list_api_keys(self) -> list[ApiKeyRecord]:
+        return await self.storage.list_api_keys()
+
+    async def revoke_api_key(self, key_id: str) -> ApiKeyRecord:
+        revoked = await self.storage.revoke_api_key(key_id)
+        if revoked is None:
+            raise ServiceError(
+                "API_KEY_NOT_FOUND", f"API key '{key_id}' not found", status_code=404
+            )
+        return revoked
+
+    @staticmethod
+    def _redact_job(job: JobRecord) -> JobRecord:
+        payload = dict(job.payload)
+        raw_env = payload.get("env_vars")
+        if isinstance(raw_env, dict) and raw_env:
+            payload["env_vars"] = {str(k): "[REDACTED]" for k in raw_env}
+        return job.model_copy(update={"payload": payload})
+
+    async def _check_monthly_budget(self, acc: AccountRecord, estimated_cu: float) -> None:
+        if acc.max_monthly_cu is None:
+            return
+        used = await self.storage.sum_account_monthly_estimated_cu(acc.id)
+        if used + estimated_cu > acc.max_monthly_cu:
+            raise ServiceError(
+                "MONTHLY_BUDGET_EXCEEDED",
+                f"Account '{acc.id}' monthly estimated CU ({used:.2f} + {estimated_cu:.2f}) "
+                f"exceeds max_monthly_cu ({acc.max_monthly_cu:.2f})",
+                status_code=422,
+            )
 
     async def authenticate_api_key(
         self, plaintext: str, required_scope: str | None = None
@@ -335,9 +367,14 @@ class ControlPlaneServices:
         except TemplateValidationError as exc:
             raise ServiceError("TEMPLATE_INVALID_PARAMS", str(exc), status_code=422) from exc
 
+        await self._check_monthly_budget(acc, estimated_cu)
+
         input_bindings: list[dict[str, str]] = []
+        matched_expected_names: set[str] = set()
         for art_id in req.input_artifact_ids:
             art = await self.storage.get_artifact(art_id)
+            if art is None:
+                art = await self.storage.get_staged_upload(art_id)
             if art is None:
                 raise ServiceError(
                     "ARTIFACT_NOT_FOUND", f"Input artifact '{art_id}' not found", status_code=404
@@ -346,7 +383,13 @@ class ControlPlaneServices:
             for expected in tpl.info.expected_inputs:
                 if expected.get("filename") == art.filename:
                     remote_path = expected["remote_path"]
+                    matched_expected_names.add(art.filename)
                     break
+            else:
+                if len(tpl.info.expected_inputs) == 1 and len(req.input_artifact_ids) == 1:
+                    only_expected = tpl.info.expected_inputs[0]
+                    remote_path = only_expected["remote_path"]
+                    matched_expected_names.add(str(only_expected["filename"]))
             input_bindings.append(
                 {
                     "filename": art.filename,
@@ -354,6 +397,15 @@ class ControlPlaneServices:
                     "remote_path": remote_path,
                     "sha256": art.sha256,
                 }
+            )
+
+        required_names = {str(e["filename"]) for e in tpl.info.expected_inputs}
+        missing_inputs = sorted(required_names - matched_expected_names)
+        if missing_inputs:
+            raise ServiceError(
+                "MISSING_REQUIRED_INPUT",
+                f"Template '{tpl.info.name}' requires input file(s): {', '.join(missing_inputs)}",
+                status_code=422,
             )
 
         env_vars = tpl.render_env_vars(validated_params, timeout_s)
@@ -385,9 +437,42 @@ class ControlPlaneServices:
                 "template_job_submitted",
                 {"template": tpl.info.name, "accelerator": req.accelerator, "est_cu": estimated_cu},
             )
-        return job, created
+        return self._redact_job(job), created
 
-    # --- Artifacts ---
+    # --- Artifacts & Staged Uploads ---
+
+    async def upload_staged_input(self, filename: str, data: bytes) -> ArtifactRecord:
+        if len(data) > self.settings.max_artifact_bytes:
+            raise ServiceError(
+                "ARTIFACT_TOO_LARGE",
+                f"Upload exceeds max size of {self.settings.max_artifact_bytes} bytes",
+                status_code=413,
+            )
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or '"' in filename
+            or "\r" in filename
+            or "\n" in filename
+        ):
+            raise ServiceError("INVALID_FILENAME", "Invalid upload filename", status_code=400)
+        rel_path = f"_staged/{secrets.token_hex(12)}_{filename}"
+        try:
+            size_bytes, digest = await self.artifact_store.put_bytes(rel_path, data)
+        except ValueError as exc:
+            raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
+        try:
+            return await self.storage.create_staged_upload(
+                filename=filename,
+                rel_path=rel_path,
+                size_bytes=size_bytes,
+                sha256=digest,
+            )
+        except Exception:
+            await self.artifact_store.delete(rel_path)
+            raise
 
     async def upload_job_artifact(
         self, job_id: str, filename: str, data: bytes
@@ -508,6 +593,8 @@ class ControlPlaneServices:
     async def get_artifact_bytes(self, artifact_id: str) -> tuple[ArtifactRecord, bytes]:
         art = await self.storage.get_artifact(artifact_id)
         if art is None:
+            art = await self.storage.get_staged_upload(artifact_id)
+        if art is None:
             raise ServiceError(
                 "ARTIFACT_NOT_FOUND", f"Artifact '{artifact_id}' not found", status_code=404
             )
@@ -521,10 +608,18 @@ class ControlPlaneServices:
             ) from exc
         except ValueError as exc:
             raise ServiceError("INVALID_ARTIFACT_PATH", str(exc), status_code=400) from exc
+        if hashlib.sha256(data).hexdigest() != art.sha256:
+            raise ServiceError(
+                "ARTIFACT_INTEGRITY_ERROR",
+                "Artifact SHA256 verification failed",
+                status_code=500,
+            )
         return art, data
 
     async def get_artifact_file(self, artifact_id: str) -> tuple[ArtifactRecord, Path]:
         art = await self.storage.get_artifact(artifact_id)
+        if art is None:
+            art = await self.storage.get_staged_upload(artifact_id)
         if art is None:
             raise ServiceError(
                 "ARTIFACT_NOT_FOUND", f"Artifact '{artifact_id}' not found", status_code=404
@@ -536,6 +631,24 @@ class ControlPlaneServices:
         if not path.exists():
             raise ServiceError(
                 "ARTIFACT_MISSING_ON_DISK", "Artifact file missing on disk", status_code=404
+            )
+
+        def _sha256_file(p: Path) -> str:
+            h = hashlib.sha256()
+            with p.open("rb") as fp:
+                while True:
+                    chunk = fp.read(65_536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()
+
+        actual_sha = await asyncio.to_thread(_sha256_file, path)
+        if actual_sha != art.sha256:
+            raise ServiceError(
+                "ARTIFACT_INTEGRITY_ERROR",
+                "Artifact SHA256 verification failed on disk",
+                status_code=500,
             )
         return art, path
 
@@ -577,6 +690,7 @@ class ControlPlaneServices:
                 f"Estimated CU ({estimated_cu}) exceeds max_cu_budget ({req.max_cu_budget})",
                 status_code=422,
             )
+        await self._check_monthly_budget(acc, estimated_cu)
 
         payload = {
             "accelerator": req.accelerator,
@@ -600,16 +714,17 @@ class ControlPlaneServices:
             await self.storage.append_event(
                 job.id, "job_submitted", {"accelerator": req.accelerator, "est_cu": estimated_cu}
             )
-        return job, created
+        return self._redact_job(job), created
 
     async def get_job(self, job_id: str) -> JobRecord:
         job = await self.storage.get_job(job_id)
         if job is None:
             raise ServiceError("JOB_NOT_FOUND", f"Job '{job_id}' not found", status_code=404)
-        return job
+        return self._redact_job(job)
 
     async def list_jobs(self, limit: int = 50) -> list[JobRecord]:
-        return await self.storage.list_jobs(limit=min(max(limit, 1), 200))
+        jobs = await self.storage.list_jobs(limit=min(max(limit, 1), 200))
+        return [self._redact_job(j) for j in jobs]
 
     async def cancel_job(self, job_id: str) -> JobRecord:
         existing = await self.get_job(job_id)
@@ -618,7 +733,7 @@ class ControlPlaneServices:
             return existing
         self.scheduler.notify_cancel(job_id)
         await self.storage.append_event(job_id, "cancel_requested", {})
-        return updated
+        return self._redact_job(updated)
 
     def read_job_logs(
         self, job_id: str, offset: int = 0, limit_bytes: int = 65_536

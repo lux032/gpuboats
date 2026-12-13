@@ -96,6 +96,23 @@ async def create_api_key(
     return await services.create_api_key(req)
 
 
+@router.get("/api/v1/api-keys", response_model=list[ApiKeyRecord])
+async def list_api_keys(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("admin")],
+) -> list[ApiKeyRecord]:
+    return await services.list_api_keys()
+
+
+@router.post("/api/v1/api-keys/{key_id}/revoke", response_model=ApiKeyRecord)
+async def revoke_api_key(
+    key_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("admin")],
+) -> ApiKeyRecord:
+    return await services.revoke_api_key(key_id)
+
+
 @router.post("/api/v1/accounts", response_model=AccountRecord, status_code=201)
 async def create_account(
     req: CreateAccountRequest,
@@ -174,6 +191,32 @@ async def run_template(
 ) -> JobRecord:
     job, _created = await services.run_template(name, req)
     return job
+
+
+@router.post("/api/v1/uploads", response_model=ArtifactRecord, status_code=201)
+async def upload_staged_input(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
+    file: Annotated[UploadFile, File(...)],
+) -> ArtifactRecord:
+    max_bytes = services.settings.max_artifact_bytes
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65_536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ServiceError(
+                "ARTIFACT_TOO_LARGE",
+                f"Upload exceeds max size of {max_bytes} bytes",
+                status_code=413,
+            )
+        chunks.append(chunk)
+    return await services.upload_staged_input(
+        file.filename or "input.bin", b"".join(chunks)
+    )
 
 
 @router.post("/api/v1/jobs/{job_id}/artifacts", response_model=ArtifactRecord, status_code=201)

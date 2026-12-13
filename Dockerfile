@@ -24,12 +24,12 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && uv python install 3.15.3 \
     && uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 google-colab-cli==0.8.1
 
-COPY --chown=casa:casa pyproject.toml README.md PROJECT_PLAN.md ./
+COPY --chown=casa:casa pyproject.toml uv.lock README.md PROJECT_PLAN.md ./
 COPY --chown=casa:casa src ./src
 COPY --chown=casa:casa templates ./templates
 COPY --chown=casa:casa --from=web-builder /build/web/dist ./web/dist
 
-RUN uv sync --python 3.15.3 --no-dev
+RUN uv sync --python 3.15.3 --locked --no-dev
 
 ENV COLAB_CASA_DATA_DIR=/data
 ENV COLAB_CASA_RUN_ROOT=/dev/shm/colab-casa-run

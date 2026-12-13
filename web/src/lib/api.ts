@@ -250,6 +250,33 @@ export class ApiClient {
     return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}/artifacts`);
   }
 
+  async uploadStagedInput(file: File): Promise<ArtifactRecord> {
+    const form = new FormData();
+    form.append('file', file);
+    const headers = new Headers();
+    if (this.apiKey) {
+      headers.set('Authorization', `Bearer ${this.apiKey}`);
+    }
+    const resp = await fetch('/api/v1/uploads', {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const body = (await resp.json()) as { error_code?: string; message?: string };
+        if (body.message) {
+          detail = `${body.error_code ?? resp.status}: ${body.message}`;
+        }
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    return (await resp.json()) as ArtifactRecord;
+  }
+
   async downloadArtifact(artifactId: string, filename: string): Promise<void> {
     const headers = new Headers();
     if (this.apiKey) {

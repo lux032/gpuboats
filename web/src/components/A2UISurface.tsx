@@ -22,11 +22,17 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
   onAction,
   busyActionId,
 }) => {
-  const [pendingConfirm, setPendingConfirm] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    actionId: string;
+    snapshotJson: string;
+    snapshot: Record<string, unknown>;
+  } | null>(null);
+
+  const currentModelJson = JSON.stringify(surface.dataModel);
 
   useEffect(() => {
     setPendingConfirm(null);
-  }, [surface.surfaceId]);
+  }, [surface.surfaceId, currentModelJson]);
 
   let renderedCount = 0;
 
@@ -236,7 +242,10 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
         const variant = String(props.variant ?? 'primary');
         const payload = (props.payload as Record<string, unknown>) ?? {};
         const isBusy = busyActionId === actionId;
-        const isConfirming = pendingConfirm === actionId;
+        const isConfirming =
+          pendingConfirm !== null &&
+          pendingConfirm.actionId === actionId &&
+          pendingConfirm.snapshotJson === currentModelJson;
 
         const baseCls =
           variant === 'secondary'
@@ -254,13 +263,14 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                 type="button"
                 disabled={isBusy}
                 onClick={() => {
+                  const frozen = pendingConfirm.snapshot;
                   setPendingConfirm(null);
                   void onAction({
                     surfaceId: surface.surfaceId,
                     actionId,
                     requiresConfirmation,
                     payload,
-                    dataModel: surface.dataModel,
+                    dataModel: frozen,
                   });
                 }}
                 className="rounded-lg bg-signal px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
@@ -284,7 +294,12 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
             disabled={isBusy}
             onClick={() => {
               if (requiresConfirmation) {
-                setPendingConfirm(actionId);
+                const cloned = JSON.parse(currentModelJson) as Record<string, unknown>;
+                setPendingConfirm({
+                  actionId,
+                  snapshotJson: currentModelJson,
+                  snapshot: cloned,
+                });
               } else {
                 void onAction({
                   surfaceId: surface.surfaceId,

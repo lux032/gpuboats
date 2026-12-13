@@ -44,7 +44,8 @@ compute_type = "float16" if device == "cuda" else "int8"
 print(f"Loading faster-whisper {model_size} on {device} ({compute_type})...", flush=True)
 
 model = WhisperModel(model_size, device=device, compute_type=compute_type)
-input_file = Path("/content/input.mp3")
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+input_file = WORKDIR / "input.mp3"
 segments_iter, info = model.transcribe(
     str(input_file),
     language=language,
@@ -61,8 +62,8 @@ def _fmt_srt_time(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
 
 
-jsonl_path = Path("/content/transcript.jsonl")
-srt_path = Path("/content/transcript.srt")
+jsonl_path = WORKDIR / "transcript.jsonl"
+srt_path = WORKDIR / "transcript.srt"
 count = 0
 
 with (
@@ -94,7 +95,7 @@ manifest = {
     "segment_count": count,
     "elapsed_seconds": round(time.time() - t0, 3),
 }
-Path("/content/manifest.json").write_text(
+(WORKDIR / "manifest.json").write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(manifest, ensure_ascii=False), flush=True)

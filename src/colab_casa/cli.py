@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -18,9 +19,12 @@ from typing import Annotated, Any
 import httpx
 import typer
 
+from colab_casa.config import Settings
 from colab_casa.mcp_server import build_mcp_server
+from colab_casa.security import CredentialVault
 
 app = typer.Typer(name="colab-casa", help="Colab.casa AI Native GPU Compute CLI")
+_DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "colab-casa"
 accounts_app = typer.Typer(help="Manage compute accounts")
 templates_app = typer.Typer(help="List and run declarative compute templates")
 jobs_app = typer.Typer(help="Submit and inspect compute jobs")
@@ -104,6 +108,30 @@ def list_accounts(
 ) -> None:
     with _client(base_url, api_key) as c:
         _handle_response(c.get("/api/v1/accounts"), as_json)
+
+
+@accounts_app.command("auth")
+def auth_colab_account(
+    account_id: str,
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    colab_bin: Annotated[str, typer.Option("--colab-bin")] = "colab",
+) -> None:
+    """Run interactive Colab OAuth2 login inside the account's isolated AES-256-GCM vault."""
+    cfg = Settings(data_dir=data_dir, colab_bin=colab_bin)
+    vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
+
+    async def _run_auth() -> int:
+        async with vault.isolated_env(account_id) as (_run_dir, env):
+            proc = await asyncio.create_subprocess_exec(
+                colab_bin, "--auth", "oauth2", "whoami", env=env
+            )
+            return await proc.wait()
+
+    rc = asyncio.run(_run_auth())
+    if rc != 0:
+        typer.echo(f"Colab OAuth2 auth failed (exit={rc})", err=True)
+        raise typer.Exit(code=rc)
+    typer.echo(f"Encrypted OAuth2 credentials saved to vault for account '{account_id}'.")
 
 
 @templates_app.command("list")
@@ -325,9 +353,6 @@ def _collect_doctor_report(data_dir: Path) -> dict[str, Any]:
     }
 
 
-_DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "colab-casa"
-
-
 @app.command("doctor")
 def doctor(
     data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
@@ -404,8 +429,8 @@ def launch_local(
             "Note: google-colab-cli is not detected on PATH. To run real Colab GPUs:\n"
             "  1) uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 "
             "google-colab-cli==0.8.1\n"
-            "  2) Run OAuth2 login (colab --auth oauth2 whoami) or use "
-            "--provider-mode mock to try UI."
+            "  2) Run isolated vault login: colab-casa accounts auth <account_id> "
+            "or use --provider-mode mock to try UI."
         )
 
     env = dict(os.environ)

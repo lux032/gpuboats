@@ -138,6 +138,15 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 CREATE INDEX IF NOT EXISTS idx_checkpoints_job_step
     ON checkpoints(job_id, step DESC);
 
+CREATE TABLE IF NOT EXISTS staged_uploads (
+    id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -694,11 +703,42 @@ class Storage:
         return rt
 
     async def bind_provider_runtime_id(
-        self, runtime_id: str, provider_runtime_id: str
+        self,
+        runtime_id: str,
+        provider_runtime_id: str,
+        *,
+        worker_id: str | None = None,
+        lease_epoch: int | None = None,
     ) -> None:
         conn = self._require_conn()
         ts = now_ms()
         async with self._write_lock:
+            if worker_id is not None and lease_epoch is not None:
+                cur = await conn.execute(
+                    """
+                    UPDATE runtimes
+                    SET provider_runtime_id = ?, state = 'active', last_seen_at = ?
+                    WHERE id = ? AND lease_epoch = ?
+                      AND EXISTS (
+                          SELECT 1 FROM jobs
+                          WHERE jobs.id = runtimes.job_id
+                            AND jobs.lease_owner = ?
+                            AND jobs.lease_epoch = ?
+                            AND jobs.lease_expires_at > ?
+                      )
+                    RETURNING id
+                    """,
+                    (provider_runtime_id, ts, runtime_id, lease_epoch, worker_id, lease_epoch, ts),
+                )
+                row = await cur.fetchone()
+                await cur.close()
+                await conn.commit()
+                if row is None:
+                    raise LeaseLostError(
+                        f"Lost lease ownership before binding runtime '{runtime_id}'"
+                    )
+                return
+
             await conn.execute(
                 """
                 UPDATE runtimes
@@ -1046,6 +1086,72 @@ class Storage:
             for r in rows
         ]
 
+    async def sum_account_monthly_estimated_cu(self, account_id: str) -> float:
+        """Sum estimated CU for non-cancelled jobs created in the trailing 30 days."""
+        conn = self._require_conn()
+        since_ms = now_ms() - 30 * 86_400 * 1000
+        cur = await conn.execute(
+            """
+            SELECT COALESCE(SUM(estimated_cu), 0.0)
+            FROM jobs
+            WHERE account_id = ? AND created_at >= ? AND status != 'cancelled'
+            """,
+            (account_id, since_ms),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return float(row[0]) if row is not None else 0.0
+
+    async def create_staged_upload(
+        self, *, filename: str, rel_path: str, size_bytes: int, sha256: str
+    ) -> ArtifactRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        up_id = new_uuid()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO staged_uploads (id, filename, rel_path, size_bytes, sha256, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (up_id, filename, rel_path, size_bytes, sha256, ts),
+            )
+            await conn.commit()
+        return ArtifactRecord(
+            id=up_id,
+            job_id="staged",
+            direction="input",
+            filename=filename,
+            rel_path=rel_path,
+            size_bytes=size_bytes,
+            sha256=sha256,
+            created_at=ts,
+        )
+
+    async def get_staged_upload(self, upload_id: str) -> ArtifactRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, filename, rel_path, size_bytes, sha256, created_at
+            FROM staged_uploads WHERE id = ?
+            """,
+            (upload_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return ArtifactRecord(
+            id=str(row[0]),
+            job_id="staged",
+            direction="input",
+            filename=str(row[1]),
+            rel_path=str(row[2]),
+            size_bytes=int(row[3]),
+            sha256=str(row[4]),
+            created_at=int(row[5]),
+        )
+
     # --- API Keys ---
 
     async def create_api_key(
@@ -1065,6 +1171,77 @@ class Storage:
             await conn.commit()
         return ApiKeyRecord(
             id=key_id, name=name, key_prefix=key_prefix, scopes=scopes, created_at=ts
+        )
+
+    async def list_api_keys(self) -> list[ApiKeyRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, key_prefix, scopes_json, revoked_at, created_at
+            FROM api_keys ORDER BY created_at DESC
+            """
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [
+            ApiKeyRecord(
+                id=str(r[0]),
+                name=str(r[1]),
+                key_prefix=str(r[2]),
+                scopes=list(json.loads(str(r[3]))),
+                revoked_at=int(r[4]) if r[4] is not None else None,
+                created_at=int(r[5]),
+            )
+            for r in rows
+        ]
+
+    async def revoke_api_key(self, key_id: str) -> ApiKeyRecord | None:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE api_keys
+                SET revoked_at = COALESCE(revoked_at, ?)
+                WHERE id = ?
+                RETURNING id, name, key_prefix, scopes_json, revoked_at, created_at
+                """,
+                (ts, key_id),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+        if row is None:
+            return None
+        return ApiKeyRecord(
+            id=str(row[0]),
+            name=str(row[1]),
+            key_prefix=str(row[2]),
+            scopes=list(json.loads(str(row[3]))),
+            revoked_at=int(row[4]) if row[4] is not None else None,
+            created_at=int(row[5]),
+        )
+
+    async def find_any_api_key_by_hash(self, key_hash: str) -> ApiKeyRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, key_prefix, scopes_json, revoked_at, created_at
+            FROM api_keys WHERE key_hash = ?
+            """,
+            (key_hash,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return ApiKeyRecord(
+            id=str(row[0]),
+            name=str(row[1]),
+            key_prefix=str(row[2]),
+            scopes=list(json.loads(str(row[3]))),
+            revoked_at=int(row[4]) if row[4] is not None else None,
+            created_at=int(row[5]),
         )
 
     async def find_active_api_key_by_hash(self, key_hash: str) -> ApiKeyRecord | None:

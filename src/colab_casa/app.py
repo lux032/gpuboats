@@ -49,7 +49,8 @@ def create_app(
 
         if cfg.bootstrap_api_key:
             key_hash = AuthCrypto.hash_api_key(cfg.bootstrap_api_key)
-            existing = await storage.find_active_api_key_by_hash(key_hash)
+            # Check all keys including revoked so a revoked bootstrap key is never resurrected
+            existing = await storage.find_any_api_key_by_hash(key_hash)
             if existing is None:
                 await storage.create_api_key(
                     name="bootstrap-admin",

@@ -237,10 +237,11 @@ class RunPodProvider:
         existing = self._pod_known_hosts.get(pod_id)
         if existing is not None:
             return existing
-        self.vault.run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.vault.run_root, 0o700)
+        # Persist TOFU pin in vault_dir (0600) so trust survives Control Plane restarts
+        self.vault.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.vault.vault_dir, 0o700)
         safe_pod = re.sub(r"[^a-zA-Z0-9_-]", "_", pod_id)
-        kh_path = self.vault.run_root / f"runpod-kh-{safe_pod}-{os.getpid()}.known_hosts"
+        kh_path = self.vault.vault_dir / f"runpod-kh-{safe_pod}.known_hosts"
         if not kh_path.exists():
             fd = os.open(kh_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.close(fd)
@@ -603,12 +604,14 @@ class RunPodProvider:
         safe_session = _validate_session_name(session_name)
         pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        env_assignments: list[str] = []
+        env_assignments: list[str] = [f"CASA_WORKDIR={shlex.quote(session_dir)}"]
         for k, v in (env_vars or {}).items():
             if not _SAFE_ENV_KEY_RE.match(k):
                 raise ValueError(f"Unsafe environment variable key for RunPod execution: {k!r}")
+            if k == "CASA_WORKDIR":
+                continue
             env_assignments.append(f"{k}={shlex.quote(v)}")
-        env_prefix = ("env " + " ".join(env_assignments) + " ") if env_assignments else ""
+        env_prefix = "env " + " ".join(env_assignments) + " "
         remote_cmd = (
             f"cd {shlex.quote(session_dir)} && "
             f"exec {env_prefix}{shlex.quote(cfg.python_bin)} -u "
@@ -699,6 +702,11 @@ class RunPodProvider:
             self._session_pod_ids.pop(key, None)
         self._pod_ssh_endpoints.pop(pod_id, None)
         kh = self._pod_known_hosts.pop(pod_id, None)
+        if kh is None:
+            safe_pod = re.sub(r"[^a-zA-Z0-9_-]", "_", pod_id)
+            candidate = self.vault.vault_dir / f"runpod-kh-{safe_pod}.known_hosts"
+            if candidate.exists():
+                kh = candidate
         if kh is not None:
             kh.unlink(missing_ok=True)
         return ExecResult(returncode=0, stdout=f"terminated:{pod_id}", stderr="")

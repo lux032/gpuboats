@@ -39,7 +39,8 @@ except ImportError:
 import torch
 from sentence_transformers import SentenceTransformer
 
-input_path = Path("/content/input.jsonl")
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+input_path = WORKDIR / "input.jsonl"
 raw_text = input_path.read_text(encoding="utf-8")
 raw_records: list[dict[str, object]] = []
 for idx, line in enumerate(raw_text.splitlines(), start=1):
@@ -86,7 +87,7 @@ vectors = model.encode(
     show_progress_bar=False,
 )
 
-out_path = Path("/content/embeddings.jsonl")
+out_path = WORKDIR / "embeddings.jsonl"
 with out_path.open("w", encoding="utf-8") as f:
     for rec, vec in zip(records, vectors, strict=True):
         f.write(
@@ -105,7 +106,7 @@ manifest = {
     "normalize": normalize,
     "elapsed_seconds": round(time.time() - t0, 3),
 }
-Path("/content/manifest.json").write_text(
+(WORKDIR / "manifest.json").write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(manifest, ensure_ascii=False), flush=True)

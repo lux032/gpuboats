@@ -51,7 +51,8 @@ result = {
     "cuda_available": cuda_available,
     "elapsed_seconds": round(time.time() - t0, 3),
 }
-Path("/content/smoke_result.json").write_text(
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+(WORKDIR / "smoke_result.json").write_text(
     json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(result, ensure_ascii=False), flush=True)

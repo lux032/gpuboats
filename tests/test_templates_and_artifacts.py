@@ -95,7 +95,15 @@ def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) ->
             == 201
         )
 
-        # 3. Run embedding-batch template via REST
+        # 3. Upload staged input file & run embedding-batch template via REST
+        r_stage = client.post(
+            "/api/v1/uploads",
+            headers=hdr,
+            files={"file": ("input.jsonl", b'{"id":"1","text":"hello"}\n', "application/jsonl")},
+        )
+        assert r_stage.status_code == 201
+        staged_id = r_stage.json()["id"]
+
         r_run = client.post(
             "/api/v1/templates/embedding-batch/run",
             headers=hdr,
@@ -106,6 +114,7 @@ def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) ->
                 "params": {"model_name": "BAAI/bge-small-zh-v1.5", "batch_size": 8},
                 "timeout_seconds": 300,
                 "max_cu_budget": 1.0,
+                "input_artifact_ids": [staged_id],
             },
         )
         assert r_run.status_code == 202

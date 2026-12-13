@@ -53,7 +53,8 @@ if quantization == "fp8" and (cc_major, cc_minor) < (8, 9):
         "use quantization='awq' or switch to L4/G4/H100."
     )
 
-input_path = Path("/content/prompts.jsonl")
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+input_path = WORKDIR / "prompts.jsonl"
 rows = [
     json.loads(line)
     for line in input_path.read_text(encoding="utf-8").splitlines()
@@ -84,7 +85,7 @@ sampling = SamplingParams(temperature=temperature, max_tokens=max_tokens)
 outputs = llm.generate(prompts, sampling)
 
 total_out_tokens = 0
-out_path = Path("/content/responses.jsonl")
+out_path = WORKDIR / "responses.jsonl"
 with out_path.open("w", encoding="utf-8") as f:
     for row, out in zip(rows, outputs, strict=True):
         gen = out.outputs[0]
@@ -117,7 +118,7 @@ manifest = {
     "peak_vram_gb": peak_vram_gb,
     "elapsed_seconds": round(elapsed, 3),
 }
-Path("/content/manifest.json").write_text(
+(WORKDIR / "manifest.json").write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(manifest, ensure_ascii=False), flush=True)

@@ -56,4 +56,4 @@ depends_on = []
 
 [[modules]]
 path = "colab_casa.cli"
-depends_on = ["colab_casa.mcp_server"]
+depends_on = ["colab_casa.config", "colab_casa.mcp_server", "colab_casa.security"]

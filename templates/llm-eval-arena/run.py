@@ -45,9 +45,10 @@ from vllm import LLM, SamplingParams
 if not torch.cuda.is_available():
     raise RuntimeError("CUDA GPU is required for llm-eval-arena")
 
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
 rows = [
     json.loads(line)
-    for line in Path("/content/eval_prompts.jsonl").read_text(encoding="utf-8").splitlines()
+    for line in (WORKDIR / "eval_prompts.jsonl").read_text(encoding="utf-8").splitlines()
     if line.strip()
 ]
 prompts = [str(r.get("prompt", r.get("text", ""))) for r in rows]
@@ -86,7 +87,7 @@ md_lines = [
     f"- **Model B**: `{model_b}` ({round(toks_b / elapsed_b, 1)} tok/s, {round(elapsed_b, 1)}s)",
     "",
 ]
-with Path("/content/eval_results.jsonl").open("w", encoding="utf-8") as f:
+with (WORKDIR / "eval_results.jsonl").open("w", encoding="utf-8") as f:
     for idx, (row, ra, rb) in enumerate(zip(rows, out_a, out_b, strict=True), start=1):
         rec = {
             "id": row.get("id", str(idx)),
@@ -111,7 +112,7 @@ with Path("/content/eval_results.jsonl").open("w", encoding="utf-8") as f:
             ]
         )
 
-Path("/content/eval_report.md").write_text("\n".join(md_lines), encoding="utf-8")
+(WORKDIR / "eval_report.md").write_text("\n".join(md_lines), encoding="utf-8")
 manifest = {
     "status": "ok",
     "model_a": model_a,
@@ -121,7 +122,7 @@ manifest = {
     "model_b_tok_per_sec": round(toks_b / elapsed_b, 2),
     "elapsed_seconds": round(time.time() - t0, 3),
 }
-Path("/content/manifest.json").write_text(
+(WORKDIR / "manifest.json").write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(manifest, ensure_ascii=False), flush=True)

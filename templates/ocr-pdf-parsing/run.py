@@ -48,11 +48,12 @@ import fitz
 from rapidocr_onnxruntime import RapidOCR
 
 ocr_engine = RapidOCR() if ocr_fallback else None
-doc = fitz.open("/content/input.pdf")
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+doc = fitz.open(str(WORKDIR / "input.pdf"))
 total_pages = min(len(doc), max_pages)
 
-jsonl_path = Path("/content/parsed.jsonl")
-md_path = Path("/content/document.md")
+jsonl_path = WORKDIR / "parsed.jsonl"
+md_path = WORKDIR / "document.md"
 ocr_pages = 0
 
 with (
@@ -88,7 +89,7 @@ manifest = {
     "dpi": dpi,
     "elapsed_seconds": round(time.time() - t0, 3),
 }
-Path("/content/manifest.json").write_text(
+(WORKDIR / "manifest.json").write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(manifest, ensure_ascii=False), flush=True)

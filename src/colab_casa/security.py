@@ -72,8 +72,12 @@ class SingleInstanceLock:
                 self._fp = None
 
 
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+
 class LogSanitizer:
-    """Fail-closed streaming sanitizer that redacts secrets before writing to disk."""
+    """Fail-closed stateful streaming sanitizer that redacts secrets before writing to disk."""
 
     def __init__(self, extra_secrets: list[str] | None = None) -> None:
         extras: list[str] = []
@@ -85,8 +89,21 @@ class LogSanitizer:
                 if len(stripped) >= 8 and stripped not in extras:
                     extras.append(stripped)
         self._extra = extras
+        self._in_pem_block = False
 
     def sanitize_line(self, line: str) -> str:
+        if self._in_pem_block:
+            if _PEM_END_RE.search(line):
+                self._in_pem_block = False
+            suffix = "\n" if line.endswith("\n") else ""
+            return f"[REDACTED_PEM_LINE]{suffix}"
+
+        if _PEM_BEGIN_RE.search(line):
+            if not _PEM_END_RE.search(line):
+                self._in_pem_block = True
+            suffix = "\n" if line.endswith("\n") else ""
+            return f"[REDACTED_PEM_BLOCK]{suffix}"
+
         out = line
         for pat in _SECRET_PATTERNS:
             out = pat.sub("[REDACTED]", out)

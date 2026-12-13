@@ -149,10 +149,14 @@ class Scheduler:
         cancel_ev = asyncio.Event()
         self._cancel_events[job.id] = cancel_ev
         lease_lost = asyncio.Event()
+        hb_stop = asyncio.Event()
 
         async def _heartbeat_loop() -> None:
-            while not cancel_ev.is_set() and not lease_lost.is_set():
+            # Keep renewing lease even after user cancel until cleanup & finalization complete
+            while not hb_stop.is_set() and not lease_lost.is_set():
                 await asyncio.sleep(self.settings.heartbeat_interval_seconds)
+                if hb_stop.is_set():
+                    return
                 ok = await self.storage.heartbeat(
                     job.id,
                     self.settings.worker_id,
@@ -201,7 +205,12 @@ class Scheduler:
                 job_id=job.id,
                 cancel_event=cancel_ev,
             )
-            await self.storage.bind_provider_runtime_id(rt_id, endpoint_id)
+            await self.storage.bind_provider_runtime_id(
+                rt_id,
+                endpoint_id,
+                worker_id=self.settings.worker_id,
+                lease_epoch=job.lease_epoch,
+            )
             await self.storage.append_event(
                 job.id, "runtime_ready", {"endpoint_id": endpoint_id}
             )
@@ -429,6 +438,7 @@ class Scheduler:
                         error_message=error_message,
                     )
             finally:
+                hb_stop.set()
                 hb_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await hb_task
@@ -583,10 +593,24 @@ class Scheduler:
                     error_code="LEASE_EXPIRED_RECONCILED",
                     error_message="Worker crashed; proven runtime reconciled",
                 )
-            elif rt.provider_runtime_id is None and untracked:
+            elif rt.provider_runtime_id is None:
+                # In-flight creation could still materialize remotely after lease expiry;
+                # fail closed and freeze account until verified.
                 await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
                 await self.storage.update_account_status(
                     job.account_id, status=AccountStatus.FROZEN
+                )
+                err_code = (
+                    "AMBIGUOUS_REMOTE_OWNERSHIP"
+                    if untracked
+                    else "CREATING_LEASE_EXPIRED_UNCONFIRMED"
+                )
+                err_msg = (
+                    "Untracked remote session detected during creating-crash; "
+                    "account frozen for manual verification"
+                    if untracked
+                    else "Worker lease expired during runtime creation; in-flight provisioning "
+                    "outcome unconfirmed; account frozen for safety"
                 )
                 await self.storage.mark_job_reconciled(
                     job.id,
@@ -594,11 +618,8 @@ class Scheduler:
                     expected_epoch=new_epoch,
                     status=JobStatus.INTERRUPTED,
                     cleanup_state=CleanupState.CLEANUP_UNKNOWN,
-                    error_code="AMBIGUOUS_REMOTE_OWNERSHIP",
-                    error_message=(
-                        "Untracked remote session detected during creating-crash; "
-                        "account frozen for manual verification"
-                    ),
+                    error_code=err_code,
+                    error_message=err_msg,
                 )
             else:
                 await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPED, stopped=True)

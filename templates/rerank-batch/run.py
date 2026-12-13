@@ -37,7 +37,8 @@ except ImportError:
 import torch
 from sentence_transformers import CrossEncoder
 
-input_path = Path("/content/input.jsonl")
+WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+input_path = WORKDIR / "input.jsonl"
 queries = [
     json.loads(line)
     for line in input_path.read_text(encoding="utf-8").splitlines()
@@ -53,7 +54,7 @@ model = CrossEncoder(
     trust_remote_code=False,
 )
 
-out_path = Path("/content/reranked.jsonl")
+out_path = WORKDIR / "reranked.jsonl"
 with out_path.open("w", encoding="utf-8") as f:
     for item in queries:
         query = str(item["query"])
@@ -83,7 +84,7 @@ manifest = {
     "top_k": top_k,
     "elapsed_seconds": round(time.time() - t0, 3),
 }
-Path("/content/manifest.json").write_text(
+(WORKDIR / "manifest.json").write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
 )
 print(json.dumps(manifest, ensure_ascii=False), flush=True)

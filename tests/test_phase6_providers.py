@@ -414,7 +414,8 @@ async def test_runpod_pod_ssh_execution_tofu_and_cleanup(tmp_path: Path) -> None
     assert "StrictHostKeyChecking=accept-new" in recorded
     assert "root@93.184.216.34" in recorded
     assert "31222" in recorded
-    assert "runpod-kh-pod-ssh-777-" in recorded
+    assert "runpod-kh-pod-ssh-777.known_hosts" in recorded
+    assert (tmp_path / "vault" / "runpod-kh-pod-ssh-777.known_hosts").exists()
 
     disk_log = (tmp_path / "logs" / "job-rp-ssh.log").read_text(encoding="utf-8")
     assert "rpa_runpodsshsecret99999" not in disk_log
@@ -424,5 +425,6 @@ async def test_runpod_pod_ssh_execution_tofu_and_cleanup(tmp_path: Path) -> None
     stop_res = await rp.stop_runtime("acc-rp-ssh", pod_id, job_id="job-rp-ssh")
     assert stop_res.returncode == 0
     assert ("acc-rp-ssh", "casa-rp-run1") not in rp._session_pod_ids
+    assert not (tmp_path / "vault" / "runpod-kh-pod-ssh-777.known_hosts").exists()
     assert list((tmp_path / "shm").iterdir()) == []
 

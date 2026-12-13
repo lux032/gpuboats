@@ -1,6 +1,6 @@
 [project]
 name = "colab-casa"
-version = "0.2.0"
+version = "0.2.1"
 description = "Self-hosted AI Native GPU Compute Control Plane for Google Colab and beyond"
 readme = "PROJECT_PLAN.md"
 license = { text = "Apache-2.0" }

@@ -138,6 +138,14 @@ export const SimpleWizard: React.FC<Props> = ({
   const [accelerator, setAccelerator] = useState<string>('T4');
   const [maxCu, setMaxCu] = useState<number>(1.5);
   const [inputArtifactId, setInputArtifactId] = useState<string>('');
+  const [uploadedFilename, setUploadedFilename] = useState<string>('');
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [quickAccId, setQuickAccId] = useState('my-colab');
+  const [quickAccLabel, setQuickAccLabel] = useState('Google AI Ultra');
+  const [creatingAcc, setCreatingAcc] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(
+    () => `wizard-${crypto.randomUUID().slice(0, 12)}`
+  );
   const [launching, setLaunching] = useState(false);
   const [createdJobId, setCreatedJobId] = useState<string | null>(null);
 
@@ -146,6 +154,7 @@ export const SimpleWizard: React.FC<Props> = ({
   const invalidateEstimate = () => {
     reqSeqRef.current += 1;
     setEstimate(null);
+    setIdempotencyKey(`wizard-${crypto.randomUUID().slice(0, 12)}`);
   };
 
   const runEstimate = async () => {
@@ -213,6 +222,7 @@ export const SimpleWizard: React.FC<Props> = ({
         recipe: locale === 'zh' ? selectedRecipe.titleZh : selectedRecipe.titleEn,
         model: effectiveSummaryModel,
         gpu: accelerator,
+        inputRef: inputArtifactId.trim() || (selectedRecipe.requiresInput ? '(未上传)' : '(无需输入)'),
         budget:
           locale === 'zh'
             ? `预估预算 ≤ ${maxCu} CU（以 Colab 实时扣费为准）`
@@ -278,7 +288,7 @@ export const SimpleWizard: React.FC<Props> = ({
       ],
     });
     return proc.getSurface('simple_wizard_confirm')!;
-  }, [locale, selectedRecipe, effectiveSummaryModel, accelerator, maxCu, activeAccount]);
+  }, [locale, selectedRecipe, effectiveSummaryModel, accelerator, maxCu, activeAccount, inputArtifactId]);
 
   const handleConfirmAction = async (ev: A2UIActionEvent) => {
     if (ev.actionId !== 'wizard_launch') return;
@@ -326,7 +336,7 @@ export const SimpleWizard: React.FC<Props> = ({
 
       const job = await client.runTemplate(selectedRecipe.template, {
         account_id: activeAccount,
-        idempotency_key: `wizard-${Date.now()}`,
+        idempotency_key: idempotencyKey,
         accelerator,
         params,
         timeout_seconds: Math.max(120, minutes * 60),
@@ -334,6 +344,7 @@ export const SimpleWizard: React.FC<Props> = ({
         input_artifact_ids: inputArtifactId.trim() ? [inputArtifactId.trim()] : [],
       });
       setCreatedJobId(job.id);
+      setIdempotencyKey(`wizard-${crypto.randomUUID().slice(0, 12)}`);
       setStep(3);
       onNotify('ok', `Job ${job.id.slice(0, 8)} queued on ${accelerator}`);
       await onRefresh();
@@ -646,18 +657,101 @@ export const SimpleWizard: React.FC<Props> = ({
               </select>
             </label>
 
+            {accounts.length === 0 && (
+              <div className="rounded-xl border border-signal/30 bg-signal/5 p-3.5 space-y-2.5">
+                <p className="text-xs font-medium text-ink">
+                  {locale === 'zh'
+                    ? '还没有登记算力账号？一步快捷登记：'
+                    : 'No account yet? Quick-register one right here:'}
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    value={quickAccId}
+                    onChange={(e) => setQuickAccId(e.target.value)}
+                    placeholder="my-colab"
+                    className="rounded-lg border border-hairline bg-canvas px-2.5 py-1.5 font-mono text-xs text-ink"
+                  />
+                  <input
+                    value={quickAccLabel}
+                    onChange={(e) => setQuickAccLabel(e.target.value)}
+                    placeholder="Google AI Ultra"
+                    className="flex-1 rounded-lg border border-hairline bg-canvas px-2.5 py-1.5 text-xs text-ink"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingAcc}
+                    onClick={async () => {
+                      if (!quickAccId.trim() || !quickAccLabel.trim()) return;
+                      setCreatingAcc(true);
+                      try {
+                        const created = await client.createAccount(
+                          quickAccId.trim(),
+                          quickAccLabel.trim(),
+                          'colab'
+                        );
+                        setAccountId(created.id);
+                        onNotify('ok', `Account ${created.id} registered`);
+                        await onRefresh();
+                      } catch (err) {
+                        onNotify('danger', err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setCreatingAcc(false);
+                      }
+                    }}
+                    className="rounded-lg bg-signal px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    {creatingAcc
+                      ? '...'
+                      : locale === 'zh'
+                        ? '+ 快捷登记'
+                        : '+ Quick Register'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {selectedRecipe.requiresInput && (
-              <label className="block text-xs text-muted">
-                {locale === 'zh'
-                  ? `输入 Artifact ID（必需：${selectedRecipe.expectedInputName}）`
-                  : `Input Artifact ID (required: ${selectedRecipe.expectedInputName})`}
+              <div className="space-y-2 rounded-xl border border-hairline bg-canvas p-3.5">
+                <label className="block text-xs font-medium text-ink">
+                  {locale === 'zh'
+                    ? `上传输入文件（推荐文件名：${selectedRecipe.expectedInputName}）`
+                    : `Upload Input File (expected: ${selectedRecipe.expectedInputName})`}
+                  <input
+                    type="file"
+                    disabled={uploadingFile}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      setUploadingFile(true);
+                      try {
+                        const art = await client.uploadStagedInput(f);
+                        setInputArtifactId(art.id);
+                        setUploadedFilename(`${art.filename} (${art.sha256.slice(0, 8)})`);
+                        onNotify('ok', `Uploaded ${art.filename}`);
+                      } catch (err) {
+                        onNotify('danger', err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setUploadingFile(false);
+                      }
+                    }}
+                    className="mt-1.5 block w-full text-xs text-muted file:mr-3 file:rounded-lg file:border-0 file:bg-signal/10 file:px-3 file:py-1.5 file:font-medium file:text-signal"
+                  />
+                </label>
+                {uploadedFilename && (
+                  <p className="font-mono text-[11px] text-ok">
+                    ✓ {uploadedFilename}
+                  </p>
+                )}
                 <input
                   value={inputArtifactId}
-                  onChange={(e) => setInputArtifactId(e.target.value)}
-                  placeholder="art_... (via POST /api/v1/jobs/{id}/artifacts)"
-                  className="mt-1 w-full rounded-xl border border-hairline bg-canvas px-3 py-2 font-mono text-xs text-ink"
+                  onChange={(e) => {
+                    setInputArtifactId(e.target.value);
+                    setIdempotencyKey(`wizard-${crypto.randomUUID().slice(0, 12)}`);
+                  }}
+                  placeholder="Or paste existing Artifact / Upload ID"
+                  className="w-full rounded-lg border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink"
                 />
-              </label>
+              </div>
             )}
 
             <div className="grid grid-cols-2 gap-3">
