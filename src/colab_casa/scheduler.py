@@ -22,6 +22,7 @@ from colab_casa.providers.base import ComputeProvider
 from colab_casa.providers.registry import ProviderRegistry
 from colab_casa.security import safe_resolve_under
 from colab_casa.storage import LeaseLostError, Storage
+from colab_casa.webhooks import WebhookDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +37,11 @@ class Scheduler:
         provider: ComputeProvider | ProviderRegistry,
         *,
         artifact_store: ArtifactObjectStore | None = None,
+        webhooks: WebhookDispatcher | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
+        self.webhooks = webhooks
         if isinstance(provider, ProviderRegistry):
             self.providers = provider
         else:
@@ -437,6 +440,16 @@ class Scheduler:
                         error_code=error_code,
                         error_message=error_message,
                     )
+                    if self.webhooks is not None and final_status in {
+                        JobStatus.SUCCEEDED,
+                        JobStatus.FAILED,
+                        JobStatus.CANCELLED,
+                    }:
+                        updated = await self.storage.get_job(job.id)
+                        if updated is not None:
+                            self.webhooks.dispatch_job_event(
+                                updated, f"job.{final_status.value}"
+                            )
             finally:
                 hb_stop.set()
                 hb_task.cancel()

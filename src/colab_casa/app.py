@@ -25,6 +25,7 @@ from colab_casa.security import AuthCrypto, CredentialVault, SingleInstanceLock
 from colab_casa.services import ControlPlaneServices, ServiceError
 from colab_casa.storage import Storage
 from colab_casa.templates import TemplateRegistry
+from colab_casa.webhooks import WebhookDispatcher
 
 
 def create_app(
@@ -88,7 +89,10 @@ def create_app(
         templates.reload()
 
         artifact_store = build_artifact_store(cfg)
-        scheduler = Scheduler(cfg, storage, registry, artifact_store=artifact_store)
+        webhooks = WebhookDispatcher(cfg, storage, vault)
+        scheduler = Scheduler(
+            cfg, storage, registry, artifact_store=artifact_store, webhooks=webhooks
+        )
         services = ControlPlaneServices(
             cfg,
             storage,
@@ -97,6 +101,7 @@ def create_app(
             templates,
             artifact_store=artifact_store,
             vault=vault,
+            webhooks=webhooks,
         )
 
         fastapi_app.state.settings = cfg

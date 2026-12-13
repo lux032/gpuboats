@@ -8,7 +8,7 @@ import json
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import aiosqlite
 
@@ -24,6 +24,8 @@ from colab_casa.models import (
     RuntimeRecord,
     RuntimeState,
     UsageSnapshot,
+    WebhookDeliveryRecord,
+    WebhookRecord,
 )
 
 SCHEMA_SQL = """
@@ -156,6 +158,31 @@ CREATE TABLE IF NOT EXISTS api_keys (
     revoked_at INTEGER,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    events_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK(length(payload_json) <= 8192),
+    status TEXT NOT NULL CHECK(status IN ('pending','delivered','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    http_status INTEGER,
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_wh_created
+    ON webhook_deliveries(webhook_id, created_at DESC);
 """
 
 
@@ -1266,6 +1293,176 @@ class Storage:
             revoked_at=int(row[4]) if row[4] is not None else None,
             created_at=int(row[5]),
         )
+
+    # --- Webhooks ---
+
+    async def create_webhook(
+        self,
+        *,
+        webhook_id: str,
+        name: str,
+        url: str,
+        events: list[str],
+    ) -> WebhookRecord:
+        now = now_ms()
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                INSERT INTO webhooks (id, name, url, events_json, enabled, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """,
+                (webhook_id, name, url, json.dumps(events), now),
+            )
+            await cur.close()
+            await conn.commit()
+        return WebhookRecord(
+            id=webhook_id,
+            name=name,
+            url=url,
+            events=events,
+            enabled=True,
+            created_at=now,
+        )
+
+    async def list_webhooks(self) -> list[WebhookRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, url, events_json, enabled, created_at
+            FROM webhooks
+            ORDER BY created_at DESC
+            """
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [
+            WebhookRecord(
+                id=str(r[0]),
+                name=str(r[1]),
+                url=str(r[2]),
+                events=list(json.loads(str(r[3]))),
+                enabled=bool(r[4]),
+                created_at=int(r[5]),
+            )
+            for r in rows
+        ]
+
+    async def get_webhook(self, webhook_id: str) -> WebhookRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, url, events_json, enabled, created_at
+            FROM webhooks
+            WHERE id = ?
+            """,
+            (webhook_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return WebhookRecord(
+            id=str(row[0]),
+            name=str(row[1]),
+            url=str(row[2]),
+            events=list(json.loads(str(row[3]))),
+            enabled=bool(row[4]),
+            created_at=int(row[5]),
+        )
+
+    async def delete_webhook(self, webhook_id: str) -> bool:
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute("DELETE FROM webhooks WHERE id = ?", (webhook_id,))
+            deleted = cur.rowcount > 0
+            await cur.close()
+            await conn.commit()
+        return deleted
+
+    async def record_webhook_delivery(
+        self,
+        *,
+        webhook_id: str,
+        event_type: str,
+        payload_json: str,
+        status: str,
+        attempts: int,
+        http_status: int | None,
+        error_message: str | None,
+        delivered_at: int | None = None,
+    ) -> WebhookDeliveryRecord:
+        did = new_uuid()
+        now = now_ms()
+        safe_payload = payload_json[:8192]
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                INSERT INTO webhook_deliveries (
+                    id, webhook_id, event_type, payload_json, status, attempts,
+                    http_status, error_message, created_at, delivered_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did,
+                    webhook_id,
+                    event_type,
+                    safe_payload,
+                    status,
+                    attempts,
+                    http_status,
+                    error_message[:512] if error_message else None,
+                    now,
+                    delivered_at,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return WebhookDeliveryRecord(
+            id=did,
+            webhook_id=webhook_id,
+            event_type=event_type,
+            status=cast(Literal["pending", "delivered", "failed"], status),
+            attempts=attempts,
+            http_status=http_status,
+            error_message=error_message[:512] if error_message else None,
+            created_at=now,
+            delivered_at=delivered_at,
+        )
+
+    async def list_webhook_deliveries(
+        self, webhook_id: str, *, limit: int = 50
+    ) -> list[WebhookDeliveryRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, webhook_id, event_type, status, attempts, http_status,
+                   error_message, created_at, delivered_at
+            FROM webhook_deliveries
+            WHERE webhook_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (webhook_id, limit),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [
+            WebhookDeliveryRecord(
+                id=str(r[0]),
+                webhook_id=str(r[1]),
+                event_type=str(r[2]),
+                status=cast(Literal["pending", "delivered", "failed"], str(r[3])),
+                attempts=int(r[4]),
+                http_status=int(r[5]) if r[5] is not None else None,
+                error_message=str(r[6]) if r[6] is not None else None,
+                created_at=int(r[7]),
+                delivered_at=int(r[8]) if r[8] is not None else None,
+            )
+            for r in rows
+        ]
 
     # --- Row Mappers ---
 

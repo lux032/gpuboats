@@ -20,6 +20,8 @@ from colab_casa.models import (
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
+    CreateWebhookRequest,
+    CreateWebhookResponse,
     ErrorResponse,
     EstimateFitRequest,
     EstimateFitResponse,
@@ -30,6 +32,9 @@ from colab_casa.models import (
     SubmitJobRequest,
     TemplateInfo,
     UsageSnapshot,
+    WebhookDeliveryRecord,
+    WebhookRecord,
+    WebhookTestResponse,
 )
 from colab_casa.services import ControlPlaneServices, ServiceError
 
@@ -431,3 +436,54 @@ async def stop_runtime(
     _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
 ) -> RuntimeRecord:
     return await services.stop_runtime(runtime_id)
+
+
+# --- Webhooks ---
+
+
+@router.get("/api/v1/webhooks", response_model=list[WebhookRecord])
+async def list_webhooks(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("webhooks:manage")],
+) -> list[WebhookRecord]:
+    return await services.list_webhooks()
+
+
+@router.post("/api/v1/webhooks", response_model=CreateWebhookResponse, status_code=201)
+async def create_webhook(
+    req: CreateWebhookRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("webhooks:manage")],
+) -> CreateWebhookResponse:
+    return await services.create_webhook(req)
+
+
+@router.delete("/api/v1/webhooks/{webhook_id}", status_code=204)
+async def delete_webhook(
+    webhook_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("webhooks:manage")],
+) -> None:
+    await services.delete_webhook(webhook_id)
+
+
+@router.post("/api/v1/webhooks/{webhook_id}/test", response_model=WebhookTestResponse)
+async def test_webhook(
+    webhook_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("webhooks:manage")],
+) -> WebhookTestResponse:
+    return await services.test_webhook(webhook_id)
+
+
+@router.get(
+    "/api/v1/webhooks/{webhook_id}/deliveries",
+    response_model=list[WebhookDeliveryRecord],
+)
+async def list_webhook_deliveries(
+    webhook_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("webhooks:manage")],
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> list[WebhookDeliveryRecord]:
+    return await services.list_webhook_deliveries(webhook_id, limit=limit)

@@ -167,9 +167,31 @@ class SubmitJobRequest(BaseModel):
         return v
 
 
+VALID_API_SCOPES: frozenset[str] = frozenset(
+    {
+        "admin",
+        "jobs:read",
+        "jobs:write",
+        "endpoints:invoke",
+        "endpoints:manage",
+        "webhooks:manage",
+    }
+)
+
+
 class CreateApiKeyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    scopes: list[str] = Field(default_factory=lambda: ["jobs:read", "jobs:write"])
+    scopes: list[str] = Field(default_factory=lambda: ["jobs:read", "endpoints:invoke"])
+
+    @field_validator("scopes")
+    @classmethod
+    def _validate_scopes(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("scopes cannot be empty")
+        invalid = [s for s in v if s not in VALID_API_SCOPES]
+        if invalid:
+            raise ValueError(f"Unsupported scopes: {invalid}")
+        return list(dict.fromkeys(v))
 
 
 class CreateApiKeyResponse(BaseModel):
@@ -268,3 +290,71 @@ class EstimateFitResponse(BaseModel):
     accelerators: list[AcceleratorFit]
     suggestion: str | None = None
     notes: list[str] = Field(default_factory=list)
+
+
+WebhookEventType = Literal[
+    "job.succeeded",
+    "job.failed",
+    "job.cancelled",
+    "endpoint.state_changed",
+    "webhook.test",
+]
+
+VALID_WEBHOOK_EVENTS: frozenset[str] = frozenset(
+    {
+        "job.succeeded",
+        "job.failed",
+        "job.cancelled",
+        "endpoint.state_changed",
+    }
+)
+
+
+class WebhookRecord(BaseModel):
+    id: str
+    name: str
+    url: str
+    events: list[str]
+    enabled: bool = True
+    created_at: int
+
+
+class CreateWebhookRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=8, max_length=512)
+    events: list[str] = Field(
+        default_factory=lambda: ["job.succeeded", "job.failed", "job.cancelled"]
+    )
+
+    @field_validator("events")
+    @classmethod
+    def _validate_events(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("events cannot be empty")
+        invalid = [e for e in v if e not in VALID_WEBHOOK_EVENTS]
+        if invalid:
+            raise ValueError(f"Unsupported webhook events: {invalid}")
+        return list(dict.fromkeys(v))
+
+
+class CreateWebhookResponse(BaseModel):
+    webhook: WebhookRecord
+    signing_secret: str
+
+
+class WebhookDeliveryRecord(BaseModel):
+    id: str
+    webhook_id: str
+    event_type: str
+    status: Literal["pending", "delivered", "failed"]
+    attempts: int
+    http_status: int | None = None
+    error_message: str | None = None
+    created_at: int
+    delivered_at: int | None = None
+
+
+class WebhookTestResponse(BaseModel):
+    status: Literal["delivered", "failed"]
+    http_status: int | None = None
+    error_class: str | None = None

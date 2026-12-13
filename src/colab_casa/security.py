@@ -28,9 +28,10 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"ya29\.[A-Za-z0-9\-_]+"),
     re.compile(r"1//[A-Za-z0-9\-_]{20,}"),
     re.compile(r"rpa_[A-Za-z0-9]{16,}"),
+    re.compile(r"whsec_[A-Za-z0-9\-_]{16,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(
-        r"(?i)(refresh_token|access_token|client_secret|cookie|api_key|private_key)\s*[:=]\s*['\"]?[^\s'\",}]+"
+        r"(?i)(refresh_token|access_token|client_secret|cookie|api_key|private_key|x-worker-token)\s*[:=]\s*['\"]?[^\s'\",}]+"
     ),
 )
 _RUN_DIR_PID_RE = re.compile(r"^[a-zA-Z0-9_-]+-(\d+)-[0-9a-f]+$")

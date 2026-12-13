@@ -18,6 +18,8 @@ from colab_casa.models import (
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
+    CreateWebhookRequest,
+    CreateWebhookResponse,
     EstimateFitRequest,
     EstimateFitResponse,
     JobRecord,
@@ -28,6 +30,9 @@ from colab_casa.models import (
     SubmitJobRequest,
     TemplateInfo,
     UsageSnapshot,
+    WebhookDeliveryRecord,
+    WebhookRecord,
+    WebhookTestResponse,
 )
 from colab_casa.object_store import ArtifactObjectStore, LocalArtifactStore
 from colab_casa.providers import (
@@ -50,6 +55,7 @@ from colab_casa.templates import (
     TemplateRegistry,
     TemplateValidationError,
 )
+from colab_casa.webhooks import WebhookDispatcher, WebhookValidationError
 
 ESTIMATED_CU_PER_HOUR: dict[str, float] = {
     "CPU": 0.10,
@@ -94,6 +100,7 @@ class ControlPlaneServices:
         *,
         artifact_store: ArtifactObjectStore | None = None,
         vault: CredentialVault | None = None,
+        webhooks: WebhookDispatcher | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
@@ -110,6 +117,46 @@ class ControlPlaneServices:
             artifact_store or LocalArtifactStore(settings.artifact_dir)
         )
         self.vault = vault
+        self.webhooks = webhooks
+
+    def _require_webhooks(self) -> WebhookDispatcher:
+        if self.webhooks is None:
+            raise ServiceError(
+                "WEBHOOKS_UNAVAILABLE",
+                "Webhook dispatcher is not initialized",
+                status_code=503,
+            )
+        return self.webhooks
+
+    async def list_webhooks(self) -> list[WebhookRecord]:
+        return await self._require_webhooks().list_webhooks()
+
+    async def create_webhook(self, req: CreateWebhookRequest) -> CreateWebhookResponse:
+        try:
+            return await self._require_webhooks().create_webhook(
+                name=req.name, url=req.url, events=req.events
+            )
+        except WebhookValidationError as exc:
+            raise ServiceError("INVALID_WEBHOOK_URL", str(exc), status_code=400) from exc
+
+    async def delete_webhook(self, webhook_id: str) -> None:
+        deleted = await self._require_webhooks().delete_webhook(webhook_id)
+        if not deleted:
+            raise ServiceError("NOT_FOUND", f"Webhook '{webhook_id}' not found", status_code=404)
+
+    async def test_webhook(self, webhook_id: str) -> WebhookTestResponse:
+        try:
+            return await self._require_webhooks().test_webhook(webhook_id)
+        except LookupError as exc:
+            raise ServiceError("NOT_FOUND", str(exc), status_code=404) from exc
+
+    async def list_webhook_deliveries(
+        self, webhook_id: str, *, limit: int = 50
+    ) -> list[WebhookDeliveryRecord]:
+        wh = await self.storage.get_webhook(webhook_id)
+        if wh is None:
+            raise ServiceError("NOT_FOUND", f"Webhook '{webhook_id}' not found", status_code=404)
+        return await self._require_webhooks().list_deliveries(webhook_id, limit=limit)
 
     def _resolve_provider(self, provider_name: str) -> ComputeProvider:
         if self.providers.has(provider_name):

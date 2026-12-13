@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     templates_dir: Path = _default_templates_dir()
     gpu_kill_switch: bool = False
     bootstrap_api_key: str | None = None
+    allow_private_webhooks: bool = False
+    webhook_timeout_seconds: float = 10.0
+    max_warm_endpoints_per_account: int = 1
+    max_total_warm_endpoints: int = 2
 
     @property
     def db_path(self) -> Path:
