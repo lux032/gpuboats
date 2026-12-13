@@ -4,6 +4,7 @@ import {
   CaretDown,
   ChartBar,
   CheckCircle,
+  Copy,
   Cpu,
   Database,
   FileText,
@@ -146,6 +147,7 @@ interface QuickStartViewProps {
   client: ApiClient;
   locale: Locale;
   connected: boolean;
+  hasAdminScope: boolean;
   isLoading: boolean;
   isError: boolean;
   accounts: AccountRecord[];
@@ -162,6 +164,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   client,
   locale,
   connected,
+  hasAdminScope,
   isLoading,
   isError,
   accounts,
@@ -192,8 +195,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const [uploadedFilename, setUploadedFilename] = useState<string>('');
   const [uploadingFile, setUploadingFile] = useState(false);
   const [quickAccId, setQuickAccId] = useState('my-colab');
-  const [quickAccLabel, setQuickAccLabel] = useState('Google AI Ultra');
+  const [quickAccLabel, setQuickAccLabel] = useState('My Colab Account');
   const [creatingAcc, setCreatingAcc] = useState(false);
+  const [justRegisteredColabId, setJustRegisteredColabId] = useState<string | null>(null);
+  const [copiedAuthCmd, setCopiedAuthCmd] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState<string>(
     () => `qs-${crypto.randomUUID().slice(0, 12)}`
   );
@@ -831,48 +836,109 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
             {accounts.length === 0 && (
               <div className="rounded-md border border-brand-border bg-brand-soft/60 p-3.5 space-y-2.5">
-                <p className="text-xs font-medium text-ink">
+                {!hasAdminScope ? (
+                  <p className="text-xs text-secondary leading-relaxed">
+                    {locale === 'zh'
+                      ? '当前连接的 API Key 缺少 admin 作用域，无法直接登记新账号。请点击右上角连接状态，使用控制平面生成的 Admin Key（.bootstrap_api_key）重新连接。'
+                      : 'Your current API key lacks the admin scope required to register accounts. Reconnect with the Admin Key (.bootstrap_api_key) from the top bar.'}
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-xs font-medium text-ink">
+                      {locale === 'zh'
+                        ? '尚未登记算力账号？可先创建账号记录（真实 Colab 需随后在终端完成 OAuth 授权）：'
+                        : 'No account registered yet. Create an account record first (real Colab requires OAuth via CLI):'}
+                    </p>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        value={quickAccId}
+                        onChange={(e) => setQuickAccId(e.target.value)}
+                        placeholder="my-colab"
+                        className="h-8 rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                      />
+                      <input
+                        value={quickAccLabel}
+                        onChange={(e) => setQuickAccLabel(e.target.value)}
+                        placeholder="My Colab Account"
+                        className="h-8 flex-1 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
+                      />
+                      <Button
+                        variant="primary"
+                        disabled={creatingAcc}
+                        onClick={async () => {
+                          if (!quickAccId.trim() || !quickAccLabel.trim()) return;
+                          setCreatingAcc(true);
+                          try {
+                            const created = await client.createAccount(
+                              quickAccId.trim(),
+                              quickAccLabel.trim(),
+                              'colab'
+                            );
+                            setAccountId(created.id);
+                            setJustRegisteredColabId(created.id);
+                            onNotify(
+                              'ok',
+                              locale === 'zh'
+                                ? `账号记录 ${created.id} 已创建（真实 Colab 请继续完成 OAuth 授权）`
+                                : `Account record ${created.id} created (complete OAuth for real Colab)`
+                            );
+                            await onRefresh();
+                          } catch (err) {
+                            onNotify('danger', err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setCreatingAcc(false);
+                          }
+                        }}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {creatingAcc ? '...' : locale === 'zh' ? '快捷登记' : 'Register'}
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {justRegisteredColabId && (
+              <div className="rounded-md border border-hairline bg-canvas p-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-ink">
+                    {locale === 'zh'
+                      ? `记录 ${justRegisteredColabId} 已创建 · 下一步：完成 OAuth 授权`
+                      : `Record ${justRegisteredColabId} created · Next: OAuth authorization`}
+                  </span>
+                  <Badge tone="warn" mono={false}>
+                    {locale === 'zh' ? '真实 Colab 需授权' : 'OAuth required'}
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-muted leading-relaxed">
                   {locale === 'zh'
-                    ? '尚未登记算力账号，可在此快捷创建首个 Colab 账号记录：'
-                    : 'No account registered yet. Quick-register a Colab account:'}
+                    ? 'Mock 预览模式下可直接启动任务；若使用真实 Google Colab，请在服务端终端运行以下命令完成 OAuth 授权后再刷新：'
+                    : 'In mock mode you can launch immediately; for real Google Colab, run this CLI command on the server host:'}
                 </p>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    value={quickAccId}
-                    onChange={(e) => setQuickAccId(e.target.value)}
-                    placeholder="my-colab"
-                    className="h-8 rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
-                  />
-                  <input
-                    value={quickAccLabel}
-                    onChange={(e) => setQuickAccLabel(e.target.value)}
-                    placeholder="Google AI Ultra"
-                    className="h-8 flex-1 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
-                  />
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink">
+                    colab-casa accounts auth {justRegisteredColabId}
+                  </code>
                   <Button
-                    variant="primary"
-                    disabled={creatingAcc}
-                    onClick={async () => {
-                      if (!quickAccId.trim() || !quickAccLabel.trim()) return;
-                      setCreatingAcc(true);
-                      try {
-                        const created = await client.createAccount(
-                          quickAccId.trim(),
-                          quickAccLabel.trim(),
-                          'colab'
-                        );
-                        setAccountId(created.id);
-                        onNotify('ok', `Account ${created.id} registered`);
-                        await onRefresh();
-                      } catch (err) {
-                        onNotify('danger', err instanceof Error ? err.message : String(err));
-                      } finally {
-                        setCreatingAcc(false);
-                      }
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(
+                        `colab-casa accounts auth ${justRegisteredColabId}`
+                      );
+                      setCopiedAuthCmd(true);
+                      window.setTimeout(() => setCopiedAuthCmd(false), 2000);
                     }}
                   >
-                    <Plus className="h-3.5 w-3.5" />
-                    {creatingAcc ? '...' : locale === 'zh' ? '快捷登记' : 'Register'}
+                    <Copy className="h-3.5 w-3.5" />
+                    {copiedAuthCmd
+                      ? locale === 'zh'
+                        ? '已复制'
+                        : 'Copied'
+                      : locale === 'zh'
+                        ? '复制命令'
+                        : 'Copy'}
                   </Button>
                 </div>
               </div>

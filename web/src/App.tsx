@@ -2,6 +2,7 @@ import {
   ArrowsClockwise,
   CaretDown,
   CheckCircle,
+  Copy,
   Cpu,
   Cube,
   DownloadSimple,
@@ -23,7 +24,7 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import React, { useEffect, useMemo, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
-import { ConnectionModal } from './components/ConnectionModal';
+import { ConnectionModal, type ConnectionState } from './components/ConnectionModal';
 import { QuickStartView } from './components/QuickStartView';
 import {
   Badge,
@@ -42,9 +43,12 @@ import {
 } from './lib/a2ui';
 import {
   ApiClient,
+  ApiError,
   type ArtifactRecord,
+  type ConnectionProbeResult,
   type JobRecord,
   type TemplateInfo,
+  type UsageSnapshot,
 } from './lib/api';
 import { copy, type Locale } from './lib/i18n';
 
@@ -403,6 +407,14 @@ export const App: React.FC = () => {
   const [rememberDevice, setRememberDevice] = useState<boolean>(() =>
     Boolean(localStorage.getItem('colab_casa_api_key'))
   );
+  const [connectionState, setConnectionState] = useState<ConnectionState>(() =>
+    localStorage.getItem('colab_casa_api_key') ? 'connecting' : 'disconnected'
+  );
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [hasAdminScope, setHasAdminScope] = useState<boolean>(false);
+  const [usageSnapshots, setUsageSnapshots] = useState<Record<string, UsageSnapshot>>({});
+  const [lastCreatedColabAcc, setLastCreatedColabAcc] = useState<string | null>(null);
+  const [copiedAccCmd, setCopiedAccCmd] = useState(false);
   const [toast, setToast] = useState<{ tone: 'ok' | 'danger'; msg: string } | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [selectedTemplateName, setSelectedTemplateName] = useState<string>('embedding-batch');
@@ -434,7 +446,40 @@ export const App: React.FC = () => {
 
   const t = copy[locale];
   const client = useMemo(() => new ApiClient(apiKey), [apiKey]);
-  const enabled = Boolean(apiKey);
+  const enabled = connectionState === 'connected' && Boolean(apiKey);
+
+  // Startup verification when a remembered API key exists in localStorage
+  useEffect(() => {
+    if (connectionState !== 'connecting' || !apiKey) return;
+    let cancelled = false;
+    void new ApiClient(apiKey)
+      .probeConnection()
+      .then((probe) => {
+        if (cancelled) return;
+        setHasAdminScope(probe.hasAdminScope);
+        setConnectionError(null);
+        setConnectionState('connected');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError) {
+          if (err.isNetworkError || err.status >= 500) {
+            setConnectionState('network_error');
+            setConnectionError(err.message);
+          } else {
+            setConnectionState('auth_error');
+            setConnectionError(err.message);
+            qc.clear();
+          }
+        } else {
+          setConnectionState('network_error');
+          setConnectionError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionState, apiKey, qc]);
 
   const presetsQ = useQuery({
     queryKey: ['model-presets', apiKey],
@@ -500,10 +545,47 @@ export const App: React.FC = () => {
     }
   }, [providers, newAccProvider]);
 
-  const authError = enabled && (accountsQ.isError || providersQ.isError);
+  // Runtime 401 -> auth_error + clear cache; network/5xx -> network_error (keep key)
+  useEffect(() => {
+    if (!enabled) return;
+    const errs = [
+      providersQ.error,
+      accountsQ.error,
+      jobsQ.error,
+      runtimesQ.error,
+      templatesQ.error,
+    ].filter(Boolean);
+    for (const err of errs) {
+      if (err instanceof ApiError) {
+        if (err.status === 401) {
+          setConnectionState('auth_error');
+          setConnectionError(err.message);
+          qc.clear();
+          return;
+        }
+        if (err.isNetworkError || err.status >= 500) {
+          setConnectionState('network_error');
+          setConnectionError(err.message);
+          return;
+        }
+      }
+    }
+  }, [
+    enabled,
+    providersQ.error,
+    accountsQ.error,
+    jobsQ.error,
+    runtimesQ.error,
+    templatesQ.error,
+    qc,
+  ]);
+
+  const authError = connectionState === 'auth_error';
+  const networkError = connectionState === 'network_error';
   const coreLoading =
-    enabled &&
-    (accountsQ.isLoading || providersQ.isLoading || jobsQ.isLoading || runtimesQ.isLoading);
+    connectionState === 'connecting' ||
+    (enabled &&
+      (accountsQ.isLoading || providersQ.isLoading || jobsQ.isLoading || runtimesQ.isLoading));
 
   const notify = (tone: 'ok' | 'danger', msg: string) => {
     setToast({ tone, msg });
@@ -511,10 +593,18 @@ export const App: React.FC = () => {
   };
 
   const refreshAll = async () => {
+    if (connectionState === 'network_error' && apiKey) {
+      setConnectionState('connecting');
+      return;
+    }
     await qc.invalidateQueries();
   };
 
-  const handleConnect = (key: string, remember: boolean) => {
+  const handleVerifiedConnect = (
+    key: string,
+    remember: boolean,
+    probe: ConnectionProbeResult
+  ) => {
     setRememberDevice(remember);
     if (remember) {
       localStorage.setItem('colab_casa_api_key', key);
@@ -522,13 +612,21 @@ export const App: React.FC = () => {
       localStorage.removeItem('colab_casa_api_key');
     }
     setApiKey(key);
+    setHasAdminScope(probe.hasAdminScope);
+    setConnectionError(null);
+    setConnectionState('connected');
+    qc.setQueryData(['providers', key], probe.providers);
   };
 
   const handleDisconnect = () => {
     localStorage.removeItem('colab_casa_api_key');
     setApiKey('');
     setRememberDevice(false);
+    setHasAdminScope(false);
+    setConnectionError(null);
+    setConnectionState('disconnected');
     setSelectedJobId(null);
+    qc.clear();
   };
 
   const activeTemplate =
@@ -798,24 +896,36 @@ export const App: React.FC = () => {
               type="button"
               onClick={() => setConnModalOpen(true)}
               className={`inline-flex h-8 items-center gap-2 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
-                !enabled
+                connectionState === 'disconnected'
                   ? 'border-brand-border bg-brand-soft text-brand hover:bg-brand-soft/80'
-                  : authError
-                    ? 'border-danger/35 bg-danger-soft text-danger'
-                    : 'border-hairline bg-surface text-ink hover:bg-subtle'
+                  : connectionState === 'connecting'
+                    ? 'border-warn/35 bg-warn-soft text-warn'
+                    : authError || networkError
+                      ? 'border-danger/35 bg-danger-soft text-danger'
+                      : 'border-hairline bg-surface text-ink hover:bg-subtle'
               }`}
             >
               <span
                 className={`h-2 w-2 rounded-full ${
-                  !enabled ? 'bg-brand' : authError ? 'bg-danger' : 'bg-ok'
+                  connectionState === 'disconnected'
+                    ? 'bg-brand'
+                    : connectionState === 'connecting'
+                      ? 'bg-warn animate-pulse'
+                      : authError || networkError
+                        ? 'bg-danger'
+                        : 'bg-ok'
                 }`}
               />
               <span>
-                {!enabled
+                {connectionState === 'disconnected'
                   ? t.auth.disconnected
-                  : authError
-                    ? t.auth.authError
-                    : t.auth.connected}
+                  : connectionState === 'connecting'
+                    ? t.auth.connecting
+                    : authError
+                      ? t.auth.authError
+                      : networkError
+                        ? t.auth.networkError
+                        : t.auth.connected}
               </span>
             </button>
 
@@ -880,54 +990,116 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* Auth Error Notice */}
-          {authError && (
+          {/* Auth / Network Error Notice */}
+          {(authError || networkError) && (
             <ErrorNotice
               title={
-                locale === 'zh'
-                  ? '控制平面鉴权失败或连接中断'
-                  : 'Control Plane Authentication or Network Error'
+                authError
+                  ? locale === 'zh'
+                    ? 'API Key 鉴权失败或已失效'
+                    : 'API Key Authentication Failed'
+                  : locale === 'zh'
+                    ? '无法连接到控制平面服务'
+                    : 'Control Plane Unreachable'
               }
               message={
-                accountsQ.error instanceof Error
-                  ? accountsQ.error.message
-                  : locale === 'zh'
-                    ? '请检查控制平面服务状态或重新输入有效的 Bearer API Key。'
-                    : 'Verify the Control Plane server or re-enter a valid Bearer API Key.'
+                connectionError ??
+                (locale === 'zh'
+                  ? '请检查本地控制平面服务状态，或点击右侧按钮重新验证密钥。'
+                  : 'Check the Control Plane server or re-verify your API key.')
               }
               action={
-                <Button variant="secondary" size="sm" onClick={() => setConnModalOpen(true)}>
-                  {t.auth.manage}
-                </Button>
+                <div className="flex items-center gap-2">
+                  {networkError && (
+                    <Button variant="secondary" size="sm" onClick={() => void refreshAll()}>
+                      {locale === 'zh' ? '重试连接' : 'Retry'}
+                    </Button>
+                  )}
+                  <Button variant="primary" size="sm" onClick={() => setConnModalOpen(true)}>
+                    {t.auth.manage}
+                  </Button>
+                </div>
               }
             />
           )}
 
-          {/* Disconnected State (Clean Empty State — No Inline Auth Form in Main Canvas) */}
+          {/* Disconnected / Connecting State -> 3-Step Cold-Start Guide */}
           {!enabled ? (
             <div className="space-y-5">
               <ResourceStrip
                 locale={locale}
                 connected={false}
-                isLoading={false}
-                isError={false}
+                isLoading={connectionState === 'connecting'}
+                isError={authError || networkError}
                 accounts={[]}
                 runtimes={[]}
                 jobs={[]}
                 providers={[]}
               />
-              <Card>
-                <EmptyState
-                  icon={<Plugs className="h-5 w-5 text-brand" weight="duotone" />}
-                  title={t.empty.disconnectedTitle}
-                  description={t.empty.disconnectedBody}
-                  action={
-                    <Button variant="primary" onClick={() => setConnModalOpen(true)}>
-                      <PlugsConnected className="h-3.5 w-3.5" />
-                      {t.auth.connect}
-                    </Button>
-                  }
-                />
+              <Card className="p-6 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-hairline pb-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Plugs className="h-4 w-4 text-brand" weight="duotone" />
+                      <h2 className="text-sm font-semibold text-ink">
+                        {connectionState === 'connecting'
+                          ? locale === 'zh'
+                            ? '正在验证本地控制平面连接...'
+                            : 'Verifying Control Plane connection...'
+                          : t.empty.disconnectedTitle}
+                      </h2>
+                    </div>
+                    <p className="text-xs text-muted leading-relaxed">
+                      {locale === 'zh'
+                        ? '本控制台直接连接同源 /api/v1 接口，按以下 3 步即可完成首次算力任务运行：'
+                        : 'This console connects to same-origin /api/v1. Follow 3 steps to run your first compute job:'}
+                    </p>
+                  </div>
+                  <Button
+                    variant="primary"
+                    disabled={connectionState === 'connecting'}
+                    onClick={() => setConnModalOpen(true)}
+                  >
+                    <PlugsConnected className="h-3.5 w-3.5" />
+                    {t.auth.connect}
+                  </Button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
+                    <div className="font-mono text-[11px] font-semibold text-brand">01</div>
+                    <div className="font-semibold text-ink">
+                      {locale === 'zh' ? '连接本地控制平面' : 'Connect Control Plane'}
+                    </div>
+                    <p className="text-muted leading-relaxed">
+                      {locale === 'zh'
+                        ? '运行 colab-casa up 后复制终端打印的密钥（或读取数据目录 .bootstrap_api_key），点击「验证并连接」。'
+                        : 'Run colab-casa up, copy the printed Admin Key (or .bootstrap_api_key), and verify.'}
+                    </p>
+                  </div>
+                  <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
+                    <div className="font-mono text-[11px] font-semibold text-muted">02</div>
+                    <div className="font-semibold text-ink">
+                      {locale === 'zh' ? '登记并授权算力账号' : 'Register & Authorize Account'}
+                    </div>
+                    <p className="text-muted leading-relaxed">
+                      {locale === 'zh'
+                        ? '登记 Colab / SSH / RunPod 账号；真实 Colab 按提示在终端执行 colab-casa accounts auth 完成 OAuth。'
+                        : 'Register Colab, SSH, or RunPod; real Colab completes OAuth via colab-casa accounts auth.'}
+                    </p>
+                  </div>
+                  <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
+                    <div className="font-mono text-[11px] font-semibold text-muted">03</div>
+                    <div className="font-semibold text-ink">
+                      {locale === 'zh' ? '运行零输入基准示例' : 'Run Zero-Input Benchmark'}
+                    </div>
+                    <p className="text-muted leading-relaxed">
+                      {locale === 'zh'
+                        ? '在「快速开始」选择免输入的 Embedding 基准模板，完成显存体检与 A2UI 确认即可验证全链路。'
+                        : 'Launch the zero-input Embedding Benchmark with VRAM preflight and A2UI confirmation.'}
+                    </p>
+                  </div>
+                </div>
               </Card>
             </div>
           ) : (
@@ -938,8 +1110,9 @@ export const App: React.FC = () => {
                   client={client}
                   locale={locale}
                   connected={enabled}
+                  hasAdminScope={hasAdminScope}
                   isLoading={coreLoading}
-                  isError={authError}
+                  isError={authError || networkError}
                   accounts={accounts}
                   runtimes={runtimes}
                   providers={providers}
@@ -1326,7 +1499,23 @@ export const App: React.FC = () => {
                     </div>
                   )}
 
-                  <Card className="p-4">
+                  <Card className="p-4 space-y-3">
+                    {!hasAdminScope ? (
+                      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-secondary">
+                        <span>
+                          {locale === 'zh'
+                            ? '当前连接的 API Key 缺少 admin 作用域，无法登记或解冻账号。请更换为 Admin Key（.bootstrap_api_key）。'
+                            : 'Current API key lacks admin scope. Reconnect with an Admin Key (.bootstrap_api_key) to register or unfreeze accounts.'}
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setConnModalOpen(true)}
+                        >
+                          {t.auth.manage}
+                        </Button>
+                      </div>
+                    ) : (
                     <form
                       className="space-y-3"
                       onSubmit={async (e) => {
@@ -1346,7 +1535,7 @@ export const App: React.FC = () => {
                             newAccProvider === 'runpod'
                               ? { api_key: newAccApiKey.trim() }
                               : undefined;
-                          await client.createAccount(
+                          const created = await client.createAccount(
                             newAccId.trim(),
                             newAccLabel.trim(),
                             newAccProvider,
@@ -1355,7 +1544,10 @@ export const App: React.FC = () => {
                           setNewAccId('');
                           setNewAccLabel('');
                           setNewAccApiKey('');
-                          notify('ok', `Account registered (${newAccProvider})`);
+                          if (newAccProvider === 'colab') {
+                            setLastCreatedColabAcc(created.id);
+                          }
+                          notify('ok', `Account record ${created.id} created (${newAccProvider})`);
                           await refreshAll();
                         } catch (err) {
                           notify('danger', err instanceof Error ? err.message : String(err));
@@ -1390,7 +1582,7 @@ export const App: React.FC = () => {
                         <input
                           value={newAccLabel}
                           onChange={(e) => setNewAccLabel(e.target.value)}
-                          placeholder="Label (e.g. Google AI Ultra / Local GPU)"
+                          placeholder="Label (e.g. My Colab Account / Local GPU)"
                           className="h-8 flex-1 rounded-md border border-hairline bg-canvas px-2.5 text-xs text-ink focus:border-brand focus:outline-none"
                         />
                         <Button type="submit" variant="primary">
@@ -1421,6 +1613,51 @@ export const App: React.FC = () => {
                         </p>
                       )}
                     </form>
+                    )}
+
+                    {lastCreatedColabAcc && (
+                      <div className="rounded-md border border-hairline bg-canvas p-3 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-ink">
+                            {locale === 'zh'
+                              ? `账号记录 ${lastCreatedColabAcc} 已创建 · 真实 Colab 需完成 OAuth 授权`
+                              : `Account record ${lastCreatedColabAcc} created · Complete OAuth for real Colab`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setLastCreatedColabAcc(null)}
+                            className="text-muted hover:text-ink cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink">
+                            colab-casa accounts auth {lastCreatedColabAcc}
+                          </code>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(
+                                `colab-casa accounts auth ${lastCreatedColabAcc}`
+                              );
+                              setCopiedAccCmd(true);
+                              window.setTimeout(() => setCopiedAccCmd(false), 2000);
+                            }}
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                            {copiedAccCmd
+                              ? locale === 'zh'
+                                ? '已复制'
+                                : 'Copied'
+                              : locale === 'zh'
+                                ? '复制命令'
+                                : 'Copy'}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                   </Card>
 
                   <Card className="overflow-hidden">
@@ -1448,11 +1685,37 @@ export const App: React.FC = () => {
                                   {acc.label}
                                 </span>
                               </div>
-                              <div className="mt-1 font-mono text-[11px] text-muted tabular">
-                                {locale === 'zh' ? '可用余额：' : 'Balance: '}
-                                {acc.cu_balance !== null
-                                  ? `${acc.cu_balance.toFixed(2)} CU`
-                                  : t.metrics.unavailable}
+                              <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted tabular">
+                                <span>
+                                  {locale === 'zh' ? '可用余额：' : 'Balance: '}
+                                  {acc.cu_balance !== null
+                                    ? `${acc.cu_balance.toFixed(2)} CU`
+                                    : t.metrics.unavailable}
+                                </span>
+                                {usageSnapshots[acc.id] && (() => {
+                                  const snap = usageSnapshots[acc.id];
+                                  const ageSec = Math.max(
+                                    0,
+                                    Math.floor(Date.now() / 1000 - snap.sampled_at)
+                                  );
+                                  const stale = ageSec > 900;
+                                  return (
+                                    <>
+                                      <span>
+                                        ·{' '}
+                                        {new Date(snap.sampled_at * 1000).toLocaleTimeString()}
+                                      </span>
+                                      {snap.usage_rate_per_hr !== null && (
+                                        <span>· {snap.usage_rate_per_hr.toFixed(2)} CU/hr</span>
+                                      )}
+                                      {stale && (
+                                        <Badge tone="warn" mono={false}>
+                                          {locale === 'zh' ? '余额已陈旧' : 'Stale'}
+                                        </Badge>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </div>
                             </div>
                             <div className="flex items-center gap-2">
@@ -1463,6 +1726,7 @@ export const App: React.FC = () => {
                                 onClick={async () => {
                                   try {
                                     const res = await client.syncUsage(acc.id);
+                                    setUsageSnapshots((prev) => ({ ...prev, [acc.id]: res }));
                                     notify('ok', `Balance synced: ${res.cu_balance} CU`);
                                     await refreshAll();
                                   } catch (err) {
@@ -1475,7 +1739,7 @@ export const App: React.FC = () => {
                               >
                                 {t.actions.syncUsage}
                               </Button>
-                              {acc.status === 'frozen' && (
+                              {acc.status === 'frozen' && hasAdminScope && (
                                 <Button
                                   variant="primary"
                                   size="sm"
@@ -1514,11 +1778,11 @@ export const App: React.FC = () => {
         open={connModalOpen}
         onClose={() => setConnModalOpen(false)}
         locale={locale}
-        connected={enabled}
-        authError={authError}
+        connectionState={connectionState}
+        hasAdminScope={hasAdminScope}
         initialKey={apiKey}
         initialRemember={rememberDevice}
-        onConnect={handleConnect}
+        onVerifiedConnect={handleVerifiedConnect}
         onDisconnect={handleDisconnect}
       />
 

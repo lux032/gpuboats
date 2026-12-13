@@ -55,6 +55,14 @@ export interface AccountRecord {
   created_at: number;
 }
 
+export interface UsageSnapshot {
+  account_id: string;
+  cu_balance: number;
+  usage_rate_per_hr: number | null;
+  active_assignments: number;
+  sampled_at: number;
+}
+
 export interface JobRecord {
   id: string;
   account_id: string;
@@ -124,6 +132,83 @@ export interface ArtifactRecord {
   created_at: number;
 }
 
+export interface ConnectionProbeResult {
+  providers: ProviderInfo[];
+  hasAdminScope: boolean;
+}
+
+export class ApiError extends Error {
+  status: number;
+  errorCode: string | null;
+  fieldErrors: string[];
+  isNetworkError: boolean;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      errorCode?: string | null;
+      fieldErrors?: string[];
+      isNetworkError?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.errorCode = opts.errorCode ?? null;
+    this.fieldErrors = opts.fieldErrors ?? [];
+    this.isNetworkError = Boolean(opts.isNetworkError);
+  }
+}
+
+async function parseErrorResponse(resp: Response): Promise<ApiError> {
+  let message = `HTTP ${resp.status}`;
+  let errorCode: string | null = null;
+  const fieldErrors: string[] = [];
+
+  if (resp.status === 413) {
+    message = '文件大小超过服务端限制（单文件上限 50 MB）';
+    errorCode = 'PAYLOAD_TOO_LARGE';
+  }
+
+  try {
+    const body = (await resp.json()) as {
+      error_code?: string;
+      message?: string;
+      detail?:
+        | string
+        | Array<{ loc?: Array<string | number>; msg?: string; type?: string }>;
+    };
+    if (body.error_code) {
+      errorCode = body.error_code;
+    }
+    if (body.message) {
+      message = body.error_code ? `${body.error_code}: ${body.message}` : body.message;
+    } else if (typeof body.detail === 'string') {
+      message = body.detail;
+    } else if (Array.isArray(body.detail) && body.detail.length > 0) {
+      for (const item of body.detail) {
+        const loc = Array.isArray(item.loc)
+          ? item.loc.filter((p) => p !== 'body').join('.')
+          : '';
+        const msg = item.msg ?? 'invalid value';
+        fieldErrors.push(loc ? `${loc}: ${msg}` : msg);
+      }
+      errorCode = errorCode ?? 'VALIDATION_ERROR';
+      message = `参数校验失败：${fieldErrors.join('；')}`;
+    }
+  } catch {
+    // non-JSON response body
+  }
+
+  return new ApiError(message, {
+    status: resp.status,
+    errorCode,
+    fieldErrors,
+    isNetworkError: false,
+  });
+}
+
 export class ApiClient {
   private apiKey: string;
 
@@ -139,20 +224,37 @@ export class ApiClient {
     if (init?.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    const resp = await fetch(path, { ...init, headers });
+    let resp: Response;
+    try {
+      resp = await fetch(path, { ...init, headers });
+    } catch (err) {
+      throw new ApiError(
+        err instanceof Error
+          ? `无法连接控制平面（${err.message}）`
+          : '无法连接控制平面，请检查服务是否运行',
+        { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
+      );
+    }
     if (!resp.ok) {
-      let detail = `HTTP ${resp.status}`;
-      try {
-        const body = (await resp.json()) as { error_code?: string; message?: string };
-        if (body.message) {
-          detail = `${body.error_code ?? resp.status}: ${body.message}`;
-        }
-      } catch {
-        // ignore JSON parse failure
-      }
-      throw new Error(detail);
+      throw await parseErrorResponse(resp);
     }
     return (await resp.json()) as T;
+  }
+
+  async probeConnection(): Promise<ConnectionProbeResult> {
+    const providers = await this.listProviders();
+    let hasAdminScope = false;
+    try {
+      await this.request<unknown[]>('/api/v1/api-keys');
+      hasAdminScope = true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        hasAdminScope = false;
+      } else {
+        throw err;
+      }
+    }
+    return { providers, hasAdminScope };
   }
 
   listProviders(): Promise<ProviderInfo[]> {
@@ -198,7 +300,7 @@ export class ApiClient {
     });
   }
 
-  syncUsage(accountId: string): Promise<{ cu_balance: number }> {
+  syncUsage(accountId: string): Promise<UsageSnapshot> {
     return this.request(`/api/v1/accounts/${encodeURIComponent(accountId)}/usage/sync`, {
       method: 'POST',
     });
@@ -232,8 +334,12 @@ export class ApiClient {
     });
   }
 
-  listJobs(): Promise<JobRecord[]> {
-    return this.request('/api/v1/jobs?limit=50');
+  listJobs(limit = 50): Promise<JobRecord[]> {
+    return this.request(`/api/v1/jobs?limit=${limit}`);
+  }
+
+  getJob(jobId: string): Promise<JobRecord> {
+    return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
   }
 
   cancelJob(jobId: string): Promise<JobRecord> {
@@ -242,8 +348,14 @@ export class ApiClient {
     });
   }
 
-  getJobLogs(jobId: string): Promise<{ content: string; next_offset: number }> {
-    return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}/logs`);
+  getJobLogs(
+    jobId: string,
+    offset = 0,
+    limitBytes = 65536
+  ): Promise<{ job_id?: string; offset?: number; content: string; next_offset: number }> {
+    return this.request(
+      `/api/v1/jobs/${encodeURIComponent(jobId)}/logs?offset=${offset}&limit_bytes=${limitBytes}`
+    );
   }
 
   listJobArtifacts(jobId: string): Promise<ArtifactRecord[]> {
@@ -257,22 +369,21 @@ export class ApiClient {
     if (this.apiKey) {
       headers.set('Authorization', `Bearer ${this.apiKey}`);
     }
-    const resp = await fetch('/api/v1/uploads', {
-      method: 'POST',
-      headers,
-      body: form,
-    });
+    let resp: Response;
+    try {
+      resp = await fetch('/api/v1/uploads', {
+        method: 'POST',
+        headers,
+        body: form,
+      });
+    } catch (err) {
+      throw new ApiError(
+        err instanceof Error ? `上传失败（${err.message}）` : '上传失败，无法连接控制平面',
+        { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
+      );
+    }
     if (!resp.ok) {
-      let detail = `HTTP ${resp.status}`;
-      try {
-        const body = (await resp.json()) as { error_code?: string; message?: string };
-        if (body.message) {
-          detail = `${body.error_code ?? resp.status}: ${body.message}`;
-        }
-      } catch {
-        // ignore
-      }
-      throw new Error(detail);
+      throw await parseErrorResponse(resp);
     }
     return (await resp.json()) as ArtifactRecord;
   }
@@ -282,11 +393,19 @@ export class ApiClient {
     if (this.apiKey) {
       headers.set('Authorization', `Bearer ${this.apiKey}`);
     }
-    const resp = await fetch(`/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`, {
-      headers,
-    });
+    let resp: Response;
+    try {
+      resp = await fetch(`/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`, {
+        headers,
+      });
+    } catch (err) {
+      throw new ApiError(
+        err instanceof Error ? `下载失败（${err.message}）` : '下载失败，网络异常',
+        { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
+      );
+    }
     if (!resp.ok) {
-      throw new Error(`Download failed (HTTP ${resp.status})`);
+      throw await parseErrorResponse(resp);
     }
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
