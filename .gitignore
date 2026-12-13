@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.tach/
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Runtime data, secrets, and logs (NEVER commit)
+.env
+*.key
+*.enc
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.lock
+data/
+poc_data/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db

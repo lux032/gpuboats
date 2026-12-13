@@ -1,0 +1,92 @@
+"""ASGI application factory and single-writer Control Plane lifespan."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+
+from colab_casa.api import router, service_error_handler
+from colab_casa.config import Settings
+from colab_casa.providers import ColabProvider, ComputeProvider, MockProvider
+from colab_casa.scheduler import Scheduler
+from colab_casa.security import AuthCrypto, CredentialVault, SingleInstanceLock
+from colab_casa.services import ControlPlaneServices, ServiceError
+from colab_casa.storage import Storage
+from colab_casa.templates import TemplateRegistry
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    provider: ComputeProvider | None = None,
+    start_scheduler: bool = True,
+) -> FastAPI:
+    cfg = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None]:
+        lock = SingleInstanceLock(cfg.lock_file_path)
+        lock.acquire()
+
+        vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
+        vault.cleanup_stale_run_dirs()
+
+        storage = Storage(cfg.db_path)
+        await storage.open()
+
+        if cfg.bootstrap_api_key:
+            key_hash = AuthCrypto.hash_api_key(cfg.bootstrap_api_key)
+            existing = await storage.find_active_api_key_by_hash(key_hash)
+            if existing is None:
+                await storage.create_api_key(
+                    name="bootstrap-admin",
+                    key_prefix=cfg.bootstrap_api_key[:11],
+                    key_hash=key_hash,
+                    scopes=["admin"],
+                )
+
+        active_provider: ComputeProvider
+        if provider is not None:
+            active_provider = provider
+        elif cfg.provider_mode == "mock":
+            active_provider = MockProvider(cfg.log_dir)
+        else:
+            active_provider = ColabProvider(vault, cfg.log_dir, colab_bin=cfg.colab_bin)
+
+        templates = TemplateRegistry(cfg.templates_dir)
+        templates.reload()
+
+        scheduler = Scheduler(cfg, storage, active_provider)
+        services = ControlPlaneServices(cfg, storage, active_provider, scheduler, templates)
+
+        fastapi_app.state.settings = cfg
+        fastapi_app.state.storage = storage
+        fastapi_app.state.scheduler = scheduler
+        fastapi_app.state.services = services
+        fastapi_app.state.vault = vault
+
+        if start_scheduler:
+            await scheduler.start()
+        try:
+            yield
+        finally:
+            if start_scheduler:
+                await scheduler.stop()
+            await storage.close()
+            lock.release()
+
+    fastapi_app = FastAPI(title="Colab.casa Control Plane", version="0.1.0", lifespan=lifespan)
+    fastapi_app.add_exception_handler(ServiceError, service_error_handler)
+    fastapi_app.include_router(router)
+
+    web_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+    if web_dist.is_dir():
+        fastapi_app.mount("/", StaticFiles(directory=str(web_dist), html=True), name="web")
+    return fastapi_app
+
+
+app = create_app()

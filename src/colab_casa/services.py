@@ -1,0 +1,456 @@
+"""Unified Domain Services layer (invoked by REST API, CLI, and future FastMCP)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import secrets
+from pathlib import Path
+
+from colab_casa.config import Settings
+from colab_casa.models import (
+    AccountRecord,
+    AccountStatus,
+    ApiKeyRecord,
+    ArtifactRecord,
+    CreateAccountRequest,
+    CreateApiKeyRequest,
+    CreateApiKeyResponse,
+    JobRecord,
+    RunTemplateRequest,
+    RuntimeRecord,
+    RuntimeState,
+    SubmitJobRequest,
+    TemplateInfo,
+    UsageSnapshot,
+)
+from colab_casa.providers.base import ComputeProvider, ProviderCapabilities
+from colab_casa.scheduler import Scheduler
+from colab_casa.security import AuthCrypto, LogSanitizer, safe_resolve_under
+from colab_casa.storage import IdempotencyConflictError, Storage
+from colab_casa.templates import (
+    TemplateBudgetError,
+    TemplateRegistry,
+    TemplateValidationError,
+)
+
+ESTIMATED_CU_PER_HOUR: dict[str, float] = {
+    "CPU": 0.10,
+    "T4": 1.96,
+    "L4": 4.82,
+    "G4": 5.50,
+    "A100": 11.77,
+    "H100": 22.00,
+    "V5E1": 3.50,
+    "V6E1": 6.00,
+}
+
+
+class ServiceError(Exception):
+    """Domain error mapped cleanly to structured REST error responses."""
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        status_code: int = 400,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+class ControlPlaneServices:
+    """Single source of truth for all business operations."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        storage: Storage,
+        provider: ComputeProvider,
+        scheduler: Scheduler,
+        templates: TemplateRegistry,
+    ) -> None:
+        self.settings = settings
+        self.storage = storage
+        self.provider = provider
+        self.scheduler = scheduler
+        self.templates = templates
+
+    # --- Providers ---
+
+    def list_providers(self) -> list[ProviderCapabilities]:
+        return [self.provider.capabilities()]
+
+    # --- Auth & API Keys ---
+
+    async def create_api_key(self, req: CreateApiKeyRequest) -> CreateApiKeyResponse:
+        plaintext, prefix, key_hash = AuthCrypto.generate_api_key()
+        rec = await self.storage.create_api_key(
+            name=req.name, key_prefix=prefix, key_hash=key_hash, scopes=req.scopes
+        )
+        return CreateApiKeyResponse(api_key=rec, plaintext_key=plaintext)
+
+    async def authenticate_api_key(
+        self, plaintext: str, required_scope: str | None = None
+    ) -> ApiKeyRecord:
+        key_hash = AuthCrypto.hash_api_key(plaintext)
+        rec = await self.storage.find_active_api_key_by_hash(key_hash)
+        if rec is None:
+            raise ServiceError("UNAUTHORIZED", "Invalid or revoked API key", status_code=401)
+        if (
+            required_scope is not None
+            and "admin" not in rec.scopes
+            and required_scope not in rec.scopes
+        ):
+            raise ServiceError(
+                "FORBIDDEN",
+                f"API key lacks required scope '{required_scope}'",
+                status_code=403,
+            )
+        return rec
+
+    # --- Accounts ---
+
+    async def create_account(self, req: CreateAccountRequest) -> AccountRecord:
+        existing = await self.storage.get_account(req.id)
+        if existing is not None:
+            raise ServiceError(
+                "ACCOUNT_EXISTS", f"Account '{req.id}' already exists", status_code=409
+            )
+        return await self.storage.create_account(
+            account_id=req.id,
+            provider=req.provider,
+            label=req.label,
+            max_monthly_cu=req.max_monthly_cu,
+        )
+
+    async def list_accounts(self) -> list[AccountRecord]:
+        return await self.storage.list_accounts()
+
+    async def sync_account_usage(self, account_id: str) -> UsageSnapshot:
+        acc = await self.storage.get_account(account_id)
+        if acc is None:
+            raise ServiceError(
+                "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
+            )
+        try:
+            usage = await self.provider.get_usage(account_id)
+        except Exception as exc:
+            clean_msg = LogSanitizer().sanitize_line(str(exc))[:300]
+            raise ServiceError(
+                "PROVIDER_USAGE_ERROR",
+                f"Failed to query usage for '{account_id}': {clean_msg}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+        return await self.storage.record_usage_snapshot(
+            account_id=account_id,
+            cu_balance=usage.cu_balance,
+            usage_rate_per_hr=usage.usage_rate_per_hr,
+            active_assignments=usage.active_assignments,
+        )
+
+    async def unfreeze_account(self, account_id: str) -> AccountRecord:
+        acc = await self.storage.get_account(account_id)
+        if acc is None:
+            raise ServiceError(
+                "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
+            )
+        try:
+            remote_sessions = await self.provider.list_sessions(account_id)
+        except Exception as exc:
+            clean_msg = LogSanitizer().sanitize_line(str(exc))[:300]
+            raise ServiceError(
+                "PROVIDER_CHECK_FAILED",
+                f"Cannot verify remote sessions before unfreeze: {clean_msg}",
+                status_code=502,
+                retryable=True,
+            ) from exc
+        if remote_sessions:
+            raise ServiceError(
+                "ACCOUNT_HAS_ACTIVE_SESSIONS",
+                f"Account '{account_id}' still has {len(remote_sessions)} active remote "
+                "session(s); stop them before unfreezing",
+                status_code=409,
+            )
+        await self.storage.update_account_status(account_id, status=AccountStatus.ACTIVE)
+        updated = await self.storage.get_account(account_id)
+        assert updated is not None
+        return updated
+
+    # --- Templates ---
+
+    def list_templates(self) -> list[TemplateInfo]:
+        return self.templates.list_templates()
+
+    def get_template(self, name: str) -> TemplateInfo:
+        tpl = self.templates.get(name)
+        if tpl is None:
+            raise ServiceError(
+                "TEMPLATE_NOT_FOUND", f"Template '{name}' not found", status_code=404
+            )
+        return tpl.info
+
+    async def run_template(self, name: str, req: RunTemplateRequest) -> tuple[JobRecord, bool]:
+        tpl = self.templates.get(name)
+        if tpl is None:
+            raise ServiceError(
+                "TEMPLATE_NOT_FOUND", f"Template '{name}' not found", status_code=404
+            )
+        if self.settings.gpu_kill_switch and req.accelerator != "CPU":
+            raise ServiceError(
+                "GPU_KILL_SWITCH_ACTIVE",
+                "Global GPU kill switch is active; new GPU jobs are blocked",
+                status_code=503,
+            )
+
+        acc = await self.storage.get_account(req.account_id)
+        if acc is None:
+            raise ServiceError(
+                "ACCOUNT_NOT_FOUND", f"Account '{req.account_id}' not found", status_code=404
+            )
+        if acc.status != AccountStatus.ACTIVE:
+            raise ServiceError(
+                "ACCOUNT_NOT_ACTIVE",
+                f"Account '{req.account_id}' is '{acc.status.value}'; new jobs blocked",
+                status_code=409,
+            )
+
+        timeout_s = (
+            req.timeout_seconds
+            if req.timeout_seconds is not None
+            else tpl.info.default_timeout_seconds
+        )
+        try:
+            validated_params = tpl.validate_params(req.params)
+            estimated_cu = tpl.estimate_cu(req.accelerator, timeout_s, req.max_cu_budget)
+        except TemplateBudgetError as exc:
+            raise ServiceError("BUDGET_EXCEEDED", str(exc), status_code=422) from exc
+        except TemplateValidationError as exc:
+            raise ServiceError("TEMPLATE_INVALID_PARAMS", str(exc), status_code=422) from exc
+
+        input_bindings: list[dict[str, str]] = []
+        for art_id in req.input_artifact_ids:
+            art = await self.storage.get_artifact(art_id)
+            if art is None:
+                raise ServiceError(
+                    "ARTIFACT_NOT_FOUND", f"Input artifact '{art_id}' not found", status_code=404
+                )
+            remote_path = f"/content/{art.filename}"
+            for expected in tpl.info.expected_inputs:
+                if expected.get("filename") == art.filename:
+                    remote_path = expected["remote_path"]
+                    break
+            input_bindings.append(
+                {
+                    "filename": art.filename,
+                    "rel_path": art.rel_path,
+                    "remote_path": remote_path,
+                    "sha256": art.sha256,
+                }
+            )
+
+        env_vars = tpl.render_env_vars(validated_params, timeout_s)
+        payload = {
+            "accelerator": req.accelerator,
+            "script_content": tpl.script_content,
+            "env_vars": env_vars,
+            "template_version": tpl.info.version,
+            "template_sha256": tpl.info.content_sha256,
+            "input_artifacts": input_bindings,
+            "expected_outputs": tpl.info.expected_outputs,
+        }
+        try:
+            job, created = await self.storage.submit_job(
+                account_id=req.account_id,
+                idempotency_key=req.idempotency_key,
+                payload=payload,
+                template_name=tpl.info.name,
+                timeout_seconds=timeout_s,
+                max_cu_budget=req.max_cu_budget,
+                estimated_cu=estimated_cu,
+            )
+        except IdempotencyConflictError as exc:
+            raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
+
+        if created:
+            await self.storage.append_event(
+                job.id,
+                "template_job_submitted",
+                {"template": tpl.info.name, "accelerator": req.accelerator, "est_cu": estimated_cu},
+            )
+        return job, created
+
+    # --- Artifacts ---
+
+    async def upload_job_artifact(
+        self, job_id: str, filename: str, data: bytes
+    ) -> ArtifactRecord:
+        await self.get_job(job_id)
+        if len(data) > self.settings.max_artifact_bytes:
+            raise ServiceError(
+                "ARTIFACT_TOO_LARGE",
+                f"Artifact exceeds max size of {self.settings.max_artifact_bytes} bytes",
+                status_code=413,
+            )
+        if not filename or "/" in filename or "\\" in filename or ".." in filename:
+            raise ServiceError("INVALID_FILENAME", "Invalid artifact filename", status_code=400)
+        # Immutable path keyed by random token so repeated uploads never overwrite prior artifacts
+        rel_path = f"{job_id}/inputs/{secrets.token_hex(8)}_{filename}"
+        try:
+            target = safe_resolve_under(self.settings.artifact_dir, rel_path)
+        except ValueError as exc:
+            raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
+
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        digest = hashlib.sha256(data).hexdigest()
+        return await self.storage.create_artifact(
+            job_id=job_id,
+            direction="input",
+            filename=filename,
+            rel_path=rel_path,
+            size_bytes=len(data),
+            sha256=digest,
+        )
+
+    async def list_job_artifacts(self, job_id: str) -> list[ArtifactRecord]:
+        await self.get_job(job_id)
+        return await self.storage.list_job_artifacts(job_id)
+
+    async def get_artifact_file(self, artifact_id: str) -> tuple[ArtifactRecord, Path]:
+        art = await self.storage.get_artifact(artifact_id)
+        if art is None:
+            raise ServiceError(
+                "ARTIFACT_NOT_FOUND", f"Artifact '{artifact_id}' not found", status_code=404
+            )
+        try:
+            path = safe_resolve_under(self.settings.artifact_dir, art.rel_path)
+        except ValueError as exc:
+            raise ServiceError("INVALID_ARTIFACT_PATH", str(exc), status_code=400) from exc
+        if not path.exists():
+            raise ServiceError(
+                "ARTIFACT_MISSING_ON_DISK", "Artifact file missing on disk", status_code=404
+            )
+        return art, path
+
+    # --- Jobs ---
+
+    async def submit_job(self, req: SubmitJobRequest) -> tuple[JobRecord, bool]:
+        if self.settings.gpu_kill_switch and req.accelerator != "CPU":
+            raise ServiceError(
+                "GPU_KILL_SWITCH_ACTIVE",
+                "Global GPU kill switch is active; new GPU jobs are blocked",
+                status_code=503,
+            )
+
+        acc = await self.storage.get_account(req.account_id)
+        if acc is None:
+            raise ServiceError(
+                "ACCOUNT_NOT_FOUND", f"Account '{req.account_id}' not found", status_code=404
+            )
+        if acc.status != AccountStatus.ACTIVE:
+            raise ServiceError(
+                "ACCOUNT_NOT_ACTIVE",
+                f"Account '{req.account_id}' is '{acc.status.value}'; new jobs blocked",
+                status_code=409,
+            )
+
+        rate = ESTIMATED_CU_PER_HOUR.get(req.accelerator, 2.0)
+        estimated_cu = round(rate * (req.timeout_seconds / 3600.0), 4)
+        if estimated_cu > req.max_cu_budget:
+            raise ServiceError(
+                "BUDGET_EXCEEDED",
+                f"Estimated CU ({estimated_cu}) exceeds max_cu_budget ({req.max_cu_budget})",
+                status_code=422,
+            )
+
+        payload = {
+            "accelerator": req.accelerator,
+            "script_content": req.script_content,
+            "env_vars": req.env_vars,
+        }
+        try:
+            job, created = await self.storage.submit_job(
+                account_id=req.account_id,
+                idempotency_key=req.idempotency_key,
+                payload=payload,
+                template_name=req.template_name,
+                timeout_seconds=req.timeout_seconds,
+                max_cu_budget=req.max_cu_budget,
+                estimated_cu=estimated_cu,
+            )
+        except IdempotencyConflictError as exc:
+            raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
+
+        if created:
+            await self.storage.append_event(
+                job.id, "job_submitted", {"accelerator": req.accelerator, "est_cu": estimated_cu}
+            )
+        return job, created
+
+    async def get_job(self, job_id: str) -> JobRecord:
+        job = await self.storage.get_job(job_id)
+        if job is None:
+            raise ServiceError("JOB_NOT_FOUND", f"Job '{job_id}' not found", status_code=404)
+        return job
+
+    async def list_jobs(self, limit: int = 50) -> list[JobRecord]:
+        return await self.storage.list_jobs(limit=min(max(limit, 1), 200))
+
+    async def cancel_job(self, job_id: str) -> JobRecord:
+        existing = await self.get_job(job_id)
+        updated = await self.storage.request_cancel(job_id)
+        if updated is None:
+            return existing
+        self.scheduler.notify_cancel(job_id)
+        await self.storage.append_event(job_id, "cancel_requested", {})
+        return updated
+
+    def read_job_logs(
+        self, job_id: str, offset: int = 0, limit_bytes: int = 65_536
+    ) -> tuple[str, int]:
+        log_path = safe_resolve_under(self.settings.log_dir, f"{job_id}.log")
+        if not log_path.exists():
+            return "", 0
+        size = log_path.stat().st_size
+        start = min(max(offset, 0), size)
+        cap = min(max(limit_bytes, 1), 262_144)
+        with log_path.open("rb") as f:
+            f.seek(start)
+            chunk = f.read(cap)
+        return chunk.decode("utf-8", errors="replace"), start + len(chunk)
+
+    # --- Runtimes ---
+
+    async def list_runtimes(self, active_only: bool = False) -> list[RuntimeRecord]:
+        return await self.storage.list_runtimes(active_only=active_only)
+
+    async def stop_runtime(self, runtime_id: str) -> RuntimeRecord:
+        rt = await self.storage.get_runtime(runtime_id)
+        if rt is None:
+            raise ServiceError(
+                "RUNTIME_NOT_FOUND", f"Runtime '{runtime_id}' not found", status_code=404
+            )
+        target = rt.provider_runtime_id or rt.attempt_token
+        res = await self.provider.stop_runtime(rt.account_id, target, job_id=rt.job_id)
+        if res.returncode != 0:
+            raise ServiceError(
+                "STOP_RUNTIME_FAILED",
+                f"Failed to stop runtime '{target}': {res.stderr}",
+                status_code=502,
+                retryable=True,
+            )
+        await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPED, stopped=True)
+        updated = await self.storage.get_runtime(runtime_id)
+        assert updated is not None
+        return updated

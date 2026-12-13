@@ -1,0 +1,44 @@
+name: embedding-batch
+version: "1.0.0"
+description: Batch multilingual text embedding on Colab GPU with pinned dependencies and manifest output.
+entrypoint: run.py
+recommended_accelerators:
+  - T4
+  - L4
+default_timeout_seconds: 600
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  CPU: 0.10
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+inputs:
+  - filename: input.jsonl
+    remote_path: /content/input.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: embeddings.jsonl
+    remote_path: /content/embeddings.jsonl
+parameters:
+  type: object
+  required:
+    - model_name
+  properties:
+    model_name:
+      type: string
+      minLength: 3
+      maxLength: 200
+    model_revision:
+      type: string
+      minLength: 4
+      maxLength: 64
+    batch_size:
+      type: integer
+      minimum: 1
+      maximum: 256
+      default: 16
+    normalize:
+      type: boolean
+      default: true
+  additionalProperties: false

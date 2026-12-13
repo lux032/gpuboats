@@ -1,0 +1,39 @@
+services:
+  colab-casa:
+    build: .
+    container_name: colab-casa
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      COLAB_CASA_DATA_DIR: /data
+      COLAB_CASA_RUN_ROOT: /dev/shm/colab-casa-run
+      COLAB_CASA_PROVIDER_MODE: ${COLAB_CASA_PROVIDER_MODE:-colab}
+      COLAB_CASA_BOOTSTRAP_API_KEY: ${COLAB_CASA_BOOTSTRAP_API_KEY:-}
+    volumes:
+      - colab_casa_data:/data
+    tmpfs:
+      - /dev/shm:rw,noexec,nosuid,size=512m,mode=1777
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2.10-alpine
+    container_name: colab-casa-caddy
+    restart: unless-stopped
+    depends_on:
+      - colab-casa
+    environment:
+      COLAB_CASA_DOMAIN: ${COLAB_CASA_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  colab_casa_data:
+  caddy_data:
+  caddy_config:

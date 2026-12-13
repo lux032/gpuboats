@@ -1,0 +1,114 @@
+"""ComputeProvider protocol and capability descriptors."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderCapabilities:
+    name: str
+    supports_usage_query: bool = True
+    supports_session_list: bool = True
+    supports_named_sessions: bool = True
+    supports_gpu_selection: bool = True
+    supports_file_transfer: bool = True
+    accelerators: tuple[str, ...] = ("CPU", "T4", "L4", "G4", "A100", "H100")
+
+
+@dataclass(frozen=True, slots=True)
+class WhoamiInfo:
+    provider: str
+    email: str | None
+    expires_in: str | None
+    raw: str
+
+
+@dataclass(frozen=True, slots=True)
+class UsageInfo:
+    cu_balance: float
+    usage_rate_per_hr: float
+    active_assignments: int
+    raw: str
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteSession:
+    local_name: str | None  # None when CLI prints "[?]" (unknown/untracked)
+    endpoint_id: str  # e.g. "m-s-ass1a3-25ibnpif2rjfv"
+    hardware: str
+    shape: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExecResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    cancelled: bool = False
+
+
+class ComputeProvider(Protocol):
+    def capabilities(self) -> ProviderCapabilities: ...
+
+    async def whoami(self, account_id: str) -> WhoamiInfo: ...
+
+    async def get_usage(self, account_id: str) -> UsageInfo: ...
+
+    async def list_sessions(self, account_id: str) -> list[RemoteSession]: ...
+
+    async def create_runtime(
+        self,
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        """Provision runtime and return provider_runtime_id (e.g., m-s-...)."""
+        ...
+
+    async def upload(
+        self,
+        account_id: str,
+        session_name: str,
+        local_path: Path,
+        remote_path: str,
+        *,
+        job_id: str,
+    ) -> ExecResult: ...
+
+    async def execute_script(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult: ...
+
+    async def download(
+        self,
+        account_id: str,
+        session_name: str,
+        remote_path: str,
+        local_path: Path,
+        *,
+        job_id: str,
+    ) -> ExecResult: ...
+
+    async def stop_runtime(
+        self,
+        account_id: str,
+        session_or_endpoint: str,
+        *,
+        job_id: str | None = None,
+    ) -> ExecResult: ...

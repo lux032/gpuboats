@@ -1,0 +1,141 @@
+"""Declarative template registry, SHA256 integrity, JSON Schema validation, and CU preflight."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+import yaml
+
+from colab_casa.models import TemplateInfo
+
+MAX_MANIFEST_BYTES = 65_536
+
+
+class TemplateValidationError(ValueError):
+    """Raised when a template manifest or user parameter payload is invalid."""
+
+
+class TemplateBudgetError(ValueError):
+    """Raised when estimated CU exceeds max_cu_budget."""
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedTemplate:
+    info: TemplateInfo
+    script_path: Path
+    script_content: str
+
+    def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        if params.get("trust_remote_code") is True:
+            raise TemplateValidationError(
+                "trust_remote_code=True is prohibited by default security policy"
+            )
+        try:
+            jsonschema.validate(instance=params, schema=self.info.parameters_schema)
+        except jsonschema.ValidationError as exc:
+            raise TemplateValidationError(f"Invalid template parameters: {exc.message}") from exc
+        return params
+
+    def estimate_cu(self, accelerator: str, timeout_seconds: int, max_cu_budget: float) -> float:
+        if timeout_seconds > self.info.max_timeout_seconds:
+            raise TemplateValidationError(
+                f"timeout_seconds={timeout_seconds} exceeds template max "
+                f"({self.info.max_timeout_seconds}s)"
+            )
+        acc = accelerator.upper()
+        if acc not in self.info.estimated_cu_per_hour:
+            raise TemplateValidationError(
+                f"Accelerator '{acc}' is not configured with a CU rate in template "
+                f"'{self.info.name}'"
+            )
+        rate = self.info.estimated_cu_per_hour[acc]
+        raw_estimated = rate * (timeout_seconds / 3600.0)
+        if raw_estimated > max_cu_budget:
+            raise TemplateBudgetError(
+                f"Estimated CU ({raw_estimated:.4f}) exceeds max_cu_budget ({max_cu_budget})"
+            )
+        return round(raw_estimated, 4)
+
+    def render_env_vars(self, params: dict[str, Any], timeout_seconds: int) -> dict[str, str]:
+        env: dict[str, str] = {"CASA_TIMEOUT_SECONDS": str(timeout_seconds)}
+        for k, v in params.items():
+            key = f"CASA_{k.upper()}"
+            if isinstance(v, bool):
+                env[key] = "true" if v else "false"
+            elif v is not None:
+                env[key] = str(v)
+        return env
+
+
+class TemplateRegistry:
+    """Loads and caches declarative templates from a trusted directory."""
+
+    def __init__(self, templates_dir: Path) -> None:
+        self.templates_dir = templates_dir
+        self._templates: dict[str, LoadedTemplate] = {}
+
+    def reload(self) -> int:
+        loaded: dict[str, LoadedTemplate] = {}
+        if not self.templates_dir.exists():
+            self._templates = {}
+            return 0
+
+        for child in sorted(self.templates_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            manifest_path = child / "template.yaml"
+            if not manifest_path.exists():
+                continue
+            tpl = self._load_one(manifest_path)
+            loaded[tpl.info.name] = tpl
+        self._templates = loaded
+        return len(loaded)
+
+    def list_templates(self) -> list[TemplateInfo]:
+        return [t.info for t in self._templates.values()]
+
+    def get(self, name: str) -> LoadedTemplate | None:
+        return self._templates.get(name)
+
+    @staticmethod
+    def _load_one(manifest_path: Path) -> LoadedTemplate:
+        raw_bytes = manifest_path.read_bytes()
+        if len(raw_bytes) > MAX_MANIFEST_BYTES:
+            raise TemplateValidationError(
+                f"Manifest {manifest_path} exceeds {MAX_MANIFEST_BYTES} bytes"
+            )
+        raw = yaml.safe_load(raw_bytes.decode("utf-8"))
+        if not isinstance(raw, dict):
+            raise TemplateValidationError(f"Manifest {manifest_path} must be a YAML mapping")
+
+        script_path = (manifest_path.parent / str(raw["entrypoint"])).resolve()
+        if manifest_path.parent.resolve() not in script_path.parents or not script_path.exists():
+            raise TemplateValidationError(f"Invalid template entrypoint in {manifest_path}")
+
+        script_bytes = script_path.read_bytes()
+        digest = hashlib.sha256(raw_bytes + b"\n---\n" + script_bytes).hexdigest()
+
+        info = TemplateInfo(
+            name=str(raw["name"]),
+            version=str(raw["version"]),
+            description=str(raw["description"]),
+            recommended_accelerators=[str(a).upper() for a in raw["recommended_accelerators"]],
+            default_timeout_seconds=int(raw["default_timeout_seconds"]),
+            max_timeout_seconds=int(raw["max_timeout_seconds"]),
+            estimated_cu_per_hour={
+                str(k).upper(): float(v) for k, v in dict(raw["estimated_cu_per_hour"]).items()
+            },
+            parameters_schema=dict(raw["parameters"]),
+            expected_inputs=[dict(i) for i in raw.get("inputs", [])],
+            expected_outputs=[dict(o) for o in raw.get("outputs", [])],
+            content_sha256=digest,
+        )
+        return LoadedTemplate(
+            info=info,
+            script_path=script_path,
+            script_content=script_bytes.decode("utf-8"),
+        )

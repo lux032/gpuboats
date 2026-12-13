@@ -1,0 +1,1053 @@
+"""SQLite (aiosqlite WAL) storage layer with fenced writes and explicit cursor cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from colab_casa.models import (
+    AccountRecord,
+    AccountStatus,
+    ApiKeyRecord,
+    ArtifactRecord,
+    CleanupState,
+    JobRecord,
+    JobStatus,
+    RuntimeRecord,
+    RuntimeState,
+    UsageSnapshot,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    label TEXT NOT NULL,
+    email TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN (
+        'active','frozen','auth_expired','disabled'
+    )),
+    cu_balance REAL,
+    max_monthly_cu REAL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    idempotency_key TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    template_name TEXT,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN (
+        'queued','provisioning','uploading','running','downloading',
+        'stopping','succeeded','failed','cancel_requested','cancelled',
+        'interrupted','unknown'
+    )),
+    runtime_id TEXT,
+    runtime_cleanup_state TEXT NOT NULL DEFAULT 'none' CHECK(runtime_cleanup_state IN (
+        'none','active','cleanup_pending','released','cleanup_unknown'
+    )),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 2,
+    lease_owner TEXT,
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at INTEGER,
+    timeout_seconds INTEGER NOT NULL,
+    max_cu_budget REAL NOT NULL,
+    estimated_cu REAL NOT NULL DEFAULT 0.0,
+    error_code TEXT,
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    UNIQUE(account_id, idempotency_key),
+    CHECK(status != 'succeeded' OR runtime_cleanup_state = 'released')
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS runtimes (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    job_id TEXT,
+    attempt_token TEXT NOT NULL UNIQUE,
+    provider_runtime_id TEXT,
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
+    accelerator TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN (
+        'creating','active','stopping','stopped','orphan','unknown'
+    )),
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    stopped_at INTEGER,
+    UNIQUE(account_id, provider_runtime_id)
+);
+
+CREATE TABLE IF NOT EXISTS job_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    detail_json TEXT NOT NULL CHECK(length(detail_json) <= 4096),
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usage_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    cu_balance REAL NOT NULL,
+    usage_rate_per_hr REAL NOT NULL,
+    active_assignments INTEGER NOT NULL,
+    sampled_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_account_time
+    ON usage_snapshots(account_id, sampled_at DESC);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    direction TEXT NOT NULL CHECK(direction IN ('input','output')),
+    filename TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    scopes_json TEXT NOT NULL,
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+"""
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def new_uuid() -> str:
+    return str(uuid.uuid4())
+
+
+def hash_payload(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class IdempotencyConflictError(Exception):
+    """Raised when an idempotency key is reused with a different payload."""
+
+
+class LeaseLostError(Exception):
+    """Raised when a worker loses lease ownership or its lease expired."""
+
+
+class Storage:
+    """Single-writer async SQLite store with explicit cursor close before commit."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    def _require_conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Storage is not opened")
+        return self._conn
+
+    async def open(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        conn = await aiosqlite.connect(str(self.db_path))
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.executescript(SCHEMA_SQL)
+        await conn.commit()
+        self._conn = conn
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    # --- Accounts ---
+
+    async def create_account(
+        self,
+        *,
+        account_id: str,
+        provider: str,
+        label: str,
+        max_monthly_cu: float | None = None,
+    ) -> AccountRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO accounts (id, provider, label, status, max_monthly_cu, created_at)
+                VALUES (?, ?, ?, 'active', ?, ?)
+                """,
+                (account_id, provider, label, max_monthly_cu, ts),
+            )
+            await conn.commit()
+        acc = await self.get_account(account_id)
+        assert acc is not None
+        return acc
+
+    async def get_account(self, account_id: str) -> AccountRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at
+            FROM accounts WHERE id = ?
+            """,
+            (account_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_account(row) if row is not None else None
+
+    async def list_accounts(self) -> list[AccountRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at
+            FROM accounts ORDER BY created_at ASC
+            """
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_account(r) for r in rows]
+
+    async def update_account_status(
+        self,
+        account_id: str,
+        *,
+        status: AccountStatus | None = None,
+        email: str | None = None,
+        cu_balance: float | None = None,
+    ) -> bool:
+        conn = self._require_conn()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE accounts
+                SET status = COALESCE(?, status),
+                    email = COALESCE(?, email),
+                    cu_balance = COALESCE(?, cu_balance)
+                WHERE id = ?
+                RETURNING id
+                """,
+                (status.value if status is not None else None, email, cu_balance, account_id),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return row is not None
+
+    # --- Usage Snapshots ---
+
+    async def record_usage_snapshot(
+        self,
+        *,
+        account_id: str,
+        cu_balance: float,
+        usage_rate_per_hr: float,
+        active_assignments: int,
+    ) -> UsageSnapshot:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                INSERT INTO usage_snapshots (
+                    account_id, cu_balance, usage_rate_per_hr, active_assignments, sampled_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                RETURNING id
+                """,
+                (account_id, cu_balance, usage_rate_per_hr, active_assignments, ts),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.execute(
+                "UPDATE accounts SET cu_balance = ? WHERE id = ?",
+                (cu_balance, account_id),
+            )
+            await conn.commit()
+        return UsageSnapshot(
+            id=int(row[0]) if row else None,
+            account_id=account_id,
+            cu_balance=cu_balance,
+            usage_rate_per_hr=usage_rate_per_hr,
+            active_assignments=active_assignments,
+            sampled_at=ts,
+        )
+
+    async def latest_usage_snapshot(self, account_id: str) -> UsageSnapshot | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, account_id, cu_balance, usage_rate_per_hr, active_assignments, sampled_at
+            FROM usage_snapshots
+            WHERE account_id = ?
+            ORDER BY sampled_at DESC
+            LIMIT 1
+            """,
+            (account_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return UsageSnapshot(
+            id=int(row[0]),
+            account_id=str(row[1]),
+            cu_balance=float(row[2]),
+            usage_rate_per_hr=float(row[3]),
+            active_assignments=int(row[4]),
+            sampled_at=int(row[5]),
+        )
+
+    # --- Jobs ---
+
+    async def submit_job(
+        self,
+        *,
+        account_id: str,
+        idempotency_key: str,
+        payload: dict[str, Any],
+        template_name: str | None = None,
+        timeout_seconds: int = 300,
+        max_cu_budget: float = 2.0,
+        estimated_cu: float = 0.0,
+    ) -> tuple[JobRecord, bool]:
+        conn = self._require_conn()
+        ts = now_ms()
+        job_id = new_uuid()
+        p_hash = hash_payload(
+            {
+                "payload": payload,
+                "template_name": template_name,
+                "timeout_seconds": timeout_seconds,
+                "max_cu_budget": max_cu_budget,
+            }
+        )
+        p_json = json.dumps(payload, sort_keys=True)
+
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, account_id, idempotency_key, payload_hash, template_name,
+                    payload_json, status, timeout_seconds, max_cu_budget, estimated_cu,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, idempotency_key) DO NOTHING
+                RETURNING id
+                """,
+                (
+                    job_id,
+                    account_id,
+                    idempotency_key,
+                    p_hash,
+                    template_name,
+                    p_json,
+                    timeout_seconds,
+                    max_cu_budget,
+                    estimated_cu,
+                    ts,
+                    ts,
+                ),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            if row is not None:
+                await conn.commit()
+                created_job = await self.get_job(str(row[0]))
+                assert created_job is not None
+                return created_job, True
+
+            cur2 = await conn.execute(
+                """
+                SELECT id, payload_hash FROM jobs
+                WHERE account_id = ? AND idempotency_key = ?
+                """,
+                (account_id, idempotency_key),
+            )
+            existing = await cur2.fetchone()
+            await cur2.close()
+            await conn.commit()
+            if existing is None:
+                raise RuntimeError("Idempotent lookup failed after ON CONFLICT")
+            existing_id, existing_hash = str(existing[0]), str(existing[1])
+            if existing_hash != p_hash:
+                raise IdempotencyConflictError(
+                    f"idempotency_key={idempotency_key!r} reused with different payload"
+                )
+            existing_job = await self.get_job(existing_id)
+            assert existing_job is not None
+            return existing_job, False
+
+    async def claim_next_job(self, worker_id: str, lease_ttl_ms: int = 30_000) -> JobRecord | None:
+        conn = self._require_conn()
+        ts = now_ms()
+        exp = ts + lease_ttl_ms
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                SELECT j.id FROM jobs j
+                JOIN accounts a ON a.id = j.account_id
+                WHERE j.status = 'queued' AND a.status = 'active'
+                ORDER BY j.created_at ASC
+                LIMIT 1
+                """
+            )
+            picked = await cur.fetchone()
+            await cur.close()
+            if picked is None:
+                return None
+            picked_id = str(picked[0])
+            cur2 = await conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'provisioning',
+                    lease_owner = ?,
+                    lease_epoch = lease_epoch + 1,
+                    lease_expires_at = ?,
+                    started_at = COALESCE(started_at, ?),
+                    updated_at = ?
+                WHERE id = ?
+                  AND status = 'queued'
+                  AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+                RETURNING id, account_id, idempotency_key, payload_hash, template_name,
+                          payload_json, status, runtime_id, runtime_cleanup_state,
+                          attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
+                          timeout_seconds, max_cu_budget, estimated_cu,
+                          error_code, error_message, created_at, updated_at,
+                          started_at, finished_at
+                """,
+                (worker_id, exp, ts, ts, picked_id, ts),
+            )
+            row = await cur2.fetchone()
+            await cur2.close()
+            await conn.commit()
+            return self._row_to_job(row) if row is not None else None
+
+    async def heartbeat(
+        self, job_id: str, worker_id: str, lease_epoch: int, lease_ttl_ms: int = 30_000
+    ) -> bool:
+        conn = self._require_conn()
+        ts = now_ms()
+        exp = ts + lease_ttl_ms
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE jobs
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE id = ?
+                  AND lease_owner = ?
+                  AND lease_epoch = ?
+                  AND lease_expires_at >= ?
+                  AND status NOT IN ('succeeded','failed','cancelled','interrupted','unknown')
+                RETURNING id
+                """,
+                (exp, ts, job_id, worker_id, lease_epoch, ts),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return row is not None
+
+    async def fenced_transition(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        lease_epoch: int,
+        expected_statuses: tuple[JobStatus, ...],
+        new_status: JobStatus,
+        runtime_cleanup_state: CleanupState | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> bool:
+        """All worker state writes carry owner + epoch + expected status guards."""
+        conn = self._require_conn()
+        ts = now_ms()
+        finished_at = (
+            ts
+            if new_status
+            in (
+                JobStatus.SUCCEEDED,
+                JobStatus.FAILED,
+                JobStatus.CANCELLED,
+                JobStatus.INTERRUPTED,
+                JobStatus.UNKNOWN,
+            )
+            else None
+        )
+        expected_vals = {s.value for s in expected_statuses}
+        async with self._write_lock:
+            cur_chk = await conn.execute(
+                """
+                SELECT status FROM jobs
+                WHERE id = ? AND lease_owner = ? AND lease_epoch = ? AND lease_expires_at >= ?
+                """,
+                (job_id, worker_id, lease_epoch, ts),
+            )
+            row_chk = await cur_chk.fetchone()
+            await cur_chk.close()
+            if row_chk is None or str(row_chk[0]) not in expected_vals:
+                return False
+
+            cur = await conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?,
+                    runtime_cleanup_state = COALESCE(?, runtime_cleanup_state),
+                    error_code = COALESCE(?, error_code),
+                    error_message = COALESCE(?, error_message),
+                    finished_at = COALESCE(?, finished_at),
+                    updated_at = ?
+                WHERE id = ?
+                  AND lease_owner = ?
+                  AND lease_epoch = ?
+                  AND lease_expires_at >= ?
+                  AND status = ?
+                RETURNING id
+                """,
+                (
+                    new_status.value,
+                    runtime_cleanup_state.value if runtime_cleanup_state is not None else None,
+                    error_code,
+                    error_message,
+                    finished_at,
+                    ts,
+                    job_id,
+                    worker_id,
+                    lease_epoch,
+                    ts,
+                    str(row_chk[0]),
+                ),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return row is not None
+
+    async def request_cancel(self, job_id: str) -> JobRecord | None:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            cur_q = await conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancelled',
+                    runtime_cleanup_state = 'released',
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'queued'
+                RETURNING id
+                """,
+                (ts, ts, job_id),
+            )
+            row_q = await cur_q.fetchone()
+            await cur_q.close()
+            if row_q is not None:
+                await conn.commit()
+                return await self.get_job(job_id)
+
+            cur = await conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancel_requested',
+                    runtime_cleanup_state = CASE
+                        WHEN runtime_cleanup_state = 'active' THEN 'cleanup_pending'
+                        ELSE runtime_cleanup_state
+                    END,
+                    updated_at = ?
+                WHERE id = ?
+                  AND status IN ('provisioning','uploading','running','downloading')
+                RETURNING id
+                """,
+                (ts, job_id),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return await self.get_job(job_id) if row is not None else None
+
+    async def get_job(self, job_id: str) -> JobRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, account_id, idempotency_key, payload_hash, template_name,
+                   payload_json, status, runtime_id, runtime_cleanup_state,
+                   attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
+                   timeout_seconds, max_cu_budget, estimated_cu,
+                   error_code, error_message, created_at, updated_at,
+                   started_at, finished_at
+            FROM jobs WHERE id = ?
+            """,
+            (job_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_job(row) if row is not None else None
+
+    async def list_jobs(self, limit: int = 50) -> list[JobRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, account_id, idempotency_key, payload_hash, template_name,
+                   payload_json, status, runtime_id, runtime_cleanup_state,
+                   attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
+                   timeout_seconds, max_cu_budget, estimated_cu,
+                   error_code, error_message, created_at, updated_at,
+                   started_at, finished_at
+            FROM jobs ORDER BY created_at DESC LIMIT ?
+            """,
+            (limit,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_job(r) for r in rows]
+
+    # --- Runtimes ---
+
+    async def write_ahead_runtime(
+        self,
+        *,
+        account_id: str,
+        job_id: str,
+        attempt_token: str,
+        worker_id: str,
+        lease_epoch: int,
+        accelerator: str,
+    ) -> RuntimeRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        rt_id = new_uuid()
+        async with self._write_lock:
+            cur_job = await conn.execute(
+                """
+                UPDATE jobs
+                SET runtime_id = ?, runtime_cleanup_state = 'active', updated_at = ?
+                WHERE id = ?
+                  AND lease_owner = ?
+                  AND lease_epoch = ?
+                  AND lease_expires_at >= ?
+                RETURNING id
+                """,
+                (rt_id, ts, job_id, worker_id, lease_epoch, ts),
+            )
+            hit = await cur_job.fetchone()
+            await cur_job.close()
+            if hit is None:
+                await conn.rollback()
+                raise LeaseLostError(f"Lease lost before write_ahead_runtime for job {job_id}")
+
+            await conn.execute(
+                """
+                INSERT INTO runtimes (
+                    id, account_id, job_id, attempt_token, lease_epoch,
+                    accelerator, state, created_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'creating', ?, ?)
+                """,
+                (rt_id, account_id, job_id, attempt_token, lease_epoch, accelerator, ts, ts),
+            )
+            await conn.commit()
+        rt = await self.get_runtime(rt_id)
+        assert rt is not None
+        return rt
+
+    async def bind_provider_runtime_id(
+        self, runtime_id: str, provider_runtime_id: str
+    ) -> None:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                UPDATE runtimes
+                SET provider_runtime_id = ?, state = 'active', last_seen_at = ?
+                WHERE id = ?
+                """,
+                (provider_runtime_id, ts, runtime_id),
+            )
+            await conn.commit()
+
+    async def update_runtime_state(
+        self, runtime_id: str, state: RuntimeState, *, stopped: bool = False
+    ) -> None:
+        conn = self._require_conn()
+        ts = now_ms()
+        stopped_at = ts if stopped else None
+        async with self._write_lock:
+            await conn.execute(
+                """
+                UPDATE runtimes
+                SET state = ?, last_seen_at = ?, stopped_at = COALESCE(?, stopped_at)
+                WHERE id = ?
+                """,
+                (state.value, ts, stopped_at, runtime_id),
+            )
+            await conn.commit()
+
+    async def get_runtime(self, runtime_id: str) -> RuntimeRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, account_id, job_id, attempt_token, provider_runtime_id,
+                   lease_epoch, accelerator, state, created_at, last_seen_at, stopped_at
+            FROM runtimes WHERE id = ?
+            """,
+            (runtime_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_runtime(row) if row is not None else None
+
+    async def list_runtimes(self, active_only: bool = False) -> list[RuntimeRecord]:
+        conn = self._require_conn()
+        sql = """
+            SELECT id, account_id, job_id, attempt_token, provider_runtime_id,
+                   lease_epoch, accelerator, state, created_at, last_seen_at, stopped_at
+            FROM runtimes
+        """
+        if active_only:
+            sql += " WHERE state IN ('creating','active','stopping','orphan','unknown')"
+        sql += " ORDER BY created_at DESC"
+        cur = await conn.execute(sql)
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_runtime(r) for r in rows]
+
+    async def find_expired_in_flight_jobs(self, current_ms: int | None = None) -> list[JobRecord]:
+        conn = self._require_conn()
+        ts = current_ms if current_ms is not None else now_ms()
+        cur = await conn.execute(
+            """
+            SELECT id, account_id, idempotency_key, payload_hash, template_name,
+                   payload_json, status, runtime_id, runtime_cleanup_state,
+                   attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
+                   timeout_seconds, max_cu_budget, estimated_cu,
+                   error_code, error_message, created_at, updated_at,
+                   started_at, finished_at
+            FROM jobs
+            WHERE status IN (
+                'provisioning','uploading','running',
+                'downloading','stopping','cancel_requested'
+            )
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at < ?
+            """,
+            (ts,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_job(r) for r in rows]
+
+    async def claim_expired_job_for_reconcile(
+        self,
+        job_id: str,
+        *,
+        expected_epoch: int,
+        reconciler_id: str,
+        lease_ttl_ms: int = 30_000,
+        current_ms: int | None = None,
+    ) -> int | None:
+        """Atomically take ownership of an expired in-flight job by bumping lease_epoch."""
+        conn = self._require_conn()
+        ts = current_ms if current_ms is not None else now_ms()
+        exp = ts + lease_ttl_ms
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE jobs
+                SET lease_owner = ?,
+                    lease_epoch = lease_epoch + 1,
+                    lease_expires_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND lease_epoch = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at < ?
+                  AND status IN (
+                      'provisioning','uploading','running',
+                      'downloading','stopping','cancel_requested'
+                  )
+                RETURNING lease_epoch
+                """,
+                (reconciler_id, exp, ts, job_id, expected_epoch, ts),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return int(row[0]) if row is not None else None
+
+    async def mark_job_reconciled(
+        self,
+        job_id: str,
+        *,
+        reconciler_id: str,
+        expected_epoch: int,
+        status: JobStatus,
+        cleanup_state: CleanupState,
+        error_code: str,
+        error_message: str,
+    ) -> bool:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?,
+                    runtime_cleanup_state = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE id = ? AND lease_owner = ? AND lease_epoch = ?
+                RETURNING id
+                """,
+                (
+                    status.value,
+                    cleanup_state.value,
+                    error_code,
+                    error_message,
+                    ts,
+                    ts,
+                    job_id,
+                    reconciler_id,
+                    expected_epoch,
+                ),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return row is not None
+
+    # --- Events ---
+
+    async def append_event(self, job_id: str, event_type: str, detail: dict[str, Any]) -> None:
+        conn = self._require_conn()
+        detail_str = json.dumps(detail, sort_keys=True, ensure_ascii=False)
+        if len(detail_str) > 4096:
+            detail_str = detail_str[:4090] + '"}'
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO job_events (job_id, event_type, detail_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (job_id, event_type, detail_str, now_ms()),
+            )
+            await conn.commit()
+
+    # --- Artifacts ---
+
+    async def create_artifact(
+        self,
+        *,
+        job_id: str,
+        direction: str,
+        filename: str,
+        rel_path: str,
+        size_bytes: int,
+        sha256: str,
+        expires_at: int | None = None,
+    ) -> ArtifactRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        art_id = new_uuid()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO artifacts (
+                    id, job_id, direction, filename, rel_path,
+                    size_bytes, sha256, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (art_id, job_id, direction, filename, rel_path, size_bytes, sha256, ts, expires_at),
+            )
+            await conn.commit()
+        art = await self.get_artifact(art_id)
+        assert art is not None
+        return art
+
+    async def get_artifact(self, artifact_id: str) -> ArtifactRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, job_id, direction, filename, rel_path,
+                   size_bytes, sha256, created_at, expires_at
+            FROM artifacts WHERE id = ?
+            """,
+            (artifact_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return ArtifactRecord(
+            id=str(row[0]),
+            job_id=str(row[1]),
+            direction="input" if str(row[2]) == "input" else "output",
+            filename=str(row[3]),
+            rel_path=str(row[4]),
+            size_bytes=int(row[5]),
+            sha256=str(row[6]),
+            created_at=int(row[7]),
+            expires_at=int(row[8]) if row[8] is not None else None,
+        )
+
+    async def list_job_artifacts(self, job_id: str) -> list[ArtifactRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, job_id, direction, filename, rel_path,
+                   size_bytes, sha256, created_at, expires_at
+            FROM artifacts WHERE job_id = ? ORDER BY created_at ASC
+            """,
+            (job_id,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [
+            ArtifactRecord(
+                id=str(r[0]),
+                job_id=str(r[1]),
+                direction="input" if str(r[2]) == "input" else "output",
+                filename=str(r[3]),
+                rel_path=str(r[4]),
+                size_bytes=int(r[5]),
+                sha256=str(r[6]),
+                created_at=int(r[7]),
+                expires_at=int(r[8]) if r[8] is not None else None,
+            )
+            for r in rows
+        ]
+
+    # --- API Keys ---
+
+    async def create_api_key(
+        self, *, name: str, key_prefix: str, key_hash: str, scopes: list[str]
+    ) -> ApiKeyRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        key_id = new_uuid()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO api_keys (id, name, key_prefix, key_hash, scopes_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (key_id, name, key_prefix, key_hash, json.dumps(scopes), ts),
+            )
+            await conn.commit()
+        return ApiKeyRecord(
+            id=key_id, name=name, key_prefix=key_prefix, scopes=scopes, created_at=ts
+        )
+
+    async def find_active_api_key_by_hash(self, key_hash: str) -> ApiKeyRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, key_prefix, scopes_json, revoked_at, created_at
+            FROM api_keys
+            WHERE key_hash = ? AND revoked_at IS NULL
+            """,
+            (key_hash,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return ApiKeyRecord(
+            id=str(row[0]),
+            name=str(row[1]),
+            key_prefix=str(row[2]),
+            scopes=list(json.loads(str(row[3]))),
+            revoked_at=int(row[4]) if row[4] is not None else None,
+            created_at=int(row[5]),
+        )
+
+    # --- Row Mappers ---
+
+    @staticmethod
+    def _row_to_account(row: Any) -> AccountRecord:
+        return AccountRecord(
+            id=str(row[0]),
+            provider=str(row[1]),
+            label=str(row[2]),
+            email=str(row[3]) if row[3] is not None else None,
+            status=AccountStatus(str(row[4])),
+            cu_balance=float(row[5]) if row[5] is not None else None,
+            max_monthly_cu=float(row[6]) if row[6] is not None else None,
+            created_at=int(row[7]),
+        )
+
+    @staticmethod
+    def _row_to_job(row: Any) -> JobRecord:
+        return JobRecord(
+            id=str(row[0]),
+            account_id=str(row[1]),
+            idempotency_key=str(row[2]),
+            payload_hash=str(row[3]),
+            template_name=str(row[4]) if row[4] is not None else None,
+            payload=dict(json.loads(str(row[5]))),
+            status=JobStatus(str(row[6])),
+            runtime_id=str(row[7]) if row[7] is not None else None,
+            runtime_cleanup_state=CleanupState(str(row[8])),
+            attempt=int(row[9]),
+            max_attempts=int(row[10]),
+            lease_owner=str(row[11]) if row[11] is not None else None,
+            lease_epoch=int(row[12]),
+            lease_expires_at=int(row[13]) if row[13] is not None else None,
+            timeout_seconds=int(row[14]),
+            max_cu_budget=float(row[15]),
+            estimated_cu=float(row[16]),
+            error_code=str(row[17]) if row[17] is not None else None,
+            error_message=str(row[18]) if row[18] is not None else None,
+            created_at=int(row[19]),
+            updated_at=int(row[20]),
+            started_at=int(row[21]) if row[21] is not None else None,
+            finished_at=int(row[22]) if row[22] is not None else None,
+        )
+
+    @staticmethod
+    def _row_to_runtime(row: Any) -> RuntimeRecord:
+        return RuntimeRecord(
+            id=str(row[0]),
+            account_id=str(row[1]),
+            job_id=str(row[2]) if row[2] is not None else None,
+            attempt_token=str(row[3]),
+            provider_runtime_id=str(row[4]) if row[4] is not None else None,
+            lease_epoch=int(row[5]),
+            accelerator=str(row[6]),
+            state=RuntimeState(str(row[7])),
+            created_at=int(row[8]),
+            last_seen_at=int(row[9]),
+            stopped_at=int(row[10]) if row[10] is not None else None,
+        )

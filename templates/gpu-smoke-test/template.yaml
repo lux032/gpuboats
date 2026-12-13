@@ -1,0 +1,22 @@
+name: gpu-smoke-test
+version: "1.0.0"
+description: Verify remote Colab CPU/GPU runtime, CUDA availability, and artifact output.
+entrypoint: run.py
+recommended_accelerators:
+  - CPU
+  - T4
+  - L4
+default_timeout_seconds: 180
+max_timeout_seconds: 600
+estimated_cu_per_hour:
+  CPU: 0.10
+  T4: 1.96
+  L4: 4.82
+inputs: []
+outputs:
+  - filename: smoke_result.json
+    remote_path: /content/smoke_result.json
+parameters:
+  type: object
+  properties: {}
+  additionalProperties: false

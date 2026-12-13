@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Instrument Serif", "Noto Serif SC", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-ink: var(--fg-ink);
+  --color-muted: var(--fg-muted);
+  --color-hairline: var(--border-hairline);
+  --color-signal: var(--accent-signal);
+  --color-signal-soft: var(--accent-signal-soft);
+  --color-ok: var(--status-ok);
+  --color-warn: var(--status-warn);
+  --color-danger: var(--status-danger);
+}
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #F6F4EE;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #ECE9E0;
+  --fg-ink: #151412;
+  --fg-muted: #5C584F;
+  --border-hairline: #DED9CD;
+  --accent-signal: #C24523;
+  --accent-signal-soft: #F9E7E1;
+  --status-ok: #1B6B4F;
+  --status-warn: #A86400;
+  --status-danger: #B3262E;
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #100F0D;
+  --bg-surface: #181714;
+  --bg-subtle: #22201C;
+  --fg-ink: #F2EFE8;
+  --fg-muted: #A19B8F;
+  --border-hairline: #2C2924;
+  --accent-signal: #E66945;
+  --accent-signal-soft: #2E1D17;
+  --status-ok: #38A87E;
+  --status-warn: #E29B2B;
+  --status-danger: #E55A62;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--fg-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  caret-color: var(--accent-signal);
+}
+
+::selection {
+  background-color: var(--accent-signal-soft);
+  color: var(--accent-signal);
+}
+
+/* Calibrated custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-hairline) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--border-hairline);
+  border-radius: 999px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-signal);
+  outline-offset: 2px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes surface-reveal {
+  from {
+    opacity: 0.01;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-surface {
+  animation: surface-reveal 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}

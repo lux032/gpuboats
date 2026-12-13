@@ -1,0 +1,299 @@
+"""FastAPI v1 REST + SSE routes delegating strictly to ControlPlaneServices."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, File, Header, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from sse_starlette.sse import EventSourceResponse
+
+from colab_casa.models import (
+    TERMINAL_JOB_STATUSES,
+    AccountRecord,
+    ApiKeyRecord,
+    ArtifactRecord,
+    CreateAccountRequest,
+    CreateApiKeyRequest,
+    CreateApiKeyResponse,
+    ErrorResponse,
+    JobRecord,
+    RunTemplateRequest,
+    RuntimeRecord,
+    SubmitJobRequest,
+    TemplateInfo,
+    UsageSnapshot,
+)
+from colab_casa.services import ControlPlaneServices, ServiceError
+
+router = APIRouter()
+
+
+def get_services(request: Request) -> ControlPlaneServices:
+    return request.app.state.services  # type: ignore[no-any-return]
+
+
+def require_scope(scope: str | None = None) -> Any:
+    async def _dep(
+        services: Annotated[ControlPlaneServices, Depends(get_services)],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> ApiKeyRecord:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise ServiceError(
+                "UNAUTHORIZED", "Missing Bearer API key", status_code=401
+            )
+        token = authorization[7:].strip()
+        return await services.authenticate_api_key(token, required_scope=scope)
+
+    return Depends(_dep)
+
+
+async def service_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, ServiceError)
+    body = ErrorResponse(
+        error_code=exc.error_code, message=exc.message, retryable=exc.retryable
+    )
+    return JSONResponse(status_code=exc.status_code, content=body.model_dump())
+
+
+@router.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@router.get("/api/v1/providers")
+async def list_providers(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": cap.name,
+            "supports_usage_query": cap.supports_usage_query,
+            "supports_named_sessions": cap.supports_named_sessions,
+            "accelerators": list(cap.accelerators),
+        }
+        for cap in services.list_providers()
+    ]
+
+
+@router.post("/api/v1/api-keys", response_model=CreateApiKeyResponse, status_code=201)
+async def create_api_key(
+    req: CreateApiKeyRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("admin")],
+) -> CreateApiKeyResponse:
+    return await services.create_api_key(req)
+
+
+@router.post("/api/v1/accounts", response_model=AccountRecord, status_code=201)
+async def create_account(
+    req: CreateAccountRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("admin")],
+) -> AccountRecord:
+    return await services.create_account(req)
+
+
+@router.get("/api/v1/accounts", response_model=list[AccountRecord])
+async def list_accounts(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> list[AccountRecord]:
+    return await services.list_accounts()
+
+
+@router.post("/api/v1/accounts/{account_id}/usage/sync", response_model=UsageSnapshot)
+async def sync_account_usage(
+    account_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> UsageSnapshot:
+    return await services.sync_account_usage(account_id)
+
+
+@router.post("/api/v1/accounts/{account_id}/unfreeze", response_model=AccountRecord)
+async def unfreeze_account(
+    account_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("admin")],
+) -> AccountRecord:
+    return await services.unfreeze_account(account_id)
+
+
+@router.get("/api/v1/templates", response_model=list[TemplateInfo])
+async def list_templates(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> list[TemplateInfo]:
+    return services.list_templates()
+
+
+@router.get("/api/v1/templates/{name}", response_model=TemplateInfo)
+async def get_template(
+    name: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> TemplateInfo:
+    return services.get_template(name)
+
+
+@router.post("/api/v1/templates/{name}/run", response_model=JobRecord, status_code=202)
+async def run_template(
+    name: str,
+    req: RunTemplateRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
+) -> JobRecord:
+    job, _created = await services.run_template(name, req)
+    return job
+
+
+@router.post("/api/v1/jobs/{job_id}/artifacts", response_model=ArtifactRecord, status_code=201)
+async def upload_job_artifact(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
+    file: Annotated[UploadFile, File(...)],
+) -> ArtifactRecord:
+    max_bytes = services.settings.max_artifact_bytes
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65_536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ServiceError(
+                "ARTIFACT_TOO_LARGE",
+                f"Artifact exceeds max size of {max_bytes} bytes",
+                status_code=413,
+            )
+        chunks.append(chunk)
+    return await services.upload_job_artifact(
+        job_id, file.filename or "upload.bin", b"".join(chunks)
+    )
+
+
+@router.get("/api/v1/jobs/{job_id}/artifacts", response_model=list[ArtifactRecord])
+async def list_job_artifacts(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> list[ArtifactRecord]:
+    return await services.list_job_artifacts(job_id)
+
+
+@router.get("/api/v1/artifacts/{artifact_id}/download")
+async def download_artifact(
+    artifact_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> FileResponse:
+    art, path = await services.get_artifact_file(artifact_id)
+    return FileResponse(path=path, filename=art.filename, media_type="application/octet-stream")
+
+
+@router.post("/api/v1/jobs", response_model=JobRecord, status_code=202)
+async def submit_job(
+    req: SubmitJobRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
+) -> JobRecord:
+    job, _created = await services.submit_job(req)
+    return job
+
+
+@router.get("/api/v1/jobs", response_model=list[JobRecord])
+async def list_jobs(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[JobRecord]:
+    return await services.list_jobs(limit=limit)
+
+
+@router.get("/api/v1/jobs/{job_id}", response_model=JobRecord)
+async def get_job(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> JobRecord:
+    return await services.get_job(job_id)
+
+
+@router.post("/api/v1/jobs/{job_id}/cancel", response_model=JobRecord)
+async def cancel_job(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
+) -> JobRecord:
+    return await services.cancel_job(job_id)
+
+
+@router.get("/api/v1/jobs/{job_id}/logs")
+async def get_job_logs(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit_bytes: Annotated[int, Query(ge=1, le=262_144)] = 65_536,
+) -> dict[str, Any]:
+    await services.get_job(job_id)
+    content, next_offset = services.read_job_logs(job_id, offset=offset, limit_bytes=limit_bytes)
+    return {"job_id": job_id, "offset": offset, "next_offset": next_offset, "content": content}
+
+
+@router.get("/api/v1/jobs/{job_id}/logs/stream")
+async def stream_job_logs(
+    job_id: str,
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> EventSourceResponse:
+    await services.get_job(job_id)
+
+    async def _event_gen() -> AsyncGenerator[dict[str, str]]:
+        offset = 0
+        while not await request.is_disconnected():
+            while True:
+                content, next_offset = services.read_job_logs(job_id, offset=offset)
+                if not content:
+                    break
+                offset = next_offset
+                yield {"event": "log", "data": content}
+            job = await services.get_job(job_id)
+            if job.status in TERMINAL_JOB_STATUSES:
+                # Drain any remaining tail written right before terminal transition
+                while True:
+                    content, next_offset = services.read_job_logs(job_id, offset=offset)
+                    if not content:
+                        break
+                    offset = next_offset
+                    yield {"event": "log", "data": content}
+                yield {"event": "done", "data": job.status.value}
+                break
+            await asyncio.sleep(0.25)
+
+    return EventSourceResponse(_event_gen())
+
+
+@router.get("/api/v1/runtimes", response_model=list[RuntimeRecord])
+async def list_runtimes(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+    active_only: bool = False,
+) -> list[RuntimeRecord]:
+    return await services.list_runtimes(active_only=active_only)
+
+
+@router.post("/api/v1/runtimes/{runtime_id}/stop", response_model=RuntimeRecord)
+async def stop_runtime(
+    runtime_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:write")],
+) -> RuntimeRecord:
+    return await services.stop_runtime(runtime_id)

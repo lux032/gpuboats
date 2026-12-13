@@ -1,0 +1,18 @@
+RC=0
+---STDOUT---
+Auth provider: oauth2
+Email:         user@example.com
+Audience:      764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com
+Expires in:    59m
+Scopes:
+  - email
+  - https://www.googleapis.com/auth/cloud-platform
+  - https://www.googleapis.com/auth/colaboratory
+  - https://www.googleapis.com/auth/drive.file
+  - https://www.googleapis.com/auth/userinfo.email
+  - https://www.googleapis.com/auth/userinfo.profile
+  - openid
+  - profile
+
+---STDERR---
+

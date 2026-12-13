@@ -1,0 +1,8 @@
+RC=0
+---STDOUT---
+Current balance: 2540.23 compute units
+Usage rate: 0.00/hr
+Active assignments: 0
+
+---STDERR---
+

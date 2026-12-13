@@ -1,0 +1,78 @@
+"""Remote Colab embedding-batch prototype with pinned install and manifest verification."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _on_timeout(_signum: int, _frame: object) -> None:
+    print("REMOTE_TIMEOUT_EXCEEDED", flush=True)
+    sys.exit(124)
+
+
+timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "600"))
+signal.signal(signal.SIGALRM, _on_timeout)
+signal.alarm(timeout_s)
+
+model_name = os.environ.get("CASA_MODEL_NAME", "BAAI/bge-small-zh-v1.5")
+batch_size = int(os.environ.get("CASA_BATCH_SIZE", "16"))
+normalize = os.environ.get("CASA_NORMALIZE", "true").lower() == "true"
+
+t0 = time.time()
+try:
+    import sentence_transformers  # noqa: F401
+except ImportError:
+    print("Installing pinned sentence-transformers==3.4.1 ...", flush=True)
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", "-q", "sentence-transformers==3.4.1"],
+    )
+
+import torch
+from sentence_transformers import SentenceTransformer
+
+input_path = Path("/content/input.jsonl")
+records = [
+    json.loads(line)
+    for line in input_path.read_text(encoding="utf-8").splitlines()
+    if line.strip()
+]
+texts = [str(r["text"]) for r in records]
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print(f"Loading {model_name} on {device} for {len(texts)} rows...", flush=True)
+
+model = SentenceTransformer(model_name, device=device)
+vectors = model.encode(
+    texts,
+    batch_size=batch_size,
+    normalize_embeddings=normalize,
+    show_progress_bar=False,
+)
+
+out_path = Path("/content/embeddings.jsonl")
+with out_path.open("w", encoding="utf-8") as f:
+    for rec, vec in zip(records, vectors, strict=True):
+        f.write(
+            json.dumps({"id": rec["id"], "embedding": vec.tolist()}, ensure_ascii=False)
+            + "\n"
+        )
+
+dim = int(vectors.shape[1]) if len(vectors) > 0 else 0
+manifest = {
+    "status": "ok",
+    "model_name": model_name,
+    "device": device,
+    "count": len(records),
+    "dimension": dim,
+    "normalize": normalize,
+    "elapsed_seconds": round(time.time() - t0, 3),
+}
+Path("/content/manifest.json").write_text(
+    json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+)
+print(json.dumps(manifest, ensure_ascii=False), flush=True)
