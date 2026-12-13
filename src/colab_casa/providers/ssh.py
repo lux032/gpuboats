@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import os
 import re
 import shlex
-import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from colab_casa.providers._exec import run_sanitized_subprocess
 from colab_casa.providers.base import (
     ExecResult,
     ProviderCapabilities,
@@ -175,88 +173,13 @@ class SSHProvider:
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
     ) -> ExecResult:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        stdout_lines: list[str] = []
-        stderr_lines: list[str] = []
-        log_fp = None
-        if job_id is not None:
-            self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            log_path = self.log_dir / f"{job_id}.log"
-            log_fp = log_path.open("a", encoding="utf-8")
-
-        async def _pump(
-            stream: asyncio.StreamReader | None, bucket: list[str], prefix: str
-        ) -> None:
-            if stream is None:
-                return
-            while True:
-                raw = await stream.readline()
-                if not raw:
-                    break
-                clean = sanitizer.sanitize_line(raw.decode("utf-8", errors="replace"))
-                bucket.append(clean)
-                if log_fp is not None:
-                    log_fp.write(f"{prefix}{clean}")
-                    log_fp.flush()
-
-        async def _terminate_group() -> None:
-            if proc.returncode is not None:
-                return
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-
-        timed_out = False
-        cancelled = False
-        try:
-            pumps = asyncio.gather(
-                _pump(proc.stdout, stdout_lines, ""),
-                _pump(proc.stderr, stderr_lines, "[stderr] "),
-            )
-            wait_task = asyncio.create_task(proc.wait())
-            if cancel_event is not None:
-                cancel_task = asyncio.create_task(cancel_event.wait())
-                done, pending = await asyncio.wait(
-                    {wait_task, cancel_task},
-                    timeout=timeout_seconds,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for p in pending:
-                    p.cancel()
-                if not done:
-                    timed_out = True
-                    await _terminate_group()
-                elif cancel_task in done and cancel_event.is_set():
-                    cancelled = True
-                    await _terminate_group()
-            else:
-                try:
-                    await asyncio.wait_for(wait_task, timeout=timeout_seconds)
-                except TimeoutError:
-                    timed_out = True
-                    await _terminate_group()
-            await pumps
-        finally:
-            if log_fp is not None:
-                log_fp.close()
-
-        return ExecResult(
-            returncode=proc.returncode if proc.returncode is not None else -1,
-            stdout="".join(stdout_lines),
-            stderr="".join(stderr_lines),
-            timed_out=timed_out,
-            cancelled=cancelled,
+        return await run_sanitized_subprocess(
+            argv,
+            sanitizer=sanitizer,
+            log_dir=self.log_dir,
+            job_id=job_id,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
         )
 
     async def _run_ssh(

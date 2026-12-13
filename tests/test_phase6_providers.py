@@ -45,10 +45,14 @@ def test_vault_secret_json_and_credential_validators(tmp_path: Path) -> None:
     for line in FAKE_PEM.splitlines():
         assert "FAKEKEYDATA1234567890" not in san.sanitize_line(line)
 
-    # RunPod validator enforces allowlisted https://api.runpod.io host
+    # RunPod validator enforces allowlisted https://api.runpod.io host & rejects blank known_hosts
     with pytest.raises(ValueError, match=r"api\.runpod\.io"):
         validate_runpod_credentials(
             {"api_key": "rpa_1234567890abcdef", "endpoint_url": "https://evil.example.com/graphql"}
+        )
+    with pytest.raises(ValueError, match="ssh_known_hosts"):
+        validate_runpod_credentials(
+            {"api_key": "rpa_1234567890abcdef", "ssh_known_hosts": "   "}
         )
 
     # SSH validator blocks host option injection and missing known_hosts
@@ -291,3 +295,134 @@ def test_multi_provider_rest_routing_and_vault_encryption(tmp_path: Path) -> Non
         )
         assert r_bad_tpl.status_code == 422
         assert r_bad_tpl.json()["error_code"] == "UNSUPPORTED_ACCELERATOR"
+
+
+@pytest.mark.asyncio
+async def test_runpod_pod_ssh_execution_tofu_and_cleanup(tmp_path: Path) -> None:
+    vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "shm")
+    pub_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRunPodKey user@host"
+    vault.save_account_secret_json(
+        "acc-rp-ssh",
+        "runpod",
+        {
+            "api_key": "rpa_runpodsshsecret99999",
+            "cloud_type": "COMMUNITY",
+            "ssh_private_key_pem": FAKE_PEM,
+            "ssh_public_key": pub_key,
+        },
+    )
+    pods: dict[str, dict[str, object]] = {}
+    poll_count = 0
+    captured_env: list[dict[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        body = json.loads(request.content.decode("utf-8"))
+        q = str(body.get("query", ""))
+        variables = body.get("variables") or {}
+        if "podFindAndDeployOnDemand" in q:
+            inp = variables["input"]
+            captured_env.extend(inp.get("env") or [])
+            pid = "pod-ssh-777"
+            pods[pid] = {"id": pid, "name": inp["name"], "desiredStatus": "RUNNING"}
+            return httpx.Response(200, json={"data": {"podFindAndDeployOnDemand": pods[pid]}})
+        if "podTerminate" in q:
+            pods.pop(variables["input"]["podId"], None)
+            return httpx.Response(200, json={"data": {"podTerminate": None}})
+        if "pod(input:" in q:
+            poll_count += 1
+            ports = (
+                []
+                if poll_count == 1
+                else [
+                    {
+                        "ip": "93.184.216.34",
+                        "isIpPublic": True,
+                        "privatePort": 22,
+                        "publicPort": 31222,
+                        "type": "tcp",
+                    }
+                ]
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "pod": {
+                            "id": "pod-ssh-777",
+                            "desiredStatus": "RUNNING",
+                            "runtime": {"uptimeInSeconds": 12, "ports": ports},
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, json={"data": {"myself": {"pods": list(pods.values())}}})
+
+    args_log = tmp_path / "rp_ssh_args.log"
+    fake_ssh = tmp_path / "fake_rp_ssh.sh"
+    fake_ssh.write_text(
+        f"#!/bin/sh\necho \"$@\" >> {args_log}\n"
+        "echo \"ran ok leak=rpa_runpodsshsecret99999 FAKEKEYDATA1234567890\"\n",
+        encoding="utf-8",
+    )
+    fake_scp = tmp_path / "fake_rp_scp.sh"
+    fake_scp.write_text(f"#!/bin/sh\necho \"SCP $@\" >> {args_log}\n", encoding="utf-8")
+    os.chmod(fake_ssh, stat.S_IRWXU)
+    os.chmod(fake_scp, stat.S_IRWXU)
+
+    rp = RunPodProvider(
+        vault,
+        tmp_path / "logs",
+        transport=httpx.MockTransport(_handler),
+        ssh_bin=str(fake_ssh),
+        scp_bin=str(fake_scp),
+        ready_timeout_seconds=10,
+        poll_interval_seconds=0.01,
+    )
+    pod_id = await rp.create_runtime("acc-rp-ssh", "casa-rp-run1", "L4", job_id="job-rp-ssh")
+    assert pod_id == "pod-ssh-777"
+    assert {"key": "PUBLIC_KEY", "value": pub_key} in captured_env
+
+    in_file = tmp_path / "input.jsonl"
+    in_file.write_text('{"id":1}\n', encoding="utf-8")
+    up_res = await rp.upload(
+        "acc-rp-ssh", "casa-rp-run1", in_file, "/content/input.jsonl", job_id="job-rp-ssh"
+    )
+    assert up_res.returncode == 0
+    assert poll_count == 2
+
+    script = tmp_path / "run.py"
+    script.write_text("print('gpu ok')\n", encoding="utf-8")
+    ex_res = await rp.execute_script(
+        "acc-rp-ssh",
+        "casa-rp-run1",
+        script,
+        job_id="job-rp-ssh",
+        env_vars={"CASA_BATCH_SIZE": "32"},
+    )
+    assert ex_res.returncode == 0
+
+    out_file = tmp_path / "out.json"
+    dl_res = await rp.download(
+        "acc-rp-ssh", "casa-rp-run1", "/content/manifest.json", out_file, job_id="job-rp-ssh"
+    )
+    assert dl_res.returncode == 0
+
+    # Verify strict TOFU host key checking, GlobalKnownHostsFile isolation, public IP/port
+    recorded = args_log.read_text(encoding="utf-8")
+    assert "GlobalKnownHostsFile=/dev/null" in recorded
+    assert "StrictHostKeyChecking=accept-new" in recorded
+    assert "root@93.184.216.34" in recorded
+    assert "31222" in recorded
+    assert "runpod-kh-pod-ssh-777-" in recorded
+
+    disk_log = (tmp_path / "logs" / "job-rp-ssh.log").read_text(encoding="utf-8")
+    assert "rpa_runpodsshsecret99999" not in disk_log
+    assert "FAKEKEYDATA1234567890" not in disk_log
+
+    # Stop by endpoint_id must also clear session mapping & wipe TOFU known_hosts + tmpfs dirs
+    stop_res = await rp.stop_runtime("acc-rp-ssh", pod_id, job_id="job-rp-ssh")
+    assert stop_res.returncode == 0
+    assert ("acc-rp-ssh", "casa-rp-run1") not in rp._session_pod_ids
+    assert list((tmp_path / "shm").iterdir()) == []
+
