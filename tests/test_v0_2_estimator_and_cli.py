@@ -24,8 +24,20 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 @pytest.mark.asyncio
 async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
     presets = list_model_presets()
-    assert len(presets) >= 5
-    assert any(p.id == "BAAI/bge-m3" for p in presets)
+    assert len(presets) >= 28
+    preset_ids = {p.id for p in presets}
+    for required_id in (
+        "BAAI/bge-m3",
+        "google/embeddinggemma-2",
+        "LiquidAI/LFM3-1.7B",
+        "microsoft/Phi-4-mini-instruct",
+        "HuggingFaceTB/SmolLM3-3B",
+        "mistralai/Ministral-3-8B-Instruct-2512",
+        "tencent/Hy-MT3-7B",
+        "inclusionAI/Ming-Image-0.2-Design",
+        "Systran/faster-whisper-large-v3",
+    ):
+        assert required_id in preset_ids
 
     # 1. Preset embedding model fits T4 easily
     res_emb = await estimate_model_fit(

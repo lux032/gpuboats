@@ -13,6 +13,7 @@ import type {
   ModelEndpointRecord,
 } from '../lib/api';
 import { formatEndpointState, type Locale } from '../lib/i18n';
+import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
 import type { EndpointPrefill } from './QuickStartView';
 import { Badge, Button, Card, EmptyState, ErrorNotice } from './ui/primitives';
 
@@ -244,9 +245,10 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   setIdleTtl(p.idle_ttl_seconds);
                   setMaxDailyCu(p.max_daily_cu);
                 }}
-                className="rounded border border-hairline bg-canvas px-2 py-1 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded border border-hairline bg-canvas px-2 py-1 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand transition-colors cursor-pointer"
               >
-                + {p.name}
+                <ModelBrandLogo logoKey={resolveLogoKeyForModelId(p.model_name)} size="xs" />
+                <span>{p.name}</span>
               </button>
             ))}
           </div>
@@ -430,20 +432,27 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   key={ep.id}
                   className="p-4 flex flex-wrap items-center justify-between gap-3"
                 >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-ink">
-                        {ep.id}
-                      </span>
-                      <Badge tone="brand">{ep.capability}</Badge>
-                      <Badge tone={endpointTone(ep.state)} mono={false}>
-                        {formatEndpointState(ep.state, locale)}
-                      </Badge>
-                    </div>
-                    <div className="font-mono text-[11px] text-muted truncate">
-                      {ep.model_name} · {ep.accelerator} ({ep.quantization}) · TTL{' '}
-                      {ep.idle_ttl_seconds}s · {ep.daily_estimated_cu.toFixed(2)}/
-                      {ep.max_daily_cu.toFixed(1)} CU
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <ModelBrandLogo
+                      logoKey={resolveLogoKeyForModelId(ep.model_name)}
+                      size="md"
+                      active={ep.state === 'warm'}
+                    />
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-ink">
+                          {ep.id}
+                        </span>
+                        <Badge tone="brand">{ep.capability}</Badge>
+                        <Badge tone={endpointTone(ep.state)} mono={false}>
+                          {formatEndpointState(ep.state, locale)}
+                        </Badge>
+                      </div>
+                      <div className="font-mono text-[11px] text-muted truncate">
+                        {ep.model_name} · {ep.accelerator} ({ep.quantization}) · TTL{' '}
+                        {ep.idle_ttl_seconds}s · {ep.daily_estimated_cu.toFixed(2)}/
+                        {ep.max_daily_cu.toFixed(1)} CU
+                      </div>
                     </div>
                   </div>
 

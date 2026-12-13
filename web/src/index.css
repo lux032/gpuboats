@@ -135,6 +135,14 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.dark .logo-mono-invert {
+  filter: invert(1);
+}
+
+.dark .logo-blue-lift {
+  filter: brightness(1.45) saturate(0.95);
+}
+
 @keyframes panel-in {
   from {
     opacity: 0;
