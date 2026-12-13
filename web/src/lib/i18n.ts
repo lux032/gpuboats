@@ -1,5 +1,75 @@
 export type Locale = 'zh' | 'en';
 
+export const TERMINAL_JOB_STATUSES = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'interrupted',
+  'unknown',
+]);
+
+export const CANCELLABLE_JOB_STATUSES = new Set([
+  'queued',
+  'provisioning',
+  'uploading',
+  'running',
+  'downloading',
+]);
+
+const JOB_STATUS_LABELS: Record<string, { zh: string; en: string }> = {
+  queued: { zh: '排队中', en: 'Queued' },
+  provisioning: { zh: '申请算力中', en: 'Provisioning' },
+  uploading: { zh: '上传数据中', en: 'Uploading' },
+  running: { zh: '计算运行中', en: 'Running' },
+  downloading: { zh: '拉取产物中', en: 'Downloading' },
+  stopping: { zh: '释放实例中', en: 'Stopping' },
+  cancel_requested: { zh: '正在取消', en: 'Cancelling' },
+  succeeded: { zh: '执行成功', en: 'Succeeded' },
+  failed: { zh: '执行失败', en: 'Failed' },
+  cancelled: { zh: '已取消', en: 'Cancelled' },
+  interrupted: { zh: '异常中断', en: 'Interrupted' },
+  unknown: { zh: '状态未知', en: 'Unknown' },
+};
+
+const CLEANUP_STATE_LABELS: Record<string, { zh: string; en: string }> = {
+  none: { zh: '未申请', en: 'None' },
+  pending: { zh: '待释放', en: 'Pending' },
+  released: { zh: '已确认释放', en: 'Released' },
+  cleanup_unknown: { zh: '释放状态未知（需核查）', en: 'Cleanup Unknown' },
+  failed: { zh: '释放失败', en: 'Cleanup Failed' },
+};
+
+const ACCOUNT_STATUS_LABELS: Record<string, { zh: string; en: string }> = {
+  active: { zh: '正常', en: 'Active' },
+  frozen: { zh: '已冻结（需核查）', en: 'Frozen' },
+  auth_expired: { zh: '授权已过期', en: 'Auth Expired' },
+  disabled: { zh: '已禁用', en: 'Disabled' },
+};
+
+const RUNTIME_STATE_LABELS: Record<string, { zh: string; en: string }> = {
+  creating: { zh: '创建中', en: 'Creating' },
+  active: { zh: '运行中', en: 'Active' },
+  stopping: { zh: '停止中', en: 'Stopping' },
+  stopped: { zh: '已释放', en: 'Stopped' },
+  unknown: { zh: '状态未知', en: 'Unknown' },
+};
+
+export function formatJobStatus(status: string, locale: Locale): string {
+  return JOB_STATUS_LABELS[status]?.[locale] ?? status;
+}
+
+export function formatCleanupState(state: string, locale: Locale): string {
+  return CLEANUP_STATE_LABELS[state]?.[locale] ?? state;
+}
+
+export function formatAccountStatus(status: string, locale: Locale): string {
+  return ACCOUNT_STATUS_LABELS[status]?.[locale] ?? status;
+}
+
+export function formatRuntimeState(state: string, locale: Locale): string {
+  return RUNTIME_STATE_LABELS[state]?.[locale] ?? state;
+}
+
 export const copy = {
   zh: {
     workspace: {
@@ -39,6 +109,11 @@ export const copy = {
       providers: '已接入算力源',
       unavailable: '不可用',
       notConnected: '未连接',
+    },
+    terms: {
+      cu: 'CU（Compute Units）：Google Colab 算力计费单位，T4 约 1.96 CU/小时，L4 约 4.82 CU/小时。',
+      quant: '量化精度：压缩模型权重以节省显存，例如 AWQ 4-bit 可将 8B 模型显存降至约 7.5 GB。',
+      artifact: 'Artifact（产物）：任务上传的输入数据或计算完成后自动回传并校验 SHA-256 的输出文件。',
     },
     auth: {
       title: '连接控制平面',
@@ -110,6 +185,11 @@ export const copy = {
       providers: 'Providers',
       unavailable: 'Unavailable',
       notConnected: 'Disconnected',
+    },
+    terms: {
+      cu: 'CU (Compute Units): Google Colab metering unit (~1.96 CU/hr on T4, ~4.82 CU/hr on L4).',
+      quant: 'Quantization: Compresses model weights to save VRAM (e.g. AWQ 4-bit fits 8B models in ~7.5 GB).',
+      artifact: 'Artifact: Uploaded input dataset or job output file verified via SHA-256 on download.',
     },
     auth: {
       title: 'Connect Control Plane',

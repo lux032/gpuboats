@@ -17,13 +17,21 @@ export function statusToTone(status: string): Tone {
     case 'downloading':
     case 'queued':
     case 'creating':
+    case 'stopping':
+    case 'cancel_requested':
+    case 'pending':
       return 'warn';
     case 'failed':
     case 'frozen':
     case 'cleanup_unknown':
     case 'interrupted':
     case 'auth_expired':
+    case 'unknown':
       return 'danger';
+    case 'cancelled':
+    case 'stopped':
+    case 'disabled':
+    case 'none':
     default:
       return 'neutral';
   }
@@ -127,6 +135,8 @@ export interface StepItem {
   id: number;
   label: string;
   description?: string;
+  completed?: boolean;
+  disabled?: boolean;
 }
 
 export const Stepper: React.FC<{
@@ -140,8 +150,8 @@ export const Stepper: React.FC<{
   >
     <ol className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-0">
       {steps.map((s, idx) => {
-        const isDone = s.id < current;
         const isCurrent = s.id === current;
+        const isDone = s.completed !== undefined ? s.completed && !isCurrent : s.id < current;
         const isLast = idx === steps.length - 1;
         return (
           <li
@@ -150,8 +160,10 @@ export const Stepper: React.FC<{
           >
             <button
               type="button"
+              disabled={s.disabled}
+              aria-current={isCurrent ? 'step' : undefined}
               onClick={() => onSelect?.(s.id)}
-              className="group flex items-center gap-2.5 text-left cursor-pointer focus-visible:rounded"
+              className="group flex items-center gap-2.5 text-left cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 focus-visible:rounded"
             >
               <span
                 className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] font-semibold transition-colors ${

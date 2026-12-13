@@ -11,12 +11,14 @@ import {
   Gauge,
   Plus,
   Scales,
+  SlidersHorizontal,
   TerminalWindow,
+  Trash,
   UploadSimple,
   Waveform,
   WarningCircle,
 } from '@phosphor-icons/react';
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   type A2UIActionEvent,
   A2UIMessageProcessor,
@@ -30,8 +32,14 @@ import type {
   ModelPresetInfo,
   ProviderInfo,
   RuntimeRecord,
+  TemplateInfo,
 } from '../lib/api';
-import type { Locale } from '../lib/i18n';
+import {
+  copy,
+  formatCleanupState,
+  formatJobStatus,
+  type Locale,
+} from '../lib/i18n';
 import { A2UISurface } from './A2UISurface';
 import {
   Badge,
@@ -47,17 +55,28 @@ interface RecipeCard {
   taskType: 'embedding' | 'rerank' | 'llm' | 'audio' | 'ocr';
   requiresInput: boolean;
   expectedInputName?: string;
+  acceptedExtensions?: string[];
+  formatHintZh?: string;
+  formatHintEn?: string;
   defaultModel: string;
   defaultQuant: 'fp16' | 'awq-4bit' | 'fp8';
   icon: React.ElementType;
   tags: string[];
+  recommendedStarter?: boolean;
   titleZh: string;
   titleEn: string;
   descZh: string;
   descEn: string;
 }
 
-const RECIPES: RecipeCard[] = [
+const WHISPER_PARAMS_B: Record<string, number> = {
+  'large-v3-turbo': 0.8,
+  'large-v3': 1.55,
+  medium: 0.77,
+  small: 0.24,
+};
+
+export const RECIPES: RecipeCard[] = [
   {
     template: 'embedding-benchmark',
     taskType: 'embedding',
@@ -66,6 +85,7 @@ const RECIPES: RecipeCard[] = [
     defaultQuant: 'fp16',
     icon: ChartBar,
     tags: ['Zero-Input', 'FP16', 'T4 / L4'],
+    recommendedStarter: true,
     titleZh: 'Embedding 吞吐与显存基准',
     titleEn: 'Embedding Benchmark',
     descZh: '无需准备数据文件，一键在远端 GPU 实测多语言向量模型的吞吐量与显存占用。',
@@ -76,6 +96,9 @@ const RECIPES: RecipeCard[] = [
     taskType: 'embedding',
     requiresInput: true,
     expectedInputName: 'input.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行一个对象，如 {"id":"1","text":"示例文本"}',
+    formatHintEn: 'UTF-8 JSONL, one JSON object per line e.g. {"id":"1","text":"sample"}',
     defaultModel: 'BAAI/bge-m3',
     defaultQuant: 'fp16',
     icon: Database,
@@ -90,13 +113,16 @@ const RECIPES: RecipeCard[] = [
     taskType: 'llm',
     requiresInput: true,
     expectedInputName: 'prompts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段，如 {"id":"1","prompt":"总结以下内容"}',
+    formatHintEn: 'UTF-8 JSONL with a prompt field e.g. {"id":"1","prompt":"Summarize..."}',
     defaultModel: 'Qwen/Qwen3-8B-AWQ',
     defaultQuant: 'awq-4bit',
     icon: Cpu,
     tags: ['vLLM', 'AWQ / FP8', 'L4 / A100'],
     titleZh: '开源大模型离线批处理',
     titleEn: 'Open LLM Batch Inference',
-    descZh: '基于 vLLM 离线批量推理 Qwen / Llama 系列摘要、翻译或数据清洗，完成后自动释放 GPU。',
+    descZh: '基于 vLLM 离线批量推理 Qwen / Llama 系列摘要、翻译或数据清洗，完成后尝试自动释放 GPU。',
     descEn: 'Offline vLLM batch inference for summarization or extraction with auto GPU release.',
   },
   {
@@ -104,13 +130,16 @@ const RECIPES: RecipeCard[] = [
     taskType: 'llm',
     requiresInput: true,
     expectedInputName: 'eval_prompts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段用于双模型同题对比评测',
+    formatHintEn: 'UTF-8 JSONL with a prompt field for side-by-side model evaluation',
     defaultModel: 'Qwen/Qwen3-8B-AWQ',
     defaultQuant: 'awq-4bit',
     icon: Scales,
     tags: ['vLLM', 'A/B Eval', 'Markdown'],
     titleZh: '双模型横向对比评测',
     titleEn: 'Side-by-Side Model Eval',
-    descZh: '使用同一批业务提示词并发评测两个开源模型输出质量与延迟，导出 Markdown 报告。',
+    descZh: '使用同一批业务提示词顺序评测两个开源模型输出质量与延迟，导出 Markdown 报告。',
     descEn: 'Evaluate two open models on identical prompts and export a Markdown report.',
   },
   {
@@ -118,6 +147,9 @@ const RECIPES: RecipeCard[] = [
     taskType: 'audio',
     requiresInput: true,
     expectedInputName: 'audio.mp3',
+    acceptedExtensions: ['.mp3', '.wav', '.m4a', '.ogg', '.flac'],
+    formatHintZh: '支持 .mp3 / .wav / .m4a / .ogg / .flac（单文件 ≤ 50 MB）',
+    formatHintEn: 'Supports .mp3 / .wav / .m4a / .ogg / .flac (max 50 MB)',
     defaultModel: 'Systran/faster-whisper-large-v3',
     defaultQuant: 'fp16',
     icon: Waveform,
@@ -132,6 +164,9 @@ const RECIPES: RecipeCard[] = [
     taskType: 'ocr',
     requiresInput: true,
     expectedInputName: 'input.pdf',
+    acceptedExtensions: ['.pdf'],
+    formatHintZh: '标准 .pdf 文档（扫描件或混合版面，单文件 ≤ 50 MB）',
+    formatHintEn: 'Standard .pdf document (scanned or mixed layout, max 50 MB)',
     defaultModel: 'rapidocr-onnxruntime',
     defaultQuant: 'fp16',
     icon: FileText,
@@ -143,6 +178,13 @@ const RECIPES: RecipeCard[] = [
   },
 ];
 
+interface TemplateInputState {
+  artifactId: string;
+  filename: string;
+  verifiedByUpload: boolean;
+  error?: string | null;
+}
+
 interface QuickStartViewProps {
   client: ApiClient;
   locale: Locale;
@@ -153,6 +195,7 @@ interface QuickStartViewProps {
   accounts: AccountRecord[];
   runtimes: RuntimeRecord[];
   providers: ProviderInfo[];
+  templates: TemplateInfo[];
   presets: ModelPresetInfo[];
   recentJobs: JobRecord[];
   onNotify: (tone: 'ok' | 'danger', msg: string) => void;
@@ -170,12 +213,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   accounts,
   runtimes,
   providers,
+  templates,
   presets,
   recentJobs,
   onNotify,
   onRefresh,
   onInspectJob,
 }) => {
+  const t = copy[locale];
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [selectedRecipe, setSelectedRecipe] = useState<RecipeCard>(RECIPES[0]);
   const [modelId, setModelId] = useState<string>(RECIPES[0].defaultModel);
@@ -184,15 +229,19 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const [ocrDpi, setOcrDpi] = useState<number>(150);
   const [quant, setQuant] = useState<string>(RECIPES[0].defaultQuant);
   const [minutes, setMinutes] = useState<number>(20);
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
+
   const [estimate, setEstimate] = useState<EstimateFitResponse | null>(null);
+  const [estimateNote, setEstimateNote] = useState<string | null>(null);
+  const [estimateStale, setEstimateStale] = useState<boolean>(false);
   const [estimating, setEstimating] = useState(false);
   const reqSeqRef = useRef(0);
 
   const [accountId, setAccountId] = useState<string>(accounts[0]?.id ?? '');
   const [accelerator, setAccelerator] = useState<string>('T4');
-  const [maxCu, setMaxCu] = useState<number>(1.5);
-  const [inputArtifactId, setInputArtifactId] = useState<string>('');
-  const [uploadedFilename, setUploadedFilename] = useState<string>('');
+  const [acceleratorTouched, setAcceleratorTouched] = useState<boolean>(false);
+  const [maxCu, setMaxCu] = useState<number>(2.0);
+  const [inputsByTemplate, setInputsByTemplate] = useState<Record<string, TemplateInputState>>({});
   const [uploadingFile, setUploadingFile] = useState(false);
   const [quickAccId, setQuickAccId] = useState('my-colab');
   const [quickAccLabel, setQuickAccLabel] = useState('My Colab Account');
@@ -203,35 +252,150 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     () => `qs-${crypto.randomUUID().slice(0, 12)}`
   );
   const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
   const [createdJobId, setCreatedJobId] = useState<string | null>(null);
 
   const activeAccount = accountId || accounts[0]?.id || '';
+  const activeTemplateInfo = useMemo(
+    () => templates.find((tpl) => tpl.name === selectedRecipe.template) ?? null,
+    [templates, selectedRecipe.template]
+  );
+
+  // Align timeout & allowed accelerators with backend RunTemplateRequest & TemplateInfo
+  const maxMinutes = useMemo(() => {
+    const tplMaxMin = activeTemplateInfo
+      ? Math.floor(activeTemplateInfo.max_timeout_seconds / 60)
+      : 120;
+    return Math.max(2, Math.min(120, tplMaxMin));
+  }, [activeTemplateInfo]);
+
+  const allowedAccelerators = useMemo(() => {
+    if (activeTemplateInfo && Object.keys(activeTemplateInfo.estimated_cu_per_hour).length > 0) {
+      return Object.keys(activeTemplateInfo.estimated_cu_per_hour);
+    }
+    return ['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'];
+  }, [activeTemplateInfo]);
+
+  useEffect(() => {
+    if (!allowedAccelerators.includes(accelerator)) {
+      const preferred =
+        activeTemplateInfo?.recommended_accelerators.find((a) =>
+          allowedAccelerators.includes(a)
+        ) ?? allowedAccelerators[0];
+      if (preferred) setAccelerator(preferred);
+    }
+  }, [allowedAccelerators, accelerator, activeTemplateInfo]);
+
+  useEffect(() => {
+    if (minutes > maxMinutes) {
+      setMinutes(maxMinutes);
+    }
+  }, [minutes, maxMinutes]);
+
+  const currentInput: TemplateInputState = inputsByTemplate[selectedRecipe.template] ?? {
+    artifactId: '',
+    filename: '',
+    verifiedByUpload: false,
+    error: null,
+  };
+
+  const updateCurrentInput = (patch: Partial<TemplateInputState>) => {
+    setInputsByTemplate((prev) => ({
+      ...prev,
+      [selectedRecipe.template]: {
+        ...(prev[selectedRecipe.template] ?? {
+          artifactId: '',
+          filename: '',
+          verifiedByUpload: false,
+          error: null,
+        }),
+        ...patch,
+      },
+    }));
+  };
 
   const invalidateEstimate = () => {
     reqSeqRef.current += 1;
-    setEstimate(null);
+    setEstimating(false);
+    setEstimateStale(true);
+    setLaunchError(null);
     setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
   };
 
   const runEstimate = async () => {
     const seq = ++reqSeqRef.current;
     setEstimating(true);
+    setEstimateNote(null);
+    setLaunchError(null);
     try {
-      const res = await client.estimateModelFit({
-        model_id:
-          selectedRecipe.template === 'ocr-pdf-parsing'
-            ? undefined
-            : modelId.trim() || undefined,
-        params_b: selectedRecipe.template === 'ocr-pdf-parsing' ? 0.2 : undefined,
-        quantization: quant,
-        task_type: selectedRecipe.taskType,
-        context_length: 4096,
-        estimated_minutes: minutes,
-        fetch_hf: selectedRecipe.template !== 'ocr-pdf-parsing',
-      });
+      let res: EstimateFitResponse;
+      if (selectedRecipe.template === 'ocr-pdf-parsing') {
+        res = await client.estimateModelFit({
+          params_b: 0.2,
+          quantization: quant,
+          task_type: 'ocr',
+          context_length: 4096,
+          estimated_minutes: minutes,
+          fetch_hf: false,
+        });
+      } else if (selectedRecipe.template === 'whisper-transcription') {
+        const wb = WHISPER_PARAMS_B[whisperSize] ?? 0.8;
+        res = await client.estimateModelFit({
+          params_b: wb,
+          quantization: quant,
+          task_type: 'audio',
+          context_length: 4096,
+          estimated_minutes: minutes,
+          fetch_hf: false,
+        });
+        setEstimateNote(
+          locale === 'zh'
+            ? `已按 faster-whisper ${whisperSize}（约 ${wb}B 参数）估算显存与耗时。`
+            : `Estimated using faster-whisper ${whisperSize} (~${wb}B params).`
+        );
+      } else if (selectedRecipe.template === 'llm-eval-arena') {
+        const [resA, resB] = await Promise.all([
+          client.estimateModelFit({
+            model_id: modelId.trim() || undefined,
+            quantization: quant,
+            task_type: 'llm',
+            context_length: 4096,
+            estimated_minutes: minutes,
+            fetch_hf: true,
+          }),
+          client.estimateModelFit({
+            model_id: modelBId.trim() || undefined,
+            quantization: quant,
+            task_type: 'llm',
+            context_length: 4096,
+            estimated_minutes: minutes,
+            fetch_hf: true,
+          }),
+        ]);
+        res = resB.total_vram_gb > resA.total_vram_gb ? resB : resA;
+        setEstimateNote(
+          locale === 'zh'
+            ? `双模型顺序评测：模型 A ≈ ${resA.total_vram_gb} GB，模型 B ≈ ${resB.total_vram_gb} GB，按较高显存需求（${res.total_vram_gb} GB）推荐卡型。`
+            : `Dual-model sequential eval: Model A ≈ ${resA.total_vram_gb} GB, Model B ≈ ${resB.total_vram_gb} GB; sizing to peak (${res.total_vram_gb} GB).`
+        );
+      } else {
+        res = await client.estimateModelFit({
+          model_id: modelId.trim() || undefined,
+          quantization: quant,
+          task_type: selectedRecipe.taskType,
+          context_length: 4096,
+          estimated_minutes: minutes,
+          fetch_hf: true,
+        });
+      }
       if (seq !== reqSeqRef.current) return;
       setEstimate(res);
-      if (res.recommended_accelerator) {
+      setEstimateStale(false);
+      if (
+        !acceleratorTouched &&
+        res.recommended_accelerator &&
+        allowedAccelerators.includes(res.recommended_accelerator)
+      ) {
         setAccelerator(res.recommended_accelerator);
       }
     } catch (err) {
@@ -246,7 +410,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
   const blockedAccelerators = useMemo(() => {
     const blocked = new Set<string>();
-    if (estimate) {
+    if (estimate && !estimateStale) {
       for (const a of estimate.accelerators) {
         if (a.status === 'oom' || a.status === 'incompatible_arch') {
           blocked.add(a.accelerator);
@@ -254,7 +418,19 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       }
     }
     return blocked;
-  }, [estimate]);
+  }, [estimate, estimateStale]);
+
+  // Exact backend preflight CU gate calculation: rate * (timeout_seconds / 3600)
+  const timeoutSeconds = Math.max(120, Math.min(maxMinutes, minutes) * 60);
+  const backendRatePerHr = activeTemplateInfo?.estimated_cu_per_hour[accelerator] ?? null;
+  const backendEstCu =
+    backendRatePerHr !== null ? Number((backendRatePerHr * (timeoutSeconds / 3600)).toFixed(3)) : null;
+  const budgetExceeded = backendEstCu !== null && backendEstCu > maxCu;
+
+  const matchedEstimateAcc =
+    estimate && !estimateStale
+      ? estimate.accelerators.find((a) => a.accelerator === accelerator) ?? null
+      : null;
 
   const effectiveSummaryModel =
     selectedRecipe.template === 'whisper-transcription'
@@ -267,8 +443,90 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             ? `${modelId} (${quant})`
             : modelId;
 
+  // Preflight blockers evaluated BEFORE user clicks confirm
+  const preflightBlockers = useMemo(() => {
+    const items: string[] = [];
+    if (!activeAccount) {
+      items.push(
+        locale === 'zh'
+          ? '尚未选择算力执行账号（请在左侧快捷登记或前往账号页添加）'
+          : 'No compute account selected'
+      );
+    }
+    if (selectedRecipe.requiresInput && !currentInput.artifactId.trim()) {
+      items.push(
+        locale === 'zh'
+          ? `缺少输入文件（需要 ${selectedRecipe.expectedInputName}）`
+          : `Missing required input file (${selectedRecipe.expectedInputName})`
+      );
+    }
+    if (uploadingFile) {
+      items.push(locale === 'zh' ? '输入文件正在上传中，请稍候' : 'Input file upload in progress');
+    }
+    if (blockedAccelerators.has(accelerator)) {
+      items.push(
+        locale === 'zh'
+          ? `所选 ${accelerator} 未通过显存/架构体检，请更换兼容 GPU`
+          : `Selected ${accelerator} failed VRAM/architecture check`
+      );
+    }
+    if (budgetExceeded && backendEstCu !== null) {
+      items.push(
+        locale === 'zh'
+          ? `后端提交前门禁估算为 ${backendEstCu} CU，超过当前硬性上限 ${maxCu.toFixed(1)} CU（请调高上限或缩短预计时长）`
+          : `Preflight estimate (${backendEstCu} CU) exceeds hard budget cap (${maxCu.toFixed(1)} CU)`
+      );
+    }
+    return items;
+  }, [
+    activeAccount,
+    selectedRecipe,
+    currentInput.artifactId,
+    uploadingFile,
+    blockedAccelerators,
+    accelerator,
+    budgetExceeded,
+    backendEstCu,
+    maxCu,
+    locale,
+  ]);
+
   const confirmSurface: A2UISurfaceState = useMemo(() => {
     const proc = new A2UIMessageProcessor();
+    const inputSummary = !selectedRecipe.requiresInput
+      ? locale === 'zh'
+        ? '零输入模板（无需上传）'
+        : 'Zero-input recipe'
+      : currentInput.artifactId.trim()
+        ? currentInput.verifiedByUpload && currentInput.filename
+          ? currentInput.filename
+          : `${currentInput.artifactId.trim()} (${
+              locale === 'zh' ? '手工填写，未经文件名预检' : 'manual ID, unverified filename'
+            })`
+        : locale === 'zh'
+          ? '尚未上传'
+          : 'Not uploaded';
+
+    const estLabel =
+      matchedEstimateAcc !== null
+        ? `~${matchedEstimateAcc.estimated_job_cu} CU (${estimate?.total_vram_gb} GB VRAM)`
+        : estimateStale
+          ? locale === 'zh'
+            ? '体检已过期（建议重新体检）'
+            : 'Stale (re-run check recommended)'
+          : locale === 'zh'
+            ? '未体检（可选但建议先体检）'
+            : 'Not checked';
+
+    const gateLabel =
+      backendEstCu !== null
+        ? locale === 'zh'
+          ? `${backendEstCu} CU / 硬上限 ${maxCu.toFixed(1)} CU（超限将拒绝启动）`
+          : `${backendEstCu} CU vs hard cap ${maxCu.toFixed(1)} CU`
+        : locale === 'zh'
+          ? `硬上限 ${maxCu.toFixed(1)} CU`
+          : `Hard cap ${maxCu.toFixed(1)} CU`;
+
     proc.processMessage({
       type: 'createSurface',
       surfaceId: 'quickstart_confirm',
@@ -276,29 +534,32 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       catalogVersion: 'colab-casa/v1',
       dataModel: {
         recipe: locale === 'zh' ? selectedRecipe.titleZh : selectedRecipe.titleEn,
+        template: selectedRecipe.template,
         model: effectiveSummaryModel,
+        modelId,
+        modelBId,
+        whisperSize,
+        ocrDpi,
+        quant,
+        minutes,
         gpu: accelerator,
-        inputRef:
-          inputArtifactId.trim() ||
-          (selectedRecipe.requiresInput
-            ? locale === 'zh'
-              ? '(尚未上传)'
-              : '(not uploaded)'
-            : locale === 'zh'
-              ? '(零输入)'
-              : '(zero-input)'),
-        budget:
+        inputRef: inputSummary,
+        inputArtifactId: currentInput.artifactId.trim(),
+        estimateSummary: estLabel,
+        budgetGate: gateLabel,
+        maxCu,
+        billingNote:
           locale === 'zh'
-            ? `预估上限 ≤ ${maxCu} CU（以实扣为准）`
-            : `Est. cap <= ${maxCu} CU (best-effort)`,
-        account: activeAccount || (locale === 'zh' ? '(未登记账号)' : '(no account)'),
+            ? '实际扣费以供应商实时计费为准；任务结束后自动尝试释放 GPU，请以释放审计状态为准'
+            : 'Actual billing is metered by provider; auto-release attempted on exit (check cleanup audit)',
+        account: activeAccount || (locale === 'zh' ? '(未选择账号)' : '(no account)'),
       },
       components: [
         {
           id: 'root',
           type: 'Column',
           props: { gap: 'md' },
-          children: ['hdr', 'kv', 'btn'],
+          children: ['hdr', 'kv', 'note', 'btn'],
         },
         {
           id: 'hdr',
@@ -312,9 +573,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           props: {
             level: 3,
             text:
-              locale === 'zh'
-                ? '启动前预检确认'
-                : 'Preflight Launch Confirmation',
+              locale === 'zh' ? '启动前预检确认' : 'Preflight Launch Confirmation',
           },
         },
         {
@@ -331,9 +590,18 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               { key: locale === 'zh' ? '模型 / 参数' : 'Config', value: '$.model' },
               { key: locale === 'zh' ? '目标加速器' : 'Accelerator', value: '$.gpu' },
               { key: locale === 'zh' ? '输入数据' : 'Input', value: '$.inputRef' },
-              { key: locale === 'zh' ? '预估预算' : 'Est. Budget', value: '$.budget' },
+              { key: locale === 'zh' ? '体检估算' : 'VRAM/CU Check', value: '$.estimateSummary' },
+              { key: locale === 'zh' ? '提交前预算门禁' : 'Hard Budget Gate', value: '$.budgetGate' },
               { key: locale === 'zh' ? '执行账号' : 'Account', value: '$.account' },
             ],
+          },
+        },
+        {
+          id: 'note',
+          type: 'Text',
+          props: {
+            tone: 'muted',
+            text: '$.billingNote',
           },
         },
         {
@@ -346,8 +614,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             requiresConfirmation: true,
             confirmLabel:
               locale === 'zh'
-                ? `确认在 ${accelerator} 上启动 ${selectedRecipe.template}？（预估 ≤ ${maxCu} CU，完成后自动释放 GPU）`
-                : `Launch ${selectedRecipe.template} on ${accelerator}? (Est. <= ${maxCu} CU; auto-releases GPU on exit.)`,
+                ? `确认在 ${accelerator} 上启动 ${selectedRecipe.template}？（预算硬上限 ${maxCu.toFixed(1)} CU，完成后尝试自动释放 GPU）`
+                : `Launch ${selectedRecipe.template} on ${accelerator}? (Hard cap ${maxCu.toFixed(1)} CU; auto-release attempted on exit.)`,
           },
         },
       ],
@@ -357,82 +625,93 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     locale,
     selectedRecipe,
     effectiveSummaryModel,
+    modelId,
+    modelBId,
+    whisperSize,
+    ocrDpi,
+    quant,
+    minutes,
     accelerator,
+    currentInput,
+    matchedEstimateAcc,
+    estimate,
+    estimateStale,
+    backendEstCu,
     maxCu,
     activeAccount,
-    inputArtifactId,
   ]);
 
   const handleConfirmAction = async (ev: A2UIActionEvent) => {
     if (ev.actionId !== 'wizard_launch') return;
-    if (!activeAccount) {
-      onNotify(
-        'danger',
-        locale === 'zh'
-          ? '请先在左侧快捷登记或前往「账号与凭证」页添加算力账号'
-          : 'Register a compute account first'
-      );
-      return;
-    }
-    if (blockedAccelerators.has(accelerator)) {
-      onNotify(
-        'danger',
-        locale === 'zh'
-          ? `当前所选 ${accelerator} 未通过显存/精度体检，请更换推荐 GPU`
-          : `Selected ${accelerator} failed VRAM/precision check; pick a compatible GPU`
-      );
-      return;
-    }
-    if (selectedRecipe.requiresInput && !inputArtifactId.trim()) {
-      onNotify(
-        'danger',
-        locale === 'zh'
-          ? `该模板需要输入文件 (${selectedRecipe.expectedInputName})，请先上传或填入 Artifact ID`
-          : `This template requires ${selectedRecipe.expectedInputName}; upload a file or provide an Artifact ID first.`
-      );
+    if (preflightBlockers.length > 0) {
+      setLaunchError(preflightBlockers[0]);
       return;
     }
 
     setLaunching(true);
+    setLaunchError(null);
     try {
-      const llmQuant = quant === 'awq-4bit' ? 'awq' : quant === 'fp8' ? 'fp8' : 'auto';
+      // Consume frozen A2UI snapshot values rather than live mutable state
+      const dm = ev.dataModel;
+      const snapTemplate = String(dm.template ?? selectedRecipe.template);
+      const snapAcc = String(dm.gpu ?? accelerator);
+      const snapQuant = String(dm.quant ?? quant);
+      const snapMinutes = Number(dm.minutes ?? minutes);
+      const snapMaxCu = Number(dm.maxCu ?? maxCu);
+      const snapAccount = String(dm.account ?? activeAccount);
+      const snapArtifactId = String(dm.inputArtifactId ?? '').trim();
+      const snapModelA = String(dm.modelId ?? modelId);
+      const snapModelB = String(dm.modelBId ?? modelBId);
+      const snapWhisper = String(dm.whisperSize ?? whisperSize);
+      const snapOcrDpi = Number(dm.ocrDpi ?? ocrDpi);
+
+      const llmQuant = snapQuant === 'awq-4bit' ? 'awq' : snapQuant === 'fp8' ? 'fp8' : 'auto';
       let params: Record<string, unknown>;
-      if (selectedRecipe.template === 'llm-batch-inference') {
-        params = { model_name: modelId, quantization: llmQuant };
-      } else if (selectedRecipe.template === 'llm-eval-arena') {
-        params = { model_a: modelId, model_b: modelBId, quantization: llmQuant };
-      } else if (selectedRecipe.template === 'whisper-transcription') {
-        params = { model_size: whisperSize };
-      } else if (selectedRecipe.template === 'ocr-pdf-parsing') {
-        params = { dpi: ocrDpi };
+      if (snapTemplate === 'llm-batch-inference') {
+        params = { model_name: snapModelA, quantization: llmQuant };
+      } else if (snapTemplate === 'llm-eval-arena') {
+        params = { model_a: snapModelA, model_b: snapModelB, quantization: llmQuant };
+      } else if (snapTemplate === 'whisper-transcription') {
+        params = { model_size: snapWhisper };
+      } else if (snapTemplate === 'ocr-pdf-parsing') {
+        params = { dpi: snapOcrDpi };
       } else {
-        params = { model_name: modelId };
+        params = { model_name: snapModelA };
       }
 
-      const job = await client.runTemplate(selectedRecipe.template, {
-        account_id: activeAccount,
+      const job = await client.runTemplate(snapTemplate, {
+        account_id: snapAccount,
         idempotency_key: idempotencyKey,
-        accelerator,
+        accelerator: snapAcc,
         params,
-        timeout_seconds: Math.max(120, minutes * 60),
-        max_cu_budget: maxCu,
-        input_artifact_ids: inputArtifactId.trim() ? [inputArtifactId.trim()] : [],
+        timeout_seconds: Math.max(120, Math.min(maxMinutes, snapMinutes) * 60),
+        max_cu_budget: snapMaxCu,
+        input_artifact_ids: snapArtifactId ? [snapArtifactId] : [],
       });
       setCreatedJobId(job.id);
       setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
       setStep(3);
-      onNotify('ok', `Job ${job.id.slice(0, 8)} queued on ${accelerator}`);
+      onNotify(
+        'ok',
+        locale === 'zh'
+          ? `任务 ${job.id.slice(0, 8)} 已提交至 ${snapAcc}`
+          : `Job ${job.id.slice(0, 8)} queued on ${snapAcc}`
+      );
       await onRefresh();
     } catch (err) {
-      onNotify('danger', err instanceof Error ? err.message : String(err));
+      setLaunchError(err instanceof Error ? err.message : String(err));
     } finally {
       setLaunching(false);
     }
   };
 
+  // Step 3 strictly tracks the job created in THIS session (never falls back to recentJobs[0])
   const trackedJob = createdJobId
     ? recentJobs.find((j) => j.id === createdJobId) ?? null
-    : recentJobs[0] ?? null;
+    : null;
+
+  const step1Complete = Boolean(selectedRecipe.template) && !blockedAccelerators.has(accelerator);
+  const step2Complete = preflightBlockers.length === 0;
 
   const steps = useMemo(
     () => [
@@ -440,20 +719,39 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         id: 1,
         label: locale === 'zh' ? '选择模板与配置' : 'Template & Config',
         description: locale === 'zh' ? '参数设定与显存/CU 体检' : 'Parameters & VRAM check',
+        completed: step1Complete,
       },
       {
         id: 2,
         label: locale === 'zh' ? '账号、输入与预检' : 'Account & Preflight',
         description: locale === 'zh' ? '数据上传与 A2UI 确认' : 'Input upload & A2UI confirm',
+        completed: step2Complete && Boolean(createdJobId),
       },
       {
         id: 3,
         label: locale === 'zh' ? '执行进度与产物' : 'Execution & Artifacts',
-        description: locale === 'zh' ? '实时日志与自动释放核查' : 'Live logs & release audit',
+        description: locale === 'zh' ? '实时日志与释放审计' : 'Live logs & release audit',
+        completed: trackedJob?.status === 'succeeded',
+        disabled: !createdJobId,
       },
     ],
-    [locale]
+    [locale, step1Complete, step2Complete, createdJobId, trackedJob?.status]
   );
+
+  const handleResetAll = () => {
+    setCreatedJobId(null);
+    setLaunchError(null);
+    setInputsByTemplate({});
+    setAcceleratorTouched(false);
+    setEstimate(null);
+    setEstimateStale(false);
+    setEstimateNote(null);
+    setSelectedRecipe(RECIPES[0]);
+    setModelId(RECIPES[0].defaultModel);
+    setQuant(RECIPES[0].defaultQuant);
+    setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
+    setStep(1);
+  };
 
   return (
     <div className="space-y-5 animate-panel">
@@ -469,11 +767,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         providers={providers}
       />
 
-      {/* Horizontal Stepper */}
+      {/* Horizontal Stepper with real completion states */}
       <Stepper
         steps={steps}
         current={step}
-        onSelect={(id) => setStep(id as 1 | 2 | 3)}
+        onSelect={(id) => {
+          if (id === 3 && !createdJobId) return;
+          setStep(id as 1 | 2 | 3);
+        }}
       />
 
       {/* STEP 1: Template Cards + Dynamic Config & VRAM/CU Preflight */}
@@ -502,6 +803,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       setSelectedRecipe(rec);
                       setModelId(rec.defaultModel);
                       setQuant(rec.defaultQuant);
+                      setAcceleratorTouched(false);
+                      setEstimate(null);
+                      setEstimateNote(null);
+                      setEstimateStale(false);
                       invalidateEstimate();
                     }}
                     className={`group flex flex-col justify-between text-left rounded-lg border p-4 transition-colors cursor-pointer ${
@@ -521,11 +826,18 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         >
                           <Icon className="h-4 w-4" weight="duotone" />
                         </div>
-                        {active && (
-                          <Badge tone="brand" mono={false}>
-                            {locale === 'zh' ? '已选择' : 'Selected'}
-                          </Badge>
-                        )}
+                        <div className="flex items-center gap-1.5">
+                          {rec.recommendedStarter && !active && (
+                            <Badge tone="ok" mono={false}>
+                              {locale === 'zh' ? '推荐入门' : 'Starter'}
+                            </Badge>
+                          )}
+                          {active && (
+                            <Badge tone="brand" mono={false}>
+                              {locale === 'zh' ? '已选择' : 'Selected'}
+                            </Badge>
+                          )}
+                        </div>
                       </div>
                       <h3 className="mt-3 text-sm font-semibold text-ink leading-snug">
                         {locale === 'zh' ? rec.titleZh : rec.titleEn}
@@ -565,7 +877,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   {selectedRecipe.template}
                 </p>
               </div>
-              <Badge tone="neutral">T4 · L4 · A100 · G4</Badge>
+              <Badge tone="neutral">{allowedAccelerators.join(' · ')}</Badge>
             </div>
 
             <div className="space-y-3">
@@ -583,10 +895,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       }}
                       className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                     >
-                      <option value="large-v3-turbo">large-v3-turbo (Recommended)</option>
-                      <option value="large-v3">large-v3</option>
-                      <option value="medium">medium</option>
-                      <option value="small">small</option>
+                      <option value="large-v3-turbo">large-v3-turbo (~0.8B · 推荐)</option>
+                      <option value="large-v3">large-v3 (~1.55B)</option>
+                      <option value="medium">medium (~0.77B)</option>
+                      <option value="small">small (~0.24B)</option>
                     </select>
                     <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                   </div>
@@ -657,46 +969,68 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block space-y-1">
-                  <span className="block text-xs font-medium text-secondary">
-                    {locale === 'zh' ? '量化精度' : 'Quantization'}
+              {/* Collapsible Advanced Settings (Quantization & Timeout Minutes) */}
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted hover:text-ink cursor-pointer"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>
+                    {locale === 'zh' ? '高级参数（量化精度与超时）' : 'Advanced (Quant & Timeout)'}
                   </span>
-                  <div className="relative">
-                    <select
-                      value={quant}
+                  <span className="font-mono text-[10px] text-secondary">
+                    · {quant} · {minutes}m
+                  </span>
+                </button>
+              </div>
+
+              {showAdvanced && (
+                <div className="grid grid-cols-2 gap-3 rounded-md border border-hairline bg-canvas p-3">
+                  <label className="block space-y-1" title={t.terms.quant}>
+                    <span className="block text-xs font-medium text-secondary">
+                      {locale === 'zh' ? '量化精度' : 'Quantization'}
+                    </span>
+                    <div className="relative">
+                      <select
+                        value={quant}
+                        onChange={(e) => {
+                          setQuant(e.target.value);
+                          invalidateEstimate();
+                        }}
+                        className="h-8 w-full appearance-none rounded-md border border-hairline bg-surface pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                      >
+                        <option value="awq-4bit">AWQ 4-bit</option>
+                        <option value="fp8">FP8 (L4/G4/H100)</option>
+                        <option value="fp16">FP16</option>
+                        <option value="bf16">BF16 (L4/A100+)</option>
+                      </select>
+                      <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                    </div>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="block text-xs font-medium text-secondary">
+                      {locale === 'zh'
+                        ? `预计时长 (≤${maxMinutes}分)`
+                        : `Timeout (≤${maxMinutes}m)`}
+                    </span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={maxMinutes}
+                      value={minutes}
                       onChange={(e) => {
-                        setQuant(e.target.value);
+                        const val = Math.max(2, Math.min(maxMinutes, Number(e.target.value) || 20));
+                        setMinutes(val);
                         invalidateEstimate();
                       }}
-                      className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                    >
-                      <option value="awq-4bit">AWQ 4-bit</option>
-                      <option value="fp8">FP8 (L4/G4/H100)</option>
-                      <option value="fp16">FP16</option>
-                      <option value="bf16">BF16 (L4/A100+)</option>
-                    </select>
-                    <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                  </div>
-                </label>
-
-                <label className="block space-y-1">
-                  <span className="block text-xs font-medium text-secondary">
-                    {locale === 'zh' ? '预计时长 (分钟)' : 'Est. Minutes'}
-                  </span>
-                  <input
-                    type="number"
-                    min={5}
-                    max={240}
-                    value={minutes}
-                    onChange={(e) => {
-                      setMinutes(Number(e.target.value) || 20);
-                      invalidateEstimate();
-                    }}
-                    className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                  />
-                </label>
-              </div>
+                      className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                    />
+                  </label>
+                </div>
+              )}
 
               <div className="flex items-center gap-2 pt-1">
                 <Button
@@ -725,13 +1059,24 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             {estimate ? (
               <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-3 text-xs">
                 <div className="flex items-center justify-between gap-2 border-b border-hairline pb-2.5">
-                  <div className="font-mono text-muted">
-                    {estimate.params_b}B · {estimate.quantization} · {estimate.source}
+                  <div className="flex items-center gap-2 font-mono text-muted">
+                    <span>
+                      {estimate.params_b}B · {estimate.quantization} · {estimate.source}
+                    </span>
+                    {estimateStale && (
+                      <Badge tone="warn" mono={false}>
+                        {locale === 'zh' ? '已过期' : 'Stale'}
+                      </Badge>
+                    )}
                   </div>
                   <div className="font-mono font-semibold text-ink tabular">
                     ≈ {estimate.total_vram_gb} GB VRAM
                   </div>
                 </div>
+
+                {estimateNote && (
+                  <p className="text-[11px] text-secondary leading-relaxed">{estimateNote}</p>
+                )}
 
                 {estimate.suggestion && (
                   <div className="flex items-start gap-2 rounded border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11px] text-danger">
@@ -741,53 +1086,58 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 )}
 
                 <div className="space-y-1.5">
-                  {estimate.accelerators.map((a) => {
-                    const blocked = a.status === 'oom' || a.status === 'incompatible_arch';
-                    const isSelected = accelerator === a.accelerator;
-                    return (
-                      <button
-                        key={a.accelerator}
-                        type="button"
-                        disabled={blocked}
-                        onClick={() => setAccelerator(a.accelerator)}
-                        className={`w-full flex items-center justify-between gap-2 rounded-md border px-3 py-2 font-mono text-[11px] transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
-                          isSelected
-                            ? 'border-brand bg-brand-soft/60 text-ink'
-                            : 'border-hairline bg-surface text-secondary hover:border-border-strong'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2">
-                          <span className="font-semibold text-ink">{a.accelerator}</span>
-                          <span className="text-muted">{a.vram_gb} GB</span>
-                        </span>
-                        <span className="flex items-center gap-2 tabular">
-                          {a.status === 'recommended' ? (
-                            <>
-                              <Badge tone="brand">REC</Badge>
-                              <span className="text-ink">~{a.estimated_job_cu} CU</span>
-                            </>
-                          ) : a.status === 'fits' ? (
-                            <span className="text-ok">~{a.estimated_job_cu} CU</span>
-                          ) : a.status === 'incompatible_arch' ? (
-                            <span className="text-danger">
-                              {locale === 'zh' ? '架构不兼容' : 'Incompatible'}
-                            </span>
-                          ) : (
-                            <span className="text-danger">
-                              {locale === 'zh' ? '显存不足' : 'OOM'}
-                            </span>
-                          )}
-                        </span>
-                      </button>
-                    );
-                  })}
+                  {estimate.accelerators
+                    .filter((a) => allowedAccelerators.includes(a.accelerator))
+                    .map((a) => {
+                      const blocked = a.status === 'oom' || a.status === 'incompatible_arch';
+                      const isSelected = accelerator === a.accelerator;
+                      return (
+                        <button
+                          key={a.accelerator}
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => {
+                            setAccelerator(a.accelerator);
+                            setAcceleratorTouched(true);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 rounded-md border px-3 py-2 font-mono text-[11px] transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
+                            isSelected
+                              ? 'border-brand bg-brand-soft/60 text-ink'
+                              : 'border-hairline bg-surface text-secondary hover:border-border-strong'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <span className="font-semibold text-ink">{a.accelerator}</span>
+                            <span className="text-muted">{a.vram_gb} GB</span>
+                          </span>
+                          <span className="flex items-center gap-2 tabular">
+                            {a.status === 'recommended' ? (
+                              <>
+                                <Badge tone="brand">REC</Badge>
+                                <span className="text-ink">~{a.estimated_job_cu} CU</span>
+                              </>
+                            ) : a.status === 'fits' ? (
+                              <span className="text-ok">~{a.estimated_job_cu} CU</span>
+                            ) : a.status === 'incompatible_arch' ? (
+                              <span className="text-danger">
+                                {locale === 'zh' ? '架构不兼容' : 'Incompatible'}
+                              </span>
+                            ) : (
+                              <span className="text-danger">
+                                {locale === 'zh' ? '显存不足' : 'OOM'}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
             ) : (
               <div className="rounded-md border border-dashed border-hairline bg-canvas px-3.5 py-3 text-xs text-muted">
                 {locale === 'zh'
-                  ? '点击「运行显存与 CU 体检」，将按所选模型权重、量化精度与运行时长动态推荐最省 CU 的 GPU 卡型。'
-                  : 'Run VRAM & CU Check to dynamically match model weights and quantization against T4 / L4 / A100 / G4.'}
+                  ? '尚未体检：点击「运行显存与 CU 体检」，将按当前模型、量化与运行时长动态推荐最省 CU 的兼容 GPU。'
+                  : 'Not checked yet: run VRAM & CU Check to match your model and quantization against compatible GPUs.'}
               </div>
             )}
           </Card>
@@ -945,7 +1295,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             )}
 
             {selectedRecipe.requiresInput && (
-              <div className="space-y-2.5 rounded-md border border-hairline bg-canvas p-3.5">
+              <div
+                className="space-y-2.5 rounded-md border border-hairline bg-canvas p-3.5"
+                title={t.terms.artifact}
+              >
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5 text-xs font-medium text-ink">
                     <UploadSimple className="h-3.5 w-3.5 text-brand" />
@@ -953,36 +1306,106 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   </span>
                   <Badge tone="neutral">{selectedRecipe.expectedInputName}</Badge>
                 </div>
+
+                {(selectedRecipe.formatHintZh || selectedRecipe.formatHintEn) && (
+                  <p className="text-[11px] text-muted leading-relaxed">
+                    {locale === 'zh' ? selectedRecipe.formatHintZh : selectedRecipe.formatHintEn}
+                  </p>
+                )}
+
                 <input
                   type="file"
+                  accept={selectedRecipe.acceptedExtensions?.join(',')}
                   disabled={uploadingFile}
                   onChange={async (e) => {
                     const f = e.target.files?.[0];
                     if (!f) return;
+                    const exts = selectedRecipe.acceptedExtensions ?? [];
+                    const lowerName = f.name.toLowerCase();
+                    if (exts.length > 0 && !exts.some((ext) => lowerName.endsWith(ext))) {
+                      updateCurrentInput({
+                        error:
+                          locale === 'zh'
+                            ? `文件格式不匹配：当前模板仅接受 ${exts.join(' / ')}，已阻止上传 ${f.name}`
+                            : `Unsupported extension: expected ${exts.join(' / ')}, got ${f.name}`,
+                      });
+                      e.target.value = '';
+                      return;
+                    }
                     setUploadingFile(true);
+                    updateCurrentInput({
+                      filename: '',
+                      verifiedByUpload: false,
+                      error: null,
+                    });
                     try {
                       const art = await client.uploadStagedInput(f);
-                      setInputArtifactId(art.id);
-                      setUploadedFilename(`${art.filename} (${art.sha256.slice(0, 8)})`);
+                      updateCurrentInput({
+                        artifactId: art.id,
+                        filename: `${art.filename} (${art.sha256.slice(0, 8)})`,
+                        verifiedByUpload: true,
+                        error: null,
+                      });
+                      setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
                       onNotify('ok', `Uploaded ${art.filename}`);
                     } catch (err) {
-                      onNotify('danger', err instanceof Error ? err.message : String(err));
+                      updateCurrentInput({
+                        error: err instanceof Error ? err.message : String(err),
+                      });
                     } finally {
                       setUploadingFile(false);
+                      e.target.value = '';
                     }
                   }}
                   className="block w-full text-xs text-muted file:mr-3 file:h-7 file:rounded-md file:border file:border-hairline file:bg-surface file:px-2.5 file:text-xs file:font-medium file:text-ink hover:file:bg-subtle file:cursor-pointer"
                 />
-                {uploadedFilename && (
-                  <p className="flex items-center gap-1.5 font-mono text-[11px] text-ok">
-                    <CheckCircle className="h-3.5 w-3.5 shrink-0" weight="fill" />
-                    {uploadedFilename}
+
+                {uploadingFile && (
+                  <p className="text-[11px] font-medium text-brand">
+                    {locale === 'zh' ? '正在上传输入文件...' : 'Uploading input file...'}
                   </p>
                 )}
+
+                {currentInput.error && (
+                  <div className="flex items-start gap-1.5 rounded border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11px] text-danger">
+                    <WarningCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" weight="fill" />
+                    <span>{currentInput.error}</span>
+                  </div>
+                )}
+
+                {currentInput.verifiedByUpload && currentInput.filename && (
+                  <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-ok">
+                    <span className="flex items-center gap-1.5 truncate">
+                      <CheckCircle className="h-3.5 w-3.5 shrink-0" weight="fill" />
+                      <span className="truncate">{currentInput.filename}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateCurrentInput({
+                          artifactId: '',
+                          filename: '',
+                          verifiedByUpload: false,
+                          error: null,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 text-muted hover:text-danger cursor-pointer"
+                    >
+                      <Trash className="h-3 w-3" />
+                      {locale === 'zh' ? '清除' : 'Clear'}
+                    </button>
+                  </div>
+                )}
+
                 <input
-                  value={inputArtifactId}
+                  value={currentInput.artifactId}
                   onChange={(e) => {
-                    setInputArtifactId(e.target.value);
+                    updateCurrentInput({
+                      artifactId: e.target.value,
+                      filename: '',
+                      verifiedByUpload: false,
+                      error: null,
+                    });
                     setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
                   }}
                   placeholder={
@@ -1003,10 +1426,13 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 <div className="relative">
                   <select
                     value={accelerator}
-                    onChange={(e) => setAccelerator(e.target.value)}
+                    onChange={(e) => {
+                      setAccelerator(e.target.value);
+                      setAcceleratorTouched(true);
+                    }}
                     className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                   >
-                    {['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'].map((g) => (
+                    {allowedAccelerators.map((g) => (
                       <option key={g} value={g} disabled={blockedAccelerators.has(g)}>
                         {g}
                         {blockedAccelerators.has(g)
@@ -1021,15 +1447,15 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </div>
               </label>
 
-              <label className="block space-y-1">
+              <label className="block space-y-1" title={t.terms.cu}>
                 <span className="flex items-center justify-between text-xs font-medium text-secondary">
-                  <span>{locale === 'zh' ? 'CU 预算上限' : 'CU Budget Cap'}</span>
+                  <span>{locale === 'zh' ? '提交前预算硬上限' : 'Hard Budget Cap'}</span>
                   <span className="font-mono text-ink tabular">{maxCu.toFixed(1)} CU</span>
                 </span>
                 <input
                   type="range"
                   min={0.5}
-                  max={20}
+                  max={25}
                   step={0.5}
                   value={maxCu}
                   onChange={(e) => setMaxCu(Number(e.target.value))}
@@ -1039,7 +1465,35 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             </div>
           </Card>
 
-          <div className="xl:col-span-6">
+          <div className="xl:col-span-6 space-y-3">
+            {preflightBlockers.length > 0 && (
+              <div
+                role="alert"
+                className="rounded-lg border border-warn/35 bg-warn-soft p-3.5 space-y-1.5 text-xs"
+              >
+                <div className="font-semibold text-warn">
+                  {locale === 'zh'
+                    ? '启动前还需补齐以下项目：'
+                    : 'Resolve before launching:'}
+                </div>
+                <ul className="list-disc pl-4 space-y-1 text-secondary">
+                  {preflightBlockers.map((item, idx) => (
+                    <li key={idx}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {launchError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-danger/35 bg-danger-soft p-3.5 text-xs text-danger"
+              >
+                <WarningCircle className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
+                <div className="min-w-0 break-words">{launchError}</div>
+              </div>
+            )}
+
             <A2UISurface
               surface={confirmSurface}
               busyActionId={launching ? 'wizard_launch' : null}
@@ -1050,13 +1504,13 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         </div>
       )}
 
-      {/* STEP 3: Execution Progress & Artifacts */}
+      {/* STEP 3: Execution Progress & Artifacts (strictly bound to createdJobId) */}
       {step === 3 && (
         <Card className="p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3.5">
             <div>
               <h2 className="text-sm font-semibold text-ink">
-                {locale === 'zh' ? '任务执行状态与产物' : 'Execution Status & Artifacts'}
+                {locale === 'zh' ? '本次任务执行状态与产物' : 'Execution Status & Artifacts'}
               </h2>
               <p className="mt-0.5 text-xs text-muted">
                 {locale === 'zh'
@@ -1064,10 +1518,20 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   : 'Auto-polling job status and remote GPU cleanup audit every 4 seconds.'}
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <Button variant="secondary" onClick={() => setStep(1)}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="ghost" size="sm" onClick={handleResetAll}>
+                {locale === 'zh' ? '清空重新开始' : 'Start Fresh'}
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setCreatedJobId(null);
+                  setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
+                  setStep(1);
+                }}
+              >
                 <Plus className="h-3.5 w-3.5" />
-                {locale === 'zh' ? '创建新任务' : 'New Task'}
+                {locale === 'zh' ? '沿用配置微调' : 'Tweak & Run Another'}
               </Button>
               {trackedJob && (
                 <Button variant="primary" onClick={() => onInspectJob(trackedJob.id)}>
@@ -1092,16 +1556,18 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     {locale === 'zh' ? '执行状态' : 'Status'}
                   </div>
                   <div className="mt-1">
-                    <Badge tone={statusToTone(trackedJob.status)}>{trackedJob.status}</Badge>
+                    <Badge tone={statusToTone(trackedJob.status)} mono={false}>
+                      {formatJobStatus(trackedJob.status, locale)}
+                    </Badge>
                   </div>
                 </div>
                 <div className="bg-canvas px-3.5 py-2.5">
                   <div className="text-[11px] text-muted">
-                    {locale === 'zh' ? 'GPU 释放状态' : 'Cleanup'}
+                    {locale === 'zh' ? 'GPU 释放审计' : 'Cleanup Audit'}
                   </div>
                   <div className="mt-1">
-                    <Badge tone={statusToTone(trackedJob.runtime_cleanup_state)}>
-                      {trackedJob.runtime_cleanup_state}
+                    <Badge tone={statusToTone(trackedJob.runtime_cleanup_state)} mono={false}>
+                      {formatCleanupState(trackedJob.runtime_cleanup_state, locale)}
                     </Badge>
                   </div>
                 </div>
@@ -1125,8 +1591,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           ) : (
             <div className="py-8 text-center text-xs text-muted">
               {locale === 'zh'
-                ? '尚未从此步骤启动任务，请先在步骤 1–2 完成配置并确认启动。'
-                : 'No job launched in this session yet. Complete steps 1–2 to submit a workload.'}
+                ? '尚未在本次向导中启动任务，请先在步骤 1–2 完成配置并确认启动。'
+                : 'No job launched in this wizard session yet. Complete steps 1–2 to submit.'}
             </div>
           )}
         </Card>

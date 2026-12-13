@@ -50,7 +50,15 @@ import {
   type TemplateInfo,
   type UsageSnapshot,
 } from './lib/api';
-import { copy, type Locale } from './lib/i18n';
+import {
+  CANCELLABLE_JOB_STATUSES,
+  copy,
+  formatAccountStatus,
+  formatCleanupState,
+  formatJobStatus,
+  formatRuntimeState,
+  type Locale,
+} from './lib/i18n';
 
 type NavKey = 'quickstart' | 'overview' | 'jobs' | 'templates' | 'runtimes' | 'accounts';
 
@@ -1116,6 +1124,7 @@ export const App: React.FC = () => {
                   accounts={accounts}
                   runtimes={runtimes}
                   providers={providers}
+                  templates={templates}
                   presets={presets}
                   recentJobs={jobs}
                   onNotify={notify}
@@ -1191,11 +1200,13 @@ export const App: React.FC = () => {
                                   </div>
                                   <div className="mt-0.5 font-mono text-[11px] text-muted tabular">
                                     {String(job.payload.accelerator ?? 'CPU')} · est.{' '}
-                                    {job.estimated_cu.toFixed(3)} CU · cleanup:{' '}
-                                    {job.runtime_cleanup_state}
+                                    {job.estimated_cu.toFixed(3)} CU ·{' '}
+                                    {formatCleanupState(job.runtime_cleanup_state, locale)}
                                   </div>
                                 </div>
-                                <Badge tone={statusToTone(job.status)}>{job.status}</Badge>
+                                <Badge tone={statusToTone(job.status)} mono={false}>
+                                  {formatJobStatus(job.status, locale)}
+                                </Badge>
                               </button>
                             ))}
                           </div>
@@ -1391,11 +1402,13 @@ export const App: React.FC = () => {
                                 {String(job.payload.accelerator ?? 'CPU')}
                               </td>
                               <td className="px-4 py-3">
-                                <Badge tone={statusToTone(job.status)}>{job.status}</Badge>
+                                <Badge tone={statusToTone(job.status)} mono={false}>
+                                  {formatJobStatus(job.status, locale)}
+                                </Badge>
                               </td>
                               <td className="px-4 py-3">
-                                <Badge tone={statusToTone(job.runtime_cleanup_state)}>
-                                  {job.runtime_cleanup_state}
+                                <Badge tone={statusToTone(job.runtime_cleanup_state)} mono={false}>
+                                  {formatCleanupState(job.runtime_cleanup_state, locale)}
                                 </Badge>
                               </td>
                               <td className="px-4 py-3 text-right font-mono text-ink tabular">
@@ -1443,7 +1456,9 @@ export const App: React.FC = () => {
                             </div>
                           </div>
                           <div className="flex items-center gap-2.5">
-                            <Badge tone={statusToTone(rt.state)}>{rt.state}</Badge>
+                            <Badge tone={statusToTone(rt.state)} mono={false}>
+                              {formatRuntimeState(rt.state, locale)}
+                            </Badge>
                             {rt.state !== 'stopped' && (
                               <Button
                                 variant="danger"
@@ -1719,7 +1734,9 @@ export const App: React.FC = () => {
                               </div>
                             </div>
                             <div className="flex items-center gap-2">
-                              <Badge tone={statusToTone(acc.status)}>{acc.status}</Badge>
+                              <Badge tone={statusToTone(acc.status)} mono={false}>
+                                {formatAccountStatus(acc.status, locale)}
+                              </Badge>
                               <Button
                                 variant="secondary"
                                 size="sm"
@@ -1801,9 +1818,11 @@ export const App: React.FC = () => {
                   {selectedJob.id}
                 </h2>
                 <div className="mt-1.5 flex items-center gap-2">
-                  <Badge tone={statusToTone(selectedJob.status)}>{selectedJob.status}</Badge>
-                  <Badge tone={statusToTone(selectedJob.runtime_cleanup_state)}>
-                    cleanup: {selectedJob.runtime_cleanup_state}
+                  <Badge tone={statusToTone(selectedJob.status)} mono={false}>
+                    {formatJobStatus(selectedJob.status, locale)}
+                  </Badge>
+                  <Badge tone={statusToTone(selectedJob.runtime_cleanup_state)} mono={false}>
+                    {formatCleanupState(selectedJob.runtime_cleanup_state, locale)}
                   </Badge>
                 </div>
               </div>
@@ -1886,9 +1905,7 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {['queued', 'provisioning', 'uploading', 'running', 'downloading'].includes(
-              selectedJob.status
-            ) && (
+            {CANCELLABLE_JOB_STATUSES.has(selectedJob.status) && (
               <div className="px-5 py-3.5 border-t border-hairline flex justify-end">
                 <Button
                   variant="danger"
