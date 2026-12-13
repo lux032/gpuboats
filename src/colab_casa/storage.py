@@ -19,8 +19,11 @@ from colab_casa.models import (
     ArtifactRecord,
     CheckpointRecord,
     CleanupState,
+    EndpointCapability,
+    EndpointState,
     JobRecord,
     JobStatus,
+    ModelEndpointRecord,
     RuntimeRecord,
     RuntimeState,
     UsageSnapshot,
@@ -183,6 +186,39 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_wh_created
     ON webhook_deliveries(webhook_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS model_endpoints (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm')),
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    model_name TEXT NOT NULL,
+    model_revision TEXT,
+    quantization TEXT NOT NULL DEFAULT 'auto',
+    accelerator TEXT NOT NULL DEFAULT 'T4',
+    idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
+        CHECK(idle_ttl_seconds BETWEEN 60 AND 900),
+    max_session_seconds INTEGER NOT NULL DEFAULT 3600
+        CHECK(max_session_seconds BETWEEN 300 AND 7200),
+    max_daily_cu REAL NOT NULL DEFAULT 5.0,
+    daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
+    daily_cu_date TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
+        'sleeping','warming','warm','stopping','error'
+    )),
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
+    provider_runtime_id TEXT,
+    session_name TEXT,
+    worker_port INTEGER NOT NULL DEFAULT 18491,
+    warmed_at INTEGER,
+    last_invoked_at INTEGER,
+    last_health_at INTEGER,
+    health_failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(account_id, name)
+);
 """
 
 
@@ -1463,6 +1499,273 @@ class Storage:
             )
             for r in rows
         ]
+
+    # --- Model Endpoints (Scale-to-Zero) ---
+
+    async def create_endpoint(
+        self,
+        *,
+        endpoint_id: str,
+        name: str,
+        capability: EndpointCapability,
+        account_id: str,
+        model_name: str,
+        model_revision: str | None,
+        quantization: str,
+        accelerator: str,
+        idle_ttl_seconds: int,
+        max_session_seconds: int,
+        max_daily_cu: float,
+    ) -> ModelEndpointRecord:
+        now = now_ms()
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                INSERT INTO model_endpoints (
+                    id, name, capability, account_id, model_name, model_revision,
+                    quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                    max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?)
+                """,
+                (
+                    endpoint_id,
+                    name,
+                    capability,
+                    account_id,
+                    model_name,
+                    model_revision,
+                    quantization,
+                    accelerator,
+                    idle_ttl_seconds,
+                    max_session_seconds,
+                    max_daily_cu,
+                    today,
+                    now,
+                    now,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        rec = await self.get_endpoint(endpoint_id)
+        if rec is None:
+            raise RuntimeError("Failed to read back created model endpoint")
+        return rec
+
+    async def list_endpoints(self) -> list[ModelEndpointRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, capability, account_id, model_name, model_revision,
+                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                   provider_runtime_id, session_name, worker_port, warmed_at,
+                   last_invoked_at, last_health_at, health_failures, last_error,
+                   created_at, updated_at
+            FROM model_endpoints
+            ORDER BY created_at DESC
+            """
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
+
+    async def get_endpoint(self, endpoint_id: str) -> ModelEndpointRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, capability, account_id, model_name, model_revision,
+                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                   provider_runtime_id, session_name, worker_port, warmed_at,
+                   last_invoked_at, last_health_at, health_failures, last_error,
+                   created_at, updated_at
+            FROM model_endpoints
+            WHERE id = ?
+            """,
+            (endpoint_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_endpoint(row) if row is not None else None
+
+    async def delete_endpoint(self, endpoint_id: str) -> bool:
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute("DELETE FROM model_endpoints WHERE id = ?", (endpoint_id,))
+            deleted = cur.rowcount > 0
+            await cur.close()
+            await conn.commit()
+        return deleted
+
+    async def count_active_endpoints(self, *, account_id: str | None = None) -> int:
+        conn = self._require_conn()
+        if account_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT COUNT(*) FROM model_endpoints
+                WHERE account_id = ? AND state IN ('warming', 'warm')
+                """,
+                (account_id,),
+            )
+        else:
+            cur = await conn.execute(
+                "SELECT COUNT(*) FROM model_endpoints WHERE state IN ('warming', 'warm')"
+            )
+        row = await cur.fetchone()
+        await cur.close()
+        return int(row[0]) if row is not None else 0
+
+    async def update_endpoint_state(
+        self,
+        endpoint_id: str,
+        *,
+        state: EndpointState,
+        provider_runtime_id: str | None = None,
+        session_name: str | None = None,
+        clear_runtime: bool = False,
+        warmed_at: int | None = None,
+        last_invoked_at: int | None = None,
+        last_health_at: int | None = None,
+        health_failures: int | None = None,
+        last_error: str | None = None,
+        clear_error: bool = False,
+        bump_epoch: bool = False,
+    ) -> ModelEndpointRecord | None:
+        now = now_ms()
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET state = ?,
+                    lease_epoch = CASE WHEN ? THEN lease_epoch + 1 ELSE lease_epoch END,
+                    provider_runtime_id = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, provider_runtime_id)
+                    END,
+                    session_name = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, session_name)
+                    END,
+                    warmed_at = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, warmed_at)
+                    END,
+                    last_invoked_at = COALESCE(?, last_invoked_at),
+                    last_health_at = COALESCE(?, last_health_at),
+                    health_failures = COALESCE(?, health_failures),
+                    last_error = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, last_error)
+                    END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    state,
+                    1 if bump_epoch else 0,
+                    1 if clear_runtime else 0,
+                    provider_runtime_id,
+                    1 if clear_runtime else 0,
+                    session_name,
+                    1 if clear_runtime else 0,
+                    warmed_at,
+                    last_invoked_at,
+                    last_health_at,
+                    health_failures,
+                    1 if clear_error else 0,
+                    last_error,
+                    now,
+                    endpoint_id,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return await self.get_endpoint(endpoint_id)
+
+    async def add_endpoint_daily_cu(self, endpoint_id: str, delta_cu: float) -> float:
+        """Atomically reset daily CU on UTC date rollover and add delta_cu."""
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        now = now_ms()
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET daily_estimated_cu = CASE
+                        WHEN daily_cu_date <> ? THEN ?
+                        ELSE daily_estimated_cu + ?
+                    END,
+                    daily_cu_date = ?,
+                    updated_at = ?
+                WHERE id = ?
+                RETURNING daily_estimated_cu
+                """,
+                (today, delta_cu, delta_cu, today, now, endpoint_id),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+        return float(row[0]) if row is not None else 0.0
+
+    async def find_stale_endpoints(self, *, now: int | None = None) -> list[ModelEndpointRecord]:
+        ts = now if now is not None else now_ms()
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, capability, account_id, model_name, model_revision,
+                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                   provider_runtime_id, session_name, worker_port, warmed_at,
+                   last_invoked_at, last_health_at, health_failures, last_error,
+                   created_at, updated_at
+            FROM model_endpoints
+            WHERE state IN ('warm', 'warming')
+              AND (
+                    (warmed_at IS NOT NULL AND warmed_at + max_session_seconds * 1000 < ?)
+                 OR (last_invoked_at IS NOT NULL AND last_invoked_at + idle_ttl_seconds * 1000 < ?)
+                 OR (warmed_at IS NULL AND updated_at + idle_ttl_seconds * 1000 < ?)
+              )
+            """,
+            (ts, ts, ts),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
+
+    @staticmethod
+    def _row_to_endpoint(row: Any) -> ModelEndpointRecord:
+        return ModelEndpointRecord(
+            id=str(row[0]),
+            name=str(row[1]),
+            capability=cast(EndpointCapability, str(row[2])),
+            account_id=str(row[3]),
+            model_name=str(row[4]),
+            model_revision=str(row[5]) if row[5] is not None else None,
+            quantization=str(row[6]),
+            accelerator=str(row[7]),
+            idle_ttl_seconds=int(row[8]),
+            max_session_seconds=int(row[9]),
+            max_daily_cu=float(row[10]),
+            daily_estimated_cu=float(row[11]),
+            daily_cu_date=str(row[12]),
+            state=cast(EndpointState, str(row[13])),
+            lease_epoch=int(row[14]),
+            provider_runtime_id=str(row[15]) if row[15] is not None else None,
+            session_name=str(row[16]) if row[16] is not None else None,
+            worker_port=int(row[17]),
+            warmed_at=int(row[18]) if row[18] is not None else None,
+            last_invoked_at=int(row[19]) if row[19] is not None else None,
+            last_health_at=int(row[20]) if row[20] is not None else None,
+            health_failures=int(row[21]),
+            last_error=str(row[22]) if row[22] is not None else None,
+            created_at=int(row[23]),
+            updated_at=int(row[24]),
+        )
 
     # --- Row Mappers ---
 

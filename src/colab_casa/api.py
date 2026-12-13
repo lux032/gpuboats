@@ -20,12 +20,20 @@ from colab_casa.models import (
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
+    CreateEndpointRequest,
     CreateWebhookRequest,
     CreateWebhookResponse,
+    EndpointChatRequest,
+    EndpointChatResponse,
+    EndpointEmbeddingsRequest,
+    EndpointEmbeddingsResponse,
+    EndpointRerankRequest,
+    EndpointRerankResponse,
     ErrorResponse,
     EstimateFitRequest,
     EstimateFitResponse,
     JobRecord,
+    ModelEndpointRecord,
     ModelPresetInfo,
     RunTemplateRequest,
     RuntimeRecord,
@@ -487,3 +495,89 @@ async def list_webhook_deliveries(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[WebhookDeliveryRecord]:
     return await services.list_webhook_deliveries(webhook_id, limit=limit)
+
+
+# --- On-Demand Scale-to-Zero Model Endpoints ---
+
+
+@router.get("/api/v1/endpoints", response_model=list[ModelEndpointRecord])
+async def list_endpoints(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
+) -> list[ModelEndpointRecord]:
+    return await services.list_endpoints()
+
+
+@router.post("/api/v1/endpoints", response_model=ModelEndpointRecord, status_code=201)
+async def create_endpoint(
+    req: CreateEndpointRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("endpoints:manage")],
+) -> ModelEndpointRecord:
+    return await services.create_endpoint(req)
+
+
+@router.delete("/api/v1/endpoints/{endpoint_id}", status_code=204)
+async def delete_endpoint(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("endpoints:manage")],
+) -> None:
+    await services.delete_endpoint(endpoint_id)
+
+
+@router.post("/api/v1/endpoints/{endpoint_id}/wake", response_model=ModelEndpointRecord)
+async def wake_endpoint(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("endpoints:invoke")],
+) -> ModelEndpointRecord:
+    return await services.wake_endpoint(endpoint_id)
+
+
+@router.post("/api/v1/endpoints/{endpoint_id}/sleep", response_model=ModelEndpointRecord)
+async def sleep_endpoint(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("endpoints:manage")],
+) -> ModelEndpointRecord:
+    return await services.sleep_endpoint(endpoint_id)
+
+
+@router.post(
+    "/api/v1/endpoints/{endpoint_id}/embeddings",
+    response_model=EndpointEmbeddingsResponse,
+)
+async def endpoint_embeddings(
+    endpoint_id: str,
+    req: EndpointEmbeddingsRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("endpoints:invoke")],
+) -> EndpointEmbeddingsResponse:
+    return await services.invoke_endpoint_embeddings(endpoint_id, req)
+
+
+@router.post(
+    "/api/v1/endpoints/{endpoint_id}/rerank",
+    response_model=EndpointRerankResponse,
+)
+async def endpoint_rerank(
+    endpoint_id: str,
+    req: EndpointRerankRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("endpoints:invoke")],
+) -> EndpointRerankResponse:
+    return await services.invoke_endpoint_rerank(endpoint_id, req)
+
+
+@router.post(
+    "/api/v1/endpoints/{endpoint_id}/chat/completions",
+    response_model=EndpointChatResponse,
+)
+async def endpoint_chat_completions(
+    endpoint_id: str,
+    req: EndpointChatRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[ApiKeyRecord, require_scope("endpoints:invoke")],
+) -> EndpointChatResponse:
+    return await services.invoke_endpoint_chat(endpoint_id, req)

@@ -23,12 +23,16 @@ path = "colab_casa.providers"
 depends_on = ["colab_casa.security"]
 
 [[modules]]
+path = "colab_casa.endpoints"
+depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.providers", "colab_casa.storage"]
+
+[[modules]]
 path = "colab_casa.webhooks"
 depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.security", "colab_casa.storage"]
 
 [[modules]]
 path = "colab_casa.scheduler"
-depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.object_store", "colab_casa.providers", "colab_casa.security", "colab_casa.storage", "colab_casa.webhooks"]
+depends_on = ["colab_casa.config", "colab_casa.endpoints", "colab_casa.models", "colab_casa.object_store", "colab_casa.providers", "colab_casa.security", "colab_casa.storage", "colab_casa.webhooks"]
 
 [[modules]]
 path = "colab_casa.object_store"
@@ -44,7 +48,7 @@ depends_on = ["colab_casa.models"]
 
 [[modules]]
 path = "colab_casa.services"
-depends_on = ["colab_casa.config", "colab_casa.estimator", "colab_casa.models", "colab_casa.object_store", "colab_casa.providers", "colab_casa.scheduler", "colab_casa.security", "colab_casa.storage", "colab_casa.templates", "colab_casa.webhooks"]
+depends_on = ["colab_casa.config", "colab_casa.endpoints", "colab_casa.estimator", "colab_casa.models", "colab_casa.object_store", "colab_casa.providers", "colab_casa.scheduler", "colab_casa.security", "colab_casa.storage", "colab_casa.templates", "colab_casa.webhooks"]
 
 [[modules]]
 path = "colab_casa.api"
@@ -52,7 +56,7 @@ depends_on = ["colab_casa.models", "colab_casa.services"]
 
 [[modules]]
 path = "colab_casa.app"
-depends_on = ["colab_casa.api", "colab_casa.config", "colab_casa.object_store", "colab_casa.providers", "colab_casa.scheduler", "colab_casa.security", "colab_casa.services", "colab_casa.storage", "colab_casa.templates", "colab_casa.webhooks"]
+depends_on = ["colab_casa.api", "colab_casa.config", "colab_casa.endpoints", "colab_casa.object_store", "colab_casa.providers", "colab_casa.scheduler", "colab_casa.security", "colab_casa.services", "colab_casa.storage", "colab_casa.templates", "colab_casa.webhooks"]
 
 [[modules]]
 path = "colab_casa.mcp_server"

@@ -8,6 +8,7 @@ import secrets
 from pathlib import Path
 
 from colab_casa.config import Settings
+from colab_casa.endpoints import EndpointError, EndpointManager
 from colab_casa.estimator import estimate_model_fit, list_model_presets
 from colab_casa.models import (
     AccountRecord,
@@ -18,11 +19,19 @@ from colab_casa.models import (
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
+    CreateEndpointRequest,
     CreateWebhookRequest,
     CreateWebhookResponse,
+    EndpointChatRequest,
+    EndpointChatResponse,
+    EndpointEmbeddingsRequest,
+    EndpointEmbeddingsResponse,
+    EndpointRerankRequest,
+    EndpointRerankResponse,
     EstimateFitRequest,
     EstimateFitResponse,
     JobRecord,
+    ModelEndpointRecord,
     ModelPresetInfo,
     RunTemplateRequest,
     RuntimeRecord,
@@ -101,6 +110,7 @@ class ControlPlaneServices:
         artifact_store: ArtifactObjectStore | None = None,
         vault: CredentialVault | None = None,
         webhooks: WebhookDispatcher | None = None,
+        endpoints: EndpointManager | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
@@ -118,6 +128,130 @@ class ControlPlaneServices:
         )
         self.vault = vault
         self.webhooks = webhooks
+        self.endpoints = endpoints
+
+    def _require_endpoints(self) -> EndpointManager:
+        if self.endpoints is None:
+            raise ServiceError(
+                "ENDPOINTS_UNAVAILABLE",
+                "Model endpoint manager is not initialized",
+                status_code=503,
+            )
+        return self.endpoints
+
+    async def _assert_endpoint_allowed(self, ep: ModelEndpointRecord) -> None:
+        if self.settings.gpu_kill_switch and ep.accelerator != "CPU":
+            raise ServiceError(
+                "GPU_KILL_SWITCH_ACTIVE",
+                "GPU kill switch is enabled; endpoint cannot provision GPU",
+                status_code=503,
+            )
+        acc = await self.storage.get_account(ep.account_id)
+        if acc is None:
+            raise ServiceError("NOT_FOUND", f"Account '{ep.account_id}' not found", status_code=404)
+        if acc.status != AccountStatus.ACTIVE:
+            raise ServiceError(
+                "ACCOUNT_NOT_ACTIVE",
+                f"Account '{acc.id}' is in status '{acc.status.value}'",
+                status_code=409,
+            )
+        import time as _time
+
+        today = _time.strftime("%Y-%m-%d", _time.gmtime())
+        used_today = ep.daily_estimated_cu if ep.daily_cu_date == today else 0.0
+        if used_today >= ep.max_daily_cu:
+            raise ServiceError(
+                "BUDGET_EXCEEDED",
+                f"Endpoint '{ep.id}' reached daily CU cap "
+                f"({used_today:.2f}/{ep.max_daily_cu:.2f} CU)",
+                status_code=422,
+            )
+
+    async def list_endpoints(self) -> list[ModelEndpointRecord]:
+        return await self.storage.list_endpoints()
+
+    async def create_endpoint(self, req: CreateEndpointRequest) -> ModelEndpointRecord:
+        acc = await self.storage.get_account(req.account_id)
+        if acc is None:
+            raise ServiceError(
+                "NOT_FOUND", f"Account '{req.account_id}' not found", status_code=404
+            )
+        existing = await self.storage.get_endpoint(req.id)
+        if existing is not None:
+            raise ServiceError("CONFLICT", f"Endpoint '{req.id}' already exists", status_code=409)
+        return await self.storage.create_endpoint(
+            endpoint_id=req.id,
+            name=req.name,
+            capability=req.capability,
+            account_id=req.account_id,
+            model_name=req.model_name,
+            model_revision=req.model_revision,
+            quantization=req.quantization,
+            accelerator=req.accelerator,
+            idle_ttl_seconds=req.idle_ttl_seconds,
+            max_session_seconds=req.max_session_seconds,
+            max_daily_cu=req.max_daily_cu,
+        )
+
+    async def delete_endpoint(self, endpoint_id: str) -> None:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        if ep.state in ("warm", "warming") and self.endpoints is not None:
+            await self.endpoints.sleep(endpoint_id)
+        await self.storage.delete_endpoint(endpoint_id)
+
+    async def wake_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        try:
+            return await self._require_endpoints().wake(endpoint_id)
+        except EndpointError as exc:
+            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+
+    async def sleep_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
+        try:
+            return await self._require_endpoints().sleep(endpoint_id)
+        except EndpointError as exc:
+            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+
+    async def invoke_endpoint_embeddings(
+        self, endpoint_id: str, req: EndpointEmbeddingsRequest
+    ) -> EndpointEmbeddingsResponse:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        try:
+            return await self._require_endpoints().invoke_embeddings(endpoint_id, req)
+        except EndpointError as exc:
+            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+
+    async def invoke_endpoint_rerank(
+        self, endpoint_id: str, req: EndpointRerankRequest
+    ) -> EndpointRerankResponse:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        try:
+            return await self._require_endpoints().invoke_rerank(endpoint_id, req)
+        except EndpointError as exc:
+            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+
+    async def invoke_endpoint_chat(
+        self, endpoint_id: str, req: EndpointChatRequest
+    ) -> EndpointChatResponse:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        try:
+            return await self._require_endpoints().invoke_chat(endpoint_id, req)
+        except EndpointError as exc:
+            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
 
     def _require_webhooks(self) -> WebhookDispatcher:
         if self.webhooks is None:

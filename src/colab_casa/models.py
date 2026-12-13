@@ -358,3 +358,118 @@ class WebhookTestResponse(BaseModel):
     status: Literal["delivered", "failed"]
     http_status: int | None = None
     error_class: str | None = None
+
+
+# --- On-Demand Scale-to-Zero Model Endpoints ---
+
+EndpointCapability = Literal["embedding", "rerank", "llm"]
+EndpointState = Literal["sleeping", "warming", "warm", "stopping", "error"]
+
+
+class ModelEndpointRecord(BaseModel):
+    id: str
+    name: str
+    capability: EndpointCapability
+    account_id: str
+    model_name: str
+    model_revision: str | None = None
+    quantization: str = "auto"
+    accelerator: str = "T4"
+    idle_ttl_seconds: int = 300
+    max_session_seconds: int = 3600
+    max_daily_cu: float = 5.0
+    daily_estimated_cu: float = 0.0
+    daily_cu_date: str = ""
+    state: EndpointState = "sleeping"
+    lease_epoch: int = 0
+    provider_runtime_id: str | None = None
+    session_name: str | None = None
+    worker_port: int = 18491
+    warmed_at: int | None = None
+    last_invoked_at: int | None = None
+    last_health_at: int | None = None
+    health_failures: int = 0
+    last_error: str | None = None
+    created_at: int
+    updated_at: int
+
+
+class CreateEndpointRequest(BaseModel):
+    id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+    name: str = Field(min_length=1, max_length=80)
+    capability: EndpointCapability
+    account_id: str = Field(min_length=2, max_length=64)
+    model_name: str = Field(min_length=2, max_length=256)
+    model_revision: str | None = Field(default=None, max_length=128)
+    quantization: Literal["auto", "fp16", "bf16", "awq", "fp8"] = "auto"
+    accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
+    idle_ttl_seconds: int = Field(default=300, ge=60, le=900)
+    max_session_seconds: int = Field(default=3600, ge=300, le=7200)
+    max_daily_cu: float = Field(default=5.0, gt=0, le=500.0)
+
+
+class EndpointEmbeddingsRequest(BaseModel):
+    input: str | list[str]
+    model: str | None = None
+    normalize: bool = True
+    wait: bool = True
+
+
+class EndpointEmbeddingItem(BaseModel):
+    object: Literal["embedding"] = "embedding"
+    index: int
+    embedding: list[float]
+
+
+class EndpointEmbeddingsResponse(BaseModel):
+    object: Literal["list"] = "list"
+    model: str
+    data: list[EndpointEmbeddingItem]
+    usage: dict[str, int]
+
+
+class EndpointRerankRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=8192)
+    documents: list[str] = Field(min_length=1, max_length=256)
+    top_n: int | None = Field(default=None, ge=1, le=256)
+    return_documents: bool = False
+    wait: bool = True
+
+
+class EndpointRerankResult(BaseModel):
+    index: int
+    relevance_score: float
+    document: dict[str, str] | None = None
+
+
+class EndpointRerankResponse(BaseModel):
+    model: str
+    results: list[EndpointRerankResult]
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(min_length=1, max_length=32_768)
+
+
+class EndpointChatRequest(BaseModel):
+    messages: list[ChatMessage] = Field(min_length=1, max_length=64)
+    model: str | None = None
+    max_tokens: int = Field(default=512, ge=1, le=8192)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    wait: bool = True
+
+
+class EndpointChatChoice(BaseModel):
+    index: int = 0
+    message: ChatMessage
+    finish_reason: str = "stop"
+
+
+class EndpointChatResponse(BaseModel):
+    id: str
+    object: Literal["chat.completion"] = "chat.completion"
+    created: int
+    model: str
+    choices: list[EndpointChatChoice]
+    usage: dict[str, int]

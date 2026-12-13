@@ -10,6 +10,7 @@ import secrets
 from pathlib import Path
 
 from colab_casa.config import Settings
+from colab_casa.endpoints import EndpointManager
 from colab_casa.models import (
     AccountStatus,
     CleanupState,
@@ -38,10 +39,12 @@ class Scheduler:
         *,
         artifact_store: ArtifactObjectStore | None = None,
         webhooks: WebhookDispatcher | None = None,
+        endpoints: EndpointManager | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.webhooks = webhooks
+        self.endpoints = endpoints
         if isinstance(provider, ProviderRegistry):
             self.providers = provider
         else:
@@ -532,6 +535,8 @@ class Scheduler:
     async def reconcile_once(self) -> list[str]:
         """Atomically CAS expired leases before inspecting/stopping proven-ownership runtimes."""
         reconciled_ids: list[str] = []
+        if self.endpoints is not None:
+            await self.endpoints.reap_stale_endpoints()
         reconciler_id = f"reconciler-{self.settings.worker_id}"
         expired = await self.storage.find_expired_in_flight_jobs()
         for job in expired:

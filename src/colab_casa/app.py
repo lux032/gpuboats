@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from colab_casa.api import router, service_error_handler
 from colab_casa.config import Settings
+from colab_casa.endpoints import EndpointManager
 from colab_casa.object_store import build_artifact_store
 from colab_casa.providers import (
     ColabProvider,
@@ -90,8 +91,14 @@ def create_app(
 
         artifact_store = build_artifact_store(cfg)
         webhooks = WebhookDispatcher(cfg, storage, vault)
+        endpoints = EndpointManager(cfg, storage, registry)
         scheduler = Scheduler(
-            cfg, storage, registry, artifact_store=artifact_store, webhooks=webhooks
+            cfg,
+            storage,
+            registry,
+            artifact_store=artifact_store,
+            webhooks=webhooks,
+            endpoints=endpoints,
         )
         services = ControlPlaneServices(
             cfg,
@@ -102,6 +109,7 @@ def create_app(
             artifact_store=artifact_store,
             vault=vault,
             webhooks=webhooks,
+            endpoints=endpoints,
         )
 
         fastapi_app.state.settings = cfg
