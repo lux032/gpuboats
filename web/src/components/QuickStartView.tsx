@@ -185,6 +185,38 @@ interface TemplateInputState {
   error?: string | null;
 }
 
+export interface QuickStartDraft {
+  step: 1 | 2 | 3;
+  template: string;
+  modelId: string;
+  modelBId: string;
+  whisperSize: string;
+  ocrDpi: number;
+  quant: string;
+  minutes: number;
+  accountId: string;
+  accelerator: string;
+  acceleratorTouched: boolean;
+  maxCu: number;
+  reuseNotice?: string | null;
+}
+
+export const DEFAULT_QUICKSTART_DRAFT: QuickStartDraft = {
+  step: 1,
+  template: RECIPES[0].template,
+  modelId: RECIPES[0].defaultModel,
+  modelBId: 'Qwen/Qwen2.5-7B-Instruct-AWQ',
+  whisperSize: 'large-v3-turbo',
+  ocrDpi: 150,
+  quant: RECIPES[0].defaultQuant,
+  minutes: 20,
+  accountId: '',
+  accelerator: 'T4',
+  acceleratorTouched: false,
+  maxCu: 2.0,
+  reuseNotice: null,
+};
+
 interface QuickStartViewProps {
   client: ApiClient;
   locale: Locale;
@@ -192,6 +224,10 @@ interface QuickStartViewProps {
   hasAdminScope: boolean;
   isLoading: boolean;
   isError: boolean;
+  draft: QuickStartDraft;
+  draftRestored?: boolean;
+  onDraftChange: (patch: Partial<QuickStartDraft>) => void;
+  onResetDraft: () => void;
   accounts: AccountRecord[];
   runtimes: RuntimeRecord[];
   providers: ProviderInfo[];
@@ -210,6 +246,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   hasAdminScope,
   isLoading,
   isError,
+  draft,
+  draftRestored = false,
+  onDraftChange,
+  onResetDraft,
   accounts,
   runtimes,
   providers,
@@ -221,14 +261,25 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   onInspectJob,
 }) => {
   const t = copy[locale];
-  const [step, setStep] = useState<1 | 2 | 3>(1);
-  const [selectedRecipe, setSelectedRecipe] = useState<RecipeCard>(RECIPES[0]);
-  const [modelId, setModelId] = useState<string>(RECIPES[0].defaultModel);
-  const [modelBId, setModelBId] = useState<string>('Qwen/Qwen2.5-7B-Instruct-AWQ');
-  const [whisperSize, setWhisperSize] = useState<string>('large-v3-turbo');
-  const [ocrDpi, setOcrDpi] = useState<number>(150);
-  const [quant, setQuant] = useState<string>(RECIPES[0].defaultQuant);
-  const [minutes, setMinutes] = useState<number>(20);
+  const step = draft.step;
+  const setStep = (s: 1 | 2 | 3) => onDraftChange({ step: s });
+  const selectedRecipe = useMemo(
+    () => RECIPES.find((r) => r.template === draft.template) ?? RECIPES[0],
+    [draft.template]
+  );
+  const setSelectedRecipe = (rec: RecipeCard) => onDraftChange({ template: rec.template });
+  const modelId = draft.modelId;
+  const setModelId = (v: string) => onDraftChange({ modelId: v });
+  const modelBId = draft.modelBId;
+  const setModelBId = (v: string) => onDraftChange({ modelBId: v });
+  const whisperSize = draft.whisperSize;
+  const setWhisperSize = (v: string) => onDraftChange({ whisperSize: v });
+  const ocrDpi = draft.ocrDpi;
+  const setOcrDpi = (v: number) => onDraftChange({ ocrDpi: v });
+  const quant = draft.quant;
+  const setQuant = (v: string) => onDraftChange({ quant: v });
+  const minutes = draft.minutes;
+  const setMinutes = (v: number) => onDraftChange({ minutes: v });
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
 
   const [estimate, setEstimate] = useState<EstimateFitResponse | null>(null);
@@ -237,10 +288,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const [estimating, setEstimating] = useState(false);
   const reqSeqRef = useRef(0);
 
-  const [accountId, setAccountId] = useState<string>(accounts[0]?.id ?? '');
-  const [accelerator, setAccelerator] = useState<string>('T4');
-  const [acceleratorTouched, setAcceleratorTouched] = useState<boolean>(false);
-  const [maxCu, setMaxCu] = useState<number>(2.0);
+  const accountId = draft.accountId;
+  const setAccountId = (v: string) => onDraftChange({ accountId: v });
+  const accelerator = draft.accelerator;
+  const setAccelerator = (v: string) => onDraftChange({ accelerator: v });
+  const acceleratorTouched = draft.acceleratorTouched;
+  const setAcceleratorTouched = (v: boolean) => onDraftChange({ acceleratorTouched: v });
+  const maxCu = draft.maxCu;
+  const setMaxCu = (v: number) => onDraftChange({ maxCu: v });
   const [inputsByTemplate, setInputsByTemplate] = useState<Record<string, TemplateInputState>>({});
   const [uploadingFile, setUploadingFile] = useState(false);
   const [quickAccId, setQuickAccId] = useState('my-colab');
@@ -742,19 +797,45 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     setCreatedJobId(null);
     setLaunchError(null);
     setInputsByTemplate({});
-    setAcceleratorTouched(false);
     setEstimate(null);
     setEstimateStale(false);
     setEstimateNote(null);
-    setSelectedRecipe(RECIPES[0]);
-    setModelId(RECIPES[0].defaultModel);
-    setQuant(RECIPES[0].defaultQuant);
     setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
-    setStep(1);
+    onResetDraft();
   };
 
   return (
     <div className="space-y-5 animate-panel">
+      {/* Draft / Template Reuse Notice */}
+      {(draft.reuseNotice || draftRestored) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-border bg-brand-soft/60 px-3.5 py-2.5 text-xs">
+          <span className="text-ink">
+            {draft.reuseNotice ??
+              (locale === 'zh'
+                ? '已自动恢复本次会话的未提交草稿（不含文件与凭据）。'
+                : 'Restored non-sensitive draft from this session (files and credentials are never persisted).')}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              if (draft.reuseNotice) {
+                onDraftChange({ reuseNotice: null });
+              } else {
+                handleResetAll();
+              }
+            }}
+          >
+            {draft.reuseNotice
+              ? locale === 'zh'
+                ? '知道了'
+                : 'Dismiss'
+              : locale === 'zh'
+                ? '清空草稿'
+                : 'Clear Draft'}
+          </Button>
+        </div>
+      )}
       {/* Core Resource Overview Strip (zero fake metrics) */}
       <ResourceStrip
         locale={locale}
@@ -1496,6 +1577,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
             <A2UISurface
               surface={confirmSurface}
+              locale={locale}
               busyActionId={launching ? 'wizard_launch' : null}
               onDataChange={() => {}}
               onAction={handleConfirmAction}

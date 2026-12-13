@@ -1,5 +1,5 @@
-import { Check, Plugs, WarningCircle } from '@phosphor-icons/react';
-import React from 'react';
+import { Check, Copy, Plugs, WarningCircle, X } from '@phosphor-icons/react';
+import React, { useState } from 'react';
 import type { AccountRecord, JobRecord, ProviderInfo, RuntimeRecord } from '../../lib/api';
 import { copy, type Locale } from '../../lib/i18n';
 
@@ -117,19 +117,53 @@ export const EmptyState: React.FC<{
 export const ErrorNotice: React.FC<{
   title: string;
   message: string;
+  copyableText?: string;
+  onDismiss?: () => void;
   action?: React.ReactNode;
-}> = ({ title, message, action }) => (
-  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger-soft px-4 py-3 text-xs">
-    <div className="flex items-start gap-2.5 min-w-0">
-      <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" weight="fill" />
-      <div className="min-w-0">
-        <div className="font-semibold text-danger">{title}</div>
-        <div className="mt-0.5 text-secondary break-words">{message}</div>
+}> = ({ title, message, copyableText, onDismiss, action }) => {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div
+      role="alert"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger-soft px-4 py-3 text-xs"
+    >
+      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+        <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" weight="fill" />
+        <div className="min-w-0">
+          <div className="font-semibold text-danger">{title}</div>
+          <div className="mt-0.5 text-secondary break-words">{message}</div>
+        </div>
+      </div>
+      <div className="flex items-center gap-1.5 shrink-0">
+        {copyableText && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void navigator.clipboard?.writeText(copyableText);
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1800);
+            }}
+          >
+            <Copy className="h-3.5 w-3.5" />
+            {copied ? '已复制' : '复制'}
+          </Button>
+        )}
+        {action}
+        {onDismiss && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Dismiss error"
+            className="rounded p-1 text-danger/70 hover:text-danger cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
     </div>
-    {action}
-  </div>
-);
+  );
+};
 
 export interface StepItem {
   id: number;

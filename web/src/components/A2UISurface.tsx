@@ -5,7 +5,7 @@ import {
   ShieldCheck,
   Warning,
 } from '@phosphor-icons/react';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   type A2UIActionEvent,
   type A2UISurfaceState,
@@ -14,9 +14,11 @@ import {
   MAX_TREE_DEPTH,
   resolveBinding,
 } from '../lib/a2ui';
+import type { Locale } from '../lib/i18n';
 
 interface A2UISurfaceProps {
   surface: A2UISurfaceState;
+  locale?: Locale;
   onDataChange: (key: string, value: unknown) => void;
   onAction: (event: A2UIActionEvent) => Promise<void> | void;
   busyActionId?: string | null;
@@ -25,6 +27,7 @@ interface A2UISurfaceProps {
 
 export const A2UISurface: React.FC<A2UISurfaceProps> = ({
   surface,
+  locale = 'zh',
   onDataChange,
   onAction,
   busyActionId,
@@ -35,12 +38,25 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
     snapshotJson: string;
     snapshot: Record<string, unknown>;
   } | null>(null);
+  const [confirmInvalidated, setConfirmInvalidated] = useState(false);
+  const confirmBoxRef = useRef<HTMLDivElement | null>(null);
 
   const currentModelJson = JSON.stringify(surface.dataModel);
 
   useEffect(() => {
-    setPendingConfirm(null);
+    setPendingConfirm((prev) => {
+      if (prev && prev.snapshotJson !== currentModelJson) {
+        setConfirmInvalidated(true);
+      }
+      return null;
+    });
   }, [surface.surfaceId, currentModelJson]);
+
+  useEffect(() => {
+    if (pendingConfirm && confirmBoxRef.current) {
+      confirmBoxRef.current.focus();
+    }
+  }, [pendingConfirm]);
 
   let renderedCount = 0;
 
@@ -157,7 +173,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
             {rows.map((r, i) => (
               <div key={i} className="flex items-center justify-between gap-4 px-3 py-2">
                 <dt className="shrink-0 text-muted">{r.key}</dt>
-                <dd className="truncate font-mono text-ink tabular">
+                <dd className="truncate font-mono text-ink tabular" title={String(resolveBinding(r.value, surface.dataModel) ?? '')}>
                   {String(resolveBinding(r.value, surface.dataModel) ?? '')}
                 </dd>
               </div>
@@ -231,9 +247,11 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
       }
       case 'ActionButton': {
         const actionId = String(props.actionId ?? node.id);
-        const label = String(props.label ?? 'Execute');
+        const label = String(props.label ?? (locale === 'zh' ? '执行' : 'Execute'));
         const confirmLabel = String(
-          props.confirmLabel ?? props.confirmMessage ?? 'Confirm execution'
+          props.confirmLabel ??
+            props.confirmMessage ??
+            (locale === 'zh' ? '请确认执行此操作' : 'Confirm execution')
         );
         const requiresConfirmation =
           Boolean(props.requiresConfirmation) || COST_BEARING_ACTIONS.has(actionId);
@@ -254,7 +272,13 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
 
         if (requiresConfirmation && isConfirming) {
           return (
-            <div className="flex flex-wrap items-center gap-2 rounded-md border border-brand-border bg-brand-soft p-2.5">
+            <div
+              ref={confirmBoxRef}
+              tabIndex={-1}
+              role="alert"
+              aria-live="assertive"
+              className="flex flex-wrap items-center gap-2 rounded-md border border-brand-border bg-brand-soft p-2.5 focus:outline-none"
+            >
               <ShieldCheck className="h-4 w-4 shrink-0 text-brand" weight="duotone" />
               <span className="flex-1 min-w-[160px] text-xs font-medium text-ink leading-snug">
                 {confirmLabel}
@@ -266,6 +290,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                   onClick={() => {
                     const frozen = pendingConfirm.snapshot;
                     setPendingConfirm(null);
+                    setConfirmInvalidated(false);
                     void onAction({
                       surfaceId: surface.surfaceId,
                       actionId,
@@ -274,16 +299,22 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                       dataModel: frozen,
                     });
                   }}
-                  className="h-7 rounded-md bg-brand px-3 text-xs font-medium text-white transition-colors hover:bg-brand-hover disabled:opacity-50 cursor-pointer"
+                  className="h-8 rounded-md bg-brand px-3 text-xs font-medium text-white transition-colors hover:bg-brand-hover disabled:opacity-50 cursor-pointer"
                 >
-                  {isBusy ? '...' : 'Confirm'}
+                  {isBusy
+                    ? locale === 'zh'
+                      ? '执行中...'
+                      : 'Running...'
+                    : locale === 'zh'
+                      ? '确认启动'
+                      : 'Confirm'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setPendingConfirm(null)}
-                  className="h-7 rounded-md px-2 text-xs text-muted hover:text-ink cursor-pointer"
+                  className="h-8 rounded-md px-2.5 text-xs text-muted hover:text-ink cursor-pointer"
                 >
-                  Cancel
+                  {locale === 'zh' ? '返回修改' : 'Cancel'}
                 </button>
               </div>
             </div>
@@ -291,31 +322,45 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
         }
 
         return (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => {
-              if (requiresConfirmation) {
-                const cloned = JSON.parse(currentModelJson) as Record<string, unknown>;
-                setPendingConfirm({
-                  actionId,
-                  snapshotJson: currentModelJson,
-                  snapshot: cloned,
-                });
-              } else {
-                void onAction({
-                  surfaceId: surface.surfaceId,
-                  actionId,
-                  requiresConfirmation,
-                  payload,
-                  dataModel: surface.dataModel,
-                });
-              }
-            }}
-            className={`inline-flex h-8 items-center justify-center rounded-md px-3.5 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer ${baseCls}`}
-          >
-            {isBusy ? 'Running...' : label}
-          </button>
+          <div className="space-y-2">
+            {confirmInvalidated && requiresConfirmation && (
+              <p role="status" className="text-[11px] text-warn">
+                {locale === 'zh'
+                  ? '配置已变更，原待确认状态已取消，请重新核对后确认。'
+                  : 'Configuration changed; previous confirmation was cleared. Please re-confirm.'}
+              </p>
+            )}
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => {
+                setConfirmInvalidated(false);
+                if (requiresConfirmation) {
+                  const cloned = JSON.parse(currentModelJson) as Record<string, unknown>;
+                  setPendingConfirm({
+                    actionId,
+                    snapshotJson: currentModelJson,
+                    snapshot: cloned,
+                  });
+                } else {
+                  void onAction({
+                    surfaceId: surface.surfaceId,
+                    actionId,
+                    requiresConfirmation,
+                    payload,
+                    dataModel: surface.dataModel,
+                  });
+                }
+              }}
+              className={`inline-flex h-8 w-full items-center justify-center rounded-md px-3.5 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer ${baseCls}`}
+            >
+              {isBusy
+                ? locale === 'zh'
+                  ? '执行中...'
+                  : 'Running...'
+                : label}
+            </button>
+          </div>
         );
       }
       default:

@@ -25,7 +25,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import React, { useEffect, useMemo, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
 import { ConnectionModal, type ConnectionState } from './components/ConnectionModal';
-import { QuickStartView } from './components/QuickStartView';
+import {
+  DEFAULT_QUICKSTART_DRAFT,
+  type QuickStartDraft,
+  QuickStartView,
+} from './components/QuickStartView';
 import {
   Badge,
   Button,
@@ -407,8 +411,36 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavKey>('quickstart');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [connModalOpen, setConnModalOpen] = useState(false);
-  const [locale, setLocale] = useState<Locale>('zh');
-  const [dark, setDark] = useState(false);
+  const [locale, setLocale] = useState<Locale>(() =>
+    localStorage.getItem('colab_casa_locale') === 'en' ? 'en' : 'zh'
+  );
+  const [dark, setDark] = useState<boolean>(() =>
+    localStorage.getItem('colab_casa_theme') === 'dark'
+  );
+  const [draftRestored, setDraftRestored] = useState<boolean>(() => {
+    try {
+      return Boolean(sessionStorage.getItem('colab_casa_qs_draft_v1'));
+    } catch {
+      return false;
+    }
+  });
+  const [qsDraft, setQsDraft] = useState<QuickStartDraft>(() => {
+    try {
+      const raw = sessionStorage.getItem('colab_casa_qs_draft_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<QuickStartDraft>;
+        return {
+          ...DEFAULT_QUICKSTART_DRAFT,
+          ...parsed,
+          step: parsed.step === 2 ? 2 : 1,
+        };
+      }
+    } catch {
+      // ignore corrupted sessionStorage
+    }
+    return DEFAULT_QUICKSTART_DRAFT;
+  });
+  const [opError, setOpError] = useState<{ title: string; detail: string } | null>(null);
   const [apiKey, setApiKey] = useState<string>(
     () => localStorage.getItem('colab_casa_api_key') ?? ''
   );
@@ -441,7 +473,35 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
+    localStorage.setItem('colab_casa_theme', dark ? 'dark' : 'light');
   }, [dark]);
+
+  useEffect(() => {
+    localStorage.setItem('colab_casa_locale', locale);
+  }, [locale]);
+
+  const updateQsDraft = (patch: Partial<QuickStartDraft>) => {
+    setDraftRestored(false);
+    setQsDraft((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        sessionStorage.setItem('colab_casa_qs_draft_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+  };
+
+  const resetQsDraft = () => {
+    setDraftRestored(false);
+    setQsDraft(DEFAULT_QUICKSTART_DRAFT);
+    try {
+      sessionStorage.removeItem('colab_casa_qs_draft_v1');
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     if (!selectedJobId) return;
@@ -596,6 +656,13 @@ export const App: React.FC = () => {
       (accountsQ.isLoading || providersQ.isLoading || jobsQ.isLoading || runtimesQ.isLoading));
 
   const notify = (tone: 'ok' | 'danger', msg: string) => {
+    if (tone === 'danger') {
+      setOpError({
+        title: locale === 'zh' ? '操作未完成' : 'Action Failed',
+        detail: msg,
+      });
+      return;
+    }
     setToast({ tone, msg });
     window.setTimeout(() => setToast(null), 4500);
   };
@@ -998,6 +1065,37 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {/* Persistent Inline Operational Error (copyable & dismissible) */}
+          {opError && (
+            <ErrorNotice
+              title={opError.title}
+              message={opError.detail}
+              copyableText={opError.detail}
+              onDismiss={() => setOpError(null)}
+            />
+          )}
+
+          {/* Non-fatal Polling Error (keeps last known good data) */}
+          {enabled && !authError && !networkError && (jobsQ.isError || runtimesQ.isError) && (
+            <ErrorNotice
+              title={
+                locale === 'zh'
+                  ? '后台刷新失败（当前展示最近一次成功的数据）'
+                  : 'Background refresh failed (showing last known data)'
+              }
+              message={
+                (jobsQ.error instanceof Error ? jobsQ.error.message : '') ||
+                (runtimesQ.error instanceof Error ? runtimesQ.error.message : '') ||
+                'Unknown error'
+              }
+              action={
+                <Button variant="secondary" size="sm" onClick={() => void refreshAll()}>
+                  {locale === 'zh' ? '重试刷新' : 'Retry'}
+                </Button>
+              }
+            />
+          )}
+
           {/* Auth / Network Error Notice */}
           {(authError || networkError) && (
             <ErrorNotice
@@ -1121,6 +1219,10 @@ export const App: React.FC = () => {
                   hasAdminScope={hasAdminScope}
                   isLoading={coreLoading}
                   isError={authError || networkError}
+                  draft={qsDraft}
+                  draftRestored={draftRestored}
+                  onDraftChange={updateQsDraft}
+                  onResetDraft={resetQsDraft}
                   accounts={accounts}
                   runtimes={runtimes}
                   providers={providers}
@@ -1250,6 +1352,7 @@ export const App: React.FC = () => {
                     <div className="xl:col-span-5">
                       <A2UISurface
                         surface={overviewSurface}
+                        locale={locale}
                         onDataChange={(k, v) =>
                           setOverviewData((prev) => ({ ...prev, [k]: v }))
                         }
@@ -1323,6 +1426,7 @@ export const App: React.FC = () => {
                       <A2UISurface
                         key={templateSurface.surfaceId}
                         surface={templateSurface}
+                        locale={locale}
                         onDataChange={(k, v) =>
                           setTemplateFormData((prev) => ({ ...prev, [k]: v }))
                         }
