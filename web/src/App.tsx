@@ -7,6 +7,7 @@ import {
   Cube,
   Key,
   Keyboard,
+  Lightning,
   List,
   ListBullets,
   MagnifyingGlass,
@@ -19,12 +20,15 @@ import {
   SquaresFour,
   Sun,
   WarningCircle,
+  WebhooksLogo,
   X,
 } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
 import { ConnectionModal, type ConnectionState } from './components/ConnectionModal';
+import { EndpointsView } from './components/EndpointsView';
+import { IntegrationsView } from './components/IntegrationsView';
 import { JobInspectorDrawer } from './components/JobInspectorDrawer';
 import {
   DEFAULT_QUICKSTART_DRAFT,
@@ -65,7 +69,15 @@ import {
 } from './lib/i18n';
 import { useFocusTrap } from './lib/useFocusTrap';
 
-type NavKey = 'quickstart' | 'overview' | 'jobs' | 'templates' | 'runtimes' | 'accounts';
+type NavKey =
+  | 'quickstart'
+  | 'overview'
+  | 'endpoints'
+  | 'jobs'
+  | 'templates'
+  | 'runtimes'
+  | 'accounts'
+  | 'integrations';
 
 function buildOverviewA2UISurface(
   templates: TemplateInfo[],
@@ -622,6 +634,13 @@ export const App: React.FC = () => {
     refetchInterval: 4000,
     refetchIntervalInBackground: false,
   });
+  const endpointsQ = useQuery({
+    queryKey: ['endpoints', apiKey],
+    queryFn: () => client.listEndpoints(),
+    enabled,
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+  });
 
   const selectedJob = useMemo(
     () => (jobsQ.data ?? []).find((j) => j.id === selectedJobId) ?? null,
@@ -634,6 +653,7 @@ export const App: React.FC = () => {
   const templates = templatesQ.data ?? [];
   const jobs = jobsQ.data ?? [];
   const runtimes = runtimesQ.data ?? [];
+  const endpoints = endpointsQ.data ?? [];
 
   const filteredJobs = useMemo(() => {
     const q = jobSearch.trim().toLowerCase();
@@ -859,6 +879,12 @@ export const App: React.FC = () => {
         { key: 'quickstart', label: t.nav.quickstart, icon: RocketLaunch },
         { key: 'overview', label: t.nav.overview, icon: SquaresFour },
         {
+          key: 'endpoints',
+          label: t.nav.endpoints,
+          icon: Lightning,
+          count: enabled && !authError ? endpoints.length : undefined,
+        },
+        {
           key: 'jobs',
           label: t.nav.jobs,
           icon: ListBullets,
@@ -889,6 +915,11 @@ export const App: React.FC = () => {
           label: t.nav.accounts,
           icon: Key,
           count: enabled && !authError ? accounts.length : undefined,
+        },
+        {
+          key: 'integrations',
+          label: t.nav.integrations,
+          icon: WebhooksLogo,
         },
       ],
     },
@@ -1311,6 +1342,32 @@ export const App: React.FC = () => {
                   onNotify={notify}
                   onRefresh={refreshAll}
                   onInspectJob={(jid) => setSelectedJobId(jid)}
+                />
+              )}
+
+              {/* ENDPOINTS */}
+              {nav === 'endpoints' && (
+                <EndpointsView
+                  client={client}
+                  locale={locale}
+                  hasAdminScope={hasAdminScope}
+                  accounts={accounts}
+                  endpoints={endpoints}
+                  isLoading={endpointsQ.isLoading}
+                  onNotify={notify}
+                  onRefresh={refreshAll}
+                />
+              )}
+
+              {/* INTEGRATIONS */}
+              {nav === 'integrations' && (
+                <IntegrationsView
+                  client={client}
+                  apiKey={apiKey}
+                  locale={locale}
+                  hasAdminScope={hasAdminScope}
+                  endpoints={endpoints}
+                  onNotify={notify}
                 />
               )}
 

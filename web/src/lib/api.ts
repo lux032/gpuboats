@@ -132,6 +132,80 @@ export interface ArtifactRecord {
   created_at: number;
 }
 
+export interface ApiKeyRecord {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  revoked_at: number | null;
+  created_at: number;
+}
+
+export interface CreateApiKeyResponse {
+  api_key: ApiKeyRecord;
+  plaintext_key: string;
+}
+
+export interface WebhookRecord {
+  id: string;
+  name: string;
+  url: string;
+  events: string[];
+  enabled: boolean;
+  created_at: number;
+}
+
+export interface CreateWebhookResponse {
+  webhook: WebhookRecord;
+  signing_secret: string;
+}
+
+export interface WebhookDeliveryRecord {
+  id: string;
+  webhook_id: string;
+  event_type: string;
+  status: 'pending' | 'delivered' | 'failed';
+  attempts: number;
+  http_status: number | null;
+  error_message: string | null;
+  created_at: number;
+  delivered_at: number | null;
+}
+
+export interface WebhookTestResponse {
+  status: 'delivered' | 'failed';
+  http_status: number | null;
+  error_class: string | null;
+}
+
+export interface ModelEndpointRecord {
+  id: string;
+  name: string;
+  capability: 'embedding' | 'rerank' | 'llm';
+  account_id: string;
+  model_name: string;
+  model_revision: string | null;
+  quantization: string;
+  accelerator: string;
+  idle_ttl_seconds: number;
+  max_session_seconds: number;
+  max_daily_cu: number;
+  daily_estimated_cu: number;
+  daily_cu_date: string;
+  state: 'sleeping' | 'warming' | 'warm' | 'stopping' | 'error';
+  lease_epoch: number;
+  provider_runtime_id: string | null;
+  session_name: string | null;
+  worker_port: number;
+  warmed_at: number | null;
+  last_invoked_at: number | null;
+  last_health_at: number | null;
+  health_failures: number;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface ConnectionProbeResult {
   providers: ProviderInfo[];
   hasAdminScope: boolean;
@@ -429,5 +503,148 @@ export class ApiClient {
     return this.request(`/api/v1/runtimes/${encodeURIComponent(runtimeId)}/stop`, {
       method: 'POST',
     });
+  }
+
+  // --- API Keys ---
+
+  listApiKeys(): Promise<ApiKeyRecord[]> {
+    return this.request('/api/v1/api-keys');
+  }
+
+  createApiKey(name: string, scopes: string[]): Promise<CreateApiKeyResponse> {
+    return this.request('/api/v1/api-keys', {
+      method: 'POST',
+      body: JSON.stringify({ name, scopes }),
+    });
+  }
+
+  revokeApiKey(keyId: string): Promise<ApiKeyRecord> {
+    return this.request(`/api/v1/api-keys/${encodeURIComponent(keyId)}/revoke`, {
+      method: 'POST',
+    });
+  }
+
+  // --- Webhooks ---
+
+  listWebhooks(): Promise<WebhookRecord[]> {
+    return this.request('/api/v1/webhooks');
+  }
+
+  createWebhook(
+    name: string,
+    url: string,
+    events: string[]
+  ): Promise<CreateWebhookResponse> {
+    return this.request('/api/v1/webhooks', {
+      method: 'POST',
+      body: JSON.stringify({ name, url, events }),
+    });
+  }
+
+  async deleteWebhook(webhookId: string): Promise<void> {
+    const headers = new Headers();
+    if (this.apiKey) headers.set('Authorization', `Bearer ${this.apiKey}`);
+    const resp = await fetch(`/api/v1/webhooks/${encodeURIComponent(webhookId)}`, {
+      method: 'DELETE',
+      headers,
+    });
+    if (!resp.ok) throw await parseErrorResponse(resp);
+  }
+
+  testWebhook(webhookId: string): Promise<WebhookTestResponse> {
+    return this.request(`/api/v1/webhooks/${encodeURIComponent(webhookId)}/test`, {
+      method: 'POST',
+    });
+  }
+
+  listWebhookDeliveries(webhookId: string): Promise<WebhookDeliveryRecord[]> {
+    return this.request(
+      `/api/v1/webhooks/${encodeURIComponent(webhookId)}/deliveries?limit=25`
+    );
+  }
+
+  // --- Scale-to-Zero Model Endpoints ---
+
+  listEndpoints(): Promise<ModelEndpointRecord[]> {
+    return this.request('/api/v1/endpoints');
+  }
+
+  createEndpoint(body: {
+    id: string;
+    name: string;
+    capability: 'embedding' | 'rerank' | 'llm';
+    account_id: string;
+    model_name: string;
+    quantization: string;
+    accelerator: string;
+    idle_ttl_seconds: number;
+    max_session_seconds: number;
+    max_daily_cu: number;
+  }): Promise<ModelEndpointRecord> {
+    return this.request('/api/v1/endpoints', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async deleteEndpoint(endpointId: string): Promise<void> {
+    const headers = new Headers();
+    if (this.apiKey) headers.set('Authorization', `Bearer ${this.apiKey}`);
+    const resp = await fetch(`/api/v1/endpoints/${encodeURIComponent(endpointId)}`, {
+      method: 'DELETE',
+      headers,
+    });
+    if (!resp.ok) throw await parseErrorResponse(resp);
+  }
+
+  wakeEndpoint(endpointId: string): Promise<ModelEndpointRecord> {
+    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/wake`, {
+      method: 'POST',
+    });
+  }
+
+  sleepEndpoint(endpointId: string): Promise<ModelEndpointRecord> {
+    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/sleep`, {
+      method: 'POST',
+    });
+  }
+
+  invokeEndpointEmbeddings(
+    endpointId: string,
+    input: string | string[]
+  ): Promise<Record<string, unknown>> {
+    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/embeddings`, {
+      method: 'POST',
+      body: JSON.stringify({ input, normalize: true, wait: true }),
+    });
+  }
+
+  invokeEndpointRerank(
+    endpointId: string,
+    query: string,
+    documents: string[]
+  ): Promise<Record<string, unknown>> {
+    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/rerank`, {
+      method: 'POST',
+      body: JSON.stringify({ query, documents, return_documents: true, wait: true }),
+    });
+  }
+
+  invokeEndpointChat(
+    endpointId: string,
+    prompt: string
+  ): Promise<Record<string, unknown>> {
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/chat/completions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: prompt }],
+          max_tokens: 256,
+          temperature: 0.7,
+          wait: true,
+        }),
+      }
+    );
   }
 }

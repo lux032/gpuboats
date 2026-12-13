@@ -54,6 +54,18 @@ const RUNTIME_STATE_LABELS: Record<string, { zh: string; en: string }> = {
   unknown: { zh: '状态未知', en: 'Unknown' },
 };
 
+const ENDPOINT_STATE_LABELS: Record<string, { zh: string; en: string }> = {
+  sleeping: { zh: '休眠中 (0 CU)', en: 'Sleeping (0 CU)' },
+  warming: { zh: '冷启动中', en: 'Warming' },
+  warm: { zh: '热态就绪', en: 'Warm' },
+  stopping: { zh: '释放中', en: 'Stopping' },
+  error: { zh: '异常', en: 'Error' },
+};
+
+export function formatEndpointState(state: string, locale: Locale): string {
+  return ENDPOINT_STATE_LABELS[state]?.[locale] ?? state;
+}
+
 export function formatJobStatus(status: string, locale: Locale): string {
   return JOB_STATUS_LABELS[status]?.[locale] ?? status;
 }
@@ -81,26 +93,32 @@ export const copy = {
     nav: {
       quickstart: '快速开始',
       overview: '算力总览',
+      endpoints: '模型端点',
       jobs: '计算任务',
       templates: '模型模板',
       runtimes: '运行实例',
       accounts: '账号与凭证',
+      integrations: '接入集成',
     },
     titles: {
       quickstart: '快速开始',
       overview: '算力总览',
+      endpoints: '按需模型端点',
       jobs: '计算任务',
       templates: '模型模板',
       runtimes: '运行实例',
       accounts: '账号与凭证',
+      integrations: '接入集成',
     },
     subtitles: {
       quickstart: '选择计算模板，完成显存与 CU 预检并安全启动 GPU 任务',
       overview: '实时监控多算力源余额、实例生命周期与近期任务流',
+      endpoints: 'Scale-to-Zero 按需推理端点（OpenAI / Cohere 兼容），空闲自动休眠归零消耗',
       jobs: '查看全部任务执行状态、脱敏日志、Checkpoint 与产物校验',
       templates: '浏览已加载的声明式模板清单并通过 A2UI 表单发起任务',
       runtimes: '追踪远端计算实例与释放审计，防止孤儿实例持续计费',
       accounts: '管理 Google Colab、SSH 与 RunPod 加密凭据账号及预算护栏',
+      integrations: '管理受限 API Key、Webhook 异步回调与外部项目一键对接代码',
     },
     metrics: {
       balance: '可用 CU 余额',
@@ -157,26 +175,32 @@ export const copy = {
     nav: {
       quickstart: 'Quick Start',
       overview: 'Overview',
+      endpoints: 'Endpoints',
       jobs: 'Jobs',
       templates: 'Templates',
       runtimes: 'Runtimes',
       accounts: 'Accounts',
+      integrations: 'Integrations',
     },
     titles: {
       quickstart: 'Quick Start',
       overview: 'Compute Overview',
+      endpoints: 'On-Demand Endpoints',
       jobs: 'Compute Jobs',
       templates: 'Model Templates',
       runtimes: 'Managed Runtimes',
       accounts: 'Accounts & Credentials',
+      integrations: 'Integrations',
     },
     subtitles: {
       quickstart: 'Pick a recipe, run VRAM & CU preflight, and launch with auto-release',
       overview: 'Monitor available CU, active runtimes, and recent compute ledger',
+      endpoints: 'Scale-to-Zero OpenAI/Cohere-compatible model endpoints with idle auto-sleep',
       jobs: 'Inspect job lifecycle, sanitized logs, checkpoints, and verified artifacts',
       templates: 'Browse declarative compute templates and dispatch via A2UI forms',
       runtimes: 'Audit remote compute sessions and verify clean GPU release',
       accounts: 'Manage Google Colab, SSH, and RunPod vault accounts and budgets',
+      integrations: 'Manage scoped API keys, HMAC webhooks, and external integration snippets',
     },
     metrics: {
       balance: 'Available CU',
