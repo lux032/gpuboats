@@ -134,7 +134,7 @@ const RECIPE_CATEGORY_ORDER: Array<RecipeCategory | 'all'> = [
   'diagnostic',
 ];
 
-const GPU_CU_PER_HOUR: Record<string, number> = {
+export const GPU_CU_PER_HOUR: Record<string, number> = {
   CPU: 0.1,
   T4: 1.96,
   L4: 4.82,
@@ -143,13 +143,13 @@ const GPU_CU_PER_HOUR: Record<string, number> = {
   H100: 22.0,
 };
 
-function formatEst15MinCu(gpu: string): string {
+export function formatEst15MinCu(gpu: string): string {
   const rate = GPU_CU_PER_HOUR[gpu] ?? 4.82;
   const cu15 = (rate * 15) / 60;
   return cu15 < 0.1 ? `~${cu15.toFixed(2)} CU/15m` : `~${cu15.toFixed(1)} CU/15m`;
 }
 
-interface CatalogModelCard {
+export interface CatalogModelCard {
   id: string;
   shortName: string;
   vendor: string;
@@ -171,7 +171,7 @@ interface CatalogModelCard {
   descEn: string;
 }
 
-const FULL_MODEL_CATALOG: CatalogModelCard[] = [
+export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
   // --- Featured Multimodal / RAG / Translation / Top T4-L4 Picks ---
   {
     id: 'google/embeddinggemma-2',
@@ -1560,7 +1560,7 @@ export const DEFAULT_QUICKSTART_DRAFT: QuickStartDraft = {
   step: 1,
   template: RECIPES[0].template,
   modelId: RECIPES[0].defaultModel,
-  modelBId: 'Qwen/Qwen2.5-7B-Instruct-AWQ',
+  modelBId: 'sensenova/SenseNova-Loop-9B',
   whisperSize: 'large-v3-turbo',
   ocrDpi: 150,
   quant: RECIPES[0].defaultQuant,

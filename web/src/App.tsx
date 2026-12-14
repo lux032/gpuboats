@@ -29,6 +29,8 @@ import { JobInspectorDrawer } from './components/JobInspectorDrawer';
 import {
   DEFAULT_QUICKSTART_DRAFT,
   type EndpointPrefill,
+  formatEst15MinCu,
+  GPU_CU_PER_HOUR,
   type QuickStartDraft,
   QuickStartView,
   RECIPES,
@@ -90,7 +92,19 @@ function buildOverviewA2UISurface(
   const failedJob = jobs.find(
     (j) => j.status === 'failed' || j.status === 'interrupted'
   );
-  const defaultTemplate = templates[0]?.name ?? 'gpu-smoke-test';
+  const zeroInputTemplates = templates.filter((t) => t.expected_inputs.length === 0);
+  const dispatchableTemplates =
+    zeroInputTemplates.length > 0 ? zeroInputTemplates : templates;
+  const defaultTemplate =
+    dispatchableTemplates.find((t) => t.name === 'gpu-smoke-test')?.name ??
+    dispatchableTemplates[0]?.name ??
+    'gpu-smoke-test';
+  const activeTplName = String(dataOverrides.templateName ?? defaultTemplate);
+  const activeTplObj = dispatchableTemplates.find((t) => t.name === activeTplName);
+  const accOptions =
+    activeTplObj && Object.keys(activeTplObj.estimated_cu_per_hour).length > 0
+      ? Object.keys(activeTplObj.estimated_cu_per_hour)
+      : ['CPU', 'T4', 'L4', 'G4', 'A100'];
 
   if (failedJob) {
     proc.processMessage({
@@ -237,7 +251,10 @@ function buildOverviewA2UISurface(
             bind: 'templateName',
             label: locale === 'zh' ? '目标模板' : 'Template',
             fieldType: 'select',
-            options: templates.length > 0 ? templates.map((t) => t.name) : ['gpu-smoke-test'],
+            options:
+              dispatchableTemplates.length > 0
+                ? dispatchableTemplates.map((t) => t.name)
+                : ['gpu-smoke-test'],
           },
         },
         {
@@ -247,7 +264,7 @@ function buildOverviewA2UISurface(
             bind: 'accelerator',
             label: locale === 'zh' ? '计算加速器' : 'Accelerator',
             fieldType: 'select',
-            options: ['CPU', 'T4', 'L4'],
+            options: accOptions,
           },
         },
         {
@@ -713,12 +730,23 @@ export const App: React.FC = () => {
       }
       if (ev.actionId === 'quick_dispatch') {
         const tplName = String(ev.dataModel.templateName ?? 'gpu-smoke-test');
-        const params: Record<string, unknown> =
-          tplName === 'gpu-smoke-test' ? {} : { model_name: 'BAAI/bge-small-zh-v1.5' };
+        const matchedTpl = templates.find((t) => t.name === tplName);
+        const schemaProps = matchedTpl?.parameters_schema.properties ?? {};
+        const params: Record<string, unknown> = {};
+        if (Object.hasOwn(schemaProps, 'model_name')) {
+          params.model_name = 'google/embeddinggemma-2';
+        }
+        const chosenAcc = String(ev.dataModel.accelerator ?? 'CPU');
+        const validAcc =
+          matchedTpl && Object.keys(matchedTpl.estimated_cu_per_hour).length > 0
+            ? Object.hasOwn(matchedTpl.estimated_cu_per_hour, chosenAcc)
+              ? chosenAcc
+              : (matchedTpl.recommended_accelerators[0] ?? Object.keys(matchedTpl.estimated_cu_per_hour)[0])
+            : chosenAcc;
         const created = await client.runTemplate(tplName, {
           account_id: primaryAcc,
           idempotency_key: `ui-${Date.now()}`,
-          accelerator: String(ev.dataModel.accelerator ?? 'CPU'),
+          accelerator: validAcc,
           params,
           timeout_seconds: 180,
           max_cu_budget: Number(ev.dataModel.maxCu ?? 1.0),
@@ -1512,9 +1540,9 @@ export const App: React.FC = () => {
                         )}
                       </Card>
 
-                      {/* Rate Reference */}
-                      <Card className="px-4 py-3.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2.5">
+                      {/* Rate Reference (Unified with GPU_CU_PER_HOUR) */}
+                      <Card className="px-5 py-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
                           <h2 className="text-sm font-semibold text-ink">
                             {locale === 'zh'
                               ? 'Colab 加速器参考费率'
@@ -1524,23 +1552,24 @@ export const App: React.FC = () => {
                             {locale === 'zh' ? '实际扣费以 Google 实时计费为准' : 'Live metering by Google'}
                           </span>
                         </div>
-                        <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono text-sm tabular">
-                          <div>
-                            <div className="text-[13px] text-muted">CPU</div>
-                            <div className="mt-0.5 font-medium text-ink">0.10 CU/hr</div>
-                          </div>
-                          <div>
-                            <div className="text-[13px] text-muted">NVIDIA T4</div>
-                            <div className="mt-0.5 font-medium text-ink">1.96 CU/hr</div>
-                          </div>
-                          <div>
-                            <div className="text-[13px] text-muted">NVIDIA L4</div>
-                            <div className="mt-0.5 font-medium text-ink">4.82 CU/hr</div>
-                          </div>
-                          <div>
-                            <div className="text-[13px] text-muted">NVIDIA A100</div>
-                            <div className="mt-0.5 font-medium text-ink">11.77 CU/hr</div>
-                          </div>
+                        <div className="mt-3 grid grid-cols-2 sm:grid-cols-5 gap-3 font-mono text-sm tabular">
+                          {(
+                            [
+                              { key: 'CPU', label: 'CPU' },
+                              { key: 'T4', label: 'NVIDIA T4' },
+                              { key: 'L4', label: 'NVIDIA L4' },
+                              { key: 'G4', label: 'NVIDIA G4 96G' },
+                              { key: 'A100', label: 'NVIDIA A100' },
+                            ] as const
+                          ).map((item) => (
+                            <div key={item.key}>
+                              <div className="text-[13px] text-muted">{item.label}</div>
+                              <div className="mt-0.5 font-medium text-ink">
+                                {(GPU_CU_PER_HOUR[item.key] ?? 0).toFixed(2)} CU/hr
+                              </div>
+                              <div className="text-xs text-muted">{formatEst15MinCu(item.key)}</div>
+                            </div>
+                          ))}
                         </div>
                       </Card>
                     </div>

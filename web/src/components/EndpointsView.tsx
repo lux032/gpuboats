@@ -1,12 +1,14 @@
 import {
   CaretDown,
   Lightning,
+  MagnifyingGlass,
   MoonStars,
   Play,
   Plus,
   Trash,
+  X,
 } from '@phosphor-icons/react';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   AccountRecord,
   ApiClient,
@@ -14,100 +16,68 @@ import type {
 } from '../lib/api';
 import { formatEndpointState, type Locale } from '../lib/i18n';
 import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
-import type { EndpointPrefill } from './QuickStartView';
 import {
-  GRID_PAGE_SIZES,
+  FULL_MODEL_CATALOG,
+  type EndpointPrefill,
+} from './QuickStartView';
+import {
   Pagination,
   TABLE_PAGE_SIZES,
   useClientPagination,
 } from './ui/Pagination';
 import { Badge, Button, Card, EmptyState, ErrorNotice } from './ui/primitives';
 
-const ENDPOINT_PRESETS = [
-  {
-    id: 'ep-embeddinggemma-2',
-    name: 'EmbeddingGemma 2 (T4)',
-    capability: 'embedding' as const,
-    model_name: 'google/embeddinggemma-2',
-    quantization: 'fp16',
-    accelerator: 'T4',
-    idle_ttl_seconds: 300,
-    max_daily_cu: 4.0,
-  },
-  {
-    id: 'ep-jina-rerank-35',
-    name: 'Jina Reranker v3.5 (T4)',
-    capability: 'rerank' as const,
-    model_name: 'jinaai/jina-reranker-v3.5',
-    quantization: 'fp16',
-    accelerator: 'T4',
-    idle_ttl_seconds: 300,
-    max_daily_cu: 4.0,
-  },
-  {
-    id: 'ep-lfm3-1-7b',
-    name: 'LFM3-1.7B (T4)',
-    capability: 'llm' as const,
-    model_name: 'LiquidAI/LFM3-1.7B',
-    quantization: 'fp16',
-    accelerator: 'T4',
-    idle_ttl_seconds: 300,
-    max_daily_cu: 5.0,
-  },
-  {
-    id: 'ep-hy-mt3-7b',
-    name: 'Hy-MT3-7B 翻译 (T4)',
-    capability: 'llm' as const,
-    model_name: 'tencent/Hy-MT3-7B',
-    quantization: 'awq',
-    accelerator: 'T4',
-    idle_ttl_seconds: 300,
-    max_daily_cu: 5.0,
-  },
-  {
-    id: 'ep-sensenova-9b',
-    name: 'SenseNova-Loop-9B (L4)',
-    capability: 'llm' as const,
-    model_name: 'sensenova/SenseNova-Loop-9B',
-    quantization: 'awq',
-    accelerator: 'L4',
-    idle_ttl_seconds: 300,
-    max_daily_cu: 8.0,
-  },
-  {
-    id: 'ep-qwen4-35b-strata',
-    name: 'Qwen4-35B-A3B Strata (L4)',
-    capability: 'llm' as const,
-    engine: 'strata' as const,
-    model_name: 'strata-engine/Qwen4-35B-A3B-Strata',
-    quantization: 'bf16',
-    accelerator: 'L4',
-    idle_ttl_seconds: 600,
-    max_daily_cu: 10.0,
-  },
-  {
-    id: 'ep-qwen38-27b',
-    name: 'Qwen3.8-27B (L4)',
-    capability: 'llm' as const,
-    engine: 'auto' as const,
-    model_name: 'Qwen/Qwen3.8-27B',
-    quantization: 'awq',
-    accelerator: 'L4',
-    idle_ttl_seconds: 300,
-    max_daily_cu: 10.0,
-  },
-  {
-    id: 'ep-gpt-oss-120b',
-    name: 'gpt-oss-120b (G4 96GB)',
-    capability: 'llm' as const,
-    engine: 'auto' as const,
-    model_name: 'openai/gpt-oss-120b',
-    quantization: 'awq',
-    accelerator: 'G4',
-    idle_ttl_seconds: 300,
-    max_daily_cu: 12.0,
-  },
-];
+const ENDPOINT_PRESET_PAGE_SIZES = [8, 16, 36] as const;
+
+interface EndpointPresetItem {
+  id: string;
+  name: string;
+  shortName: string;
+  vendor: string;
+  capability: 'embedding' | 'rerank' | 'llm';
+  engine: 'auto' | 'vllm' | 'strata' | 'magnitude';
+  model_name: string;
+  quantization: string;
+  accelerator: 'T4' | 'L4' | 'A100' | 'G4';
+  t4Fit: boolean;
+  idle_ttl_seconds: number;
+  max_daily_cu: number;
+  descZh: string;
+  descEn: string;
+}
+
+const ALL_ENDPOINT_PRESETS: EndpointPresetItem[] = FULL_MODEL_CATALOG.filter(
+  (m): m is typeof m & { endpointCap: 'embedding' | 'rerank' | 'llm' } =>
+    Boolean(m.endpointCap)
+).map((m) => {
+  const quant = m.defaultQuant === 'awq-4bit' ? 'awq' : m.defaultQuant;
+  const maxDailyCu =
+    m.preferredGpu === 'G4'
+      ? 12.0
+      : m.preferredGpu === 'A100'
+        ? 12.0
+        : m.preferredGpu === 'L4'
+          ? 8.0
+          : 5.0;
+  return {
+    id:
+      m.endpointSlug ??
+      `ep-${m.id.split('/').pop()?.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) ?? 'model'}`,
+    name: `${m.shortName} (${m.preferredGpu})`,
+    shortName: m.shortName,
+    vendor: m.vendor,
+    capability: m.endpointCap,
+    engine: m.endpointEngine ?? 'auto',
+    model_name: m.id,
+    quantization: quant,
+    accelerator: m.preferredGpu,
+    t4Fit: m.t4Fit,
+    idle_ttl_seconds: m.endpointEngine === 'strata' || m.endpointEngine === 'magnitude' ? 600 : 300,
+    max_daily_cu: maxDailyCu,
+    descZh: m.descZh,
+    descEn: m.descEn,
+  };
+});
 
 function endpointTone(state: string) {
   if (state === 'warm') return 'ok' as const;
@@ -249,58 +219,209 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     }
   };
 
-  const presetsPagination = useClientPagination(ENDPOINT_PRESETS, 12, GRID_PAGE_SIZES);
+  const [presetCapFilter, setPresetCapFilter] = useState<'all' | 'embedding' | 'rerank' | 'llm'>('all');
+  const [presetGpuFilter, setPresetGpuFilter] = useState<'all' | 'T4' | 'L4' | 'G4' | 'A100'>('all');
+  const [presetSearch, setPresetSearch] = useState('');
+
+  const presetCapCounts = useMemo(() => {
+    const counts = { all: ALL_ENDPOINT_PRESETS.length, embedding: 0, rerank: 0, llm: 0 };
+    for (const p of ALL_ENDPOINT_PRESETS) {
+      counts[p.capability] += 1;
+    }
+    return counts;
+  }, []);
+
+  const filteredPresets = useMemo(() => {
+    const q = presetSearch.trim().toLowerCase();
+    return ALL_ENDPOINT_PRESETS.filter((p) => {
+      if (presetCapFilter !== 'all' && p.capability !== presetCapFilter) return false;
+      if (presetGpuFilter === 'T4' && !p.t4Fit) return false;
+      if (presetGpuFilter === 'L4' && p.accelerator !== 'L4') return false;
+      if (presetGpuFilter === 'G4' && p.accelerator !== 'G4') return false;
+      if (presetGpuFilter === 'A100' && p.accelerator !== 'A100') return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.model_name.toLowerCase().includes(q) ||
+        p.vendor.toLowerCase().includes(q) ||
+        p.descZh.toLowerCase().includes(q) ||
+        p.descEn.toLowerCase().includes(q)
+      );
+    });
+  }, [presetCapFilter, presetGpuFilter, presetSearch]);
+
+  const presetsPagination = useClientPagination(
+    filteredPresets,
+    8,
+    ENDPOINT_PRESET_PAGE_SIZES,
+    `${presetCapFilter}|${presetGpuFilter}|${presetSearch}`
+  );
   const endpointsPagination = useClientPagination(endpoints, 10, TABLE_PAGE_SIZES);
 
   return (
     <div className="space-y-5 animate-panel">
       {/* Create On-Demand Endpoint */}
-      <Card className="p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
-          <div className="flex items-center gap-2">
-            <Lightning className="h-4 w-4 text-brand" weight="duotone" />
-            <h2 className="text-[15px] font-semibold text-ink">
+      <Card className="p-5 sm:p-6 space-y-4">
+        <div className="space-y-3 border-b border-hairline pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Lightning className="h-4 w-4 text-brand" weight="duotone" />
+              <h2 className="text-base font-semibold text-ink">
+                {locale === 'zh'
+                  ? '创建 Scale-to-Zero 按需模型端点'
+                  : 'Create Scale-to-Zero Model Endpoint'}
+              </h2>
+              <Badge tone="neutral" mono={false}>
+                {locale === 'zh'
+                  ? `同步全量 ${ALL_ENDPOINT_PRESETS.length} 款模型`
+                  : `${ALL_ENDPOINT_PRESETS.length} Catalog Models`}
+              </Badge>
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+              <input
+                type="text"
+                value={presetSearch}
+                onChange={(e) => setPresetSearch(e.target.value)}
+                placeholder={
+                  locale === 'zh' ? '搜索 35 款支持端点的模型…' : 'Search 35 endpoint models…'
+                }
+                aria-label={locale === 'zh' ? '搜索端点预设模型' : 'Search endpoint presets'}
+                className="h-9 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-8 text-sm text-ink placeholder:text-muted focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+              />
+              {presetSearch && (
+                <button
+                  type="button"
+                  onClick={() => setPresetSearch('')}
+                  aria-label={locale === 'zh' ? '清除搜索' : 'Clear search'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Capability + GPU filter bar synced with QuickStart catalog */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2"
+            data-testid="endpoint-preset-filters"
+          >
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  { id: 'all', zh: '全部', en: 'All' },
+                  { id: 'embedding', zh: 'Embedding 向量', en: 'Embedding' },
+                  { id: 'rerank', zh: 'Rerank 精排', en: 'Rerank' },
+                  { id: 'llm', zh: 'LLM / 翻译 / 视觉对话', en: 'LLM / Chat' },
+                ] as const
+              ).map((tab) => {
+                const active = presetCapFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-ep-cap={tab.id}
+                    onClick={() => setPresetCapFilter(tab.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[13px] transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-brand-soft text-brand font-medium'
+                        : 'text-muted hover:bg-subtle hover:text-ink'
+                    }`}
+                  >
+                    <span>{locale === 'zh' ? tab.zh : tab.en}</span>
+                    <span className="font-mono text-xs opacity-75 tabular">
+                      {presetCapCounts[tab.id]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-0.5">
+              {(
+                [
+                  { id: 'all', label: locale === 'zh' ? '全卡' : 'All' },
+                  { id: 'T4', label: 'T4' },
+                  { id: 'L4', label: 'L4' },
+                  { id: 'G4', label: 'G4' },
+                  { id: 'A100', label: 'A100' },
+                ] as const
+              ).map((g) => (
+                <button
+                  key={g.id}
+                  type="button"
+                  onClick={() => setPresetGpuFilter(g.id)}
+                  className={`rounded-md px-2 py-1 font-mono text-xs transition-colors cursor-pointer ${
+                    presetGpuFilter === g.id
+                      ? 'bg-surface text-brand font-medium shadow-xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {g.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredPresets.length === 0 ? (
+            <p className="py-3 text-sm text-muted">
               {locale === 'zh'
-                ? '创建 Scale-to-Zero 按需模型端点'
-                : 'Create Scale-to-Zero Model Endpoint'}
-            </h2>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {presetsPagination.pageItems.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => {
-                  setEpId(p.id);
-                  setEpName(p.name);
-                  setCapability(p.capability);
-                  setEngine('engine' in p && p.engine ? p.engine : 'auto');
-                  setModelName(p.model_name);
-                  setQuantization(p.quantization);
-                  setAccelerator(p.accelerator);
-                  setIdleTtl(p.idle_ttl_seconds);
-                  setMaxDailyCu(p.max_daily_cu);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-3 py-1.5 font-mono text-sm text-secondary hover:border-brand/50 hover:bg-brand-soft/60 hover:text-brand transition-all active:scale-[0.98] cursor-pointer"
-              >
-                <ModelBrandLogo logoKey={resolveLogoKeyForModelId(p.model_name)} size="xs" />
-                <span>{p.name}</span>
-              </button>
-            ))}
-          </div>
+                ? '没有匹配当前筛选条件的预设模型，也可在下方直接输入任意 Hugging Face 模型 ID。'
+                : 'No preset matches current filters. You can also enter any Hugging Face model ID below.'}
+            </p>
+          ) : (
+            <div
+              className="flex flex-wrap items-center gap-2"
+              data-testid="endpoint-presets-list"
+            >
+              {presetsPagination.pageItems.map((p) => {
+                const selected = modelName === p.model_name;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    data-ep-preset={p.id}
+                    onClick={() => {
+                      setEpId(p.id);
+                      setEpName(p.name);
+                      setCapability(p.capability);
+                      setEngine(p.engine);
+                      setModelName(p.model_name);
+                      setQuantization(p.quantization);
+                      setAccelerator(p.accelerator);
+                      setIdleTtl(p.idle_ttl_seconds);
+                      setMaxDailyCu(p.max_daily_cu);
+                    }}
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-[13px] transition-all active:scale-[0.98] cursor-pointer ${
+                      selected
+                        ? 'border-brand bg-brand-soft text-brand font-medium'
+                        : 'border-hairline bg-canvas text-secondary hover:border-brand/50 hover:bg-brand-soft/50 hover:text-ink'
+                    }`}
+                  >
+                    <ModelBrandLogo logoKey={resolveLogoKeyForModelId(p.model_name)} size="xs" />
+                    <span>{p.shortName}</span>
+                    <span className="font-mono text-xs opacity-70">{p.accelerator}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <Pagination
+            page={presetsPagination.page}
+            pageSize={presetsPagination.pageSize}
+            totalItems={presetsPagination.totalItems}
+            onPageChange={presetsPagination.setPage}
+            onPageSizeChange={presetsPagination.setPageSize}
+            pageSizeOptions={presetsPagination.pageSizeOptions}
+            locale={locale}
+            variant="inline"
+            compact
+            testId="pagination-endpoint-presets"
+          />
         </div>
-        <Pagination
-          page={presetsPagination.page}
-          pageSize={presetsPagination.pageSize}
-          totalItems={presetsPagination.totalItems}
-          onPageChange={presetsPagination.setPage}
-          onPageSizeChange={presetsPagination.setPageSize}
-          pageSizeOptions={presetsPagination.pageSizeOptions}
-          locale={locale}
-          variant="inline"
-          compact
-          testId="pagination-endpoint-presets"
-        />
 
         {!hasAdminScope ? (
           <p className="text-sm text-muted">
@@ -316,7 +437,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <input
                   value={epId}
                   onChange={(e) => setEpId(e.target.value)}
-                  placeholder="ep-bge-m3"
+                  placeholder="ep-embeddinggemma-2"
                   className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
@@ -384,8 +505,16 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <input
                   value={modelName}
                   onChange={(e) => setModelName(e.target.value)}
+                  list="casa-endpoint-models"
                   className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
+                <datalist id="casa-endpoint-models">
+                  {ALL_ENDPOINT_PRESETS.map((p) => (
+                    <option key={p.id} value={p.model_name}>
+                      {p.shortName} ({p.capability} · {p.accelerator})
+                    </option>
+                  ))}
+                </datalist>
               </label>
               <label className="block space-y-1 lg:col-span-4">
                 <span className="text-sm font-medium text-secondary">GPU / Quant / Engine</span>
@@ -495,8 +624,8 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               title={locale === 'zh' ? '暂无按需模型端点' : 'No Endpoints Yet'}
               description={
                 locale === 'zh'
-                  ? '点击上方预设按钮一键创建 Embedding、Rerank 或 Qwen 27B 端点，平时 0 CU 休眠，调用时自动按需拉起。'
-                  : 'Click a preset above to create an Embedding, Rerank, or Qwen 27B Scale-to-Zero endpoint.'
+                  ? '从上方 35 款全量模型预设（Embedding / Rerank / LLM）一键创建按需端点，平时 0 CU 休眠，调用时自动拉起。'
+                  : 'Pick from 35 catalog presets above to create an Embedding, Rerank, or LLM Scale-to-Zero endpoint.'
               }
             />
           ) : (

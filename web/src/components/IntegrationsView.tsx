@@ -87,7 +87,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   const origin =
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000';
   const activeEp = endpoints.find((e) => e.id === snippetEpId) ?? endpoints[0] ?? null;
-  const epIdForCode = activeEp?.id ?? 'ep-bge-m3';
+  const epIdForCode = activeEp?.id ?? 'ep-embeddinggemma-2';
   const epCap = activeEp?.capability ?? 'embedding';
 
   const snippetCode = (() => {
@@ -149,7 +149,7 @@ client = OpenAI(
     api_key="<YOUR_API_KEY>",
 )
 resp = client.chat.completions.create(
-    model="${activeEp?.model_name ?? 'Qwen/Qwen3-27B-AWQ'}",
+    model="${activeEp?.model_name ?? 'Qwen/Qwen3.8-27B'}",
     messages=[{"role": "user", "content": "Explain Linux cgroups v2"}],
 )
 print(resp.choices[0].message.content)`;
@@ -161,7 +161,7 @@ client = OpenAI(
     api_key="<YOUR_API_KEY>",
 )
 resp = client.embeddings.create(
-    model="${activeEp?.model_name ?? 'BAAI/bge-m3'}",
+    model="${activeEp?.model_name ?? 'google/embeddinggemma-2'}",
     input=["Linux kernel networking", "systemd unit files"],
 )
 print(len(resp.data[0].embedding))`;
