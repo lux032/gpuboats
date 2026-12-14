@@ -296,7 +296,6 @@ interface AccountsViewProps {
   isLoading: boolean;
   onNotify: (tone: 'ok' | 'danger', msg: string) => void;
   onRefresh: () => Promise<void>;
-  onOpenConnectionModal: () => void;
   onNavigate: (target: 'quickstart' | 'endpoints') => void;
 }
 
@@ -309,7 +308,6 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   isLoading,
   onNotify,
   onRefresh,
-  onOpenConnectionModal,
   onNavigate,
 }) => {
   const [userToggledTab, setUserToggledTab] = useState(false);
@@ -1109,19 +1107,16 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 <div>
                   <div className="font-semibold">
                     {locale === 'zh'
-                      ? '当前连接的密钥缺少 admin 权限'
-                      : 'Current API key lacks admin scope'}
+                      ? '当前账号角色为普通成员（仅只读查看）'
+                      : 'Member role has read-only access to compute platforms'}
                   </div>
                   <div className="text-secondary text-[13px] mt-0.5">
                     {locale === 'zh'
-                      ? '接入或管理算力平台需要使用管理员密钥（.bootstrap_api_key），请先在连接弹窗切换密钥。'
-                      : 'Adding compute platforms requires an Admin Key (.bootstrap_api_key).'}
+                      ? '接入或解冻算力平台凭证仅限管理员操作，请联系团队管理员完成接入。'
+                      : 'Adding or unfreezing compute platforms requires an Administrator account.'}
                   </div>
                 </div>
               </div>
-              <Button variant="secondary" size="sm" onClick={onOpenConnectionModal}>
-                {locale === 'zh' ? '切换管理员密钥' : 'Switch Key'}
-              </Button>
             </Card>
           )}
 

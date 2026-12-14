@@ -74,6 +74,7 @@ class AccountRecord(BaseModel):
 class JobRecord(BaseModel):
     id: str
     account_id: str
+    owner_user_id: str | None = None
     idempotency_key: str
     payload_hash: str
     template_name: str | None = None
@@ -188,6 +189,7 @@ VALID_API_SCOPES: frozenset[str] = frozenset(
         "admin",
         "jobs:read",
         "jobs:write",
+        "templates:run",
         "endpoints:invoke",
         "endpoints:manage",
         "webhooks:manage",
@@ -232,6 +234,7 @@ class TemplateInfo(BaseModel):
 class ArtifactRecord(BaseModel):
     id: str
     job_id: str
+    owner_user_id: str | None = None
     direction: Literal["input", "output"]
     filename: str
     rel_path: str
@@ -492,3 +495,145 @@ class EndpointChatResponse(BaseModel):
     model: str
     choices: list[EndpointChatChoice]
     usage: dict[str, int]
+
+
+# --- Web Authentication, Team Users & Self-Hosted ALTCHA ---
+
+
+class UserRole(StrEnum):
+    ADMIN = "admin"
+    MEMBER = "member"
+
+
+ROLE_SCOPES: dict[UserRole, list[str]] = {
+    UserRole.ADMIN: [
+        "admin",
+        "jobs:read",
+        "jobs:write",
+        "templates:run",
+        "endpoints:invoke",
+        "endpoints:manage",
+        "webhooks:manage",
+    ],
+    UserRole.MEMBER: [
+        "jobs:read",
+        "templates:run",
+        "endpoints:invoke",
+    ],
+}
+
+
+class UserRecord(BaseModel):
+    id: str
+    username: str
+    display_name: str
+    role: UserRole
+    disabled: bool = False
+    created_at: int
+    updated_at: int
+    last_login_at: int | None = None
+
+
+class UserSessionRecord(BaseModel):
+    id: str
+    user_id: str
+    csrf_token: str
+    ip_hint: str | None = None
+    user_agent: str | None = None
+    created_at: int
+    expires_at: int
+    revoked_at: int | None = None
+
+
+class AuthPrincipal(BaseModel):
+    kind: Literal["api_key", "session"]
+    scopes: list[str]
+    api_key_id: str | None = None
+    session_id: str | None = None
+    user: UserRecord | None = None
+    csrf_token: str | None = None
+
+    def has_scope(self, scope: str | None) -> bool:
+        if scope is None:
+            return True
+        if "admin" in self.scopes or scope in self.scopes:
+            return True
+        return scope == "templates:run" and "jobs:write" in self.scopes
+
+    @property
+    def is_admin(self) -> bool:
+        return "admin" in self.scopes
+
+    @property
+    def is_owner_restricted(self) -> bool:
+        return (
+            self.kind == "session"
+            and self.user is not None
+            and not self.is_admin
+            and "jobs:write" not in self.scopes
+        )
+
+    @property
+    def user_id(self) -> str | None:
+        return self.user.id if self.user is not None else None
+
+
+class AltchaChallengeResponse(BaseModel):
+    algorithm: Literal["SHA-256"] = "SHA-256"
+    challenge: str
+    maxnumber: int
+    salt: str
+    signature: str
+
+
+class AuthStatusResponse(BaseModel):
+    needs_setup: bool
+    authenticated: bool = False
+    altcha_enabled: bool
+    transport_secure: bool
+    setup_requires_token: bool
+    has_existing_api_keys: bool
+    allow_insecure_http_auth: bool
+
+
+class AuthMeResponse(BaseModel):
+    user: UserRecord
+    csrf_token: str
+    scopes: list[str]
+
+
+class AuthSetupRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    display_name: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=10, max_length=128)
+    setup_token: str | None = Field(default=None, max_length=256)
+    altcha_payload: str | None = Field(default=None, max_length=4096)
+
+
+class AuthLoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+    remember_me: bool = True
+    altcha_payload: str | None = Field(default=None, max_length=4096)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class CreateUserRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    display_name: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=10, max_length=128)
+    role: UserRole = UserRole.MEMBER
+
+
+class UpdateUserRequest(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=64)
+    role: UserRole | None = None
+    disabled: bool | None = None
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str = Field(min_length=10, max_length=128)

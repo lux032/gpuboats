@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import logging
+import os
 import secrets
+import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,15 +18,25 @@ from colab_casa.config import Settings
 from colab_casa.endpoints import EndpointError, EndpointManager
 from colab_casa.estimator import estimate_model_fit, list_model_presets
 from colab_casa.models import (
+    ROLE_SCOPES,
     AccountRecord,
     AccountStatus,
+    AdminResetPasswordRequest,
+    AltchaChallengeResponse,
     ApiKeyRecord,
     ArtifactRecord,
+    AuthLoginRequest,
+    AuthMeResponse,
+    AuthPrincipal,
+    AuthSetupRequest,
+    AuthStatusResponse,
+    ChangePasswordRequest,
     CheckpointRecord,
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
     CreateEndpointRequest,
+    CreateUserRequest,
     CreateWebhookRequest,
     CreateWebhookResponse,
     EndpointChatRequest,
@@ -40,7 +55,9 @@ from colab_casa.models import (
     RuntimeState,
     SubmitJobRequest,
     TemplateInfo,
+    UpdateUserRequest,
     UsageSnapshot,
+    UserRecord,
     WebhookDeliveryRecord,
     WebhookRecord,
     WebhookTestResponse,
@@ -59,15 +76,24 @@ from colab_casa.providers import (
 )
 from colab_casa.scheduler import Scheduler
 from colab_casa.security import (
+    AltchaCrypto,
+    AltchaError,
     AuthCrypto,
     CredentialVault,
     LogSanitizer,
+    PasswordPoolBusyError,
+    PasswordWorkerPool,
     safe_resolve_under,
 )
 from colab_casa.storage import (
+    CredentialStaleError,
     IdempotencyConflictError,
+    LastAdminProtectedError,
     MonthlyBudgetExceededError,
+    SetupAlreadyCompletedError,
     Storage,
+    UserAlreadyExistsError,
+    UserNotFoundError,
     now_ms,
 )
 from colab_casa.templates import (
@@ -76,6 +102,8 @@ from colab_casa.templates import (
     TemplateValidationError,
 )
 from colab_casa.webhooks import WebhookDispatcher, WebhookValidationError
+
+logger = logging.getLogger(__name__)
 
 _CREDENTIAL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {"ssh", "runpod", "autodl", "compshare", "kaggle", "modal"}
@@ -102,6 +130,57 @@ ESTIMATED_CU_PER_HOUR: dict[str, float] = {
 }
 
 
+class _SlidingWindowLimiter:
+    """Bounded in-memory per-key and global sliding window rate limiter."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: float,
+        per_key_limit: int,
+        global_limit: int,
+        max_keys: int = 10_000,
+    ) -> None:
+        self.window_seconds = window_seconds
+        self.per_key_limit = per_key_limit
+        self.global_limit = global_limit
+        self.max_keys = max_keys
+        self._buckets: dict[str, deque[float]] = {}
+        self._global: deque[float] = deque()
+
+    def _evict(self, dq: deque[float], cutoff: float) -> None:
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+
+    def allow(self, key: str, *, now_mono: float | None = None) -> tuple[bool, int]:
+        now = time.monotonic() if now_mono is None else now_mono
+        cutoff = now - self.window_seconds
+        self._evict(self._global, cutoff)
+        if len(self._global) >= self.global_limit:
+            retry_after = max(1, int(self._global[0] + self.window_seconds - now) + 1)
+            return False, retry_after
+
+        if len(self._buckets) >= self.max_keys and key not in self._buckets:
+            stale_keys = [
+                k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff
+            ]
+            for sk in stale_keys:
+                del self._buckets[sk]
+            if len(self._buckets) >= self.max_keys:
+                oldest_key = next(iter(self._buckets))
+                del self._buckets[oldest_key]
+
+        dq = self._buckets.setdefault(key, deque())
+        self._evict(dq, cutoff)
+        if len(dq) >= self.per_key_limit:
+            retry_after = max(1, int(dq[0] + self.window_seconds - now) + 1)
+            return False, retry_after
+
+        dq.append(now)
+        self._global.append(now)
+        return True, 0
+
+
 class ServiceError(Exception):
     """Domain error mapped cleanly to structured REST error responses."""
 
@@ -112,12 +191,14 @@ class ServiceError(Exception):
         *,
         status_code: int = 400,
         retryable: bool = False,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.error_code = error_code
         self.message = message
         self.status_code = status_code
         self.retryable = retryable
+        self.headers = headers or {}
 
 
 class ControlPlaneServices:
@@ -153,6 +234,133 @@ class ControlPlaneServices:
         self.vault = vault
         self.webhooks = webhooks
         self.endpoints = endpoints
+        self._password_pool = PasswordWorkerPool(max_workers=2, max_queued=4)
+        self._altcha_key_cache: bytes | None = None
+        self._setup_token: str | None = None
+        self._challenge_limiter = _SlidingWindowLimiter(
+            window_seconds=60.0, per_key_limit=20, global_limit=120
+        )
+        self._auth_submit_limiter = _SlidingWindowLimiter(
+            window_seconds=60.0, per_key_limit=15, global_limit=60
+        )
+        self._inflight_lock = asyncio.Lock()
+        self._inflight_by_ip: dict[str, int] = {}
+        self._inflight_by_user: dict[str, int] = {}
+        self._inflight_by_pair: dict[str, int] = {}
+        self._inflight_global: int = 0
+
+    def _get_altcha_hmac_key(self) -> bytes:
+        if self._altcha_key_cache is None:
+            vault = self.vault or CredentialVault(
+                self.settings.vault_dir,
+                self.settings.master_key_path,
+                self.settings.run_root,
+            )
+            self._altcha_key_cache = AltchaCrypto.derive_hmac_key(vault.ensure_master_key())
+        return self._altcha_key_cache
+
+    @staticmethod
+    def _delete_setup_token_file(token_path: Path) -> None:
+        try:
+            if token_path.exists() and not token_path.is_symlink():
+                size = token_path.stat().st_size
+                if size > 0:
+                    with token_path.open("r+b") as fp:
+                        fp.write(b"\x00" * size)
+                        fp.flush()
+            token_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _load_or_create_setup_token(token_path: Path) -> tuple[str, bool]:
+        token_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(token_path.parent, 0o700)
+        if token_path.is_symlink():
+            raise RuntimeError(f"Refusing symlink for setup token file: {token_path}")
+        new_token = AuthCrypto.generate_setup_token()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(token_path, flags, 0o600)
+        except FileExistsError:
+            read_flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+            rfd = os.open(token_path, read_flags)
+            st = os.fstat(rfd)
+            if (st.st_mode & 0o170000) != 0o100000:
+                os.close(rfd)
+                msg = f"Setup token path is not a regular file: {token_path}"
+                raise RuntimeError(msg) from None
+            with os.fdopen(rfd, "r", encoding="utf-8") as fp:
+                existing = fp.read().strip()
+            if not existing:
+                raise RuntimeError(f"Setup token file is empty: {token_path}") from None
+            os.chmod(token_path, 0o600)
+            return existing, False
+        try:
+            os.write(fd, (new_token + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return new_token, True
+
+    async def ensure_auth_bootstrap(self) -> None:
+        """Apply optional one-time env admin bootstrap and manage one-time setup token."""
+        env_user = (self.settings.admin_username or "").strip()
+        env_pass = self.settings.admin_password or ""
+        if bool(env_user) != bool(env_pass):
+            raise ValueError(
+                "Incomplete admin bootstrap configuration: both COLAB_CASA_ADMIN_USERNAME "
+                "and COLAB_CASA_ADMIN_PASSWORD must be provided together"
+            )
+
+        user_count = await self.storage.count_users()
+        if user_count == 0 and env_user and env_pass:
+            clean_user = AuthCrypto.validate_username(env_user)
+            AuthCrypto.validate_password(env_pass)
+            pw_hash = await AuthCrypto.hash_password_async(env_pass, pool=self._password_pool)
+            try:
+                await self.storage.atomic_create_initial_admin(
+                    username=clean_user,
+                    display_name=clean_user,
+                    password_hash=pw_hash,
+                )
+                logger.info(
+                    "Created initial administrator '%s' from one-time environment bootstrap",
+                    clean_user,
+                )
+            except SetupAlreadyCompletedError:
+                pass
+            self._setup_token = None
+            self._delete_setup_token_file(self.settings.setup_token_path)
+            return
+
+        if user_count > 0:
+            if env_user and env_pass:
+                logger.info(
+                    "Users already exist; ignoring COLAB_CASA_ADMIN_* bootstrap environment values"
+                )
+            self._setup_token = None
+            self._delete_setup_token_file(self.settings.setup_token_path)
+            return
+
+        token, created = self._load_or_create_setup_token(self.settings.setup_token_path)
+        self._setup_token = token
+        logger.warning(
+            "Initial admin setup required (%s). One-time setup token saved (0600) at %s. "
+            "Setup Token: %s",
+            "new token generated" if created else "reusing existing token",
+            self.settings.setup_token_path,
+            token,
+        )
+
+    @property
+    def active_setup_token(self) -> str | None:
+        return self._setup_token
+
+    def shutdown_auth_resources(self) -> None:
+        self._password_pool.shutdown()
 
     def _require_endpoints(self) -> EndpointManager:
         if self.endpoints is None:
@@ -416,17 +624,664 @@ class ControlPlaneServices:
         rec = await self.storage.find_active_api_key_by_hash(key_hash)
         if rec is None:
             raise ServiceError("UNAUTHORIZED", "Invalid or revoked API key", status_code=401)
-        if (
-            required_scope is not None
-            and "admin" not in rec.scopes
-            and required_scope not in rec.scopes
-        ):
+        principal = AuthPrincipal(kind="api_key", scopes=list(rec.scopes), api_key_id=rec.id)
+        if not principal.has_scope(required_scope):
             raise ServiceError(
                 "FORBIDDEN",
                 f"API key lacks required scope '{required_scope}'",
                 status_code=403,
             )
         return rec
+
+    async def authenticate_api_key_principal(
+        self, plaintext: str, required_scope: str | None = None
+    ) -> AuthPrincipal:
+        rec = await self.authenticate_api_key(plaintext, required_scope=required_scope)
+        return AuthPrincipal(kind="api_key", scopes=list(rec.scopes), api_key_id=rec.id)
+
+    async def authenticate_session(
+        self, raw_token: str, required_scope: str | None = None
+    ) -> AuthPrincipal:
+        if not raw_token or len(raw_token) > 256:
+            raise ServiceError("UNAUTHORIZED", "Invalid session", status_code=401)
+        token_hash = AuthCrypto.hash_session_token(raw_token)
+        found = await self.storage.find_active_session_by_token_hash(token_hash)
+        if found is None:
+            raise ServiceError("UNAUTHORIZED", "Session expired or revoked", status_code=401)
+        session, user = found
+        scopes = list(ROLE_SCOPES[user.role])
+        principal = AuthPrincipal(
+            kind="session",
+            scopes=scopes,
+            session_id=session.id,
+            user=user,
+            csrf_token=session.csrf_token,
+        )
+        if not principal.has_scope(required_scope):
+            raise ServiceError(
+                "FORBIDDEN",
+                f"Role '{user.role.value}' lacks required scope '{required_scope}'",
+                status_code=403,
+            )
+        return principal
+
+    async def revalidate_auth_principal(
+        self, principal: AuthPrincipal, *, required_scope: str | None = None
+    ) -> AuthPrincipal:
+        """Re-check live session/user/API-key status (used by long-lived SSE streams)."""
+        if principal.kind == "session":
+            if not principal.session_id:
+                raise ServiceError(
+                    "SESSION_REVOKED", "Session is no longer active", status_code=401
+                )
+            found = await self.storage.find_active_session_by_id(principal.session_id)
+            if found is None:
+                raise ServiceError(
+                    "SESSION_REVOKED", "Session is no longer active", status_code=401
+                )
+            session, user = found
+            refreshed = AuthPrincipal(
+                kind="session",
+                scopes=list(ROLE_SCOPES[user.role]),
+                session_id=session.id,
+                user=user,
+                csrf_token=session.csrf_token,
+            )
+            if not refreshed.has_scope(required_scope):
+                raise ServiceError("FORBIDDEN", "Permissions changed or revoked", status_code=403)
+            return refreshed
+        if not principal.api_key_id:
+            raise ServiceError("UNAUTHORIZED", "Invalid API key principal", status_code=401)
+        rec = await self.storage.find_active_api_key_by_id(principal.api_key_id)
+        if rec is None:
+            raise ServiceError("UNAUTHORIZED", "API key has been revoked", status_code=401)
+        refreshed = AuthPrincipal(kind="api_key", scopes=list(rec.scopes), api_key_id=rec.id)
+        if not refreshed.has_scope(required_scope):
+            raise ServiceError("FORBIDDEN", "API key scope no longer granted", status_code=403)
+        return refreshed
+
+    @staticmethod
+    def _compute_adaptive_tier(
+        ip_count: int, user_count: int, pair_count: int
+    ) -> tuple[bool, int]:
+        if pair_count >= 8 or user_count >= 10 or ip_count >= 15:
+            return True, 3
+        peak = max(ip_count, user_count, pair_count)
+        if peak <= 2:
+            return False, 0
+        if peak <= 5:
+            return False, 1
+        return False, 2
+
+    async def _verify_altcha_and_consume(
+        self, payload_b64: str | None, *, min_tier: int
+    ) -> None:
+        if not self.settings.altcha_enabled:
+            return
+        try:
+            challenge_hash, expires_unix = AltchaCrypto.verify_payload(
+                payload_b64 or "",
+                self._get_altcha_hmac_key(),
+                min_tier=min_tier,
+            )
+        except AltchaError as exc:
+            raise ServiceError(exc.error_code, exc.message, status_code=400) from exc
+        try:
+            consumed = await self.storage.consume_altcha_challenge(challenge_hash, expires_unix)
+        except Exception as exc:
+            logger.exception("Failed to record ALTCHA challenge consumption")
+            raise ServiceError(
+                "AUTH_STORAGE_UNAVAILABLE",
+                "Authentication storage temporarily unavailable",
+                status_code=503,
+                retryable=True,
+                headers={"Retry-After": "5"},
+            ) from exc
+        if not consumed:
+            raise ServiceError(
+                "CHALLENGE_REPLAYED",
+                "Verification challenge has already been used; please refresh and retry",
+                status_code=400,
+            )
+
+    async def auth_status(
+        self,
+        *,
+        transport_secure: bool,
+        session_cookie: str | None = None,
+    ) -> AuthStatusResponse:
+        user_count = await self.storage.count_users()
+        active_keys = await self.storage.count_active_api_keys()
+        needs_setup = user_count == 0
+        authenticated = False
+        if not needs_setup and session_cookie and len(session_cookie) <= 256:
+            token_hash = AuthCrypto.hash_session_token(session_cookie)
+            authenticated = (
+                await self.storage.find_active_session_by_token_hash(token_hash) is not None
+            )
+        return AuthStatusResponse(
+            needs_setup=needs_setup,
+            authenticated=authenticated,
+            altcha_enabled=self.settings.altcha_enabled,
+            transport_secure=transport_secure,
+            setup_requires_token=needs_setup and self._setup_token is not None,
+            has_existing_api_keys=active_keys > 0,
+            allow_insecure_http_auth=self.settings.allow_insecure_http_auth,
+        )
+
+    async def auth_challenge(
+        self, *, client_ip: str, username: str | None = None
+    ) -> AltchaChallengeResponse:
+        allowed, retry_after = self._challenge_limiter.allow(client_ip)
+        if not allowed:
+            raise ServiceError(
+                "CHALLENGE_RATE_LIMITED",
+                "Too many challenge requests; please slow down",
+                status_code=429,
+                retryable=True,
+                headers={"Retry-After": str(retry_after)},
+            )
+        since_unix = int(time.time()) - 900
+        ip_key = f"ip:{client_ip}"
+        keys = [ip_key]
+        norm_user = AuthCrypto.normalize_username(username) if username else ""
+        if norm_user:
+            keys.extend([f"user:{norm_user}", f"pair:{client_ip}:{norm_user}"])
+        counts = await self.storage.count_recent_login_attempts(keys, since_unix=since_unix)
+        async with self._inflight_lock:
+            eff_ip = counts.get(ip_key, 0) + self._inflight_by_ip.get(client_ip, 0)
+            eff_user = (
+                counts.get(f"user:{norm_user}", 0) + self._inflight_by_user.get(norm_user, 0)
+                if norm_user
+                else 0
+            )
+            eff_pair = (
+                counts.get(f"pair:{client_ip}:{norm_user}", 0)
+                + self._inflight_by_pair.get(f"{client_ip}:{norm_user}", 0)
+                if norm_user
+                else 0
+            )
+        _locked, tier = self._compute_adaptive_tier(eff_ip, eff_user, eff_pair)
+        # Issue tier 2 even when locked so challenge endpoint never leaks account lockout status
+        data = AltchaCrypto.create_challenge(self._get_altcha_hmac_key(), tier=min(tier, 2))
+        return AltchaChallengeResponse.model_validate(data)
+
+    async def auth_setup(
+        self,
+        req: AuthSetupRequest,
+        *,
+        client_ip: str,
+        user_agent: str | None,
+        bearer_token: str | None = None,
+    ) -> tuple[AuthMeResponse, str, int]:
+        allowed, retry_after = self._auth_submit_limiter.allow(f"setup:{client_ip}")
+        if not allowed:
+            raise ServiceError(
+                "AUTH_RATE_LIMITED",
+                "Too many setup requests; retry shortly",
+                status_code=429,
+                retryable=True,
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        if await self.storage.count_users() > 0:
+            raise ServiceError(
+                "SETUP_ALREADY_COMPLETED",
+                "Initial administrator account has already been configured",
+                status_code=409,
+            )
+
+        setup_bucket = f"setup:{client_ip}"
+        since_unix = int(time.time()) - 900
+        setup_counts = await self.storage.count_recent_login_attempts(
+            [setup_bucket], since_unix=since_unix
+        )
+        if setup_counts.get(setup_bucket, 0) >= 5:
+            raise ServiceError(
+                "AUTH_RATE_LIMITED",
+                "Too many failed setup attempts; please wait 15 minutes",
+                status_code=429,
+                retryable=True,
+                headers={"Retry-After": "900"},
+            )
+
+        # Proof-of-authority verification (P0-1): existing admin Bearer OR one-time Setup Token
+        authorized = False
+        if bearer_token is not None:
+            try:
+                await self.authenticate_api_key(bearer_token, required_scope="admin")
+                authorized = True
+            except ServiceError:
+                authorized = False
+        elif self._setup_token is not None and req.setup_token is not None:
+            authorized = hmac.compare_digest(req.setup_token.strip(), self._setup_token)
+
+        if not authorized:
+            await self.storage.record_login_attempts(
+                [setup_bucket], attempted_at_unix=int(time.time())
+            )
+            raise ServiceError(
+                "SETUP_TOKEN_INVALID",
+                "Valid one-time Setup Token (from server logs or $DATA_DIR/.setup_token) "
+                "or an existing admin Bearer API key is required for initial setup",
+                status_code=403,
+            )
+
+        await self._verify_altcha_and_consume(req.altcha_payload, min_tier=0)
+
+        try:
+            clean_username = AuthCrypto.validate_username(req.username)
+            AuthCrypto.validate_password(req.password)
+        except ValueError as exc:
+            raise ServiceError("INVALID_USER_INPUT", str(exc), status_code=422) from exc
+
+        clean_display = req.display_name.strip()
+        if not clean_display:
+            raise ServiceError(
+                "INVALID_USER_INPUT", "Display name cannot be empty", status_code=422
+            )
+
+        try:
+            pw_hash = await AuthCrypto.hash_password_async(req.password, pool=self._password_pool)
+        except PasswordPoolBusyError as exc:
+            raise ServiceError(
+                "AUTH_BUSY",
+                str(exc),
+                status_code=503,
+                retryable=True,
+                headers={"Retry-After": "2"},
+            ) from exc
+
+        try:
+            user = await self.storage.atomic_create_initial_admin(
+                username=clean_username,
+                display_name=clean_display,
+                password_hash=pw_hash,
+            )
+        except SetupAlreadyCompletedError as exc:
+            raise ServiceError(
+                "SETUP_ALREADY_COMPLETED", str(exc), status_code=409
+            ) from exc
+
+        self._setup_token = None
+        self._delete_setup_token_file(self.settings.setup_token_path)
+        await self.storage.clear_login_attempts([setup_bucket])
+
+        ttl_seconds = max(3600, self.settings.session_ttl_hours * 3600)
+        raw_token, token_hash = AuthCrypto.generate_session_token()
+        csrf_token = AuthCrypto.generate_csrf_token()
+        await self.storage.create_session(
+            user_id=user.id,
+            token_hash=token_hash,
+            csrf_token=csrf_token,
+            ip_hint=client_ip[:64],
+            user_agent=(user_agent or "")[:256] or None,
+            expires_at=now_ms() + ttl_seconds * 1000,
+        )
+        refreshed_user = await self.storage.get_user_by_id(user.id) or user
+        me = AuthMeResponse(
+            user=refreshed_user,
+            csrf_token=csrf_token,
+            scopes=list(ROLE_SCOPES[refreshed_user.role]),
+        )
+        return me, raw_token, ttl_seconds
+
+    async def auth_login(
+        self,
+        req: AuthLoginRequest,
+        *,
+        client_ip: str,
+        user_agent: str | None,
+    ) -> tuple[AuthMeResponse, str, int | None]:
+        allowed, retry_after = self._auth_submit_limiter.allow(f"login:{client_ip}")
+        if not allowed:
+            raise ServiceError(
+                "AUTH_RATE_LIMITED",
+                "Too many login requests; retry shortly",
+                status_code=429,
+                retryable=True,
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        norm_user = AuthCrypto.normalize_username(req.username)
+        if not norm_user:
+            raise ServiceError(
+                "INVALID_CREDENTIALS", "Invalid username or password", status_code=401
+            )
+
+        ip_key = f"ip:{client_ip}"
+        user_key = f"user:{norm_user}"
+        pair_key = f"pair:{client_ip}:{norm_user}"
+        pair_mem_key = f"{client_ip}:{norm_user}"
+        since_unix = int(time.time()) - 900
+
+        # Atomic in-flight reservation + adaptive tier evaluation (P1-1)
+        async with self._inflight_lock:
+            cur_ip_inf = self._inflight_by_ip.get(client_ip, 0)
+            cur_user_inf = self._inflight_by_user.get(norm_user, 0)
+            cur_pair_inf = self._inflight_by_pair.get(pair_mem_key, 0)
+            if self._inflight_global >= 6 or cur_ip_inf >= 3 or cur_user_inf >= 2:
+                raise ServiceError(
+                    "AUTH_RATE_LIMITED",
+                    "Too many concurrent login attempts; retry shortly",
+                    status_code=429,
+                    retryable=True,
+                    headers={"Retry-After": "5"},
+                )
+            counts = await self.storage.count_recent_login_attempts(
+                [ip_key, user_key, pair_key], since_unix=since_unix
+            )
+            eff_ip = counts.get(ip_key, 0) + cur_ip_inf
+            eff_user = counts.get(user_key, 0) + cur_user_inf
+            eff_pair = counts.get(pair_key, 0) + cur_pair_inf
+            locked, required_tier = self._compute_adaptive_tier(eff_ip, eff_user, eff_pair)
+            if locked:
+                raise ServiceError(
+                    "AUTH_RATE_LIMITED",
+                    "Too many failed login attempts; temporarily locked for 15 minutes",
+                    status_code=429,
+                    retryable=True,
+                    headers={"Retry-After": "900"},
+                )
+            self._inflight_global += 1
+            self._inflight_by_ip[client_ip] = cur_ip_inf + 1
+            self._inflight_by_user[norm_user] = cur_user_inf + 1
+            self._inflight_by_pair[pair_mem_key] = cur_pair_inf + 1
+
+        try:
+            await self._verify_altcha_and_consume(req.altcha_payload, min_tier=required_tier)
+            found = await self.storage.get_user_auth_by_username(req.username.strip())
+            cred_version: int | None = None
+            try:
+                if found is not None:
+                    user_rec, pw_hash, cred_version = found
+                    pw_ok = await AuthCrypto.verify_password_async(
+                        req.password, pw_hash, pool=self._password_pool
+                    )
+                else:
+                    user_rec = None
+                    pw_ok = await AuthCrypto.verify_dummy_password_async(
+                        req.password, pool=self._password_pool
+                    )
+            except PasswordPoolBusyError as exc:
+                raise ServiceError(
+                    "AUTH_BUSY",
+                    str(exc),
+                    status_code=503,
+                    retryable=True,
+                    headers={"Retry-After": "2"},
+                ) from exc
+
+            if user_rec is None or not pw_ok or user_rec.disabled:
+                # Commit failure counts BEFORE releasing in-flight reservation slot
+                await self.storage.record_login_attempts(
+                    [ip_key, user_key, pair_key], attempted_at_unix=int(time.time())
+                )
+                raise ServiceError(
+                    "INVALID_CREDENTIALS",
+                    "Invalid username or password",
+                    status_code=401,
+                )
+
+            server_ttl_s = (
+                max(3600, self.settings.session_ttl_hours * 3600)
+                if req.remember_me
+                else 24 * 3600
+            )
+            cookie_max_age: int | None = server_ttl_s if req.remember_me else None
+            raw_token, token_hash = AuthCrypto.generate_session_token()
+            csrf_token = AuthCrypto.generate_csrf_token()
+            try:
+                await self.storage.create_session(
+                    user_id=user_rec.id,
+                    token_hash=token_hash,
+                    csrf_token=csrf_token,
+                    ip_hint=client_ip[:64],
+                    user_agent=(user_agent or "")[:256] or None,
+                    expires_at=now_ms() + server_ttl_s * 1000,
+                    mark_last_login=True,
+                    expected_credential_version=cred_version,
+                )
+            except CredentialStaleError as exc:
+                raise ServiceError(
+                    "INVALID_CREDENTIALS",
+                    "Credentials changed or account was disabled during sign-in; please retry",
+                    status_code=401,
+                ) from exc
+
+            # Clear user & pair counters only after session creation succeeds
+            await self.storage.clear_login_attempts([user_key, pair_key])
+
+            refreshed_user = await self.storage.get_user_by_id(user_rec.id) or user_rec
+            me = AuthMeResponse(
+                user=refreshed_user,
+                csrf_token=csrf_token,
+                scopes=list(ROLE_SCOPES[refreshed_user.role]),
+            )
+            return me, raw_token, cookie_max_age
+        finally:
+            async with self._inflight_lock:
+                self._inflight_global = max(0, self._inflight_global - 1)
+                rem_ip = self._inflight_by_ip.get(client_ip, 1) - 1
+                if rem_ip <= 0:
+                    self._inflight_by_ip.pop(client_ip, None)
+                else:
+                    self._inflight_by_ip[client_ip] = rem_ip
+                rem_u = self._inflight_by_user.get(norm_user, 1) - 1
+                if rem_u <= 0:
+                    self._inflight_by_user.pop(norm_user, None)
+                else:
+                    self._inflight_by_user[norm_user] = rem_u
+                rem_p = self._inflight_by_pair.get(pair_mem_key, 1) - 1
+                if rem_p <= 0:
+                    self._inflight_by_pair.pop(pair_mem_key, None)
+                else:
+                    self._inflight_by_pair[pair_mem_key] = rem_p
+
+    async def auth_logout(self, principal: AuthPrincipal) -> None:
+        if principal.session_id:
+            await self.storage.revoke_session(principal.session_id)
+
+    async def auth_logout_all(self, principal: AuthPrincipal) -> int:
+        if principal.user is None:
+            return 0
+        return await self.storage.revoke_all_user_sessions(principal.user.id)
+
+    async def auth_change_password(
+        self,
+        principal: AuthPrincipal,
+        req: ChangePasswordRequest,
+        *,
+        client_ip: str,
+        user_agent: str | None,
+    ) -> tuple[AuthMeResponse, str, int]:
+        if principal.kind != "session" or principal.user is None or not principal.session_id:
+            raise ServiceError(
+                "SESSION_REQUIRED",
+                "Password change requires an active web session",
+                status_code=403,
+            )
+        found = await self.storage.get_user_auth_by_id(principal.user.id)
+        if found is None:
+            raise ServiceError("UNAUTHORIZED", "User not found", status_code=401)
+        user_rec, current_hash, cred_version = found
+        if user_rec.disabled:
+            raise ServiceError("UNAUTHORIZED", "Account is disabled", status_code=401)
+
+        try:
+            AuthCrypto.validate_password(req.new_password)
+        except ValueError as exc:
+            raise ServiceError("INVALID_USER_INPUT", str(exc), status_code=422) from exc
+
+        try:
+            ok = await AuthCrypto.verify_password_async(
+                req.current_password, current_hash, pool=self._password_pool
+            )
+            if not ok:
+                raise ServiceError(
+                    "INVALID_CURRENT_PASSWORD",
+                    "Current password is incorrect",
+                    status_code=401,
+                )
+            new_hash = await AuthCrypto.hash_password_async(
+                req.new_password, pool=self._password_pool
+            )
+        except PasswordPoolBusyError as exc:
+            raise ServiceError(
+                "AUTH_BUSY",
+                str(exc),
+                status_code=503,
+                retryable=True,
+                headers={"Retry-After": "2"},
+            ) from exc
+
+        ttl_seconds = max(3600, self.settings.session_ttl_hours * 3600)
+        raw_token, token_hash = AuthCrypto.generate_session_token()
+        csrf_token = AuthCrypto.generate_csrf_token()
+        try:
+            await self.storage.change_password_atomic(
+                user_rec.id,
+                expected_credential_version=cred_version,
+                expected_session_id=principal.session_id,
+                new_password_hash=new_hash,
+                new_token_hash=token_hash,
+                new_csrf_token=csrf_token,
+                ip_hint=client_ip[:64],
+                user_agent=(user_agent or "")[:256] or None,
+                expires_at=now_ms() + ttl_seconds * 1000,
+            )
+        except (UserNotFoundError, CredentialStaleError) as exc:
+            raise ServiceError("SESSION_REVOKED", str(exc), status_code=401) from exc
+
+        refreshed = await self.storage.get_user_by_id(user_rec.id) or user_rec
+        me = AuthMeResponse(
+            user=refreshed,
+            csrf_token=csrf_token,
+            scopes=list(ROLE_SCOPES[refreshed.role]),
+        )
+        return me, raw_token, ttl_seconds
+
+    # --- Team User Management (Admin Only) ---
+
+    async def list_users(self) -> list[UserRecord]:
+        return await self.storage.list_users()
+
+    async def create_user(self, req: CreateUserRequest) -> UserRecord:
+        try:
+            clean_username = AuthCrypto.validate_username(req.username)
+            AuthCrypto.validate_password(req.password)
+        except ValueError as exc:
+            raise ServiceError("INVALID_USER_INPUT", str(exc), status_code=422) from exc
+        clean_display = req.display_name.strip()
+        if not clean_display:
+            raise ServiceError(
+                "INVALID_USER_INPUT", "Display name cannot be empty", status_code=422
+            )
+        try:
+            pw_hash = await AuthCrypto.hash_password_async(req.password, pool=self._password_pool)
+        except PasswordPoolBusyError as exc:
+            raise ServiceError(
+                "AUTH_BUSY",
+                str(exc),
+                status_code=503,
+                retryable=True,
+                headers={"Retry-After": "2"},
+            ) from exc
+        try:
+            return await self.storage.create_user(
+                username=clean_username,
+                display_name=clean_display,
+                password_hash=pw_hash,
+                role=req.role,
+            )
+        except UserAlreadyExistsError as exc:
+            raise ServiceError("USER_EXISTS", str(exc), status_code=409) from exc
+
+    async def update_user(self, user_id: str, req: UpdateUserRequest) -> UserRecord:
+        clean_display: str | None = None
+        if req.display_name is not None:
+            clean_display = req.display_name.strip()
+            if not clean_display:
+                raise ServiceError(
+                    "INVALID_USER_INPUT", "Display name cannot be empty", status_code=422
+                )
+        try:
+            return await self.storage.update_user_atomic(
+                user_id,
+                display_name=clean_display,
+                role=req.role,
+                disabled=req.disabled,
+            )
+        except UserNotFoundError as exc:
+            raise ServiceError("USER_NOT_FOUND", str(exc), status_code=404) from exc
+        except LastAdminProtectedError as exc:
+            raise ServiceError("LAST_ADMIN_PROTECTED", str(exc), status_code=409) from exc
+
+    async def admin_reset_user_password(
+        self, user_id: str, req: AdminResetPasswordRequest
+    ) -> UserRecord:
+        try:
+            AuthCrypto.validate_password(req.new_password)
+        except ValueError as exc:
+            raise ServiceError("INVALID_USER_INPUT", str(exc), status_code=422) from exc
+        try:
+            new_hash = await AuthCrypto.hash_password_async(
+                req.new_password, pool=self._password_pool
+            )
+        except PasswordPoolBusyError as exc:
+            raise ServiceError(
+                "AUTH_BUSY",
+                str(exc),
+                status_code=503,
+                retryable=True,
+                headers={"Retry-After": "2"},
+            ) from exc
+        try:
+            return await self.storage.admin_reset_password_atomic(
+                user_id, new_password_hash=new_hash
+            )
+        except UserNotFoundError as exc:
+            raise ServiceError("USER_NOT_FOUND", str(exc), status_code=404) from exc
+
+    # --- Owner-Scoped Resource Authorization Helpers (P1-5) ---
+
+    @staticmethod
+    def _idempotency_namespace(principal: AuthPrincipal | None) -> str:
+        if principal is None:
+            return ""
+        if principal.kind == "session" and principal.user_id:
+            return f"user:{principal.user_id}"
+        if principal.kind == "api_key" and principal.api_key_id:
+            return f"apikey:{principal.api_key_id}"
+        return ""
+
+    @staticmethod
+    def _assert_job_access(job: JobRecord, principal: AuthPrincipal | None) -> None:
+        if principal is None or not principal.is_owner_restricted:
+            return
+        if job.owner_user_id != principal.user_id:
+            raise ServiceError(
+                "FORBIDDEN",
+                "You do not have permission to access this job",
+                status_code=403,
+            )
+
+    async def _assert_artifact_access(
+        self, art: ArtifactRecord, principal: AuthPrincipal | None
+    ) -> None:
+        if principal is None or not principal.is_owner_restricted:
+            return
+        if art.owner_user_id == principal.user_id:
+            return
+        if art.job_id and art.job_id != "staged":
+            job = await self.storage.get_job(art.job_id)
+            if job is not None and job.owner_user_id == principal.user_id:
+                return
+        raise ServiceError(
+            "FORBIDDEN",
+            "You do not have permission to access this artifact",
+            status_code=403,
+        )
 
     # --- Accounts ---
 
@@ -584,7 +1439,13 @@ class ControlPlaneServices:
             )
         return tpl.info
 
-    async def run_template(self, name: str, req: RunTemplateRequest) -> tuple[JobRecord, bool]:
+    async def run_template(
+        self,
+        name: str,
+        req: RunTemplateRequest,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> tuple[JobRecord, bool]:
         tpl = self.templates.get(name)
         if tpl is None:
             raise ServiceError(
@@ -642,6 +1503,7 @@ class ControlPlaneServices:
                 raise ServiceError(
                     "ARTIFACT_NOT_FOUND", f"Input artifact '{art_id}' not found", status_code=404
                 )
+            await self._assert_artifact_access(art, principal)
             remote_path = f"/content/{art.filename}"
             for expected in tpl.info.expected_inputs:
                 if expected.get("filename") == art.filename:
@@ -690,11 +1552,16 @@ class ControlPlaneServices:
                 timeout_seconds=timeout_s,
                 max_cu_budget=req.max_cu_budget,
                 estimated_cu=estimated_cu,
+                owner_user_id=principal.user_id if principal is not None else None,
+                idempotency_namespace=self._idempotency_namespace(principal),
             )
         except IdempotencyConflictError as exc:
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
         except MonthlyBudgetExceededError as exc:
             raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
+
+        if not created:
+            self._assert_job_access(job, principal)
 
         if created:
             await self.storage.append_event(
@@ -706,7 +1573,13 @@ class ControlPlaneServices:
 
     # --- Artifacts & Staged Uploads ---
 
-    async def upload_staged_input(self, filename: str, data: bytes) -> ArtifactRecord:
+    async def upload_staged_input(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> ArtifactRecord:
         if len(data) > self.settings.max_artifact_bytes:
             raise ServiceError(
                 "ARTIFACT_TOO_LARGE",
@@ -734,15 +1607,21 @@ class ControlPlaneServices:
                 rel_path=rel_path,
                 size_bytes=size_bytes,
                 sha256=digest,
+                owner_user_id=principal.user_id if principal is not None else None,
             )
         except Exception:
             await self.artifact_store.delete(rel_path)
             raise
 
     async def upload_job_artifact(
-        self, job_id: str, filename: str, data: bytes
+        self,
+        job_id: str,
+        filename: str,
+        data: bytes,
+        *,
+        principal: AuthPrincipal | None = None,
     ) -> ArtifactRecord:
-        await self.get_job(job_id)
+        job = await self.get_job(job_id, principal=principal)
         if len(data) > self.settings.max_artifact_bytes:
             raise ServiceError(
                 "ARTIFACT_TOO_LARGE",
@@ -773,20 +1652,33 @@ class ControlPlaneServices:
             rel_path=rel_path,
             size_bytes=size_bytes,
             sha256=digest,
+            owner_user_id=(
+                principal.user_id if principal is not None else job.owner_user_id
+            ),
         )
 
-    async def list_job_artifacts(self, job_id: str) -> list[ArtifactRecord]:
-        await self.get_job(job_id)
+    async def list_job_artifacts(
+        self, job_id: str, *, principal: AuthPrincipal | None = None
+    ) -> list[ArtifactRecord]:
+        await self.get_job(job_id, principal=principal)
         return await self.storage.list_job_artifacts(job_id)
 
-    async def list_job_checkpoints(self, job_id: str) -> list[CheckpointRecord]:
-        await self.get_job(job_id)
+    async def list_job_checkpoints(
+        self, job_id: str, *, principal: AuthPrincipal | None = None
+    ) -> list[CheckpointRecord]:
+        await self.get_job(job_id, principal=principal)
         return await self.storage.list_job_checkpoints(job_id)
 
     async def upload_job_checkpoint(
-        self, job_id: str, step: int, filename: str, data: bytes
+        self,
+        job_id: str,
+        step: int,
+        filename: str,
+        data: bytes,
+        *,
+        principal: AuthPrincipal | None = None,
     ) -> CheckpointRecord:
-        await self.get_job(job_id)
+        await self.get_job(job_id, principal=principal)
         if step < 0 or step > 9_223_372_036_854_775_807:
             raise ServiceError(
                 "INVALID_CHECKPOINT_STEP",
@@ -826,7 +1718,9 @@ class ControlPlaneServices:
             await self.artifact_store.delete(rel_path)
             raise
 
-    async def get_checkpoint_bytes(self, checkpoint_id: str) -> tuple[CheckpointRecord, bytes]:
+    async def get_checkpoint_bytes(
+        self, checkpoint_id: str, *, principal: AuthPrincipal | None = None
+    ) -> tuple[CheckpointRecord, bytes]:
         ckpt = await self.storage.get_checkpoint(checkpoint_id)
         if ckpt is None:
             raise ServiceError(
@@ -834,6 +1728,7 @@ class ControlPlaneServices:
                 f"Checkpoint '{checkpoint_id}' not found",
                 status_code=404,
             )
+        await self.get_job(ckpt.job_id, principal=principal)
         try:
             data = await self.artifact_store.get_bytes(
                 ckpt.rel_path, max_bytes=self.settings.max_artifact_bytes
@@ -855,7 +1750,9 @@ class ControlPlaneServices:
             )
         return ckpt, data
 
-    async def get_artifact_bytes(self, artifact_id: str) -> tuple[ArtifactRecord, bytes]:
+    async def get_artifact_bytes(
+        self, artifact_id: str, *, principal: AuthPrincipal | None = None
+    ) -> tuple[ArtifactRecord, bytes]:
         art = await self.storage.get_artifact(artifact_id)
         if art is None:
             art = await self.storage.get_staged_upload(artifact_id)
@@ -863,6 +1760,7 @@ class ControlPlaneServices:
             raise ServiceError(
                 "ARTIFACT_NOT_FOUND", f"Artifact '{artifact_id}' not found", status_code=404
             )
+        await self._assert_artifact_access(art, principal)
         try:
             data = await self.artifact_store.get_bytes(
                 art.rel_path, max_bytes=self.settings.max_artifact_bytes
@@ -881,7 +1779,9 @@ class ControlPlaneServices:
             )
         return art, data
 
-    async def get_artifact_file(self, artifact_id: str) -> tuple[ArtifactRecord, Path]:
+    async def get_artifact_file(
+        self, artifact_id: str, *, principal: AuthPrincipal | None = None
+    ) -> tuple[ArtifactRecord, Path]:
         art = await self.storage.get_artifact(artifact_id)
         if art is None:
             art = await self.storage.get_staged_upload(artifact_id)
@@ -889,6 +1789,7 @@ class ControlPlaneServices:
             raise ServiceError(
                 "ARTIFACT_NOT_FOUND", f"Artifact '{artifact_id}' not found", status_code=404
             )
+        await self._assert_artifact_access(art, principal)
         try:
             path = safe_resolve_under(self.settings.artifact_dir, art.rel_path)
         except ValueError as exc:
@@ -919,7 +1820,12 @@ class ControlPlaneServices:
 
     # --- Jobs ---
 
-    async def submit_job(self, req: SubmitJobRequest) -> tuple[JobRecord, bool]:
+    async def submit_job(
+        self,
+        req: SubmitJobRequest,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> tuple[JobRecord, bool]:
         if self.settings.gpu_kill_switch and req.accelerator != "CPU":
             raise ServiceError(
                 "GPU_KILL_SWITCH_ACTIVE",
@@ -971,11 +1877,16 @@ class ControlPlaneServices:
                 timeout_seconds=req.timeout_seconds,
                 max_cu_budget=req.max_cu_budget,
                 estimated_cu=estimated_cu,
+                owner_user_id=principal.user_id if principal is not None else None,
+                idempotency_namespace=self._idempotency_namespace(principal),
             )
         except IdempotencyConflictError as exc:
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
         except MonthlyBudgetExceededError as exc:
             raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
+
+        if not created:
+            self._assert_job_access(job, principal)
 
         if created:
             await self.storage.append_event(
@@ -983,10 +1894,13 @@ class ControlPlaneServices:
             )
         return self._redact_job(job), created
 
-    async def get_job(self, job_id: str) -> JobRecord:
+    async def get_job(
+        self, job_id: str, *, principal: AuthPrincipal | None = None
+    ) -> JobRecord:
         job = await self.storage.get_job(job_id)
         if job is None:
             raise ServiceError("JOB_NOT_FOUND", f"Job '{job_id}' not found", status_code=404)
+        self._assert_job_access(job, principal)
         return self._redact_job(job)
 
     @staticmethod
@@ -1005,6 +1919,7 @@ class ControlPlaneServices:
         account_id: str | None = None,
         template_name: str | None = None,
         q: str | None = None,
+        principal: AuthPrincipal | None = None,
     ) -> list[JobRecord]:
         items, _total = await self.list_jobs_page(
             limit=limit,
@@ -1013,6 +1928,7 @@ class ControlPlaneServices:
             account_id=account_id,
             template_name=template_name,
             q=q,
+            principal=principal,
         )
         return items
 
@@ -1025,6 +1941,7 @@ class ControlPlaneServices:
         account_id: str | None = None,
         template_name: str | None = None,
         q: str | None = None,
+        principal: AuthPrincipal | None = None,
     ) -> tuple[list[JobRecord], int]:
         clamped_limit = min(max(limit, 1), 200)
         clamped_offset = max(offset, 0)
@@ -1032,11 +1949,17 @@ class ControlPlaneServices:
         acc = self._clean_optional_filter(account_id)
         tpl = self._clean_optional_filter(template_name)
         query = self._clean_optional_filter(q)
+        owner_filter = (
+            principal.user_id
+            if principal is not None and principal.is_owner_restricted
+            else None
+        )
         total = await self.storage.count_jobs(
             status=st,
             account_id=acc,
             template_name=tpl,
             q=query,
+            owner_user_id=owner_filter,
         )
         jobs = await self.storage.list_jobs(
             limit=clamped_limit,
@@ -1045,11 +1968,14 @@ class ControlPlaneServices:
             account_id=acc,
             template_name=tpl,
             q=query,
+            owner_user_id=owner_filter,
         )
         return [self._redact_job(j) for j in jobs], total
 
-    async def cancel_job(self, job_id: str) -> JobRecord:
-        existing = await self.get_job(job_id)
+    async def cancel_job(
+        self, job_id: str, *, principal: AuthPrincipal | None = None
+    ) -> JobRecord:
+        existing = await self.get_job(job_id, principal=principal)
         updated = await self.storage.request_cancel(job_id)
         if updated is None:
             return existing
@@ -1073,8 +1999,20 @@ class ControlPlaneServices:
 
     # --- Runtimes ---
 
-    async def list_runtimes(self, active_only: bool = False) -> list[RuntimeRecord]:
-        return await self.storage.list_runtimes(active_only=active_only)
+    async def list_runtimes(
+        self, active_only: bool = False, *, principal: AuthPrincipal | None = None
+    ) -> list[RuntimeRecord]:
+        runtimes = await self.storage.list_runtimes(active_only=active_only)
+        if principal is None or not principal.is_owner_restricted:
+            return runtimes
+        visible: list[RuntimeRecord] = []
+        for rt in runtimes:
+            if not rt.job_id:
+                continue
+            job = await self.storage.get_job(rt.job_id)
+            if job is not None and job.owner_user_id == principal.user_id:
+                visible.append(rt)
+        return visible
 
     async def stop_runtime(self, runtime_id: str) -> RuntimeRecord:
         rt = await self.storage.get_runtime(runtime_id)

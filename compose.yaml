@@ -10,6 +10,15 @@ services:
       COLAB_CASA_RUN_ROOT: /dev/shm/colab-casa-run
       COLAB_CASA_PROVIDER_MODE: ${COLAB_CASA_PROVIDER_MODE:-colab}
       COLAB_CASA_BOOTSTRAP_API_KEY: ${COLAB_CASA_BOOTSTRAP_API_KEY:-}
+      COLAB_CASA_ALTCHA_ENABLED: ${COLAB_CASA_ALTCHA_ENABLED:-true}
+      COLAB_CASA_SESSION_TTL_HOURS: ${COLAB_CASA_SESSION_TTL_HOURS:-168}
+      COLAB_CASA_COOKIE_SECURE: ${COLAB_CASA_COOKIE_SECURE:-always}
+      COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH: ${COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH:-false}
+      COLAB_CASA_TRUST_PROXY_HEADERS: ${COLAB_CASA_TRUST_PROXY_HEADERS:-true}
+      COLAB_CASA_TRUSTED_PROXY_CIDRS: ${COLAB_CASA_TRUSTED_PROXY_CIDRS:-172.30.99.2/32}
+      COLAB_CASA_ALLOWED_ORIGINS: ${COLAB_CASA_ALLOWED_ORIGINS:-https://${COLAB_CASA_DOMAIN:-localhost}}
+      COLAB_CASA_ADMIN_USERNAME: ${COLAB_CASA_ADMIN_USERNAME:-}
+      COLAB_CASA_ADMIN_PASSWORD: ${COLAB_CASA_ADMIN_PASSWORD:-}
       COLAB_CASA_ARTIFACT_BACKEND: ${COLAB_CASA_ARTIFACT_BACKEND:-local}
       COLAB_CASA_S3_ENDPOINT_URL: ${COLAB_CASA_S3_ENDPOINT_URL:-}
       COLAB_CASA_S3_BUCKET: ${COLAB_CASA_S3_BUCKET:-}
@@ -23,6 +32,9 @@ services:
       - /dev/shm:rw,noexec,nosuid,size=512m,mode=1777
     expose:
       - "8000"
+    networks:
+      edge_proxy:
+        ipv4_address: 172.30.99.3
 
   caddy:
     image: caddy:2.10-alpine
@@ -39,6 +51,16 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    networks:
+      edge_proxy:
+        ipv4_address: 172.30.99.2
+
+networks:
+  edge_proxy:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.99.0/28
 
 volumes:
   colab_casa_data:

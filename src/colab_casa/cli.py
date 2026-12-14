@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
 import os
 import secrets
@@ -21,15 +22,20 @@ import typer
 
 from colab_casa.config import Settings
 from colab_casa.mcp_server import build_mcp_server
-from colab_casa.security import CredentialVault
+from colab_casa.recovery import offline_create_admin, offline_reset_password
+from colab_casa.security import CredentialVault, SingleInstanceError
 
 app = typer.Typer(name="colab-casa", help="Colab.casa AI Native GPU Compute CLI")
 _DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "colab-casa"
+auth_app = typer.Typer(help="Offline single-writer emergency authentication recovery")
+users_app = typer.Typer(help="Online team user management via admin API")
 accounts_app = typer.Typer(help="Manage compute accounts")
 templates_app = typer.Typer(help="List and run declarative compute templates")
 jobs_app = typer.Typer(help="Submit and inspect compute jobs")
 runtimes_app = typer.Typer(help="Inspect and stop runtimes")
 mcp_app = typer.Typer(help="Run FastMCP 4 forwarding server for AI Harnesses")
+app.add_typer(auth_app, name="auth")
+app.add_typer(users_app, name="users")
 app.add_typer(accounts_app, name="accounts")
 app.add_typer(templates_app, name="templates")
 app.add_typer(jobs_app, name="jobs")
@@ -419,10 +425,14 @@ def launch_local(
     typer.echo(f"Colab.casa Control Plane starting at {url} (provider_mode={provider_mode})")
     key_path = data_dir / ".bootstrap_api_key"
     if created:
-        typer.echo(f"Generated local Admin API Key (saved 0600 at {key_path}):")
+        typer.echo(f"Generated local Admin API Key for CLI/MCP (saved 0600 at {key_path}):")
         typer.echo(f"  {key}")
     else:
-        typer.echo(f"Using saved Admin API Key from {key_path}")
+        typer.echo(f"Using saved Admin API Key for CLI/MCP from {key_path}")
+    typer.echo(
+        f"Web UI login uses username + password. On first run, read the one-time Setup Token "
+        f"printed below or at {data_dir / '.setup_token'}."
+    )
 
     if provider_mode == "colab" and not report["colab_cli"]["installed"]:
         typer.echo(
@@ -476,3 +486,158 @@ def launch_local(
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
     raise typer.Exit(code=proc.wait())
+
+
+def _read_password_input(*, password_stdin: bool, prompt: str, confirm: bool) -> str:
+    if password_stdin:
+        raw = sys.stdin.readline().rstrip("\r\n")
+        if not raw:
+            typer.echo("Password read from stdin was empty.", err=True)
+            raise typer.Exit(code=2)
+        return raw
+    pw = getpass.getpass(prompt)
+    if confirm:
+        pw2 = getpass.getpass("Confirm password: ")
+        if pw != pw2:
+            typer.echo("Passwords do not match.", err=True)
+            raise typer.Exit(code=2)
+    return pw
+
+
+@auth_app.command("create-admin")
+def auth_create_admin(
+    username: Annotated[str, typer.Option("--username")],
+    display_name: Annotated[str | None, typer.Option("--display-name")] = None,
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    offline: Annotated[bool, typer.Option("--offline")] = False,
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+) -> None:
+    """Create an admin account offline under Control Plane's SingleInstanceLock."""
+    if not offline:
+        typer.echo(
+            "Refusing direct SQLite write without --offline. Stop the Control Plane and pass "
+            "--offline, or use 'colab-casa users create' against the running admin API.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    password = _read_password_input(
+        password_stdin=password_stdin, prompt="New admin password: ", confirm=True
+    )
+    try:
+        user = asyncio.run(
+            offline_create_admin(
+                data_dir=data_dir,
+                username=username,
+                display_name=display_name or username,
+                password=password,
+            )
+        )
+    except SingleInstanceError as exc:
+        typer.echo(
+            f"Control Plane is currently running ({exc}). Stop the service before running "
+            "offline recovery, or use 'colab-casa users create' online.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"Failed to create admin user: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Created admin user '{user.username}' (id={user.id}).")
+
+
+@auth_app.command("reset-password")
+def auth_reset_password(
+    username: Annotated[str, typer.Option("--username")],
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    offline: Annotated[bool, typer.Option("--offline")] = False,
+    enable_user: Annotated[bool, typer.Option("--enable")] = False,
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+) -> None:
+    """Reset a user password offline (revokes all sessions) under SingleInstanceLock."""
+    if not offline:
+        typer.echo(
+            "Refusing direct SQLite write without --offline. Stop the Control Plane and pass "
+            "--offline, or use 'colab-casa users reset-password' against the running admin API.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    new_password = _read_password_input(
+        password_stdin=password_stdin, prompt="New password: ", confirm=True
+    )
+    try:
+        user = asyncio.run(
+            offline_reset_password(
+                data_dir=data_dir,
+                username=username,
+                new_password=new_password,
+                enable_user=enable_user,
+            )
+        )
+    except SingleInstanceError as exc:
+        typer.echo(
+            f"Control Plane is currently running ({exc}). Stop the service before running "
+            "offline recovery, or use 'colab-casa users reset-password' online.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"Failed to reset password: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(
+        f"Password reset for '{user.username}' (id={user.id}); all active sessions revoked."
+    )
+
+
+@users_app.command("list")
+def users_list(
+    base_url: Annotated[str, typer.Option(envvar="COLAB_CASA_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="COLAB_CASA_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get("/api/v1/users"), as_json)
+
+
+@users_app.command("create")
+def users_create(
+    username: Annotated[str, typer.Option("--username")],
+    display_name: Annotated[str | None, typer.Option("--display-name")] = None,
+    role: Annotated[str, typer.Option("--role")] = "member",
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+    base_url: Annotated[str, typer.Option(envvar="COLAB_CASA_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="COLAB_CASA_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    password = _read_password_input(
+        password_stdin=password_stdin, prompt="User password: ", confirm=True
+    )
+    with _client(base_url, api_key) as c:
+        resp = c.post(
+            "/api/v1/users",
+            json={
+                "username": username,
+                "display_name": display_name or username,
+                "password": password,
+                "role": role,
+            },
+        )
+        _handle_response(resp, as_json)
+
+
+@users_app.command("reset-password")
+def users_reset_password(
+    user_id: str,
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+    base_url: Annotated[str, typer.Option(envvar="COLAB_CASA_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="COLAB_CASA_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    new_password = _read_password_input(
+        password_stdin=password_stdin, prompt="New password: ", confirm=True
+    )
+    with _client(base_url, api_key) as c:
+        resp = c.post(
+            f"/api/v1/users/{user_id}/reset-password",
+            json={"new_password": new_password},
+        )
+        _handle_response(resp, as_json)

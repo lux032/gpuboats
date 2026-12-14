@@ -47,127 +47,134 @@ def create_app(
         lock = SingleInstanceLock(cfg.lock_file_path)
         lock.acquire()
 
-        vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
-        vault.cleanup_stale_run_dirs()
-
         storage = Storage(cfg.db_path)
-        await storage.open()
-        installation_id = await storage.get_or_create_installation_id()
-
-        if cfg.bootstrap_api_key:
-            key_hash = AuthCrypto.hash_api_key(cfg.bootstrap_api_key)
-            # Check all keys including revoked so a revoked bootstrap key is never resurrected
-            existing = await storage.find_any_api_key_by_hash(key_hash)
-            if existing is None:
-                await storage.create_api_key(
-                    name="bootstrap-admin",
-                    key_prefix=cfg.bootstrap_api_key[:11],
-                    key_hash=key_hash,
-                    scopes=["admin"],
-                )
-
-        def _register_builtin_cloud_providers(reg: ProviderRegistry) -> None:
-            if not reg.has("ssh"):
-                reg.register("ssh", SSHProvider(vault, cfg.log_dir))
-            if not reg.has("runpod"):
-                reg.register("runpod", RunPodProvider(vault, cfg.log_dir))
-            if not reg.has("autodl"):
-                reg.register(
-                    "autodl",
-                    AutoDLProvider(vault, cfg.log_dir, installation_id=installation_id),
-                )
-            if not reg.has("compshare"):
-                reg.register(
-                    "compshare",
-                    CompShareProvider(
-                        vault,
-                        cfg.log_dir,
-                        compshare_bin=cfg.compshare_bin,
-                        installation_id=installation_id,
-                    ),
-                )
-            if not reg.has("kaggle"):
-                reg.register(
-                    "kaggle",
-                    KaggleProvider(
-                        vault,
-                        cfg.log_dir,
-                        cfg.staging_dir,
-                        kaggle_bin=cfg.kaggle_bin,
-                        installation_id=installation_id,
-                    ),
-                )
-            if not reg.has("modal"):
-                reg.register(
-                    "modal",
-                    ModalProvider(
-                        vault,
-                        cfg.log_dir,
-                        modal_python_bin=cfg.modal_python_bin,
-                        installation_id=installation_id,
-                    ),
-                )
-
-        registry: ProviderRegistry
-        if providers is not None:
-            registry = providers
-        elif provider is not None:
-            registry = ProviderRegistry()
-            registry.register(provider.capabilities().name, provider)
-            if cfg.provider_mode == "mock" and not registry.has("colab"):
-                registry.register("colab", provider)
-            _register_builtin_cloud_providers(registry)
-        else:
-            registry = ProviderRegistry()
-            if cfg.provider_mode == "mock":
-                mock_prov = MockProvider(cfg.log_dir)
-                registry.register("mock", mock_prov)
-                registry.register("colab", mock_prov)
-            else:
-                registry.register(
-                    "colab", ColabProvider(vault, cfg.log_dir, colab_bin=cfg.colab_bin)
-                )
-            _register_builtin_cloud_providers(registry)
-
-        templates = TemplateRegistry(cfg.templates_dir)
-        templates.reload()
-
-        artifact_store = build_artifact_store(cfg)
-        webhooks = WebhookDispatcher(cfg, storage, vault)
-        endpoints = EndpointManager(cfg, storage, registry)
-        scheduler = Scheduler(
-            cfg,
-            storage,
-            registry,
-            artifact_store=artifact_store,
-            webhooks=webhooks,
-            endpoints=endpoints,
-        )
-        services = ControlPlaneServices(
-            cfg,
-            storage,
-            registry,
-            scheduler,
-            templates,
-            artifact_store=artifact_store,
-            vault=vault,
-            webhooks=webhooks,
-            endpoints=endpoints,
-        )
-
-        fastapi_app.state.settings = cfg
-        fastapi_app.state.storage = storage
-        fastapi_app.state.scheduler = scheduler
-        fastapi_app.state.services = services
-        fastapi_app.state.vault = vault
-
-        if start_scheduler:
-            await scheduler.start()
+        services: ControlPlaneServices | None = None
+        scheduler: Scheduler | None = None
+        scheduler_started = False
         try:
+            vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
+            vault.cleanup_stale_run_dirs()
+
+            await storage.open()
+            installation_id = await storage.get_or_create_installation_id()
+
+            if cfg.bootstrap_api_key:
+                key_hash = AuthCrypto.hash_api_key(cfg.bootstrap_api_key)
+                # Check all keys including revoked so a revoked bootstrap key is never resurrected
+                existing = await storage.find_any_api_key_by_hash(key_hash)
+                if existing is None:
+                    await storage.create_api_key(
+                        name="bootstrap-admin",
+                        key_prefix=cfg.bootstrap_api_key[:11],
+                        key_hash=key_hash,
+                        scopes=["admin"],
+                    )
+
+            def _register_builtin_cloud_providers(reg: ProviderRegistry) -> None:
+                if not reg.has("ssh"):
+                    reg.register("ssh", SSHProvider(vault, cfg.log_dir))
+                if not reg.has("runpod"):
+                    reg.register("runpod", RunPodProvider(vault, cfg.log_dir))
+                if not reg.has("autodl"):
+                    reg.register(
+                        "autodl",
+                        AutoDLProvider(vault, cfg.log_dir, installation_id=installation_id),
+                    )
+                if not reg.has("compshare"):
+                    reg.register(
+                        "compshare",
+                        CompShareProvider(
+                            vault,
+                            cfg.log_dir,
+                            compshare_bin=cfg.compshare_bin,
+                            installation_id=installation_id,
+                        ),
+                    )
+                if not reg.has("kaggle"):
+                    reg.register(
+                        "kaggle",
+                        KaggleProvider(
+                            vault,
+                            cfg.log_dir,
+                            cfg.staging_dir,
+                            kaggle_bin=cfg.kaggle_bin,
+                            installation_id=installation_id,
+                        ),
+                    )
+                if not reg.has("modal"):
+                    reg.register(
+                        "modal",
+                        ModalProvider(
+                            vault,
+                            cfg.log_dir,
+                            modal_python_bin=cfg.modal_python_bin,
+                            installation_id=installation_id,
+                        ),
+                    )
+
+            registry: ProviderRegistry
+            if providers is not None:
+                registry = providers
+            elif provider is not None:
+                registry = ProviderRegistry()
+                registry.register(provider.capabilities().name, provider)
+                if cfg.provider_mode == "mock" and not registry.has("colab"):
+                    registry.register("colab", provider)
+                _register_builtin_cloud_providers(registry)
+            else:
+                registry = ProviderRegistry()
+                if cfg.provider_mode == "mock":
+                    mock_prov = MockProvider(cfg.log_dir)
+                    registry.register("mock", mock_prov)
+                    registry.register("colab", mock_prov)
+                else:
+                    registry.register(
+                        "colab", ColabProvider(vault, cfg.log_dir, colab_bin=cfg.colab_bin)
+                    )
+                _register_builtin_cloud_providers(registry)
+
+            templates = TemplateRegistry(cfg.templates_dir)
+            templates.reload()
+
+            artifact_store = build_artifact_store(cfg)
+            webhooks = WebhookDispatcher(cfg, storage, vault)
+            endpoints = EndpointManager(cfg, storage, registry)
+            scheduler = Scheduler(
+                cfg,
+                storage,
+                registry,
+                artifact_store=artifact_store,
+                webhooks=webhooks,
+                endpoints=endpoints,
+            )
+            services = ControlPlaneServices(
+                cfg,
+                storage,
+                registry,
+                scheduler,
+                templates,
+                artifact_store=artifact_store,
+                vault=vault,
+                webhooks=webhooks,
+                endpoints=endpoints,
+            )
+            await services.ensure_auth_bootstrap()
+
+            fastapi_app.state.settings = cfg
+            fastapi_app.state.storage = storage
+            fastapi_app.state.scheduler = scheduler
+            fastapi_app.state.services = services
+            fastapi_app.state.vault = vault
+
+            if start_scheduler:
+                await scheduler.start()
+                scheduler_started = True
             yield
         finally:
-            if start_scheduler:
+            if scheduler_started and scheduler is not None:
                 await scheduler.stop()
+            if services is not None:
+                services.shutdown_auth_resources()
             await storage.close()
             lock.release()
 

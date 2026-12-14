@@ -98,6 +98,7 @@ export const copy = {
       runtimes: '运行实例',
       accounts: '算力平台',
       integrations: '接入集成',
+      security: '团队与安全',
     },
     titles: {
       quickstart: '快速开始',
@@ -107,6 +108,7 @@ export const copy = {
       runtimes: '运行实例',
       accounts: '算力平台',
       integrations: '接入集成',
+      security: '团队与安全',
     },
     subtitles: {
       quickstart: '选择模型或计算场景，完成显存与 CU 预检并安全启动 GPU 任务',
@@ -116,6 +118,7 @@ export const copy = {
       runtimes: '追踪远端计算实例与释放审计，防止孤儿实例持续计费',
       accounts: '统一管理已接入的算力平台账号、实时余额与本地加密授权凭据',
       integrations: '管理受限 API Key、Webhook 异步回调与外部项目一键对接代码',
+      security: '管理登录密码、活跃会话与团队成员权限',
     },
     metrics: {
       balance: '可用 CU 余额',
@@ -176,6 +179,7 @@ export const copy = {
       runtimes: 'Runtimes',
       accounts: 'Platforms',
       integrations: 'Integrations',
+      security: 'Team & Security',
     },
     titles: {
       quickstart: 'Quick Start',
@@ -185,6 +189,7 @@ export const copy = {
       runtimes: 'Managed Runtimes',
       accounts: 'Compute Platforms',
       integrations: 'Integrations',
+      security: 'Team & Security',
     },
     subtitles: {
       quickstart: 'Pick a model or recipe, run VRAM & CU preflight, and launch with auto-release',
@@ -194,6 +199,7 @@ export const copy = {
       runtimes: 'Audit remote compute sessions and verify clean GPU release',
       accounts: 'Manage connected compute platform accounts, live balances, and encrypted Vault credentials',
       integrations: 'Manage scoped API keys, HMAC webhooks, and external integration snippets',
+      security: 'Manage account password, active sessions, and team RBAC',
     },
     metrics: {
       balance: 'Available CU',

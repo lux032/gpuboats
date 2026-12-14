@@ -3,23 +3,24 @@ import {
   CaretDown,
   CaretRight,
   CheckCircle,
+  CircleNotch,
   Cpu,
   Keyboard,
   List,
   ListBullets,
   MagnifyingGlass,
   Moon,
-  Plugs,
-  PlugsConnected,
+  ShieldCheck,
+  SignOut,
   Sun,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
 import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
 import { AccountsView } from './components/AccountsView';
-import { ConnectionModal, type ConnectionState } from './components/ConnectionModal';
+import { AuthScreen } from './components/AuthScreen';
 import { EndpointsView } from './components/EndpointsView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { JobInspectorDrawer } from './components/JobInspectorDrawer';
@@ -32,6 +33,7 @@ import {
   QuickStartView,
   RECIPES,
 } from './components/QuickStartView';
+import { TeamSecurityView } from './components/TeamSecurityView';
 import {
   Pagination,
   TABLE_PAGE_SIZES,
@@ -54,9 +56,11 @@ import {
 import {
   ApiClient,
   ApiError,
-  type ConnectionProbeResult,
+  type AuthMeResponse,
+  type AuthStatusResponse,
   type JobRecord,
   type TemplateInfo,
+  type UserRecord,
 } from './lib/api';
 import { formatAccountBalance, summarizeBalancesByUnit } from './lib/billing';
 import {
@@ -75,7 +79,8 @@ type NavKey =
   | 'jobs'
   | 'runtimes'
   | 'accounts'
-  | 'integrations';
+  | 'integrations'
+  | 'security';
 
 function buildOverviewA2UISurface(
   templates: TemplateInfo[],
@@ -299,49 +304,25 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavKey>('quickstart');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [anchorPopoverOpen, setAnchorPopoverOpen] = useState(false);
-  const [connModalOpen, setConnModalOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
   const [locale, setLocale] = useState<Locale>(() =>
     localStorage.getItem('colab_casa_locale') === 'en' ? 'en' : 'zh'
   );
   const [dark, setDark] = useState<boolean>(() =>
     localStorage.getItem('colab_casa_theme') === 'dark'
   );
-  const [draftRestored, setDraftRestored] = useState<boolean>(() => {
-    try {
-      return Boolean(sessionStorage.getItem('colab_casa_qs_draft_v1'));
-    } catch {
-      return false;
-    }
-  });
-  const [qsDraft, setQsDraft] = useState<QuickStartDraft>(() => {
-    try {
-      const raw = sessionStorage.getItem('colab_casa_qs_draft_v1');
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<QuickStartDraft>;
-        return {
-          ...DEFAULT_QUICKSTART_DRAFT,
-          ...parsed,
-          step: parsed.step === 2 ? 2 : 1,
-        };
-      }
-    } catch {
-      // ignore corrupted sessionStorage
-    }
-    return DEFAULT_QUICKSTART_DRAFT;
-  });
+  const [draftRestored, setDraftRestored] = useState<boolean>(false);
+  const [qsDraft, setQsDraft] = useState<QuickStartDraft>(DEFAULT_QUICKSTART_DRAFT);
   const [opError, setOpError] = useState<{ title: string; detail: string } | null>(null);
-  const [apiKey, setApiKey] = useState<string>(
-    () => localStorage.getItem('colab_casa_api_key') ?? ''
-  );
-  const [rememberDevice, setRememberDevice] = useState<boolean>(() =>
-    Boolean(localStorage.getItem('colab_casa_api_key'))
-  );
-  const [connectionState, setConnectionState] = useState<ConnectionState>(() =>
-    localStorage.getItem('colab_casa_api_key') ? 'connecting' : 'disconnected'
-  );
-  const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [hasAdminScope, setHasAdminScope] = useState<boolean>(false);
+  const [authPhase, setAuthPhase] = useState<'loading' | 'unauthenticated' | 'authenticated' | 'boot_error'>('loading');
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authUser, setAuthUser] = useState<UserRecord | null>(null);
+  const [authScopes, setAuthScopes] = useState<string[]>([]);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [networkError, setNetworkError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ tone: 'ok' | 'danger'; msg: string } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [overviewData, setOverviewData] = useState<Record<string, unknown>>({});
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -381,36 +362,142 @@ export const App: React.FC = () => {
     localStorage.setItem('colab_casa_locale', locale);
   }, [locale]);
 
+  const draftStorageKey = useCallback(
+    (uid: string) => `colab_casa_qs_draft_v2:${uid}`,
+    []
+  );
+
+  const loadUserDraft = useCallback(
+    (uid: string) => {
+      try {
+        const raw = sessionStorage.getItem(draftStorageKey(uid));
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<QuickStartDraft>;
+          setQsDraft({
+            ...DEFAULT_QUICKSTART_DRAFT,
+            ...parsed,
+            step: parsed.step === 2 ? 2 : 1,
+          });
+          setDraftRestored(true);
+          return;
+        }
+      } catch {
+        // ignore corrupted sessionStorage
+      }
+      setQsDraft(DEFAULT_QUICKSTART_DRAFT);
+      setDraftRestored(false);
+    },
+    [draftStorageKey]
+  );
+
   const updateQsDraft = (patch: Partial<QuickStartDraft>) => {
     setDraftRestored(false);
     setQsDraft((prev) => {
       const next = { ...prev, ...patch };
-      try {
-        sessionStorage.setItem('colab_casa_qs_draft_v1', JSON.stringify(next));
-      } catch {
-        // ignore storage quota
+      if (authUser?.id) {
+        try {
+          sessionStorage.setItem(draftStorageKey(authUser.id), JSON.stringify(next));
+        } catch {
+          // ignore storage quota
+        }
       }
       return next;
     });
   };
 
-  const resetQsDraft = () => {
-    setDraftRestored(false);
-    setQsDraft(DEFAULT_QUICKSTART_DRAFT);
+  const resetQsDraft = useCallback(
+    (clearPersistedForUserId?: string) => {
+      setDraftRestored(false);
+      setQsDraft(DEFAULT_QUICKSTART_DRAFT);
+      try {
+        sessionStorage.removeItem('colab_casa_qs_draft_v1');
+        const targetUid = clearPersistedForUserId ?? authUser?.id;
+        if (targetUid) {
+          sessionStorage.removeItem(draftStorageKey(targetUid));
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [authUser?.id, draftStorageKey]
+  );
+
+  const t = copy[locale];
+  const client = useMemo(() => new ApiClient(), []);
+  const sessionKey = authUser?.id ?? '';
+  const hasAdminScope = authScopes.includes('admin');
+  const canWriteJobs = hasAdminScope || authScopes.includes('jobs:write');
+  const enabled = authPhase === 'authenticated' && Boolean(authUser);
+
+  // Proactively wipe any legacy browser API key and un-namespaced draft left from older builds
+  useEffect(() => {
     try {
+      localStorage.removeItem('colab_casa_api_key');
       sessionStorage.removeItem('colab_casa_qs_draft_v1');
     } catch {
       // ignore
     }
-  };
+  }, []);
 
-  const t = copy[locale];
-  const client = useMemo(() => new ApiClient(apiKey), [apiKey]);
-  const enabled = connectionState === 'connected' && Boolean(apiKey);
+  const bootstrapAuth = useCallback(async () => {
+    setAuthPhase('loading');
+    setBootError(null);
+    setNetworkError(null);
+    try {
+      const st = await client.getAuthStatus();
+      setAuthStatus(st);
+      if (st.authenticated && !st.needs_setup) {
+        const meResult = await client.getMe().catch((err) => {
+          if (err instanceof ApiError && err.status === 401) {
+            return null;
+          }
+          throw err;
+        });
+        if (meResult) {
+          client.setCsrfToken(meResult.csrf_token);
+          setAuthUser(meResult.user);
+          setAuthScopes(meResult.scopes);
+          loadUserDraft(meResult.user.id);
+          setAuthPhase('authenticated');
+          return;
+        }
+      }
+      client.clearCsrfToken();
+      setAuthUser(null);
+      setAuthScopes([]);
+      setAuthPhase('unauthenticated');
+    } catch (err) {
+      client.clearCsrfToken();
+      setAuthUser(null);
+      setAuthScopes([]);
+      setBootError(err instanceof Error ? err.message : String(err));
+      setAuthPhase('boot_error');
+    }
+  }, [client, loadUserDraft]);
+
+  useEffect(() => {
+    void bootstrapAuth();
+  }, [bootstrapAuth]);
+
+  // Close top-bar user dropdown on outside click
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setUserMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [userMenuOpen]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (userMenuOpen) {
+          setUserMenuOpen(false);
+          return;
+        }
         if (shortcutsOpen) {
           setShortcutsOpen(false);
           return;
@@ -431,77 +518,44 @@ export const App: React.FC = () => {
       ) {
         return;
       }
-      if (e.key === '?') {
+      if (e.key === '?' && enabled) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
       } else if (e.key === '/' && enabled) {
         e.preventDefault();
         setNav('jobs');
         window.requestAnimationFrame(() => jobSearchRef.current?.focus());
-      } else if (e.key === 'r' && enabled && !connModalOpen && !selectedJobId && !shortcutsOpen) {
+      } else if (e.key === 'r' && enabled && !selectedJobId && !shortcutsOpen) {
         e.preventDefault();
         void qc.invalidateQueries();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedJobId, shortcutsOpen, enabled, connModalOpen, qc]);
-
-  // Startup verification when a remembered API key exists in localStorage
-  useEffect(() => {
-    if (connectionState !== 'connecting' || !apiKey) return;
-    let cancelled = false;
-    void new ApiClient(apiKey)
-      .probeConnection()
-      .then((probe) => {
-        if (cancelled) return;
-        setHasAdminScope(probe.hasAdminScope);
-        setConnectionError(null);
-        setConnectionState('connected');
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err instanceof ApiError) {
-          if (err.isNetworkError || err.status >= 500) {
-            setConnectionState('network_error');
-            setConnectionError(err.message);
-          } else {
-            setConnectionState('auth_error');
-            setConnectionError(err.message);
-            qc.clear();
-          }
-        } else {
-          setConnectionState('network_error');
-          setConnectionError(err instanceof Error ? err.message : String(err));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [connectionState, apiKey, qc]);
+  }, [selectedJobId, shortcutsOpen, enabled, userMenuOpen, qc]);
 
   const presetsQ = useQuery({
-    queryKey: ['model-presets', apiKey],
+    queryKey: ['model-presets', sessionKey],
     queryFn: () => client.listModelPresets(),
     enabled,
   });
   const providersQ = useQuery({
-    queryKey: ['providers', apiKey],
+    queryKey: ['providers', sessionKey],
     queryFn: () => client.listProviders(),
     enabled,
   });
   const accountsQ = useQuery({
-    queryKey: ['accounts', apiKey],
+    queryKey: ['accounts', sessionKey],
     queryFn: () => client.listAccounts(),
     enabled,
   });
   const templatesQ = useQuery({
-    queryKey: ['templates', apiKey],
+    queryKey: ['templates', sessionKey],
     queryFn: () => client.listTemplates(),
     enabled,
   });
   const jobsQ = useQuery({
-    queryKey: ['jobs', apiKey],
+    queryKey: ['jobs', sessionKey],
     queryFn: () => client.listJobsPage({ limit: 50, offset: 0 }),
     enabled,
     refetchInterval: 4000,
@@ -510,7 +564,7 @@ export const App: React.FC = () => {
   const jobsPageQ = useQuery({
     queryKey: [
       'jobs-page',
-      apiKey,
+      sessionKey,
       jobPage,
       jobPageSize,
       jobStatusFilter,
@@ -533,14 +587,14 @@ export const App: React.FC = () => {
     refetchIntervalInBackground: false,
   });
   const runtimesQ = useQuery({
-    queryKey: ['runtimes', apiKey],
+    queryKey: ['runtimes', sessionKey],
     queryFn: () => client.listRuntimes(),
     enabled,
     refetchInterval: 4000,
     refetchIntervalInBackground: false,
   });
   const endpointsQ = useQuery({
-    queryKey: ['endpoints', apiKey],
+    queryKey: ['endpoints', sessionKey],
     queryFn: () => client.listEndpoints(),
     enabled,
     refetchInterval: 5000,
@@ -600,7 +654,43 @@ export const App: React.FC = () => {
     setNav('quickstart');
   };
 
-  // Runtime 401 -> auth_error + clear cache; network/5xx -> network_error (keep key)
+  const clearEphemeralNotices = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+    setOpError(null);
+  }, []);
+
+  const handleSessionExpired = useCallback(async () => {
+    const prevUid = authUser?.id;
+    client.clearCsrfToken();
+    qc.clear();
+    clearEphemeralNotices();
+    resetQsDraft(prevUid);
+    setEndpointPrefill(null);
+    setOverviewData({});
+    setJobSearch('');
+    setDebouncedJobSearch('');
+    setJobStatusFilter('all');
+    setJobAccountFilter('all');
+    setJobTemplateFilter('all');
+    setAuthUser(null);
+    setAuthScopes([]);
+    setSelectedJobId(null);
+    setUserMenuOpen(false);
+    setNav('quickstart');
+    try {
+      const st = await client.getAuthStatus();
+      setAuthStatus(st);
+    } catch {
+      // keep previous status
+    }
+    setAuthPhase('unauthenticated');
+  }, [authUser?.id, client, qc, clearEphemeralNotices, resetQsDraft]);
+
+  // Runtime 401 -> immediately clear cache & return to login screen; network/5xx -> warning
   useEffect(() => {
     if (!enabled) return;
     const errs = [
@@ -610,22 +700,21 @@ export const App: React.FC = () => {
       jobsPageQ.error,
       runtimesQ.error,
       templatesQ.error,
+      endpointsQ.error,
     ].filter(Boolean);
     for (const err of errs) {
       if (err instanceof ApiError) {
         if (err.status === 401) {
-          setConnectionState('auth_error');
-          setConnectionError(err.message);
-          qc.clear();
+          void handleSessionExpired();
           return;
         }
         if (err.isNetworkError || err.status >= 500) {
-          setConnectionState('network_error');
-          setConnectionError(err.message);
+          setNetworkError(err.message);
           return;
         }
       }
     }
+    setNetworkError(null);
   }, [
     enabled,
     providersQ.error,
@@ -634,15 +723,13 @@ export const App: React.FC = () => {
     jobsPageQ.error,
     runtimesQ.error,
     templatesQ.error,
-    qc,
+    endpointsQ.error,
+    handleSessionExpired,
   ]);
 
-  const authError = connectionState === 'auth_error';
-  const networkError = connectionState === 'network_error';
   const coreLoading =
-    connectionState === 'connecting' ||
-    (enabled &&
-      (accountsQ.isLoading || providersQ.isLoading || jobsQ.isLoading || runtimesQ.isLoading));
+    enabled &&
+    (accountsQ.isLoading || providersQ.isLoading || jobsQ.isLoading || runtimesQ.isLoading);
 
   const notify = (tone: 'ok' | 'danger', msg: string) => {
     if (tone === 'danger') {
@@ -652,45 +739,71 @@ export const App: React.FC = () => {
       });
       return;
     }
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ tone, msg });
-    window.setTimeout(() => setToast(null), 4500);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 4500);
   };
 
   const refreshAll = async () => {
-    if (connectionState === 'network_error' && apiKey) {
-      setConnectionState('connecting');
-      return;
-    }
+    setNetworkError(null);
     await qc.invalidateQueries();
   };
 
-  const handleVerifiedConnect = (
-    key: string,
-    remember: boolean,
-    probe: ConnectionProbeResult
-  ) => {
-    setRememberDevice(remember);
-    if (remember) {
-      localStorage.setItem('colab_casa_api_key', key);
-    } else {
-      localStorage.removeItem('colab_casa_api_key');
-    }
-    setApiKey(key);
-    setHasAdminScope(probe.hasAdminScope);
-    setConnectionError(null);
-    setConnectionState('connected');
-    qc.setQueryData(['providers', key], probe.providers);
+  const handleAuthenticated = (me: AuthMeResponse) => {
+    // Clear any prior user's query cache, transient notices, and in-memory drafts (P2-1 & P2-6)
+    qc.clear();
+    clearEphemeralNotices();
+    setEndpointPrefill(null);
+    setOverviewData({});
+    setJobSearch('');
+    setDebouncedJobSearch('');
+    setJobStatusFilter('all');
+    setJobAccountFilter('all');
+    setJobTemplateFilter('all');
+    client.setCsrfToken(me.csrf_token);
+    setAuthUser(me.user);
+    setAuthScopes(me.scopes);
+    loadUserDraft(me.user.id);
+    setAuthStatus((prev) =>
+      prev
+        ? { ...prev, needs_setup: false, authenticated: true, setup_requires_token: false }
+        : prev
+    );
+    setSelectedJobId(null);
+    setNetworkError(null);
+    setNav('quickstart');
+    setAuthPhase('authenticated');
   };
 
-  const handleDisconnect = () => {
-    localStorage.removeItem('colab_casa_api_key');
-    setApiKey('');
-    setRememberDevice(false);
-    setHasAdminScope(false);
-    setConnectionError(null);
-    setConnectionState('disconnected');
-    setSelectedJobId(null);
-    qc.clear();
+  const handlePasswordRotated = (me: AuthMeResponse) => {
+    client.setCsrfToken(me.csrf_token);
+    setAuthUser(me.user);
+    setAuthScopes(me.scopes);
+  };
+
+  const handleLogout = async () => {
+    setUserMenuOpen(false);
+    try {
+      await client.logout();
+    } catch {
+      // always clear local state even if session was already expired
+    }
+    await handleSessionExpired();
+  };
+
+  const handleLogoutAll = async () => {
+    setUserMenuOpen(false);
+    try {
+      await client.logoutAll();
+    } catch {
+      // ignore
+    }
+    await handleSessionExpired();
   };
 
   const handleA2UIAction = async (ev: A2UIActionEvent) => {
@@ -748,34 +861,41 @@ export const App: React.FC = () => {
     [templates, jobs, accounts.length, locale, overviewData]
   );
 
-  // Flat 7-item top-level navigation (no collapsible More submenu)
+  // Flat top-level navigation (member sees Security; admin sees Integrations + Team & Security)
   const navItems: Array<{ key: NavKey; label: string; count?: number }> = [
     { key: 'quickstart', label: t.nav.quickstart },
     {
       key: 'endpoints',
       label: t.nav.endpoints,
-      count: enabled && !authError ? endpoints.length : undefined,
+      count: enabled ? endpoints.length : undefined,
     },
     {
       key: 'jobs',
       label: t.nav.jobs,
-      count: enabled && !authError ? totalJobsCount : undefined,
+      count: enabled ? totalJobsCount : undefined,
     },
     {
       key: 'accounts',
       label: locale === 'zh' ? '算力平台' : 'Platforms',
-      count: enabled && !authError ? accounts.length : undefined,
+      count: enabled ? accounts.length : undefined,
     },
     {
       key: 'runtimes',
       label: t.nav.runtimes,
-      count:
-        enabled && !authError
-          ? runtimes.filter((r) => r.state === 'active' || r.state === 'creating').length
-          : undefined,
+      count: enabled
+        ? runtimes.filter((r) => r.state === 'active' || r.state === 'creating').length
+        : undefined,
     },
-    { key: 'integrations', label: t.nav.integrations },
+    ...(hasAdminScope ? [{ key: 'integrations' as NavKey, label: t.nav.integrations }] : []),
     { key: 'overview', label: t.nav.overview },
+    {
+      key: 'security',
+      label: hasAdminScope
+        ? t.nav.security
+        : locale === 'zh'
+          ? '账户安全'
+          : 'Security',
+    },
   ];
 
   const groupedBalances = useMemo(
@@ -823,7 +943,7 @@ export const App: React.FC = () => {
                 className={
                   activeWorkloadCount > 0
                     ? 'fill-brand'
-                    : enabled && !authError && !networkError
+                    : enabled && !networkError
                       ? 'fill-ok'
                       : 'fill-brand'
                 }
@@ -872,7 +992,7 @@ export const App: React.FC = () => {
 
       {/* Bottom Calm CU & Idle Anchor (V03) */}
       <div className="relative pt-4">
-        {anchorPopoverOpen && enabled && !authError && (
+        {anchorPopoverOpen && enabled && (
           <div className="absolute bottom-full left-0 right-0 mb-2 rounded-2xl border border-hairline bg-surface p-3.5 shadow-popover space-y-2.5 z-30 animate-popover-in">
             <div className="flex items-center justify-between text-[13px]">
               <span className="font-medium text-ink">
@@ -924,11 +1044,12 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setAnchorPopoverOpen(false);
-                  setConnModalOpen(true);
+                  setNav('security');
+                  onSelect?.();
                 }}
                 className="text-muted hover:text-ink cursor-pointer"
               >
-                {locale === 'zh' ? '连接设置' : 'Connection'}
+                {locale === 'zh' ? '账户安全' : 'Security'}
               </button>
             </div>
           </div>
@@ -936,58 +1057,44 @@ export const App: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => {
-            if (!enabled || authError || networkError) {
-              setConnModalOpen(true);
-            } else {
-              setAnchorPopoverOpen((v) => !v);
-            }
-          }}
+          onClick={() => setAnchorPopoverOpen((v) => !v)}
           data-testid="sidebar-cu-anchor"
           className="flex w-full items-center gap-2 rounded-full border border-hairline bg-surface px-3.5 py-2 text-left text-sm shadow-xs transition-all duration-150 hover:border-border-strong active:scale-[0.985] cursor-pointer"
         >
           <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-            {activeWorkloadCount > 0 && enabled && !authError && !networkError && (
+            {activeWorkloadCount > 0 && enabled && !networkError && (
               <span className="absolute inset-0 rounded-full bg-brand animate-status-halo" />
             )}
             <span
               className={`relative h-2 w-2 rounded-full ${
-                !enabled
-                  ? 'bg-brand'
-                  : authError || networkError
-                    ? 'bg-danger'
-                    : activeWorkloadCount > 0
-                      ? 'bg-brand'
-                      : 'bg-ok'
+                networkError
+                  ? 'bg-danger'
+                  : activeWorkloadCount > 0
+                    ? 'bg-brand'
+                    : 'bg-ok'
               }`}
             />
           </span>
           <span className="truncate font-mono text-[13px] font-medium text-ink tabular">
-            {!enabled
-              ? connectionState === 'connecting'
-                ? t.auth.connecting
-                : t.auth.disconnected
-              : authError
-                ? t.auth.authError
-                : networkError
-                  ? t.auth.networkError
-                  : groupedBalances.summaryText
-                    ? `${groupedBalances.summaryText} · ${
-                        activeWorkloadCount > 0
-                          ? locale === 'zh'
-                            ? `${activeWorkloadCount} 运行中`
-                            : `${activeWorkloadCount} active`
-                          : locale === 'zh'
-                            ? '休眠'
-                            : 'Idle'
-                      }`
-                    : activeWorkloadCount > 0
+            {networkError
+              ? t.auth.networkError
+              : groupedBalances.summaryText
+                ? `${groupedBalances.summaryText} · ${
+                    activeWorkloadCount > 0
                       ? locale === 'zh'
                         ? `${activeWorkloadCount} 运行中`
                         : `${activeWorkloadCount} active`
                       : locale === 'zh'
-                        ? '已连接 · 休眠'
-                        : 'Connected · Idle'}
+                        ? '休眠'
+                        : 'Idle'
+                  }`
+                : activeWorkloadCount > 0
+                  ? locale === 'zh'
+                    ? `${activeWorkloadCount} 运行中`
+                    : `${activeWorkloadCount} active`
+                  : locale === 'zh'
+                    ? '在线 · 休眠'
+                    : 'Online · Idle'}
           </span>
         </button>
 
@@ -1014,6 +1121,65 @@ export const App: React.FC = () => {
       </div>
     </div>
   );
+
+  if (authPhase === 'loading') {
+    return (
+      <div className="min-h-screen bg-zen-canvas text-ink flex items-center justify-center p-6">
+        <div className="flex items-center gap-2.5 rounded-full border border-hairline bg-surface px-4 py-2.5 text-sm text-secondary shadow-xs">
+          <CircleNotch className="h-4 w-4 animate-spin text-brand" />
+          <span>{locale === 'zh' ? '正在检查登录会话...' : 'Checking session...'}</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (authPhase === 'boot_error') {
+    return (
+      <div className="min-h-screen bg-zen-canvas text-ink flex items-center justify-center p-6">
+        <Card className="w-full max-w-md p-6 space-y-4">
+          <ErrorNotice
+            title={locale === 'zh' ? '无法连接控制平面服务' : 'Control Plane Unreachable'}
+            message={
+              bootError ??
+              (locale === 'zh'
+                ? '请确认后端服务正在运行后重试。'
+                : 'Verify that the Control Plane backend is running and retry.')
+            }
+          />
+          <div className="flex justify-end">
+            <Button variant="primary" size="sm" onClick={() => void bootstrapAuth()}>
+              <ArrowsClockwise className="h-3.5 w-3.5" />
+              {locale === 'zh' ? '重新连接' : 'Retry'}
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  if (authPhase === 'unauthenticated' || !authUser) {
+    return (
+      <AuthScreen
+        client={client}
+        status={
+          authStatus ?? {
+            needs_setup: false,
+            authenticated: false,
+            altcha_enabled: true,
+            transport_secure: true,
+            setup_requires_token: false,
+            has_existing_api_keys: false,
+            allow_insecure_http_auth: false,
+          }
+        }
+        locale={locale}
+        dark={dark}
+        onToggleLocale={() => setLocale((l) => (l === 'zh' ? 'en' : 'zh'))}
+        onToggleDark={() => setDark((d) => !d)}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-zen-canvas text-ink flex">
@@ -1044,7 +1210,8 @@ export const App: React.FC = () => {
             nav === 'quickstart' ||
             nav === 'endpoints' ||
             nav === 'accounts' ||
-            nav === 'integrations'
+            nav === 'integrations' ||
+            nav === 'security'
               ? 'h-12'
               : 'h-14 border-b border-hairline/70'
           }`}
@@ -1061,7 +1228,8 @@ export const App: React.FC = () => {
             {nav !== 'quickstart' &&
               nav !== 'endpoints' &&
               nav !== 'accounts' &&
-              nav !== 'integrations' && (
+              nav !== 'integrations' &&
+              nav !== 'security' && (
               <div className="min-w-0">
                 <h1 className="truncate text-base font-semibold tracking-tight text-ink">
                   {t.titles[nav]}
@@ -1074,43 +1242,90 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Compact Connection Status Trigger -> Opens ConnectionModal */}
-            <button
-              type="button"
-              onClick={() => setConnModalOpen(true)}
-              className={`inline-flex h-9 items-center gap-2 rounded-full border px-2.5 text-sm font-medium transition-colors cursor-pointer ${
-                connectionState === 'disconnected'
-                  ? 'border-brand-border bg-brand-soft text-brand hover:bg-brand-soft/80'
-                  : connectionState === 'connecting'
-                    ? 'border-warn/35 bg-warn-soft text-warn'
-                    : authError || networkError
-                      ? 'border-danger/35 bg-danger-soft text-danger'
-                      : 'border-hairline bg-surface text-secondary hover:border-border-strong hover:text-ink'
-              }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  connectionState === 'disconnected'
-                    ? 'bg-brand'
-                    : connectionState === 'connecting'
-                      ? 'bg-warn animate-pulse'
-                      : authError || networkError
-                        ? 'bg-danger'
-                        : 'bg-ok'
-                }`}
-              />
-              <span>
-                {connectionState === 'disconnected'
-                  ? t.auth.disconnected
-                  : connectionState === 'connecting'
-                    ? t.auth.connecting
-                    : authError
-                      ? t.auth.authError
-                      : networkError
-                        ? t.auth.networkError
-                        : t.auth.connected}
-              </span>
-            </button>
+            {/* Authenticated User Capsule & Security Menu */}
+            <div className="relative" ref={userMenuRef}>
+              <button
+                type="button"
+                data-testid="user-menu-trigger"
+                onClick={() => setUserMenuOpen((v) => !v)}
+                className="inline-flex h-9 items-center gap-2 rounded-full border border-hairline bg-surface pl-1.5 pr-2.5 text-sm font-medium text-ink hover:border-border-strong transition-colors cursor-pointer"
+              >
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-brand-soft text-xs font-semibold text-brand uppercase">
+                  {(authUser.display_name || authUser.username).slice(0, 1)}
+                </span>
+                <span className="max-w-[120px] truncate text-[13.5px]">
+                  {authUser.display_name}
+                </span>
+                <span className="hidden sm:inline-flex rounded-md bg-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                  {authUser.role === 'admin'
+                    ? locale === 'zh'
+                      ? '管理员'
+                      : 'Admin'
+                    : locale === 'zh'
+                      ? '成员'
+                      : 'Member'}
+                </span>
+                <CaretDown className="h-3.5 w-3.5 text-muted" />
+              </button>
+
+              {userMenuOpen && (
+                <div
+                  data-testid="user-menu-dropdown"
+                  className="absolute right-0 mt-2 w-56 rounded-2xl border border-hairline bg-surface p-1.5 shadow-popover z-40 animate-popover-in"
+                >
+                  <div className="px-3 py-2 border-b border-hairline/70">
+                    <div className="text-sm font-semibold text-ink truncate">
+                      {authUser.display_name}
+                    </div>
+                    <div className="font-mono text-xs text-muted truncate">
+                      @{authUser.username} · {authUser.role}
+                    </div>
+                  </div>
+                  <div className="py-1">
+                    <button
+                      type="button"
+                      data-testid="user-menu-security"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setNav('security');
+                      }}
+                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13.5px] text-secondary hover:bg-subtle hover:text-ink cursor-pointer"
+                    >
+                      <ShieldCheck className="h-4 w-4 text-brand" weight="duotone" />
+                      <span>
+                        {hasAdminScope
+                          ? locale === 'zh'
+                            ? '团队与安全'
+                            : 'Team & Security'
+                          : locale === 'zh'
+                            ? '账户安全与改密'
+                            : 'Account Security'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="user-menu-logout-all"
+                      onClick={() => void handleLogoutAll()}
+                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13.5px] text-secondary hover:bg-subtle hover:text-ink cursor-pointer"
+                    >
+                      <SignOut className="h-4 w-4 text-muted" />
+                      <span>{locale === 'zh' ? '全部设备下线' : 'Sign Out All Devices'}</span>
+                    </button>
+                  </div>
+                  <div className="border-t border-hairline/70 pt-1">
+                    <button
+                      type="button"
+                      data-testid="user-menu-logout"
+                      onClick={() => void handleLogout()}
+                      className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13.5px] text-danger hover:bg-danger-soft/60 cursor-pointer"
+                    >
+                      <SignOut className="h-4 w-4" />
+                      <span>{locale === 'zh' ? '退出登录' : 'Sign Out'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {enabled && (
               <button
@@ -1152,7 +1367,7 @@ export const App: React.FC = () => {
           className={`flex-1 w-full mx-auto px-4 sm:px-8 space-y-5 ${
             nav === 'quickstart'
               ? 'max-w-[1080px] pt-1 pb-6'
-              : nav === 'endpoints' || nav === 'accounts' || nav === 'integrations'
+              : nav === 'endpoints' || nav === 'accounts' || nav === 'integrations' || nav === 'security'
                 ? 'max-w-[1040px] pt-2 pb-10'
                 : 'max-w-[1200px] pt-6 pb-14'
           }`}
@@ -1198,7 +1413,7 @@ export const App: React.FC = () => {
           )}
 
           {/* Non-fatal Polling Error (keeps last known good data) */}
-          {enabled && !authError && !networkError && (jobsQ.isError || runtimesQ.isError) && (
+          {enabled && !networkError && (jobsQ.isError || runtimesQ.isError) && (
             <ErrorNotice
               title={
                 locale === 'zh'
@@ -1218,120 +1433,20 @@ export const App: React.FC = () => {
             />
           )}
 
-          {/* Auth / Network Error Notice */}
-          {(authError || networkError) && (
+          {/* Network Error Notice */}
+          {networkError && (
             <ErrorNotice
-              title={
-                authError
-                  ? locale === 'zh'
-                    ? 'API Key 鉴权失败或已失效'
-                    : 'API Key Authentication Failed'
-                  : locale === 'zh'
-                    ? '无法连接到控制平面服务'
-                    : 'Control Plane Unreachable'
-              }
-              message={
-                connectionError ??
-                (locale === 'zh'
-                  ? '请检查本地控制平面服务状态，或点击右侧按钮重新验证密钥。'
-                  : 'Check the Control Plane server or re-verify your API key.')
-              }
+              title={locale === 'zh' ? '无法连接到控制平面服务' : 'Control Plane Unreachable'}
+              message={networkError}
               action={
-                <div className="flex items-center gap-2">
-                  {networkError && (
-                    <Button variant="secondary" size="sm" onClick={() => void refreshAll()}>
-                      {locale === 'zh' ? '重试连接' : 'Retry'}
-                    </Button>
-                  )}
-                  <Button variant="primary" size="sm" onClick={() => setConnModalOpen(true)}>
-                    {t.auth.manage}
-                  </Button>
-                </div>
+                <Button variant="secondary" size="sm" onClick={() => void refreshAll()}>
+                  {locale === 'zh' ? '重试连接' : 'Retry'}
+                </Button>
               }
             />
           )}
 
-          {/* Disconnected / Connecting State -> 3-Step Cold-Start Guide */}
-          {!enabled ? (
-            <div className="space-y-5">
-              <ResourceStrip
-                locale={locale}
-                connected={false}
-                isLoading={connectionState === 'connecting'}
-                isError={authError || networkError}
-                accounts={[]}
-                runtimes={[]}
-                jobs={[]}
-                providers={[]}
-              />
-              <Card className="p-6 space-y-5">
-                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-hairline pb-4">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <Plugs className="h-4 w-4 text-brand" weight="duotone" />
-                      <h2 className="text-[15px] font-semibold text-ink">
-                        {connectionState === 'connecting'
-                          ? locale === 'zh'
-                            ? '正在验证本地控制平面连接...'
-                            : 'Verifying Control Plane connection...'
-                          : t.empty.disconnectedTitle}
-                      </h2>
-                    </div>
-                    <p className="text-sm text-muted leading-relaxed">
-                      {locale === 'zh'
-                        ? '本控制台直接连接同源 /api/v1 接口，按以下 3 步即可完成首次算力任务运行：'
-                        : 'This console connects to same-origin /api/v1. Follow 3 steps to run your first compute job:'}
-                    </p>
-                  </div>
-                  <Button
-                    variant="primary"
-                    disabled={connectionState === 'connecting'}
-                    onClick={() => setConnModalOpen(true)}
-                  >
-                    <PlugsConnected className="h-3.5 w-3.5" />
-                    {t.auth.connect}
-                  </Button>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
-                  <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
-                    <div className="font-mono text-[13px] font-semibold text-brand">01</div>
-                    <div className="font-semibold text-ink">
-                      {locale === 'zh' ? '连接本地控制平面' : 'Connect Control Plane'}
-                    </div>
-                    <p className="text-muted leading-relaxed">
-                      {locale === 'zh'
-                        ? '运行 colab-casa up 后复制终端打印的密钥（或读取数据目录 .bootstrap_api_key），点击「验证并连接」。'
-                        : 'Run colab-casa up, copy the printed Admin Key (or .bootstrap_api_key), and verify.'}
-                    </p>
-                  </div>
-                  <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
-                    <div className="font-mono text-[13px] font-semibold text-muted">02</div>
-                    <div className="font-semibold text-ink">
-                      {locale === 'zh' ? '登记并授权算力账号' : 'Register & Authorize Account'}
-                    </div>
-                    <p className="text-muted leading-relaxed">
-                      {locale === 'zh'
-                        ? '登记 Colab / SSH / RunPod 账号；真实 Colab 按提示在终端执行 colab-casa accounts auth 完成 OAuth。'
-                        : 'Register Colab, SSH, or RunPod; real Colab completes OAuth via colab-casa accounts auth.'}
-                    </p>
-                  </div>
-                  <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
-                    <div className="font-mono text-[13px] font-semibold text-muted">03</div>
-                    <div className="font-semibold text-ink">
-                      {locale === 'zh' ? '运行零输入基准示例' : 'Run Zero-Input Benchmark'}
-                    </div>
-                    <p className="text-muted leading-relaxed">
-                      {locale === 'zh'
-                        ? '在「快速开始」选择免输入的 Embedding 基准模板，完成显存体检与 A2UI 确认即可验证全链路。'
-                        : 'Launch the zero-input Embedding Benchmark with VRAM preflight and A2UI confirmation.'}
-                    </p>
-                  </div>
-                </div>
-              </Card>
-            </div>
-          ) : (
-            <>
+          <>
               {/* QUICK START */}
               {nav === 'quickstart' && (
                 <QuickStartView
@@ -1340,11 +1455,11 @@ export const App: React.FC = () => {
                   connected={enabled}
                   hasAdminScope={hasAdminScope}
                   isLoading={coreLoading}
-                  isError={authError || networkError}
+                  isError={Boolean(networkError)}
                   draft={qsDraft}
                   draftRestored={draftRestored}
                   onDraftChange={updateQsDraft}
-                  onResetDraft={resetQsDraft}
+                  onResetDraft={() => resetQsDraft()}
                   accounts={accounts}
                   runtimes={runtimes}
                   providers={providers}
@@ -1378,16 +1493,30 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {/* INTEGRATIONS */}
-              {nav === 'integrations' && (
+              {/* INTEGRATIONS (Admin Only) */}
+              {nav === 'integrations' && hasAdminScope && (
                 <IntegrationsView
                   client={client}
-                  apiKey={apiKey}
+                  sessionKey={sessionKey}
                   locale={locale}
                   hasAdminScope={hasAdminScope}
                   endpoints={endpoints}
                   onNotify={notify}
                   onNavigate={(target) => setNav(target)}
+                />
+              )}
+
+              {/* TEAM & SECURITY */}
+              {nav === 'security' && (
+                <TeamSecurityView
+                  client={client}
+                  locale={locale}
+                  currentUser={authUser}
+                  scopes={authScopes}
+                  hasAdminScope={hasAdminScope}
+                  onPasswordRotated={handlePasswordRotated}
+                  onLogoutAll={handleLogoutAll}
+                  onNotify={notify}
                 />
               )}
 
@@ -1398,7 +1527,7 @@ export const App: React.FC = () => {
                     locale={locale}
                     connected={enabled}
                     isLoading={coreLoading}
-                    isError={authError}
+                    isError={Boolean(networkError)}
                     accounts={accounts}
                     runtimes={runtimes}
                     jobs={jobs}
@@ -1833,7 +1962,7 @@ export const App: React.FC = () => {
                               <Badge tone={statusToTone(rt.state)} mono={false}>
                                 {formatRuntimeState(rt.state, locale)}
                               </Badge>
-                              {rt.state !== 'stopped' && (
+                              {rt.state !== 'stopped' && canWriteJobs && (
                                 <Button
                                   variant="danger"
                                   size="sm"
@@ -1871,7 +2000,6 @@ export const App: React.FC = () => {
               )}
 
               {/* ACCOUNTS */}
-              {/* ACCOUNTS */}
               {nav === 'accounts' && (
                 <AccountsView
                   client={client}
@@ -1882,27 +2010,12 @@ export const App: React.FC = () => {
                   isLoading={accountsQ.isLoading}
                   onNotify={notify}
                   onRefresh={refreshAll}
-                  onOpenConnectionModal={() => setConnModalOpen(true)}
                   onNavigate={(target) => setNav(target)}
                 />
               )}
             </>
-          )}
         </main>
       </div>
-
-      {/* Standalone Control Plane Connection Modal */}
-      <ConnectionModal
-        open={connModalOpen}
-        onClose={() => setConnModalOpen(false)}
-        locale={locale}
-        connectionState={connectionState}
-        hasAdminScope={hasAdminScope}
-        initialKey={apiKey}
-        initialRemember={rememberDevice}
-        onVerifiedConnect={handleVerifiedConnect}
-        onDisconnect={handleDisconnect}
-      />
 
       {/* Lightweight Shortcuts Help Modal */}
       {shortcutsOpen && (
@@ -1965,7 +2078,7 @@ export const App: React.FC = () => {
       {/* Slide-Over Job Inspector Drawer (Incremental Logs + Terminal Artifact Refresh + Safe Reuse) */}
       <JobInspectorDrawer
         job={selectedJob}
-        apiKey={apiKey}
+        sessionKey={sessionKey}
         client={client}
         locale={locale}
         onClose={() => setSelectedJobId(null)}

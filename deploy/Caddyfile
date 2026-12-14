@@ -15,7 +15,17 @@
         Referrer-Policy "strict-origin-when-cross-origin"
     }
 
+    @auth_endpoints path /api/v1/auth/*
+    request_body @auth_endpoints {
+        max_size 16KB
+    }
+
+    request_body {
+        max_size 64MB
+    }
+
     reverse_proxy colab-casa:8000 {
         flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
     }
 }

@@ -29,6 +29,9 @@ from colab_casa.models import (
     RuntimeRecord,
     RuntimeState,
     UsageSnapshot,
+    UserRecord,
+    UserRole,
+    UserSessionRecord,
     WebhookDeliveryRecord,
     WebhookRecord,
 )
@@ -77,7 +80,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at INTEGER NOT NULL,
     started_at INTEGER,
     finished_at INTEGER,
-    UNIQUE(account_id, idempotency_key),
+    owner_user_id TEXT,
+    idempotency_namespace TEXT NOT NULL DEFAULT '',
+    UNIQUE(account_id, idempotency_namespace, idempotency_key),
     CHECK(status != 'succeeded' OR runtime_cleanup_state = 'released')
 );
 
@@ -227,6 +232,51 @@ CREATE TABLE IF NOT EXISTS control_plane_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin','member')),
+    disabled INTEGER NOT NULL DEFAULT 0,
+    credential_version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_login_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    csrf_token TEXT NOT NULL,
+    ip_hint TEXT,
+    user_agent TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_revoked
+    ON user_sessions(user_id, revoked_at);
+
+CREATE TABLE IF NOT EXISTS auth_used_challenges (
+    challenge_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_used_challenges_expires
+    ON auth_used_challenges(expires_at);
+
+CREATE TABLE IF NOT EXISTS auth_login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket_key TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_login_attempts_bucket_time
+    ON auth_login_attempts(bucket_key, attempted_at);
 """
 
 
@@ -253,6 +303,26 @@ class LeaseLostError(Exception):
 
 class MonthlyBudgetExceededError(Exception):
     """Raised when a new job would exceed the account's monthly CU cap."""
+
+
+class SetupAlreadyCompletedError(Exception):
+    """Raised when attempting initial admin setup after a user already exists."""
+
+
+class UserAlreadyExistsError(Exception):
+    """Raised when attempting to create a duplicate username (case-insensitive)."""
+
+
+class LastAdminProtectedError(Exception):
+    """Raised when an operation would remove or disable the last active admin."""
+
+
+class UserNotFoundError(Exception):
+    """Raised when a requested user does not exist."""
+
+
+class CredentialStaleError(Exception):
+    """Raised when a user's credential_version or session changed mid-operation."""
 
 
 class Storage:
@@ -301,6 +371,98 @@ class Storage:
             await conn.execute("ALTER TABLE accounts ADD COLUMN billing_unit TEXT")
         if "voucher_balance" not in acc_cols:
             await conn.execute("ALTER TABLE accounts ADD COLUMN voucher_balance REAL")
+        for tbl in ("artifacts", "staged_uploads"):
+            cur_own = await conn.execute(f"PRAGMA table_info({tbl})")
+            own_cols = {str(r[1]) for r in await cur_own.fetchall()}
+            await cur_own.close()
+            if "owner_user_id" not in own_cols:
+                await conn.execute(f"ALTER TABLE {tbl} ADD COLUMN owner_user_id TEXT")
+        cur_u = await conn.execute("PRAGMA table_info(users)")
+        user_cols = {str(r[1]) for r in await cur_u.fetchall()}
+        await cur_u.close()
+        if "credential_version" not in user_cols:
+            await conn.execute(
+                "ALTER TABLE users ADD COLUMN credential_version INTEGER NOT NULL DEFAULT 1"
+            )
+        cur_j = await conn.execute("PRAGMA table_info(jobs)")
+        job_cols = {str(r[1]) for r in await cur_j.fetchall()}
+        await cur_j.close()
+        if "idempotency_namespace" not in job_cols:
+            # Rebuild pre-existing jobs table using static SQL (no f-strings) to upgrade
+            # UNIQUE(account_id, idempotency_key) -> UNIQUE(account_id, namespace, key)
+            if "owner_user_id" not in job_cols:
+                await conn.execute("ALTER TABLE jobs ADD COLUMN owner_user_id TEXT")
+            await conn.commit()
+            await conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                await conn.executescript(
+                    """
+                    BEGIN;
+                    CREATE TABLE jobs_migrated (
+                        id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL REFERENCES accounts(id),
+                        idempotency_key TEXT NOT NULL,
+                        payload_hash TEXT NOT NULL,
+                        template_name TEXT,
+                        payload_json TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK(status IN (
+                            'queued','provisioning','uploading','running','downloading',
+                            'stopping','succeeded','failed','cancel_requested','cancelled',
+                            'interrupted','unknown'
+                        )),
+                        runtime_id TEXT,
+                        runtime_cleanup_state TEXT NOT NULL DEFAULT 'none' CHECK(
+                            runtime_cleanup_state IN (
+                                'none','active','cleanup_pending','released','cleanup_unknown'
+                            )
+                        ),
+                        attempt INTEGER NOT NULL DEFAULT 0,
+                        max_attempts INTEGER NOT NULL DEFAULT 2,
+                        lease_owner TEXT,
+                        lease_epoch INTEGER NOT NULL DEFAULT 0,
+                        lease_expires_at INTEGER,
+                        timeout_seconds INTEGER NOT NULL,
+                        max_cu_budget REAL NOT NULL,
+                        estimated_cu REAL NOT NULL DEFAULT 0.0,
+                        error_code TEXT,
+                        error_message TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        started_at INTEGER,
+                        finished_at INTEGER,
+                        owner_user_id TEXT,
+                        idempotency_namespace TEXT NOT NULL DEFAULT '',
+                        UNIQUE(account_id, idempotency_namespace, idempotency_key),
+                        CHECK(status != 'succeeded' OR runtime_cleanup_state = 'released')
+                    );
+                    INSERT INTO jobs_migrated (
+                        id, account_id, idempotency_key, payload_hash, template_name,
+                        payload_json, status, runtime_id, runtime_cleanup_state,
+                        attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
+                        timeout_seconds, max_cu_budget, estimated_cu,
+                        error_code, error_message, created_at, updated_at,
+                        started_at, finished_at, owner_user_id, idempotency_namespace
+                    )
+                    SELECT
+                        id, account_id, idempotency_key, payload_hash, template_name,
+                        payload_json, status, runtime_id, runtime_cleanup_state,
+                        attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
+                        timeout_seconds, max_cu_budget, estimated_cu,
+                        error_code, error_message, created_at, updated_at,
+                        started_at, finished_at, owner_user_id, ''
+                    FROM jobs;
+                    DROP TABLE jobs;
+                    ALTER TABLE jobs_migrated RENAME TO jobs;
+                    CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
+                    COMMIT;
+                    """
+                )
+            finally:
+                await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_owner_created "
+            "ON jobs(owner_user_id, created_at DESC)"
+        )
         await conn.commit()
         self._conn = conn
 
@@ -527,6 +689,8 @@ class Storage:
         timeout_seconds: int = 300,
         max_cu_budget: float = 2.0,
         estimated_cu: float = 0.0,
+        owner_user_id: str | None = None,
+        idempotency_namespace: str = "",
     ) -> tuple[JobRecord, bool]:
         conn = self._require_conn()
         ts = now_ms()
@@ -545,9 +709,9 @@ class Storage:
             existing_cur = await conn.execute(
                 """
                 SELECT id, payload_hash FROM jobs
-                WHERE account_id = ? AND idempotency_key = ?
+                WHERE account_id = ? AND idempotency_namespace = ? AND idempotency_key = ?
                 """,
-                (account_id, idempotency_key),
+                (account_id, idempotency_namespace, idempotency_key),
             )
             existing = await existing_cur.fetchone()
             await existing_cur.close()
@@ -592,10 +756,10 @@ class Storage:
                 INSERT INTO jobs (
                     id, account_id, idempotency_key, payload_hash, template_name,
                     payload_json, status, timeout_seconds, max_cu_budget, estimated_cu,
-                    created_at, updated_at
+                    created_at, updated_at, owner_user_id, idempotency_namespace
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
-                ON CONFLICT(account_id, idempotency_key) DO NOTHING
+                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, idempotency_namespace, idempotency_key) DO NOTHING
                 RETURNING id
                 """,
                 (
@@ -610,6 +774,8 @@ class Storage:
                     estimated_cu,
                     ts,
                     ts,
+                    owner_user_id,
+                    idempotency_namespace,
                 ),
             )
             row = await cur.fetchone()
@@ -623,9 +789,9 @@ class Storage:
             cur2 = await conn.execute(
                 """
                 SELECT id, payload_hash FROM jobs
-                WHERE account_id = ? AND idempotency_key = ?
+                WHERE account_id = ? AND idempotency_namespace = ? AND idempotency_key = ?
                 """,
-                (account_id, idempotency_key),
+                (account_id, idempotency_namespace, idempotency_key),
             )
             existing2 = await cur2.fetchone()
             await cur2.close()
@@ -677,7 +843,7 @@ class Storage:
                           attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                           timeout_seconds, max_cu_budget, estimated_cu,
                           error_code, error_message, created_at, updated_at,
-                          started_at, finished_at
+                          started_at, finished_at, owner_user_id
                 """,
                 (worker_id, exp, ts, ts, picked_id, ts),
             )
@@ -838,7 +1004,7 @@ class Storage:
                    attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                    timeout_seconds, max_cu_budget, estimated_cu,
                    error_code, error_message, created_at, updated_at,
-                   started_at, finished_at
+                   started_at, finished_at, owner_user_id
             FROM jobs WHERE id = ?
             """,
             (job_id,),
@@ -866,6 +1032,7 @@ class Storage:
         account_id: str | None = None,
         template_name: str | None = None,
         q: str | None = None,
+        owner_user_id: str | None = None,
     ) -> list[JobRecord]:
         conn = self._require_conn()
         pattern = self._like_pattern(q)
@@ -876,11 +1043,12 @@ class Storage:
                    attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                    timeout_seconds, max_cu_budget, estimated_cu,
                    error_code, error_message, created_at, updated_at,
-                   started_at, finished_at
+                   started_at, finished_at, owner_user_id
             FROM jobs
             WHERE (? IS NULL OR status = ?)
               AND (? IS NULL OR account_id = ?)
               AND (? IS NULL OR template_name = ?)
+              AND (? IS NULL OR owner_user_id = ?)
               AND (
                   ? IS NULL
                   OR lower(id) LIKE ? ESCAPE '\\'
@@ -897,6 +1065,8 @@ class Storage:
                 account_id,
                 template_name,
                 template_name,
+                owner_user_id,
+                owner_user_id,
                 pattern,
                 pattern,
                 pattern,
@@ -916,6 +1086,7 @@ class Storage:
         account_id: str | None = None,
         template_name: str | None = None,
         q: str | None = None,
+        owner_user_id: str | None = None,
     ) -> int:
         conn = self._require_conn()
         pattern = self._like_pattern(q)
@@ -926,6 +1097,7 @@ class Storage:
             WHERE (? IS NULL OR status = ?)
               AND (? IS NULL OR account_id = ?)
               AND (? IS NULL OR template_name = ?)
+              AND (? IS NULL OR owner_user_id = ?)
               AND (
                   ? IS NULL
                   OR lower(id) LIKE ? ESCAPE '\\'
@@ -940,6 +1112,8 @@ class Storage:
                 account_id,
                 template_name,
                 template_name,
+                owner_user_id,
+                owner_user_id,
                 pattern,
                 pattern,
                 pattern,
@@ -1102,7 +1276,7 @@ class Storage:
                    attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                    timeout_seconds, max_cu_budget, estimated_cu,
                    error_code, error_message, created_at, updated_at,
-                   started_at, finished_at
+                   started_at, finished_at, owner_user_id
             FROM jobs
             WHERE status IN (
                 'provisioning','uploading','running',
@@ -1227,6 +1401,7 @@ class Storage:
         size_bytes: int,
         sha256: str,
         expires_at: int | None = None,
+        owner_user_id: str | None = None,
     ) -> ArtifactRecord:
         conn = self._require_conn()
         ts = now_ms()
@@ -1236,11 +1411,22 @@ class Storage:
                 """
                 INSERT INTO artifacts (
                     id, job_id, direction, filename, rel_path,
-                    size_bytes, sha256, created_at, expires_at
+                    size_bytes, sha256, created_at, expires_at, owner_user_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (art_id, job_id, direction, filename, rel_path, size_bytes, sha256, ts, expires_at),
+                (
+                    art_id,
+                    job_id,
+                    direction,
+                    filename,
+                    rel_path,
+                    size_bytes,
+                    sha256,
+                    ts,
+                    expires_at,
+                    owner_user_id,
+                ),
             )
             await conn.commit()
         art = await self.get_artifact(art_id)
@@ -1252,7 +1438,7 @@ class Storage:
         cur = await conn.execute(
             """
             SELECT id, job_id, direction, filename, rel_path,
-                   size_bytes, sha256, created_at, expires_at
+                   size_bytes, sha256, created_at, expires_at, owner_user_id
             FROM artifacts WHERE id = ?
             """,
             (artifact_id,),
@@ -1271,6 +1457,7 @@ class Storage:
             sha256=str(row[6]),
             created_at=int(row[7]),
             expires_at=int(row[8]) if row[8] is not None else None,
+            owner_user_id=str(row[9]) if len(row) > 9 and row[9] is not None else None,
         )
 
     async def list_job_artifacts(self, job_id: str) -> list[ArtifactRecord]:
@@ -1278,7 +1465,7 @@ class Storage:
         cur = await conn.execute(
             """
             SELECT id, job_id, direction, filename, rel_path,
-                   size_bytes, sha256, created_at, expires_at
+                   size_bytes, sha256, created_at, expires_at, owner_user_id
             FROM artifacts WHERE job_id = ? ORDER BY created_at ASC
             """,
             (job_id,),
@@ -1296,6 +1483,7 @@ class Storage:
                 sha256=str(r[6]),
                 created_at=int(r[7]),
                 expires_at=int(r[8]) if r[8] is not None else None,
+                owner_user_id=str(r[9]) if len(r) > 9 and r[9] is not None else None,
             )
             for r in rows
         ]
@@ -1400,7 +1588,13 @@ class Storage:
         return float(row[0]) if row is not None else 0.0
 
     async def create_staged_upload(
-        self, *, filename: str, rel_path: str, size_bytes: int, sha256: str
+        self,
+        *,
+        filename: str,
+        rel_path: str,
+        size_bytes: int,
+        sha256: str,
+        owner_user_id: str | None = None,
     ) -> ArtifactRecord:
         conn = self._require_conn()
         ts = now_ms()
@@ -1408,15 +1602,18 @@ class Storage:
         async with self._write_lock:
             await conn.execute(
                 """
-                INSERT INTO staged_uploads (id, filename, rel_path, size_bytes, sha256, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO staged_uploads (
+                    id, filename, rel_path, size_bytes, sha256, created_at, owner_user_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (up_id, filename, rel_path, size_bytes, sha256, ts),
+                (up_id, filename, rel_path, size_bytes, sha256, ts, owner_user_id),
             )
             await conn.commit()
         return ArtifactRecord(
             id=up_id,
             job_id="staged",
+            owner_user_id=owner_user_id,
             direction="input",
             filename=filename,
             rel_path=rel_path,
@@ -1429,7 +1626,7 @@ class Storage:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT id, filename, rel_path, size_bytes, sha256, created_at
+            SELECT id, filename, rel_path, size_bytes, sha256, created_at, owner_user_id
             FROM staged_uploads WHERE id = ?
             """,
             (upload_id,),
@@ -1441,6 +1638,7 @@ class Storage:
         return ArtifactRecord(
             id=str(row[0]),
             job_id="staged",
+            owner_user_id=str(row[6]) if len(row) > 6 and row[6] is not None else None,
             direction="input",
             filename=str(row[1]),
             rel_path=str(row[2]),
@@ -1563,6 +1761,38 @@ class Storage:
             revoked_at=int(row[4]) if row[4] is not None else None,
             created_at=int(row[5]),
         )
+
+    async def find_active_api_key_by_id(self, key_id: str) -> ApiKeyRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, key_prefix, scopes_json, revoked_at, created_at
+            FROM api_keys
+            WHERE id = ? AND revoked_at IS NULL
+            """,
+            (key_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return ApiKeyRecord(
+            id=str(row[0]),
+            name=str(row[1]),
+            key_prefix=str(row[2]),
+            scopes=list(json.loads(str(row[3]))),
+            revoked_at=int(row[4]) if row[4] is not None else None,
+            created_at=int(row[5]),
+        )
+
+    async def count_active_api_keys(self) -> int:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT COUNT(*) FROM api_keys WHERE revoked_at IS NULL"
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return int(row[0]) if row is not None else 0
 
     # --- Webhooks ---
 
@@ -2196,7 +2426,697 @@ class Storage:
             updated_at=int(row[20]),
             started_at=int(row[21]) if row[21] is not None else None,
             finished_at=int(row[22]) if row[22] is not None else None,
+            owner_user_id=str(row[23]) if len(row) > 23 and row[23] is not None else None,
         )
+
+    # --- Users, Sessions, ALTCHA Replay & Login Attempt Buckets ---
+
+    @staticmethod
+    def _row_to_user(row: Any) -> UserRecord:
+        return UserRecord(
+            id=str(row[0]),
+            username=str(row[1]),
+            display_name=str(row[2]),
+            role=UserRole(str(row[3])),
+            disabled=bool(int(row[4])),
+            created_at=int(row[5]),
+            updated_at=int(row[6]),
+            last_login_at=int(row[7]) if row[7] is not None else None,
+        )
+
+    @staticmethod
+    def _row_to_session(row: Any) -> UserSessionRecord:
+        return UserSessionRecord(
+            id=str(row[0]),
+            user_id=str(row[1]),
+            csrf_token=str(row[2]),
+            ip_hint=str(row[3]) if row[3] is not None else None,
+            user_agent=str(row[4]) if row[4] is not None else None,
+            created_at=int(row[5]),
+            expires_at=int(row[6]),
+            revoked_at=int(row[7]) if row[7] is not None else None,
+        )
+
+    async def count_users(self) -> int:
+        conn = self._require_conn()
+        cur = await conn.execute("SELECT COUNT(*) FROM users")
+        row = await cur.fetchone()
+        await cur.close()
+        return int(row[0]) if row is not None else 0
+
+    async def atomic_create_initial_admin(
+        self,
+        *,
+        username: str,
+        display_name: str,
+        password_hash: str,
+    ) -> UserRecord:
+        """Atomically create the very first admin user only if users table is empty."""
+        conn = self._require_conn()
+        ts = now_ms()
+        user_id = new_uuid()
+        async with self._write_lock:
+            cur = await conn.execute("SELECT COUNT(*) FROM users")
+            row = await cur.fetchone()
+            await cur.close()
+            if row is not None and int(row[0]) > 0:
+                raise SetupAlreadyCompletedError("Initial administrator setup is already complete")
+            try:
+                cur_ins = await conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, username, display_name, password_hash, role,
+                        disabled, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, 'admin', 0, ?, ?)
+                    RETURNING id, username, display_name, role, disabled,
+                              created_at, updated_at, last_login_at
+                    """,
+                    (user_id, username, display_name, password_hash, ts, ts),
+                )
+                created = await cur_ins.fetchone()
+                await cur_ins.close()
+                await conn.commit()
+            except Exception as exc:
+                await conn.rollback()
+                if "UNIQUE constraint failed" in str(exc):
+                    raise SetupAlreadyCompletedError(
+                        "Initial administrator setup is already complete"
+                    ) from exc
+                raise
+            assert created is not None
+            return self._row_to_user(created)
+
+    async def create_user(
+        self,
+        *,
+        username: str,
+        display_name: str,
+        password_hash: str,
+        role: UserRole = UserRole.MEMBER,
+    ) -> UserRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        user_id = new_uuid()
+        async with self._write_lock:
+            try:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, username, display_name, password_hash, role,
+                        disabled, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                    RETURNING id, username, display_name, role, disabled,
+                              created_at, updated_at, last_login_at
+                    """,
+                    (user_id, username, display_name, password_hash, role.value, ts, ts),
+                )
+                row = await cur.fetchone()
+                await cur.close()
+                await conn.commit()
+            except Exception as exc:
+                await conn.rollback()
+                if "UNIQUE constraint failed" in str(exc):
+                    raise UserAlreadyExistsError(f"Username '{username}' already exists") from exc
+                raise
+            assert row is not None
+            return self._row_to_user(row)
+
+    async def get_user_by_id(self, user_id: str) -> UserRecord | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, username, display_name, role, disabled,
+                   created_at, updated_at, last_login_at
+            FROM users WHERE id = ?
+            """,
+            (user_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_user(row) if row is not None else None
+
+    async def get_user_auth_by_username(
+        self, username: str
+    ) -> tuple[UserRecord, str, int] | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, username, display_name, role, disabled,
+                   created_at, updated_at, last_login_at, password_hash, credential_version
+            FROM users WHERE username = ? COLLATE NOCASE
+            """,
+            (username,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return self._row_to_user(row), str(row[8]), int(row[9])
+
+    async def get_user_auth_by_id(self, user_id: str) -> tuple[UserRecord, str, int] | None:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, username, display_name, role, disabled,
+                   created_at, updated_at, last_login_at, password_hash, credential_version
+            FROM users WHERE id = ?
+            """,
+            (user_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return self._row_to_user(row), str(row[8]), int(row[9])
+
+    async def list_users(self) -> list[UserRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, username, display_name, role, disabled,
+                   created_at, updated_at, last_login_at
+            FROM users ORDER BY created_at ASC
+            """
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_user(r) for r in rows]
+
+    async def update_user_atomic(
+        self,
+        user_id: str,
+        *,
+        display_name: str | None = None,
+        role: UserRole | None = None,
+        disabled: bool | None = None,
+    ) -> UserRecord:
+        """Atomically enforce last-active-admin protection, update user, and revoke sessions."""
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            try:
+                cur_t = await conn.execute(
+                    """
+                    SELECT id, username, display_name, role, disabled,
+                           created_at, updated_at, last_login_at
+                    FROM users WHERE id = ?
+                    """,
+                    (user_id,),
+                )
+                target_row = await cur_t.fetchone()
+                await cur_t.close()
+                if target_row is None:
+                    raise UserNotFoundError(f"User '{user_id}' not found")
+                target = self._row_to_user(target_row)
+
+                next_role = role if role is not None else target.role
+                next_disabled = disabled if disabled is not None else target.disabled
+                was_active_admin = target.role == UserRole.ADMIN and not target.disabled
+                remains_active_admin = next_role == UserRole.ADMIN and not next_disabled
+
+                if was_active_admin and not remains_active_admin:
+                    cur_cnt = await conn.execute(
+                        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
+                    )
+                    cnt_row = await cur_cnt.fetchone()
+                    await cur_cnt.close()
+                    active_admins = int(cnt_row[0]) if cnt_row is not None else 0
+                    if active_admins <= 1:
+                        raise LastAdminProtectedError(
+                            "Cannot disable or demote the last active administrator"
+                        )
+
+                bump_version = 1 if (next_disabled or next_role != target.role) else 0
+                cur_u = await conn.execute(
+                    """
+                    UPDATE users
+                    SET display_name = COALESCE(?, display_name),
+                        role = COALESCE(?, role),
+                        disabled = COALESCE(?, disabled),
+                        credential_version = credential_version + ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    RETURNING id, username, display_name, role, disabled,
+                              created_at, updated_at, last_login_at
+                    """,
+                    (
+                        display_name,
+                        role.value if role is not None else None,
+                        (1 if disabled else 0) if disabled is not None else None,
+                        bump_version,
+                        ts,
+                        user_id,
+                    ),
+                )
+                updated_row = await cur_u.fetchone()
+                await cur_u.close()
+                if next_disabled:
+                    cur_rev = await conn.execute(
+                        """
+                        UPDATE user_sessions
+                        SET revoked_at = COALESCE(revoked_at, ?)
+                        WHERE user_id = ? AND revoked_at IS NULL
+                        """,
+                        (ts, user_id),
+                    )
+                    await cur_rev.close()
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+            assert updated_row is not None
+            return self._row_to_user(updated_row)
+
+    async def change_password_atomic(
+        self,
+        user_id: str,
+        *,
+        expected_credential_version: int,
+        expected_session_id: str,
+        new_password_hash: str,
+        new_token_hash: str,
+        new_csrf_token: str,
+        ip_hint: str | None,
+        user_agent: str | None,
+        expires_at: int,
+    ) -> UserSessionRecord:
+        """Atomically verify session + credential_version, update password, revoke old, rotate."""
+        conn = self._require_conn()
+        ts = now_ms()
+        session_id = new_uuid()
+        async with self._write_lock:
+            try:
+                cur_s = await conn.execute(
+                    """
+                    SELECT id FROM user_sessions
+                    WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?
+                    """,
+                    (expected_session_id, user_id, ts),
+                )
+                s_row = await cur_s.fetchone()
+                await cur_s.close()
+                if s_row is None:
+                    raise CredentialStaleError(
+                        "Initiating session was revoked or expired during password change"
+                    )
+
+                cur_u = await conn.execute(
+                    """
+                    UPDATE users
+                    SET password_hash = ?,
+                        credential_version = credential_version + 1,
+                        updated_at = ?
+                    WHERE id = ? AND disabled = 0 AND credential_version = ?
+                    RETURNING id
+                    """,
+                    (new_password_hash, ts, user_id, expected_credential_version),
+                )
+                u_row = await cur_u.fetchone()
+                await cur_u.close()
+                if u_row is None:
+                    raise CredentialStaleError(
+                        "User credentials or status changed concurrently; retry password change"
+                    )
+
+                cur_rev = await conn.execute(
+                    """
+                    UPDATE user_sessions
+                    SET revoked_at = COALESCE(revoked_at, ?)
+                    WHERE user_id = ? AND revoked_at IS NULL
+                    """,
+                    (ts, user_id),
+                )
+                await cur_rev.close()
+
+                cur_ins = await conn.execute(
+                    """
+                    INSERT INTO user_sessions (
+                        id, user_id, token_hash, csrf_token, ip_hint,
+                        user_agent, created_at, expires_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id, user_id, csrf_token, ip_hint, user_agent,
+                              created_at, expires_at, revoked_at
+                    """,
+                    (
+                        session_id,
+                        user_id,
+                        new_token_hash,
+                        new_csrf_token,
+                        ip_hint,
+                        user_agent,
+                        ts,
+                        expires_at,
+                    ),
+                )
+                sess_row = await cur_ins.fetchone()
+                await cur_ins.close()
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+            assert sess_row is not None
+            return self._row_to_session(sess_row)
+
+    async def admin_reset_password_atomic(
+        self,
+        user_id: str,
+        *,
+        new_password_hash: str,
+    ) -> UserRecord:
+        """Atomically reset password, bump credential_version, and revoke ALL active sessions."""
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            try:
+                cur_u = await conn.execute(
+                    """
+                    UPDATE users
+                    SET password_hash = ?,
+                        credential_version = credential_version + 1,
+                        updated_at = ?
+                    WHERE id = ?
+                    RETURNING id, username, display_name, role, disabled,
+                              created_at, updated_at, last_login_at
+                    """,
+                    (new_password_hash, ts, user_id),
+                )
+                u_row = await cur_u.fetchone()
+                await cur_u.close()
+                if u_row is None:
+                    raise UserNotFoundError(f"User '{user_id}' not found")
+
+                cur_rev = await conn.execute(
+                    """
+                    UPDATE user_sessions
+                    SET revoked_at = COALESCE(revoked_at, ?)
+                    WHERE user_id = ? AND revoked_at IS NULL
+                    """,
+                    (ts, user_id),
+                )
+                await cur_rev.close()
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+            return self._row_to_user(u_row)
+
+    async def create_session(
+        self,
+        *,
+        user_id: str,
+        token_hash: str,
+        csrf_token: str,
+        ip_hint: str | None,
+        user_agent: str | None,
+        expires_at: int,
+        mark_last_login: bool = True,
+        expected_credential_version: int | None = None,
+    ) -> UserSessionRecord:
+        conn = self._require_conn()
+        ts = now_ms()
+        session_id = new_uuid()
+        async with self._write_lock:
+            try:
+                if expected_credential_version is not None:
+                    cur_chk = await conn.execute(
+                        """
+                        UPDATE users
+                        SET last_login_at = CASE WHEN ? = 1 THEN ? ELSE last_login_at END,
+                            updated_at = CASE WHEN ? = 1 THEN ? ELSE updated_at END
+                        WHERE id = ? AND disabled = 0 AND credential_version = ?
+                        RETURNING id
+                        """,
+                        (
+                            1 if mark_last_login else 0,
+                            ts,
+                            1 if mark_last_login else 0,
+                            ts,
+                            user_id,
+                            expected_credential_version,
+                        ),
+                    )
+                    chk_row = await cur_chk.fetchone()
+                    await cur_chk.close()
+                    if chk_row is None:
+                        raise CredentialStaleError(
+                            "User credentials or status changed during login"
+                        )
+                elif mark_last_login:
+                    cur_u = await conn.execute(
+                        "UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?",
+                        (ts, ts, user_id),
+                    )
+                    await cur_u.close()
+
+                cur = await conn.execute(
+                    """
+                    INSERT INTO user_sessions (
+                        id, user_id, token_hash, csrf_token, ip_hint,
+                        user_agent, created_at, expires_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id, user_id, csrf_token, ip_hint, user_agent,
+                              created_at, expires_at, revoked_at
+                    """,
+                    (
+                        session_id,
+                        user_id,
+                        token_hash,
+                        csrf_token,
+                        ip_hint,
+                        user_agent,
+                        ts,
+                        expires_at,
+                    ),
+                )
+                row = await cur.fetchone()
+                await cur.close()
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+            assert row is not None
+            return self._row_to_session(row)
+
+    async def find_active_session_by_token_hash(
+        self, token_hash: str, *, now_epoch_ms: int | None = None
+    ) -> tuple[UserSessionRecord, UserRecord] | None:
+        conn = self._require_conn()
+        ts = now_ms() if now_epoch_ms is None else now_epoch_ms
+        cur = await conn.execute(
+            """
+            SELECT s.id, s.user_id, s.csrf_token, s.ip_hint, s.user_agent,
+                   s.created_at, s.expires_at, s.revoked_at,
+                   u.id, u.username, u.display_name, u.role, u.disabled,
+                   u.created_at, u.updated_at, u.last_login_at
+            FROM user_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ?
+              AND s.revoked_at IS NULL
+              AND s.expires_at > ?
+              AND u.disabled = 0
+            """,
+            (token_hash, ts),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return self._row_to_session(row[:8]), self._row_to_user(row[8:])
+
+    async def find_active_session_by_id(
+        self, session_id: str, *, now_epoch_ms: int | None = None
+    ) -> tuple[UserSessionRecord, UserRecord] | None:
+        conn = self._require_conn()
+        ts = now_ms() if now_epoch_ms is None else now_epoch_ms
+        cur = await conn.execute(
+            """
+            SELECT s.id, s.user_id, s.csrf_token, s.ip_hint, s.user_agent,
+                   s.created_at, s.expires_at, s.revoked_at,
+                   u.id, u.username, u.display_name, u.role, u.disabled,
+                   u.created_at, u.updated_at, u.last_login_at
+            FROM user_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.id = ?
+              AND s.revoked_at IS NULL
+              AND s.expires_at > ?
+              AND u.disabled = 0
+            """,
+            (session_id, ts),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return None
+        return self._row_to_session(row[:8]), self._row_to_user(row[8:])
+
+    async def revoke_session(self, session_id: str) -> bool:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE user_sessions
+                SET revoked_at = COALESCE(revoked_at, ?)
+                WHERE id = ? AND revoked_at IS NULL
+                RETURNING id
+                """,
+                (ts, session_id),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return row is not None
+
+    async def revoke_all_user_sessions(self, user_id: str) -> int:
+        conn = self._require_conn()
+        ts = now_ms()
+        async with self._write_lock:
+            try:
+                cur = await conn.execute(
+                    """
+                    UPDATE user_sessions
+                    SET revoked_at = COALESCE(revoked_at, ?)
+                    WHERE user_id = ? AND revoked_at IS NULL
+                    """,
+                    (ts, user_id),
+                )
+                count = max(0, cur.rowcount)
+                await cur.close()
+                cur_u = await conn.execute(
+                    """
+                    UPDATE users
+                    SET credential_version = credential_version + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (ts, user_id),
+                )
+                await cur_u.close()
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+            return count
+
+    async def consume_altcha_challenge(
+        self, challenge_hash: str, expires_at_unix: int
+    ) -> bool:
+        """Atomically record a verified ALTCHA challenge; returns False if already replayed."""
+        conn = self._require_conn()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                INSERT INTO auth_used_challenges (challenge_hash, expires_at)
+                VALUES (?, ?)
+                ON CONFLICT(challenge_hash) DO NOTHING
+                RETURNING challenge_hash
+                """,
+                (challenge_hash, expires_at_unix),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+            return row is not None
+
+    async def record_login_attempts(
+        self, bucket_keys: list[str], *, attempted_at_unix: int
+    ) -> None:
+        if not bucket_keys:
+            return
+        conn = self._require_conn()
+        async with self._write_lock:
+            for key in bucket_keys:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO auth_login_attempts (bucket_key, attempted_at)
+                    VALUES (?, ?)
+                    """,
+                    (key, attempted_at_unix),
+                )
+                await cur.close()
+            await conn.commit()
+
+    async def count_recent_login_attempts(
+        self, bucket_keys: list[str], *, since_unix: int
+    ) -> dict[str, int]:
+        conn = self._require_conn()
+        counts: dict[str, int] = {}
+        for key in bucket_keys:
+            cur = await conn.execute(
+                """
+                SELECT COUNT(*) FROM auth_login_attempts
+                WHERE bucket_key = ? AND attempted_at >= ?
+                """,
+                (key, since_unix),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            counts[key] = int(row[0]) if row is not None else 0
+        return counts
+
+    async def clear_login_attempts(self, bucket_keys: list[str]) -> None:
+        if not bucket_keys:
+            return
+        conn = self._require_conn()
+        async with self._write_lock:
+            for key in bucket_keys:
+                cur = await conn.execute(
+                    "DELETE FROM auth_login_attempts WHERE bucket_key = ?",
+                    (key,),
+                )
+                await cur.close()
+            await conn.commit()
+
+    async def prune_auth_tables(
+        self,
+        *,
+        now_unix: int | None = None,
+        now_epoch_ms: int | None = None,
+        attempt_window_seconds: int = 900,
+    ) -> dict[str, int]:
+        """Prune expired replay markers (+60s safety buffer), old attempts, and stale sessions."""
+        conn = self._require_conn()
+        now_s = int(time.time()) if now_unix is None else now_unix
+        now_m = now_ms() if now_epoch_ms is None else now_epoch_ms
+        # Strict safety margin (P2-2): never prune any challenge that a verifier could still accept
+        challenge_cutoff = now_s - 60
+        attempt_cutoff = now_s - attempt_window_seconds - 60
+        session_cutoff = now_m - 7 * 86_400 * 1000
+        async with self._write_lock:
+            c1 = await conn.execute(
+                "DELETE FROM auth_used_challenges WHERE expires_at < ?",
+                (challenge_cutoff,),
+            )
+            deleted_challenges = max(0, c1.rowcount)
+            await c1.close()
+
+            c2 = await conn.execute(
+                "DELETE FROM auth_login_attempts WHERE attempted_at < ?",
+                (attempt_cutoff,),
+            )
+            deleted_attempts = max(0, c2.rowcount)
+            await c2.close()
+
+            c3 = await conn.execute(
+                """
+                DELETE FROM user_sessions
+                WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
+                   OR expires_at < ?
+                """,
+                (session_cutoff, session_cutoff),
+            )
+            deleted_sessions = max(0, c3.rowcount)
+            await c3.close()
+
+            await conn.commit()
+        return {
+            "challenges": deleted_challenges,
+            "attempts": deleted_attempts,
+            "sessions": deleted_sessions,
+        }
 
     @staticmethod
     def _row_to_runtime(row: Any) -> RuntimeRecord:

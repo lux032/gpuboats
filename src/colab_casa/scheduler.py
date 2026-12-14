@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import logging
 import secrets
+import time
 from pathlib import Path
 
 from colab_casa.config import Settings
@@ -60,6 +61,7 @@ class Scheduler:
         self._worker_task: asyncio.Task[None] | None = None
         self._reconcile_task: asyncio.Task[None] | None = None
         self._usage_task: asyncio.Task[None] | None = None
+        self._last_auth_prune_monotonic: float = 0.0
 
     async def _provider_for_account(self, account_id: str) -> ComputeProvider:
         acc = await self.storage.get_account(account_id)
@@ -111,6 +113,10 @@ class Scheduler:
             try:
                 await asyncio.sleep(self.settings.reconcile_interval_seconds)
                 await self.reconcile_once()
+                now_mono = time.monotonic()
+                if now_mono - self._last_auth_prune_monotonic >= 300.0:
+                    await self.storage.prune_auth_tables()
+                    self._last_auth_prune_monotonic = now_mono
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -383,6 +389,7 @@ class Scheduler:
                             rel_path=rel,
                             size_bytes=size_bytes,
                             sha256=digest,
+                            owner_user_id=job.owner_user_id,
                         )
                 final_status = JobStatus.SUCCEEDED
         except LeaseLostError:

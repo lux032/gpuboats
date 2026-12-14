@@ -74,6 +74,7 @@ export interface UsageSnapshot {
 export interface JobRecord {
   id: string;
   account_id: string;
+  owner_user_id?: string | null;
   idempotency_key: string;
   template_name: string | null;
   status: string;
@@ -134,6 +135,7 @@ export interface TemplateInfo {
 export interface ArtifactRecord {
   id: string;
   job_id: string;
+  owner_user_id?: string | null;
   direction: 'input' | 'output';
   filename: string;
   size_bytes: number;
@@ -216,9 +218,41 @@ export interface ModelEndpointRecord {
   updated_at: number;
 }
 
-export interface ConnectionProbeResult {
-  providers: ProviderInfo[];
-  hasAdminScope: boolean;
+export type UserRole = 'admin' | 'member';
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  disabled: boolean;
+  created_at: number;
+  updated_at: number;
+  last_login_at: number | null;
+}
+
+export interface AuthStatusResponse {
+  needs_setup: boolean;
+  authenticated: boolean;
+  altcha_enabled: boolean;
+  transport_secure: boolean;
+  setup_requires_token: boolean;
+  has_existing_api_keys: boolean;
+  allow_insecure_http_auth: boolean;
+}
+
+export interface AuthMeResponse {
+  user: UserRecord;
+  csrf_token: string;
+  scopes: string[];
+}
+
+export interface AltchaChallengeResponse {
+  algorithm: 'SHA-256';
+  challenge: string;
+  maxnumber: number;
+  salt: string;
+  signature: string;
 }
 
 export class ApiError extends Error {
@@ -251,7 +285,7 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
   const fieldErrors: string[] = [];
 
   if (resp.status === 413) {
-    message = '文件大小超过服务端限制（单文件上限 50 MB）';
+    message = '请求体积超过服务端限制';
     errorCode = 'PAYLOAD_TOO_LARGE';
   }
 
@@ -309,38 +343,65 @@ export interface JobsPageResult {
   offset: number;
 }
 
-export class ApiClient {
-  private apiKey: string;
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-  constructor(apiKey: string) {
-    this.apiKey = apiKey;
+export class ApiClient {
+  private csrfToken = '';
+
+  setCsrfToken(token: string): void {
+    this.csrfToken = token;
   }
 
-  private async requestWithResponse<T>(
+  clearCsrfToken(): void {
+    this.csrfToken = '';
+  }
+
+  /**
+   * Centralized same-origin Cookie + CSRF fetch pipeline used across ALL
+   * JSON, multipart upload, binary download, and DELETE requests (P2-1).
+   */
+  private async rawFetch(
     path: string,
-    init?: RequestInit
-  ): Promise<{ data: T; headers: Headers }> {
+    init?: RequestInit,
+    opts?: { isMultipart?: boolean; networkErrorMessage?: string }
+  ): Promise<Response> {
+    const method = (init?.method ?? 'GET').toUpperCase();
     const headers = new Headers(init?.headers);
-    if (this.apiKey) {
-      headers.set('Authorization', `Bearer ${this.apiKey}`);
+
+    if (WRITE_METHODS.has(method) && this.csrfToken && !headers.has('X-CSRF-Token')) {
+      headers.set('X-CSRF-Token', this.csrfToken);
     }
-    if (init?.body && !headers.has('Content-Type')) {
+    if (!opts?.isMultipart && init?.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
+
     let resp: Response;
     try {
-      resp = await fetch(path, { ...init, headers });
+      resp = await fetch(path, {
+        ...init,
+        method,
+        headers,
+        credentials: 'same-origin',
+      });
     } catch (err) {
       throw new ApiError(
         err instanceof Error
-          ? `无法连接控制平面（${err.message}）`
-          : '无法连接控制平面，请检查服务是否运行',
+          ? `${opts?.networkErrorMessage ?? '无法连接控制平面'}（${err.message}）`
+          : opts?.networkErrorMessage ?? '无法连接控制平面，请检查服务是否运行',
         { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
       );
     }
     if (!resp.ok) {
       throw await parseErrorResponse(resp);
     }
+    return resp;
+  }
+
+  private async requestWithResponse<T>(
+    path: string,
+    init?: RequestInit
+  ): Promise<{ data: T; headers: Headers }> {
+    const resp = await this.rawFetch(path, init);
     return { data: (await resp.json()) as T, headers: resp.headers };
   }
 
@@ -349,21 +410,118 @@ export class ApiClient {
     return data;
   }
 
-  async probeConnection(): Promise<ConnectionProbeResult> {
-    const providers = await this.listProviders();
-    let hasAdminScope = false;
-    try {
-      await this.request<unknown[]>('/api/v1/api-keys');
-      hasAdminScope = true;
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        hasAdminScope = false;
-      } else {
-        throw err;
-      }
-    }
-    return { providers, hasAdminScope };
+  // --- Web Authentication & ALTCHA ---
+
+  getAuthStatus(): Promise<AuthStatusResponse> {
+    return this.request('/api/v1/auth/status');
   }
+
+  getAuthChallenge(username?: string): Promise<AltchaChallengeResponse> {
+    const qs = username && username.trim() ? `?username=${encodeURIComponent(username.trim())}` : '';
+    return this.request(`/api/v1/auth/challenge${qs}`);
+  }
+
+  async setupAdmin(body: {
+    username: string;
+    display_name: string;
+    password: string;
+    setup_token?: string;
+    altcha_payload?: string;
+  }): Promise<AuthMeResponse> {
+    const me = await this.request<AuthMeResponse>('/api/v1/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    this.setCsrfToken(me.csrf_token);
+    return me;
+  }
+
+  async login(body: {
+    username: string;
+    password: string;
+    remember_me: boolean;
+    altcha_payload?: string;
+  }): Promise<AuthMeResponse> {
+    const me = await this.request<AuthMeResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    this.setCsrfToken(me.csrf_token);
+    return me;
+  }
+
+  async getMe(): Promise<AuthMeResponse> {
+    const me = await this.request<AuthMeResponse>('/api/v1/auth/me');
+    this.setCsrfToken(me.csrf_token);
+    return me;
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.rawFetch('/api/v1/auth/logout', { method: 'POST' });
+    } finally {
+      this.clearCsrfToken();
+    }
+  }
+
+  async logoutAll(): Promise<{ revoked_sessions: number }> {
+    try {
+      return await this.request<{ revoked_sessions: number }>('/api/v1/auth/logout-all', {
+        method: 'POST',
+      });
+    } finally {
+      this.clearCsrfToken();
+    }
+  }
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<AuthMeResponse> {
+    const me = await this.request<AuthMeResponse>('/api/v1/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    });
+    this.setCsrfToken(me.csrf_token);
+    return me;
+  }
+
+  // --- Team Users (Admin Only) ---
+
+  listUsers(): Promise<UserRecord[]> {
+    return this.request('/api/v1/users');
+  }
+
+  createUser(body: {
+    username: string;
+    display_name: string;
+    password: string;
+    role: UserRole;
+  }): Promise<UserRecord> {
+    return this.request('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  updateUser(
+    userId: string,
+    body: { display_name?: string; role?: UserRole; disabled?: boolean }
+  ): Promise<UserRecord> {
+    return this.request(`/api/v1/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  resetUserPassword(userId: string, newPassword: string): Promise<UserRecord> {
+    return this.request(`/api/v1/users/${encodeURIComponent(userId)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ new_password: newPassword }),
+    });
+  }
+
+  // --- Core Control Plane APIs ---
 
   listProviders(): Promise<ProviderInfo[]> {
     return this.request('/api/v1/providers');
@@ -494,48 +652,20 @@ export class ApiClient {
   async uploadStagedInput(file: File): Promise<ArtifactRecord> {
     const form = new FormData();
     form.append('file', file);
-    const headers = new Headers();
-    if (this.apiKey) {
-      headers.set('Authorization', `Bearer ${this.apiKey}`);
-    }
-    let resp: Response;
-    try {
-      resp = await fetch('/api/v1/uploads', {
-        method: 'POST',
-        headers,
-        body: form,
-      });
-    } catch (err) {
-      throw new ApiError(
-        err instanceof Error ? `上传失败（${err.message}）` : '上传失败，无法连接控制平面',
-        { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
-      );
-    }
-    if (!resp.ok) {
-      throw await parseErrorResponse(resp);
-    }
+    const resp = await this.rawFetch(
+      '/api/v1/uploads',
+      { method: 'POST', body: form },
+      { isMultipart: true, networkErrorMessage: '上传失败' }
+    );
     return (await resp.json()) as ArtifactRecord;
   }
 
   async downloadArtifact(artifactId: string, filename: string): Promise<void> {
-    const headers = new Headers();
-    if (this.apiKey) {
-      headers.set('Authorization', `Bearer ${this.apiKey}`);
-    }
-    let resp: Response;
-    try {
-      resp = await fetch(`/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`, {
-        headers,
-      });
-    } catch (err) {
-      throw new ApiError(
-        err instanceof Error ? `下载失败（${err.message}）` : '下载失败，网络异常',
-        { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
-      );
-    }
-    if (!resp.ok) {
-      throw await parseErrorResponse(resp);
-    }
+    const resp = await this.rawFetch(
+      `/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`,
+      { method: 'GET' },
+      { networkErrorMessage: '下载失败' }
+    );
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
     try {
@@ -597,13 +727,9 @@ export class ApiClient {
   }
 
   async deleteWebhook(webhookId: string): Promise<void> {
-    const headers = new Headers();
-    if (this.apiKey) headers.set('Authorization', `Bearer ${this.apiKey}`);
-    const resp = await fetch(`/api/v1/webhooks/${encodeURIComponent(webhookId)}`, {
+    await this.rawFetch(`/api/v1/webhooks/${encodeURIComponent(webhookId)}`, {
       method: 'DELETE',
-      headers,
     });
-    if (!resp.ok) throw await parseErrorResponse(resp);
   }
 
   testWebhook(webhookId: string): Promise<WebhookTestResponse> {
@@ -644,13 +770,9 @@ export class ApiClient {
   }
 
   async deleteEndpoint(endpointId: string): Promise<void> {
-    const headers = new Headers();
-    if (this.apiKey) headers.set('Authorization', `Bearer ${this.apiKey}`);
-    const resp = await fetch(`/api/v1/endpoints/${encodeURIComponent(endpointId)}`, {
+    await this.rawFetch(`/api/v1/endpoints/${encodeURIComponent(endpointId)}`, {
       method: 'DELETE',
-      headers,
     });
-    if (!resp.ok) throw await parseErrorResponse(resp);
   }
 
   wakeEndpoint(endpointId: string): Promise<ModelEndpointRecord> {
@@ -668,7 +790,12 @@ export class ApiClient {
   invokeEndpointEmbeddings(
     endpointId: string,
     input: string | string[]
-  ): Promise<Record<string, unknown>> {
+  ): Promise<{
+    object: string;
+    model: string;
+    data: Array<{ index: number; embedding: number[] }>;
+    usage: Record<string, number>;
+  }> {
     return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/embeddings`, {
       method: 'POST',
       body: JSON.stringify({ input, normalize: true, wait: true }),
@@ -678,29 +805,48 @@ export class ApiClient {
   invokeEndpointRerank(
     endpointId: string,
     query: string,
-    documents: string[]
-  ): Promise<Record<string, unknown>> {
+    documents: string[],
+    topN?: number
+  ): Promise<{
+    model: string;
+    results: Array<{
+      index: number;
+      relevance_score: number;
+      document?: { text: string } | null;
+    }>;
+  }> {
     return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/rerank`, {
       method: 'POST',
-      body: JSON.stringify({ query, documents, return_documents: true, wait: true }),
+      body: JSON.stringify({
+        query,
+        documents,
+        top_n: topN,
+        return_documents: true,
+        wait: true,
+      }),
     });
   }
 
   invokeEndpointChat(
     endpointId: string,
-    prompt: string
-  ): Promise<Record<string, unknown>> {
-    return this.request(
-      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/chat/completions`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          messages: [{ role: 'user', content: prompt }],
-          max_tokens: 256,
-          temperature: 0.7,
-          wait: true,
-        }),
-      }
-    );
+    prompt: string,
+    maxTokens = 256
+  ): Promise<{
+    id: string;
+    object: string;
+    created: number;
+    model: string;
+    choices: Array<{ index: number; message: { role: string; content: string } }>;
+    usage: Record<string, number>;
+  }> {
+    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: maxTokens,
+        temperature: 0.7,
+        wait: true,
+      }),
+    });
   }
 }

@@ -34,7 +34,7 @@ function formatBytes(bytes: number): string {
 
 interface JobInspectorDrawerProps {
   job: JobRecord | null;
-  apiKey: string;
+  sessionKey: string;
   client: ApiClient;
   locale: Locale;
   onClose: () => void;
@@ -45,7 +45,7 @@ interface JobInspectorDrawerProps {
 
 export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
   job,
-  apiKey,
+  sessionKey,
   client,
   locale,
   onClose,
@@ -78,7 +78,7 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
   useFocusTrap(drawerRef, Boolean(jobId));
   const isTerminal = job ? TERMINAL_JOB_STATUSES.has(job.status) : false;
 
-  // Reset incremental log state whenever (jobId, apiKey) changes
+  // Reset incremental log state whenever (jobId, sessionKey) changes
   useEffect(() => {
     offsetRef.current = 0;
     setLogText('');
@@ -90,7 +90,7 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
     setLogSearch('');
     setDownloadError(null);
     prevTerminalRef.current = isTerminal;
-  }, [jobId, apiKey]);
+  }, [jobId, sessionKey]);
 
   // Incremental log polling (resets on job switch, caps at 256 KB, stops when terminal + EOF)
   useEffect(() => {
@@ -141,7 +141,7 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [jobId, apiKey, client, isTerminal, logPaused, logDone]);
+  }, [jobId, sessionKey, client, isTerminal, logPaused, logDone]);
 
   // Auto-scroll log viewport when enabled
   useEffect(() => {
@@ -152,9 +152,9 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
 
   // Artifacts query: low-frequency poll while active, auto-invalidate when entering terminal state
   const jobArtifactsQ = useQuery({
-    queryKey: ['job-artifacts', jobId, apiKey],
+    queryKey: ['job-artifacts', jobId, sessionKey],
     queryFn: () => client.listJobArtifacts(jobId!),
-    enabled: Boolean(jobId && apiKey),
+    enabled: Boolean(jobId && sessionKey),
     refetchInterval: isTerminal ? false : 6000,
     refetchIntervalInBackground: false,
   });

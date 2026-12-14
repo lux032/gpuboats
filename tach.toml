@@ -59,9 +59,13 @@ path = "colab_casa.app"
 depends_on = ["colab_casa.api", "colab_casa.config", "colab_casa.endpoints", "colab_casa.object_store", "colab_casa.providers", "colab_casa.scheduler", "colab_casa.security", "colab_casa.services", "colab_casa.storage", "colab_casa.templates", "colab_casa.webhooks"]
 
 [[modules]]
+path = "colab_casa.recovery"
+depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.security", "colab_casa.storage"]
+
+[[modules]]
 path = "colab_casa.mcp_server"
 depends_on = []
 
 [[modules]]
 path = "colab_casa.cli"
-depends_on = ["colab_casa.config", "colab_casa.mcp_server", "colab_casa.security"]
+depends_on = ["colab_casa.config", "colab_casa.mcp_server", "colab_casa.recovery", "colab_casa.security"]

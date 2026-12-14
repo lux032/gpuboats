@@ -85,7 +85,7 @@ const WEBHOOK_EVENTS = [
 
 interface IntegrationsViewProps {
   client: ApiClient;
-  apiKey: string;
+  sessionKey: string;
   locale: Locale;
   hasAdminScope: boolean;
   endpoints: ModelEndpointRecord[];
@@ -95,7 +95,7 @@ interface IntegrationsViewProps {
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   client,
-  apiKey,
+  sessionKey,
   locale,
   hasAdminScope,
   endpoints,
@@ -133,15 +133,15 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   const [testingWhId, setTestingWhId] = useState<string | null>(null);
 
   const keysQ = useQuery({
-    queryKey: ['api-keys', apiKey],
+    queryKey: ['api-keys', sessionKey],
     queryFn: () => client.listApiKeys(),
-    enabled: Boolean(apiKey && hasAdminScope),
+    enabled: Boolean(sessionKey && hasAdminScope),
   });
 
   const webhooksQ = useQuery({
-    queryKey: ['webhooks', apiKey],
+    queryKey: ['webhooks', sessionKey],
     queryFn: () => client.listWebhooks(),
-    enabled: Boolean(apiKey && hasAdminScope),
+    enabled: Boolean(sessionKey && hasAdminScope),
   });
 
   const allKeys = keysQ.data ?? [];

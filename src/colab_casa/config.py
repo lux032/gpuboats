@@ -50,10 +50,23 @@ class Settings(BaseSettings):
     webhook_timeout_seconds: float = 10.0
     max_warm_endpoints_per_account: int = 1
     max_total_warm_endpoints: int = 2
+    altcha_enabled: bool = True
+    session_ttl_hours: int = 168
+    cookie_secure: Literal["auto", "always", "never"] = "auto"
+    allow_insecure_http_auth: bool = False
+    trust_proxy_headers: bool = False
+    trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128"
+    allowed_origins: str = ""
+    admin_username: str | None = None
+    admin_password: str | None = None
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / "colab_casa.db"
+
+    @property
+    def setup_token_path(self) -> Path:
+        return self.data_dir / ".setup_token"
 
     @property
     def vault_dir(self) -> Path:
