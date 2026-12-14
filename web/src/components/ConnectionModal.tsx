@@ -165,7 +165,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             ) : (
               <Plugs className="h-4 w-4 text-brand" weight="duotone" />
             )}
-            <h2 id="connection-modal-title" className="text-sm font-semibold text-ink">
+            <h2 id="connection-modal-title" className="text-[15px] font-semibold text-ink">
               {t.auth.title}
             </h2>
           </div>
@@ -181,7 +181,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
         </div>
 
         <form className="p-5 space-y-4" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="flex items-center justify-between gap-2 rounded-md border border-hairline bg-subtle px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2 rounded-md border border-hairline bg-subtle px-3 py-2 text-sm">
             <span className="text-muted">
               {locale === 'zh' ? '当前连接状态' : 'Connection Status'}
             </span>
@@ -201,9 +201,9 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             </div>
           </div>
 
-          <p className="text-xs text-muted leading-relaxed">{t.auth.desc}</p>
+          <p className="text-sm text-muted leading-relaxed">{t.auth.desc}</p>
 
-          <div className="rounded-md border border-hairline bg-canvas px-3 py-2 text-[11px] text-muted space-y-1">
+          <div className="rounded-md border border-hairline bg-canvas px-3 py-2 text-[13px] text-muted space-y-1">
             <div className="font-medium text-secondary">
               {locale === 'zh' ? '如何获取本地 Admin Key？' : 'Where to find your Admin Key'}
             </div>
@@ -217,12 +217,12 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           {verifyError && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-md border border-danger/35 bg-danger-soft px-3 py-2.5 text-xs text-danger"
+              className="flex items-start gap-2 rounded-md border border-danger/35 bg-danger-soft px-3 py-2.5 text-sm text-danger"
             >
               <WarningCircle className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
               <div className="min-w-0 space-y-0.5">
                 <div className="font-semibold">{verifyError.title}</div>
-                <div className="text-[11px] text-secondary break-words">
+                <div className="text-[13px] text-secondary break-words">
                   {verifyError.detail}
                 </div>
               </div>
@@ -230,7 +230,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           )}
 
           {connected && !hasAdminScope && !verifyError && (
-            <div className="flex items-start gap-2 rounded-md border border-warn/30 bg-warn-soft px-3 py-2 text-[11px] text-warn">
+            <div className="flex items-start gap-2 rounded-md border border-warn/30 bg-warn-soft px-3 py-2 text-[13px] text-warn">
               <CheckCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" weight="fill" />
               <span>
                 {locale === 'zh'
@@ -241,7 +241,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           )}
 
           <label className="block space-y-1.5">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-secondary">
+            <span className="flex items-center gap-1.5 text-sm font-medium text-secondary">
               <Key className="h-3.5 w-3.5 text-muted" />
               Bearer API Key
             </span>
@@ -255,11 +255,11 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 if (verifyError) setVerifyError(null);
               }}
               placeholder={t.auth.placeholder}
-              className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink placeholder:text-muted/60 focus:border-brand focus:bg-surface focus:outline-none disabled:opacity-60 transition-colors"
+              className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink placeholder:text-muted/60 focus:border-brand focus:bg-surface focus:outline-none disabled:opacity-60 transition-colors"
             />
           </label>
 
-          <label className="flex items-start gap-2 text-xs text-muted cursor-pointer select-none">
+          <label className="flex items-start gap-2 text-sm text-muted cursor-pointer select-none">
             <input
               type="checkbox"
               disabled={verifying}
@@ -269,7 +269,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             />
             <span className="leading-snug">
               {t.auth.remember}
-              <span className="block text-[11px] text-muted/80 mt-0.5">
+              <span className="block text-[13px] text-muted/80 mt-0.5">
                 {locale === 'zh'
                   ? '仅建议在个人受信任设备上勾选；共用电脑请取消勾选。'
                   : 'Recommended on personal trusted devices only.'}
@@ -292,7 +292,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 {t.auth.disconnect}
               </Button>
             ) : (
-              <span className="font-mono text-[11px] text-muted">
+              <span className="font-mono text-[13px] text-muted">
                 {locale === 'zh' ? '仅同源 /api/v1' : 'Same-origin /api/v1'}
               </span>
             )}

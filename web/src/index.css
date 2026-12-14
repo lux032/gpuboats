@@ -124,17 +124,23 @@
   --canvas-glow: radial-gradient(760px 300px at 50% -40px, rgba(91, 132, 255, 0.055), transparent 72%);
 }
 
-html,
+html {
+  font-size: 16px;
+  background-color: var(--bg-canvas);
+  color: var(--fg-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
 body {
   background-color: var(--bg-canvas);
   color: var(--fg-ink);
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.55;
+  font-size: 15px;
+  line-height: 1.6;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
   caret-color: var(--accent-brand);
 }
 

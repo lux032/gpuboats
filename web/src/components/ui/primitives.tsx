@@ -52,7 +52,7 @@ export const Badge: React.FC<{
   children: React.ReactNode;
 }> = ({ tone = 'neutral', mono = true, className = '', children }) => (
   <span
-    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium leading-none whitespace-nowrap ${
+    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium leading-none whitespace-nowrap ${
       mono ? 'font-mono' : ''
     } ${BADGE_TONE_CLASSES[tone]} ${className}`}
   >
@@ -77,8 +77,8 @@ export const Button: React.FC<
 
   const sizeCls =
     size === 'sm'
-      ? 'min-h-8 sm:min-h-7 px-3 py-1 text-xs gap-1.5'
-      : 'min-h-9 px-4 py-1.5 text-xs gap-1.5';
+      ? 'min-h-8 px-3 py-1.5 text-[13px] gap-1.5'
+      : 'min-h-10 px-4 py-2 text-sm gap-2';
 
   return (
     <button
@@ -113,8 +113,8 @@ export const EmptyState: React.FC<{
     <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-xl border border-hairline bg-subtle text-muted">
       {icon ?? <Plugs className="h-4 w-4" />}
     </div>
-    <h3 className="text-sm font-semibold tracking-tight text-ink">{title}</h3>
-    <p className="mt-1.5 max-w-md text-xs text-muted leading-relaxed">{description}</p>
+    <h3 className="text-base font-semibold tracking-tight text-ink">{title}</h3>
+    <p className="mt-1.5 max-w-md text-sm text-muted leading-relaxed">{description}</p>
     {action && <div className="mt-4">{action}</div>}
   </div>
 );
@@ -130,7 +130,7 @@ export const ErrorNotice: React.FC<{
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-xs animate-panel"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-sm animate-panel"
     >
       <div className="flex items-start gap-2.5 min-w-0 flex-1">
         <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" weight="fill" />
@@ -199,7 +199,7 @@ export const Stepper: React.FC<{
               className="group inline-flex items-center gap-1.5 sm:gap-2 rounded-full px-1.5 sm:px-2.5 py-1 text-left transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
             >
               <span
-                className={`flex h-5 w-5 sm:h-[22px] sm:w-[22px] shrink-0 items-center justify-center rounded-full text-[10.5px] sm:text-[11px] font-mono font-semibold transition-all duration-300 ${
+                className={`flex h-5 w-5 sm:h-6 sm:w-6 shrink-0 items-center justify-center rounded-full text-xs font-mono font-semibold transition-all duration-300 ${
                   isCurrent
                     ? 'bg-brand text-white ring-4 ring-brand/14 scale-[1.03]'
                     : isDone
@@ -207,10 +207,10 @@ export const Stepper: React.FC<{
                       : 'border border-hairline bg-surface text-muted group-hover:border-border-strong group-hover:text-ink'
                 }`}
               >
-                {isDone ? <Check className="h-3 w-3" weight="bold" /> : s.id}
+                {isDone ? <Check className="h-3.5 w-3.5" weight="bold" /> : s.id}
               </span>
               <span
-                className={`text-[11.5px] sm:text-[12.5px] tracking-[-0.01em] whitespace-nowrap transition-colors ${
+                className={`text-xs sm:text-sm tracking-[-0.01em] whitespace-nowrap transition-colors ${
                   isCurrent
                     ? 'font-semibold text-ink'
                     : isDone
@@ -279,17 +279,17 @@ export const ResourceStrip: React.FC<{
     >
       <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-muted">{t.metrics.balance}</span>
+          <span className="text-[13px] font-medium text-muted">{t.metrics.balance}</span>
           {connected && !isError && frozenCount > 0 && (
             <Badge tone="danger">{frozenCount} Frozen</Badge>
           )}
         </div>
-        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="mt-2 font-mono text-2xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             knownBalances.length > 0 ? (
               <>
                 {totalBalance.toFixed(1)}
-                <span className="ml-1 text-xs font-normal text-muted">CU</span>
+                <span className="ml-1 text-[13px] font-normal text-muted">CU</span>
               </>
             ) : (
               <span className="text-sm font-medium text-muted">{t.metrics.unavailable}</span>
@@ -299,12 +299,12 @@ export const ResourceStrip: React.FC<{
       </div>
 
       <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
-        <div className="text-[11px] font-medium text-muted">{t.metrics.activeRuntimes}</div>
-        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="text-[13px] font-medium text-muted">{t.metrics.activeRuntimes}</div>
+        <div className="mt-2 font-mono text-2xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             <>
               {activeRuntimes}
-              <span className="ml-1.5 text-xs font-normal text-muted">
+              <span className="ml-1.5 text-[13px] font-normal text-muted">
                 / {runtimes.length} {locale === 'zh' ? '条记录' : 'total'}
               </span>
             </>
@@ -313,14 +313,14 @@ export const ResourceStrip: React.FC<{
       </div>
 
       <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
-        <div className="text-[11px] font-medium text-muted">{t.metrics.queueJobs}</div>
-        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="text-[13px] font-medium text-muted">{t.metrics.queueJobs}</div>
+        <div className="mt-2 font-mono text-2xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             <>
               {activeJobs - queuedJobs}
               <span className="mx-1 text-muted font-normal">/</span>
               {queuedJobs}
-              <span className="ml-1.5 text-xs font-normal text-muted">
+              <span className="ml-1.5 text-[13px] font-normal text-muted">
                 ({jobs.length} {locale === 'zh' ? '总计' : 'all'})
               </span>
             </>
@@ -329,13 +329,13 @@ export const ResourceStrip: React.FC<{
       </div>
 
       <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
-        <div className="text-[11px] font-medium text-muted">{t.metrics.providers}</div>
-        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="text-[13px] font-medium text-muted">{t.metrics.providers}</div>
+        <div className="mt-2 font-mono text-2xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             providers.length > 0 ? (
               <div className="flex items-center gap-2">
                 <span>{providers.length}</span>
-                <span className="truncate text-[11px] font-normal text-muted">
+                <span className="truncate text-[13px] font-normal text-muted">
                   {providers.map((p) => p.name).join(' · ')}
                 </span>
               </div>

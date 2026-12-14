@@ -2378,7 +2378,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     <div className="space-y-5 animate-panel">
       {/* Draft / Template Reuse Notice */}
       {(draft.reuseNotice || draftRestored) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-border bg-brand-soft/70 px-4 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-border bg-brand-soft/70 px-4 py-2.5 text-sm">
           <span className="text-ink">
             {draft.reuseNotice ??
               (locale === 'zh'
@@ -2424,7 +2424,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             {/* Stage Header Row */}
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-1">
-                <h2 className="text-[20px] font-semibold tracking-[-0.024em] leading-tight text-ink">
+                <h2 className="text-[22px] font-semibold tracking-[-0.024em] leading-tight text-ink">
                   {catalogView === 'models'
                     ? locale === 'zh'
                       ? '选择一款开源模型'
@@ -2433,7 +2433,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       ? '按任务场景选择模板'
                       : 'Choose by Workload Recipe'}
                 </h2>
-                <p className="text-[12.5px] text-muted">
+                <p className="text-sm text-muted">
                   {locale === 'zh'
                     ? '按需拉起，跑完自动释放回 0 CU'
                     : 'Spins up on demand and auto-releases back to 0 CU when finished'}
@@ -2457,7 +2457,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           : 'Search recipe or template…'
                     }
                     aria-label={locale === 'zh' ? '搜索目录' : 'Search catalog'}
-                    className="h-9 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-8 text-xs text-ink placeholder:text-muted focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                    className="h-10 w-full rounded-xl border border-hairline bg-canvas pl-9 pr-9 text-sm text-ink placeholder:text-muted focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                   />
                   {searchQuery && (
                     <button
@@ -2471,7 +2471,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   )}
                 </div>
 
-                <div className="inline-flex rounded-xl border border-hairline bg-canvas p-0.5 text-xs">
+                <div className="inline-flex rounded-xl border border-hairline bg-canvas p-0.5 text-sm">
                   <button
                     type="button"
                     onClick={() => setCatalogView('models')}
@@ -2529,7 +2529,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             ? setModelFilter(catId)
                             : setRecipeFilter(catId)
                         }
-                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition-colors cursor-pointer ${
+                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors cursor-pointer ${
                           activeCat
                             ? 'bg-brand-soft text-brand font-medium'
                             : 'text-muted hover:bg-subtle hover:text-ink'
@@ -2537,7 +2537,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       >
                         <span>{label}</span>
                         <span
-                          className={`font-mono text-[10.5px] tabular ${
+                          className={`font-mono text-xs tabular ${
                             activeCat ? 'text-brand/80' : 'text-muted/70'
                           }`}
                         >
@@ -2559,7 +2559,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       setRecipeFilter('all');
                       setGpuFilter('all');
                     }}
-                    className="text-xs text-muted hover:text-brand transition-colors cursor-pointer"
+                    className="text-sm text-muted hover:text-brand transition-colors cursor-pointer"
                   >
                     {locale === 'zh' ? '重置' : 'Reset'}
                   </button>
@@ -2580,7 +2580,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         key={g.id}
                         type="button"
                         onClick={() => setGpuFilter(g.id)}
-                        className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                        className={`rounded-md px-2 py-1 font-mono text-xs transition-colors cursor-pointer ${
                           gpuFilter === g.id
                             ? 'bg-surface text-brand font-medium shadow-xs'
                             : 'text-muted hover:text-ink'
@@ -2599,7 +2599,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           {catalogView === 'models' ? (
             filteredModels.length === 0 ? (
               <div className="border-t border-hairline px-8 py-14 text-center space-y-3">
-                <p className="text-xs text-muted">
+                <p className="text-sm text-muted">
                   {locale === 'zh'
                     ? '没有匹配当前筛选条件的模型。'
                     : 'No models match the active filters.'}
@@ -2638,7 +2638,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           selectCatalogModel(m, e.key === 'Enter');
                         }
                       }}
-                      className={`animate-ledger-row group relative flex min-h-[72px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-3.5 transition-colors duration-150 cursor-pointer ${
+                      className={`animate-ledger-row group relative flex min-h-[78px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-4 transition-colors duration-150 cursor-pointer ${
                         active
                           ? 'bg-brand-soft/80'
                           : 'bg-surface hover:bg-subtle/55'
@@ -2656,11 +2656,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 min-w-0">
-                            <span className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
+                            <span className="truncate text-[15px] font-semibold tracking-[-0.012em] text-ink">
                               {m.shortName}
                             </span>
                             <span
-                              className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium leading-none transition-colors ${
+                              className={`shrink-0 rounded-md border px-2 py-0.5 text-xs font-medium leading-none transition-colors ${
                                 active
                                   ? 'border-brand-border/70 bg-surface/80 text-brand'
                                   : 'border-hairline bg-canvas text-muted'
@@ -2670,11 +2670,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                 ? CATEGORY_LABELS[m.category].zh
                                 : CATEGORY_LABELS[m.category].en}
                             </span>
-                            <span className="sm:hidden shrink-0 font-mono text-[10.5px] text-muted tabular">
+                            <span className="sm:hidden shrink-0 font-mono text-xs text-muted tabular">
                               {m.preferredGpu}
                             </span>
                           </div>
-                          <p className="mt-0.5 truncate text-xs text-muted">
+                          <p className="mt-1 truncate text-[13.5px] text-muted">
                             {locale === 'zh' ? m.descZh : m.descEn}
                           </p>
                         </div>
@@ -2682,7 +2682,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
                       <div className="flex shrink-0 items-center gap-3 sm:gap-4">
                         <span
-                          className={`hidden sm:inline font-mono text-xs tabular whitespace-nowrap transition-colors ${
+                          className={`hidden sm:inline font-mono text-[13px] tabular whitespace-nowrap transition-colors ${
                             active
                               ? 'text-brand font-medium'
                               : 'text-muted/85 group-hover:text-secondary'
@@ -2696,7 +2696,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             e.stopPropagation();
                             selectCatalogModel(m, true);
                           }}
-                          className={`group/next inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-brand hover:bg-brand-soft transition-all duration-150 cursor-pointer ${
+                          className={`group/next inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[13.5px] font-medium text-brand hover:bg-brand-soft transition-all duration-150 cursor-pointer ${
                             active
                               ? 'opacity-100'
                               : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
@@ -2713,7 +2713,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             )
           ) : filteredRecipes.length === 0 ? (
             <div className="border-t border-hairline px-8 py-14 text-center space-y-3">
-              <p className="text-xs text-muted">
+              <p className="text-sm text-muted">
                 {locale === 'zh'
                   ? '没有匹配当前筛选条件的任务场景。'
                   : 'No workload recipes match the active filters.'}
@@ -2752,7 +2752,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         selectRecipe(rec, e.key === 'Enter');
                       }
                     }}
-                    className={`animate-ledger-row group relative flex min-h-[72px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-3.5 transition-colors duration-150 cursor-pointer ${
+                    className={`animate-ledger-row group relative flex min-h-[78px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-4 transition-colors duration-150 cursor-pointer ${
                       active ? 'bg-brand-soft/80' : 'bg-surface hover:bg-subtle/55'
                     }`}
                   >
@@ -2773,11 +2773,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
+                          <span className="truncate text-[15px] font-semibold tracking-[-0.012em] text-ink">
                             {locale === 'zh' ? rec.titleZh : rec.titleEn}
                           </span>
                           <span
-                            className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium leading-none transition-colors ${
+                            className={`shrink-0 rounded-md border px-2 py-0.5 text-xs font-medium leading-none transition-colors ${
                               active
                                 ? 'border-brand-border/70 bg-surface/80 text-brand'
                                 : 'border-hairline bg-canvas text-muted'
@@ -2788,19 +2788,19 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                               : CATEGORY_LABELS[rec.category].en}
                           </span>
                           {!rec.requiresInput && (
-                            <span className="hidden sm:inline-flex shrink-0 rounded-md border border-ok/25 bg-ok-soft px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-ok">
+                            <span className="hidden sm:inline-flex shrink-0 rounded-md border border-ok/25 bg-ok-soft px-2 py-0.5 text-xs font-medium leading-none text-ok">
                               {locale === 'zh' ? '免输入' : 'Zero-Input'}
                             </span>
                           )}
                         </div>
-                        <p className="mt-0.5 truncate text-xs text-muted">
+                        <p className="mt-1 truncate text-[13.5px] text-muted">
                           {locale === 'zh' ? rec.descZh : rec.descEn}
                         </p>
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-3 sm:gap-4">
                       <span
-                        className={`hidden sm:inline font-mono text-[11px] transition-colors ${
+                        className={`hidden sm:inline font-mono text-[13px] transition-colors ${
                           active
                             ? 'text-brand font-medium'
                             : 'text-muted/85 group-hover:text-secondary'
@@ -2814,7 +2814,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           e.stopPropagation();
                           selectRecipe(rec, true);
                         }}
-                        className={`group/next inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-brand hover:bg-brand-soft transition-all duration-150 cursor-pointer ${
+                        className={`group/next inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[13.5px] font-medium text-brand hover:bg-brand-soft transition-all duration-150 cursor-pointer ${
                           active
                             ? 'opacity-100'
                             : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
@@ -2866,7 +2866,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
             <Button
               variant="primary"
-              className="group/cta w-full sm:w-auto px-5 py-2.5 text-[13px]"
+              className="group/cta w-full sm:w-auto px-5 py-2.5 text-sm"
               onClick={() => setStep(2)}
             >
               <span>
@@ -2886,11 +2886,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             <button
               type="button"
               onClick={() => setStep(1)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-muted hover:text-ink transition-colors cursor-pointer"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <span>{locale === 'zh' ? '返回重选模型' : 'Back to Models'}</span>
-              <span className="hidden sm:inline rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-muted">
+              <span className="hidden sm:inline rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-xs text-muted">
                 Esc
               </span>
             </button>
@@ -2903,7 +2903,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   setCopiedModelId(true);
                   window.setTimeout(() => setCopiedModelId(false), 1800);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-secondary hover:border-border-strong hover:text-ink transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[13px] text-secondary hover:border-border-strong hover:text-ink transition-colors cursor-pointer"
               >
                 <span className="truncate max-w-[260px]">{modelId}</span>
                 {copiedModelId ? (
@@ -2913,7 +2913,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 )}
               </button>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-muted">
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[13px] text-muted">
                 {selectedRecipe.template}
                 {activeTemplateInfo ? ` · v${activeTemplateInfo.version}` : ''}
               </span>
@@ -2935,11 +2935,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             )}
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-                <h2 className="text-lg font-semibold tracking-tight text-ink">
+                <h2 className="text-xl font-semibold tracking-[-0.02em] text-ink">
                   {activeCatalogModel?.shortName ??
                     (locale === 'zh' ? selectedRecipe.titleZh : selectedRecipe.titleEn)}
                 </h2>
-                <span className="font-mono text-xs text-muted">
+                <span className="font-mono text-sm text-muted">
                   {activeCatalogModel
                     ? `${activeCatalogModel.vendor} · ${activeCatalogModel.paramsLabel}`
                     : selectedRecipe.template}
@@ -2950,7 +2950,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   </Badge>
                 )}
               </div>
-              <p className="text-xs text-muted leading-relaxed">
+              <p className="text-sm text-muted leading-relaxed">
                 {activeCatalogModel
                   ? locale === 'zh'
                     ? activeCatalogModel.descZh
@@ -2970,7 +2970,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-xs font-medium text-secondary">
+                    <span className="text-sm font-medium text-secondary">
                       {locale === 'zh' ? '显存安全体检' : 'VRAM Safety Check'}
                     </span>
                     <button
@@ -2987,7 +2987,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   </div>
 
                   {estimating ? (
-                    <span className="text-xs text-muted">
+                    <span className="text-sm text-muted">
                       {locale === 'zh' ? '正在测算…' : 'Checking…'}
                     </span>
                   ) : activeEstimateBar.blocked ? (
@@ -3018,7 +3018,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted">
                   <span className="font-mono tabular">
                     {activeEstimateBar.used !== null
                       ? activeEstimateBar.isCpu
@@ -3039,7 +3039,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         setAccelerator(estimate.recommended_accelerator!);
                         setAcceleratorTouched(true);
                       }}
-                      className="text-xs font-medium text-brand hover:underline cursor-pointer"
+                      className="text-sm font-medium text-brand hover:underline cursor-pointer"
                     >
                       {locale === 'zh'
                         ? `一键切换至 ${estimate.recommended_accelerator}`
@@ -3049,11 +3049,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </div>
 
                 {estimateNote && (
-                  <p className="text-[11px] text-muted leading-relaxed">{estimateNote}</p>
+                  <p className="text-[13px] text-muted leading-relaxed">{estimateNote}</p>
                 )}
 
                 {estimate?.suggestion && activeEstimateBar.blocked && (
-                  <div className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs text-danger">
+                  <div className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-sm text-danger">
                     <WarningCircle className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
                     <span>{estimate.suggestion}</span>
                   </div>
@@ -3062,11 +3062,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
               {/* 2x2 Spacious GPU Selector Cards */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center justify-between text-sm">
                   <span className="font-medium text-secondary">
                     {locale === 'zh' ? '运行显卡' : 'GPU Accelerator'}
                   </span>
-                  <span className="text-[11px] text-muted">
+                  <span className="text-[13px] text-muted">
                     {locale === 'zh' ? '按秒计费 · 随时切换' : 'Billed by usage · Switch anytime'}
                   </span>
                 </div>
@@ -3120,11 +3120,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-xs font-semibold text-ink">
+                          <span className="font-mono text-sm font-semibold text-ink">
                             {gpu} {estAcc ? `${estAcc.vram_gb}GB` : meta.vram}
                           </span>
                           {isOom ? (
-                            <span className="text-[11px] font-medium text-danger shrink-0">
+                            <span className="text-[13px] font-medium text-danger shrink-0">
                               {estAcc?.status === 'incompatible_arch'
                                 ? locale === 'zh'
                                   ? '不兼容'
@@ -3134,15 +3134,15 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                   : 'OOM'}
                             </span>
                           ) : isRec ? (
-                            <span className="text-[11px] font-medium text-brand shrink-0">
+                            <span className="text-[13px] font-medium text-brand shrink-0">
                               {locale === 'zh' ? '推荐' : 'Rec'}
                             </span>
                           ) : null}
                         </div>
-                        <div className="mt-1.5 font-mono text-xs text-secondary tabular">
+                        <div className="mt-1.5 font-mono text-sm text-secondary tabular">
                           {formatEst15MinCu(gpu)}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-muted tabular">
+                        <div className="mt-0.5 text-[13px] text-muted tabular">
                           {estAcc && !isOom
                             ? locale === 'zh'
                               ? `本次约 ${estAcc.estimated_job_cu} CU`
@@ -3161,14 +3161,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               {selectedRecipe.requiresInput && (
                 <div className="space-y-2.5 rounded-xl border border-hairline bg-canvas p-4">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-xs font-medium text-ink">
+                    <span className="flex items-center gap-1.5 text-sm font-medium text-ink">
                       <UploadSimple className="h-3.5 w-3.5 text-brand" />
                       {locale === 'zh' ? '上传输入文件' : 'Upload Input File'}
                     </span>
                     <Badge tone="neutral">{selectedRecipe.expectedInputName}</Badge>
                   </div>
                   {(selectedRecipe.formatHintZh || selectedRecipe.formatHintEn) && (
-                    <p className="text-[11px] text-muted leading-relaxed">
+                    <p className="text-[13px] text-muted leading-relaxed">
                       {locale === 'zh' ? selectedRecipe.formatHintZh : selectedRecipe.formatHintEn}
                     </p>
                   )}
@@ -3212,21 +3212,21 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         e.target.value = '';
                       }
                     }}
-                    className="block w-full text-xs text-muted file:mr-3 file:rounded-lg file:border file:border-hairline file:bg-surface file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-ink hover:file:bg-subtle file:cursor-pointer"
+                    className="block w-full text-sm text-muted file:mr-3 file:rounded-lg file:border file:border-hairline file:bg-surface file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-ink hover:file:bg-subtle file:cursor-pointer"
                   />
                   {uploadingFile && (
-                    <p className="text-[11px] font-medium text-brand">
+                    <p className="text-[13px] font-medium text-brand">
                       {locale === 'zh' ? '正在上传输入文件…' : 'Uploading input file…'}
                     </p>
                   )}
                   {currentInput.error && (
-                    <div className="flex items-start gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[11px] text-danger">
+                    <div className="flex items-start gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[13px] text-danger">
                       <WarningCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" weight="fill" />
                       <span>{currentInput.error}</span>
                     </div>
                   )}
                   {currentInput.verifiedByUpload && currentInput.filename && (
-                    <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-ok">
+                    <div className="flex items-center justify-between gap-2 font-mono text-[13px] text-ok">
                       <span className="flex items-center gap-1.5 truncate">
                         <CheckCircle className="h-3.5 w-3.5 shrink-0" weight="fill" />
                         <span className="truncate">{currentInput.filename}</span>
@@ -3264,7 +3264,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         ? '或粘贴已上传的 Input Artifact ID'
                         : 'Or paste an existing Input Artifact ID'
                     }
-                    className="h-8 w-full rounded-lg border border-hairline bg-surface px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                    className="h-9 w-full rounded-lg border border-hairline bg-surface px-3 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                   />
                 </div>
               )}
@@ -3273,14 +3273,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               {accounts.length === 0 && (
                 <div className="rounded-xl border border-brand-border bg-brand-soft/60 p-4 space-y-2.5">
                   {!hasAdminScope ? (
-                    <p className="text-xs text-secondary leading-relaxed">
+                    <p className="text-sm text-secondary leading-relaxed">
                       {locale === 'zh'
                         ? '当前 API Key 缺少 admin 作用域，请点击顶部连接状态以 Admin Key 重连后登记账号。'
                         : 'Current API key lacks admin scope; reconnect with Admin Key to register an account.'}
                     </p>
                   ) : (
                     <>
-                      <p className="text-xs font-medium text-ink">
+                      <p className="text-sm font-medium text-ink">
                         {locale === 'zh'
                           ? '尚未登记算力账号，先快捷创建一条记录：'
                           : 'No account registered yet. Create one quickly:'}
@@ -3290,13 +3290,13 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           value={quickAccId}
                           onChange={(e) => setQuickAccId(e.target.value)}
                           placeholder="my-colab"
-                          className="h-8 rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                          className="h-9 rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink"
                         />
                         <input
                           value={quickAccLabel}
                           onChange={(e) => setQuickAccLabel(e.target.value)}
                           placeholder="My Colab Account"
-                          className="h-8 flex-1 rounded-lg border border-hairline bg-surface px-2.5 text-xs text-ink"
+                          className="h-9 flex-1 rounded-lg border border-hairline bg-surface px-2.5 text-sm text-ink"
                         />
                         <Button
                           variant="primary"
@@ -3332,7 +3332,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               )}
 
               {justRegisteredColabId && (
-                <div className="rounded-xl border border-hairline bg-canvas p-3.5 space-y-2 text-xs">
+                <div className="rounded-xl border border-hairline bg-canvas p-3.5 space-y-2 text-sm">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-ink">
                       {locale === 'zh'
@@ -3342,7 +3342,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     <Badge tone="warn" mono={false}>OAuth</Badge>
                   </div>
                   <div className="flex items-center gap-2">
-                    <code className="flex-1 truncate rounded-lg border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink">
+                    <code className="flex-1 truncate rounded-lg border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[13px] text-ink">
                       colab-casa accounts auth {justRegisteredColabId}
                     </code>
                     <Button
@@ -3368,22 +3368,22 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             <div className="lg:col-span-5 space-y-3.5 lg:border-l lg:border-hairline lg:pl-8">
               {/* 15m CU Cost Card */}
               <div className="rounded-xl border border-hairline bg-canvas/60 p-4 space-y-2">
-                <div className="flex items-center justify-between text-[11px] text-muted">
+                <div className="flex items-center justify-between text-[13px] text-muted">
                   <span>{locale === 'zh' ? '预计费用参考' : 'Estimated Cost'}</span>
                   <span className="truncate font-mono">
                     {activeAccountObj?.label ?? activeAccount ?? '—'}
                   </span>
                 </div>
                 <div className="flex items-baseline gap-1.5">
-                  <span className="font-mono text-2xl font-semibold tracking-tight text-ink tabular">
+                  <span className="font-mono text-[28px] font-semibold tracking-tight text-ink tabular">
                     {locale === 'zh' ? '约 ' : ''}
                     {formatEst15MinCu(accelerator).replace('/15m', '')}
                   </span>
-                  <span className="text-xs text-muted">
+                  <span className="text-sm text-muted">
                     {locale === 'zh' ? '/ 15 分钟' : '/ 15 min'}
                   </span>
                 </div>
-                <div className="text-[11px] text-muted space-y-0.5 leading-relaxed">
+                <div className="text-[13px] text-muted space-y-0.5 leading-relaxed">
                   <div>
                     {activeAccountObj?.cu_balance !== null && activeAccountObj?.cu_balance !== undefined
                       ? locale === 'zh'
@@ -3407,13 +3407,13 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               {/* Emerald Auto-Release Guard Strip */}
               <div className="flex items-center justify-between gap-3 rounded-xl border border-ok/25 bg-ok-soft px-4 py-3">
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-ok">
+                  <div className="text-sm font-semibold text-ok">
                     {locale === 'zh' ? '跑完自动释放回 0 CU' : 'Auto-Releases to 0 CU'}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-ok/80">
+                  <div className="mt-0.5 text-[13px] text-ok/85">
                     {locale === 'zh'
-                      ? '任务结束后自动回收远端显卡，绝不长期常驻扣费'
-                      : 'Automatically stops GPU runtime on exit; never runs 24/7'}
+                      ? '任务结束后自动回收显卡，绝不常驻扣费'
+                      : 'Auto-stops GPU on exit; never runs 24/7'}
                   </div>
                 </div>
                 <span className="flex h-5 w-9 shrink-0 items-center justify-end rounded-full bg-ok p-0.5">
@@ -3427,12 +3427,12 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   type="button"
                   onClick={() => setShowAdvanced((v) => !v)}
                   aria-expanded={showAdvanced}
-                  className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs hover:bg-subtle/50 transition-colors cursor-pointer"
+                  className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-sm hover:bg-subtle/50 transition-colors cursor-pointer"
                 >
                   <span className="font-medium text-secondary">
                     {locale === 'zh' ? '高级选项' : 'Advanced Options'}
                   </span>
-                  <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px] text-muted">
+                  <span className="flex items-center gap-1.5 min-w-0 font-mono text-[13px] text-muted">
                     <span className="truncate">
                       {quant.toUpperCase()} · {minutes}m · {activeAccount || '—'}
                     </span>
@@ -3445,10 +3445,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </button>
 
                 {showAdvanced && (
-                  <div className="border-t border-hairline bg-canvas/50 p-4 space-y-3 text-xs">
+                  <div className="border-t border-hairline bg-canvas/50 p-4 space-y-3 text-sm">
                     <div className="grid grid-cols-2 gap-3">
                       <label className="block space-y-1">
-                        <span className="block text-[11px] font-medium text-secondary">
+                        <span className="block text-[13px] font-medium text-secondary">
                           {locale === 'zh' ? '量化精度' : 'Quantization'}
                         </span>
                         <div className="relative">
@@ -3458,7 +3458,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                               setQuant(e.target.value);
                               invalidateEstimate();
                             }}
-                            className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            className="h-9 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                           >
                             <option value="awq-4bit">AWQ 4-bit</option>
                             <option value="fp8">FP8 (L4/G4+)</option>
@@ -3470,7 +3470,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       </label>
 
                       <label className="block space-y-1">
-                        <span className="block text-[11px] font-medium text-secondary">
+                        <span className="block text-[13px] font-medium text-secondary">
                           {locale === 'zh'
                             ? `最长时长 (≤${maxMinutes}m)`
                             : `Timeout (≤${maxMinutes}m)`}
@@ -3485,20 +3485,20 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             setMinutes(val);
                             invalidateEstimate();
                           }}
-                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         />
                       </label>
                     </div>
 
                     <label className="block space-y-1">
-                      <span className="block text-[11px] font-medium text-secondary">
+                      <span className="block text-[13px] font-medium text-secondary">
                         {locale === 'zh' ? '执行账号' : 'Compute Account'}
                       </span>
                       <div className="relative">
                         <select
                           value={activeAccount}
                           onChange={(e) => setAccountId(e.target.value)}
-                          className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         >
                           {accounts.length === 0 ? (
                             <option value="">{locale === 'zh' ? '暂无账号' : 'No accounts'}</option>
@@ -3515,7 +3515,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     </label>
 
                     <label className="block space-y-1" title={t.terms.cu}>
-                      <span className="flex items-center justify-between text-[11px] font-medium text-secondary">
+                      <span className="flex items-center justify-between text-[13px] font-medium text-secondary">
                         <span>{locale === 'zh' ? '预算硬上限' : 'Hard Budget Cap'}</span>
                         <span className="font-mono text-ink tabular">{maxCu.toFixed(1)} CU</span>
                       </span>
@@ -3534,7 +3534,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     {selectedRecipe.template === 'whisper-transcription' &&
                     modelId.toLowerCase().includes('whisper') ? (
                       <label className="block space-y-1">
-                        <span className="block text-[11px] font-medium text-secondary">
+                        <span className="block text-[13px] font-medium text-secondary">
                           {locale === 'zh' ? 'Whisper 尺寸' : 'Whisper Size'}
                         </span>
                         <div className="relative">
@@ -3544,7 +3544,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                               setWhisperSize(e.target.value);
                               invalidateEstimate();
                             }}
-                            className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                            className="h-9 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-sm text-ink focus:border-brand focus:outline-none cursor-pointer"
                           >
                             <option value="large-v3-turbo">large-v3-turbo (~0.8B)</option>
                             <option value="large-v3">large-v3 (~1.55B)</option>
@@ -3558,7 +3558,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       </label>
                     ) : hasModelParam ? (
                       <label className="block space-y-1">
-                        <span className="block text-[11px] font-medium text-secondary">
+                        <span className="block text-[13px] font-medium text-secondary">
                           {selectedRecipe.template === 'llm-eval-arena'
                             ? locale === 'zh'
                               ? '对比模型 A (HF ID)'
@@ -3574,7 +3574,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             invalidateEstimate();
                           }}
                           list="casa-model-presets"
-                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         />
                         <datalist id="casa-model-presets">
                           {presets.map((p) => (
@@ -3589,14 +3589,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     {selectedRecipe.template === 'moe-tiered-inference' && (
                       <div className="grid grid-cols-2 gap-2.5">
                         <label className="block space-y-1">
-                          <span className="block text-[11px] font-medium text-secondary">
+                          <span className="block text-[13px] font-medium text-secondary">
                             {locale === 'zh' ? '卸载引擎' : 'Engine'}
                           </span>
                           <div className="relative">
                             <select
                               value={moeEngine}
                               onChange={(e) => setMoeEngine(e.target.value as 'strata' | 'magnitude')}
-                              className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                              className="h-9 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-sm text-ink focus:border-brand focus:outline-none cursor-pointer"
                             >
                               <option value="strata">Strata</option>
                               <option value="magnitude">Magnitude</option>
@@ -3605,7 +3605,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           </div>
                         </label>
                         <label className="block space-y-1">
-                          <span className="block text-[11px] font-medium text-secondary">
+                          <span className="block text-[13px] font-medium text-secondary">
                             {locale === 'zh' ? '显存分级包' : 'VRAM Pack'}
                           </span>
                           <div className="relative">
@@ -3626,7 +3626,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                 });
                                 invalidateEstimate();
                               }}
-                              className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                              className="h-9 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-sm text-ink focus:border-brand focus:outline-none cursor-pointer"
                             >
                               <option value="balanced">Balanced (L4)</option>
                               <option value="compact">Compact (T4)</option>
@@ -3640,7 +3640,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
                     {selectedRecipe.template === 'ocr-pdf-parsing' && (
                       <label className="block space-y-1">
-                        <span className="block text-[11px] font-medium text-secondary">PDF DPI</span>
+                        <span className="block text-[13px] font-medium text-secondary">PDF DPI</span>
                         <input
                           type="number"
                           min={72}
@@ -3650,14 +3650,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             setOcrDpi(Number(e.target.value) || 150);
                             invalidateEstimate();
                           }}
-                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         />
                       </label>
                     )}
 
                     {selectedRecipe.template === 'llm-eval-arena' && (
                       <label className="block space-y-1">
-                        <span className="block text-[11px] font-medium text-secondary">
+                        <span className="block text-[13px] font-medium text-secondary">
                           {locale === 'zh' ? '对比模型 B (HF ID)' : 'Model B (HF ID)'}
                         </span>
                         <input
@@ -3667,7 +3667,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             invalidateEstimate();
                           }}
                           list="casa-model-presets"
-                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         />
                       </label>
                     )}
@@ -3678,7 +3678,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         className="border-t border-hairline pt-3 space-y-2.5"
                         data-testid="template-schema-params"
                       >
-                        <div className="flex items-center justify-between text-[11px] text-muted">
+                        <div className="flex items-center justify-between text-[13px] text-muted">
                           <span className="font-medium text-secondary">
                             {locale === 'zh'
                               ? `模板专属参数 (${selectedRecipe.template})`
@@ -3700,9 +3700,9 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                               return (
                                 <label
                                   key={key}
-                                  className="col-span-2 flex cursor-pointer items-center justify-between rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs"
+                                  className="col-span-2 flex cursor-pointer items-center justify-between rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-sm"
                                 >
-                                  <span className="font-mono text-[11px] text-secondary">
+                                  <span className="font-mono text-[13px] text-secondary">
                                     {key}
                                   </span>
                                   <input
@@ -3721,7 +3721,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                   key={key}
                                   className={`block space-y-1 ${isWide ? 'col-span-2' : ''}`}
                                 >
-                                  <span className="block font-mono text-[11px] text-secondary">
+                                  <span className="block font-mono text-[13px] text-secondary">
                                     {key}
                                     {required && <span className="ml-0.5 text-danger">*</span>}
                                   </span>
@@ -3729,7 +3729,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                     <select
                                       value={String(val || spec.enum[0])}
                                       onChange={(e) => setExtraParam(key, e.target.value)}
-                                      className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                                      className="h-9 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-sm text-ink focus:border-brand focus:outline-none cursor-pointer"
                                     >
                                       {spec.enum.map((opt) => (
                                         <option key={opt} value={opt}>
@@ -3749,7 +3749,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                   key={key}
                                   className={`block space-y-1 ${isWide ? 'col-span-2' : ''}`}
                                 >
-                                  <span className="block font-mono text-[11px] text-secondary">
+                                  <span className="block font-mono text-[13px] text-secondary">
                                     {key}
                                     {required && <span className="ml-0.5 text-danger">*</span>}
                                   </span>
@@ -3763,7 +3763,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                       spec.default !== undefined ? String(spec.default) : ''
                                     }
                                     onChange={(e) => setExtraParam(key, e.target.value)}
-                                    className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                                    className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                                   />
                                 </label>
                               );
@@ -3774,7 +3774,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                 key={key}
                                 className={`block space-y-1 ${isWide ? 'col-span-2' : ''}`}
                               >
-                                <span className="block font-mono text-[11px] text-secondary">
+                                <span className="block font-mono text-[13px] text-secondary">
                                   {key}
                                   {required && <span className="ml-0.5 text-danger">*</span>}
                                 </span>
@@ -3789,7 +3789,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                                         : 'optional'
                                   }
                                   onChange={(e) => setExtraParam(key, e.target.value)}
-                                  className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink placeholder:text-muted/60 focus:border-brand focus:outline-none"
+                                  className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink placeholder:text-muted/60 focus:border-brand focus:outline-none"
                                 />
                               </label>
                             );
@@ -3805,7 +3805,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               {preflightBlockers.length > 0 && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-warn/30 bg-warn-soft p-3 space-y-1 text-xs"
+                  className="rounded-xl border border-warn/30 bg-warn-soft p-3 space-y-1 text-sm"
                 >
                   <div className="font-semibold text-warn">
                     {locale === 'zh' ? '启动前需先处理：' : 'Resolve before launching:'}
@@ -3821,7 +3821,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               {launchError && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2 rounded-xl border border-danger/30 bg-danger-soft p-3 text-xs text-danger"
+                  className="flex items-start gap-2 rounded-xl border border-danger/30 bg-danger-soft p-3 text-sm text-danger"
                 >
                   <WarningCircle className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
                   <div className="min-w-0 break-words">{launchError}</div>
@@ -3835,7 +3835,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     variant="primary"
                     disabled={launching || preflightBlockers.length > 0}
                     onClick={() => setConfirmingLaunch(true)}
-                    className="w-full py-2.5 text-[13px]"
+                    className="w-full py-2.5 text-sm"
                   >
                     {launching
                       ? locale === 'zh'
@@ -3846,7 +3846,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         : 'Launch Batch Job'}
                   </Button>
                 ) : (
-                  <div className="rounded-xl border border-brand-border bg-brand-soft p-3 space-y-2.5 text-xs animate-panel">
+                  <div className="rounded-xl border border-brand-border bg-brand-soft p-3 space-y-2.5 text-sm animate-panel">
                     <p className="text-ink leading-relaxed">
                       {locale === 'zh'
                         ? `确认在 ${accelerator} 上运行 ${activeCatalogModel?.shortName ?? selectedRecipe.template}？（预算上限 ${maxCu.toFixed(1)} CU，完成后自动释放）`
@@ -3886,7 +3886,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   ['embedding', 'rerank', 'llm'].includes(selectedRecipe.taskType) && (
                     <Button
                       variant="secondary"
-                      className="w-full py-2.5 text-[13px] border-ink/20 hover:border-ink/40"
+                      className="w-full py-2.5 text-sm border-ink/20 hover:border-ink/40"
                       onClick={() => {
                         const featured = FULL_MODEL_CATALOG.find((m) => m.id === modelId);
                         const cap =
@@ -3980,7 +3980,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <h2 className="text-[20px] font-semibold tracking-[-0.024em] text-ink">
+                <h2 className="text-[22px] font-semibold tracking-[-0.024em] text-ink">
                   {trackedJob.status === 'succeeded'
                     ? locale === 'zh'
                       ? '算力执行完成 · 显卡已释放'
@@ -3993,7 +3993,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         ? '算力已提交 · 任务运行中'
                         : 'Workload Submitted · Running'}
                 </h2>
-                <p className="text-xs text-muted">
+                <p className="text-sm text-muted">
                   {locale === 'zh'
                     ? '每 4 秒自动刷新状态与远端 GPU 释放审计，完成后自动归零，无需守屏等待。'
                     : 'Auto-polling status and GPU cleanup audit every 4 seconds; auto-releases on completion.'}
@@ -4003,31 +4003,31 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               {/* Clean 4-Column Summary Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-hairline overflow-hidden rounded-xl border border-hairline bg-canvas/50 text-left">
                 <div className="p-3.5 space-y-1">
-                  <div className="text-[11px] text-muted">
+                  <div className="text-[13px] text-muted">
                     {locale === 'zh' ? '模型 / 任务' : 'Model / Job'}
                   </div>
-                  <div className="truncate text-xs font-semibold text-ink">
+                  <div className="truncate text-sm font-semibold text-ink">
                     {activeCatalogModel?.shortName ?? trackedJob.template_name ?? 'custom'}
                   </div>
-                  <div className="font-mono text-[11px] text-muted">
+                  <div className="font-mono text-[13px] text-muted">
                     {trackedJob.id.slice(0, 12)}
                   </div>
                 </div>
 
                 <div className="p-3.5 space-y-1">
-                  <div className="text-[11px] text-muted">
+                  <div className="text-[13px] text-muted">
                     {locale === 'zh' ? '显卡与预估' : 'GPU & Est.'}
                   </div>
-                  <div className="font-mono text-xs font-semibold text-ink">
+                  <div className="font-mono text-sm font-semibold text-ink">
                     NVIDIA {String(trackedJob.payload.accelerator ?? accelerator)}
                   </div>
-                  <div className="font-mono text-[11px] text-muted tabular">
+                  <div className="font-mono text-[13px] text-muted tabular">
                     {trackedJob.estimated_cu.toFixed(3)} CU
                   </div>
                 </div>
 
                 <div className="p-3.5 space-y-1">
-                  <div className="text-[11px] text-muted">
+                  <div className="text-[13px] text-muted">
                     {locale === 'zh' ? '执行状态' : 'Status'}
                   </div>
                   <div className="pt-0.5">
@@ -4038,7 +4038,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </div>
 
                 <div className="p-3.5 space-y-1">
-                  <div className="text-[11px] text-muted">
+                  <div className="text-[13px] text-muted">
                     {locale === 'zh' ? '释放审计' : 'Cleanup'}
                   </div>
                   <div className="pt-0.5">
@@ -4050,7 +4050,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               </div>
 
               {trackedJob.error_message && (
-                <div className="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-left text-xs text-danger">
+                <div className="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-left text-sm text-danger">
                   <span className="font-mono font-semibold">{trackedJob.error_code}: </span>
                   <span>{trackedJob.error_message}</span>
                 </div>
@@ -4079,7 +4079,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             </div>
           ) : (
             <div className="py-10 text-center space-y-3">
-              <p className="text-xs text-muted">
+              <p className="text-sm text-muted">
                 {locale === 'zh'
                   ? '尚未在本次向导中启动任务，请先在步骤 1–2 完成配置并确认启动。'
                   : 'No job launched in this session yet. Complete steps 1–2 to submit.'}

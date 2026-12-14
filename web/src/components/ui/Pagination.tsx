@@ -79,9 +79,9 @@ export const Pagination: React.FC<PaginationProps> = ({
     <nav
       aria-label={locale === 'zh' ? '分页导航' : 'Pagination'}
       data-testid={testId}
-      className={`flex flex-wrap items-center justify-between gap-2.5 text-xs ${containerCls}`}
+      className={`flex flex-wrap items-center justify-between gap-3 text-[13px] ${containerCls}`}
     >
-      <div className="flex items-center gap-2 font-mono text-[11px] text-muted tabular">
+      <div className="flex items-center gap-2 font-mono text-[13px] text-muted tabular">
         <span>
           {locale === 'zh'
             ? `显示 ${startIdx}–${endIdx} / 共 ${totalItems} 条`
@@ -106,7 +106,7 @@ export const Pagination: React.FC<PaginationProps> = ({
                 }
               }}
               aria-label={locale === 'zh' ? '每页显示条数' : 'Items per page'}
-              className="h-7 appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-6 font-mono text-[11px] text-secondary focus:border-brand focus:outline-none cursor-pointer"
+              className="h-8 appearance-none rounded-lg border border-hairline bg-surface pl-3 pr-7 font-mono text-[13px] text-secondary focus:border-brand focus:outline-none cursor-pointer"
             >
               {pageSizeOptions.map((opt) => (
                 <option key={opt} value={opt}>
@@ -114,7 +114,7 @@ export const Pagination: React.FC<PaginationProps> = ({
                 </option>
               ))}
             </select>
-            <CaretDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+            <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
           </div>
         )}
 
@@ -124,16 +124,16 @@ export const Pagination: React.FC<PaginationProps> = ({
             disabled={safePage <= 1}
             onClick={() => goTo(safePage - 1)}
             aria-label={locale === 'zh' ? '上一页' : 'Previous page'}
-            className="inline-flex h-7 min-w-7 items-center justify-center rounded-lg border border-transparent bg-transparent px-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+            className="inline-flex h-8 min-w-8 items-center justify-center rounded-lg border border-transparent bg-transparent px-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
           >
-            <CaretLeft className="h-3.5 w-3.5" />
+            <CaretLeft className="h-4 w-4" />
           </button>
 
           {tokens.map((tok, idx) =>
             tok === 'ellipsis' ? (
               <span
                 key={`ellipsis-${idx}`}
-                className="inline-flex h-7 min-w-6 items-center justify-center font-mono text-[11px] text-muted select-none"
+                className="inline-flex h-8 min-w-6 items-center justify-center font-mono text-[13px] text-muted select-none"
               >
                 …
               </span>
@@ -143,7 +143,7 @@ export const Pagination: React.FC<PaginationProps> = ({
                 type="button"
                 onClick={() => goTo(tok)}
                 aria-current={tok === safePage ? 'page' : undefined}
-                className={`inline-flex h-7 min-w-7 items-center justify-center rounded-lg border px-2 font-mono text-[11px] tabular transition-colors cursor-pointer ${
+                className={`inline-flex h-8 min-w-8 items-center justify-center rounded-lg border px-2 font-mono text-[13px] tabular transition-colors cursor-pointer ${
                   tok === safePage
                     ? 'border-brand-border bg-brand-soft text-brand font-semibold'
                     : 'border-transparent bg-transparent text-muted hover:bg-subtle hover:text-ink'
@@ -159,9 +159,9 @@ export const Pagination: React.FC<PaginationProps> = ({
             disabled={safePage >= totalPages}
             onClick={() => goTo(safePage + 1)}
             aria-label={locale === 'zh' ? '下一页' : 'Next page'}
-            className="inline-flex h-7 min-w-7 items-center justify-center rounded-lg border border-transparent bg-transparent px-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+            className="inline-flex h-8 min-w-8 items-center justify-center rounded-lg border border-transparent bg-transparent px-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
           >
-            <CaretRight className="h-3.5 w-3.5" />
+            <CaretRight className="h-4 w-4" />
           </button>
         </div>
       </div>

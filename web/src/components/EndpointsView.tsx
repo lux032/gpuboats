@@ -259,7 +259,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
           <div className="flex items-center gap-2">
             <Lightning className="h-4 w-4 text-brand" weight="duotone" />
-            <h2 className="text-sm font-semibold text-ink">
+            <h2 className="text-[15px] font-semibold text-ink">
               {locale === 'zh'
                 ? '创建 Scale-to-Zero 按需模型端点'
                 : 'Create Scale-to-Zero Model Endpoint'}
@@ -281,7 +281,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   setIdleTtl(p.idle_ttl_seconds);
                   setMaxDailyCu(p.max_daily_cu);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-secondary hover:border-brand/50 hover:bg-brand-soft/60 hover:text-brand transition-all active:scale-[0.98] cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-3 py-1.5 font-mono text-sm text-secondary hover:border-brand/50 hover:bg-brand-soft/60 hover:text-brand transition-all active:scale-[0.98] cursor-pointer"
               >
                 <ModelBrandLogo logoKey={resolveLogoKeyForModelId(p.model_name)} size="xs" />
                 <span>{p.name}</span>
@@ -303,7 +303,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         />
 
         {!hasAdminScope ? (
-          <p className="text-xs text-muted">
+          <p className="text-sm text-muted">
             {locale === 'zh'
               ? '创建或删除模型端点需要 endpoints:manage 或 admin 作用域。'
               : 'Creating or deleting endpoints requires endpoints:manage or admin scope.'}
@@ -312,26 +312,26 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
           <form className="space-y-3" onSubmit={(e) => void handleCreate(e)}>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">Endpoint ID</span>
+                <span className="text-sm font-medium text-secondary">Endpoint ID</span>
                 <input
                   value={epId}
                   onChange={(e) => setEpId(e.target.value)}
                   placeholder="ep-bge-m3"
-                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">
+                <span className="text-sm font-medium text-secondary">
                   {locale === 'zh' ? '显示名称' : 'Display Name'}
                 </span>
                 <input
                   value={epName}
                   onChange={(e) => setEpName(e.target.value)}
-                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">
+                <span className="text-sm font-medium text-secondary">
                   {locale === 'zh' ? '能力类型' : 'Capability'}
                 </span>
                 <div className="relative">
@@ -340,7 +340,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     onChange={(e) =>
                       setCapability(e.target.value as 'embedding' | 'rerank' | 'llm')
                     }
-                    className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                    className="h-10 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                   >
                     <option value="embedding">embedding (OpenAI)</option>
                     <option value="rerank">rerank (Cohere/Jina)</option>
@@ -350,14 +350,14 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 </div>
               </label>
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">
+                <span className="text-sm font-medium text-secondary">
                   {locale === 'zh' ? '绑定账号' : 'Account'}
                 </span>
                 <div className="relative">
                   <select
                     value={activeAcc}
                     onChange={(e) => setAccountId(e.target.value)}
-                    className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                    className="h-10 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                   >
                     {accounts.length === 0 ? (
                       <option value="">
@@ -376,25 +376,25 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               </label>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-              <label className="block space-y-1 lg:col-span-2">
-                <span className="text-xs font-medium text-secondary">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+              <label className="block space-y-1 lg:col-span-4">
+                <span className="text-sm font-medium text-secondary">
                   {locale === 'zh' ? 'Hugging Face 模型 ID' : 'HF Model ID'}
                 </span>
                 <input
                   value={modelName}
                   onChange={(e) => setModelName(e.target.value)}
-                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">GPU / Quant / Engine</span>
+              <label className="block space-y-1 lg:col-span-4">
+                <span className="text-sm font-medium text-secondary">GPU / Quant / Engine</span>
                 <div className="grid grid-cols-3 gap-1.5">
                   <div className="relative">
                     <select
                       value={accelerator}
                       onChange={(e) => setAccelerator(e.target.value)}
-                      className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                      className="h-10 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-[13px] text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                     >
                       {['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'].map((g) => (
                         <option key={g} value={g}>
@@ -402,13 +402,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                         </option>
                       ))}
                     </select>
-                    <CaretDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                    <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                   </div>
                   <div className="relative">
                     <select
                       value={quantization}
                       onChange={(e) => setQuantization(e.target.value)}
-                      className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                      className="h-10 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-[13px] text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                     >
                       {['auto', 'fp16', 'bf16', 'awq', 'fp8'].map((q) => (
                         <option key={q} value={q}>
@@ -416,7 +416,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                         </option>
                       ))}
                     </select>
-                    <CaretDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                    <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                   </div>
                   <div className="relative">
                     <select
@@ -424,20 +424,20 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       onChange={(e) =>
                         setEngine(e.target.value as 'auto' | 'vllm' | 'strata' | 'magnitude')
                       }
-                      className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                      className="h-10 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-[13px] text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                     >
                       <option value="auto">auto</option>
                       <option value="vllm">vllm</option>
                       <option value="strata">strata</option>
                       <option value="magnitude">magnitude</option>
                     </select>
-                    <CaretDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                    <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                   </div>
                 </div>
               </label>
-              <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">
-                  {locale === 'zh' ? '空闲休眠(秒) / 日上限CU' : 'Idle TTL(s) / Daily CU'}
+              <label className="block space-y-1 lg:col-span-2">
+                <span className="text-sm font-medium text-secondary whitespace-nowrap">
+                  {locale === 'zh' ? '休眠(秒) / 日上限' : 'TTL(s) / Max CU'}
                 </span>
                 <div className="grid grid-cols-2 gap-1.5">
                   <input
@@ -446,7 +446,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     max={900}
                     value={idleTtl}
                     onChange={(e) => setIdleTtl(Number(e.target.value) || 300)}
-                    className="h-9 rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                    className="h-10 rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                   />
                   <input
                     type="number"
@@ -455,12 +455,17 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     step={0.5}
                     value={maxDailyCu}
                     onChange={(e) => setMaxDailyCu(Number(e.target.value) || 5)}
-                    className="h-9 rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                    className="h-10 rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                   />
                 </div>
               </label>
-              <Button type="submit" variant="primary" disabled={creating || !activeAcc}>
-                <Plus className="h-3.5 w-3.5" />
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={creating || !activeAcc}
+                className="lg:col-span-2 w-full"
+              >
+                <Plus className="h-4 w-4" />
                 {creating ? '...' : locale === 'zh' ? '创建端点' : 'Create'}
               </Button>
             </div>
@@ -472,10 +477,10 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         <Card className="xl:col-span-7 overflow-hidden">
           <div className="flex items-center justify-between border-b border-hairline px-4 py-3">
-            <h2 className="text-xs font-semibold text-ink">
+            <h2 className="text-sm font-semibold text-ink">
               {locale === 'zh' ? '已配置模型端点' : 'Configured Model Endpoints'}
             </h2>
-            <span className="font-mono text-[11px] text-muted tabular">
+            <span className="font-mono text-[13px] text-muted tabular">
               {endpoints.length} {locale === 'zh' ? '个端点' : 'total'}
             </span>
           </div>
@@ -510,7 +515,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     />
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-ink">
+                        <span className="font-mono text-sm font-semibold text-ink">
                           {ep.id}
                         </span>
                         <Badge tone="brand">{ep.capability}</Badge>
@@ -521,7 +526,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           {formatEndpointState(ep.state, locale)}
                         </Badge>
                       </div>
-                      <div className="font-mono text-[11px] text-muted truncate">
+                      <div className="font-mono text-[13px] text-muted truncate">
                         {ep.model_name} · {ep.accelerator} ({ep.quantization}) · TTL{' '}
                         {ep.idle_ttl_seconds}s · {ep.daily_estimated_cu.toFixed(2)}/
                         {ep.max_daily_cu.toFixed(1)} CU
@@ -627,14 +632,14 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         {/* Built-in Live API Playground */}
         <Card className="xl:col-span-5 p-5 space-y-3.5">
           <div className="flex items-center justify-between border-b border-hairline pb-3">
-            <h2 className="text-sm font-semibold text-ink">
+            <h2 className="text-[15px] font-semibold text-ink">
               {locale === 'zh' ? '在线 API 快速试跑' : 'Live API Playground'}
             </h2>
             <Badge tone="neutral">OpenAI / Cohere</Badge>
           </div>
 
           {!selectedTestEp ? (
-            <p className="text-xs text-muted">
+            <p className="text-sm text-muted">
               {locale === 'zh'
                 ? '请先在左侧创建一个模型端点，即可在此直接测试标准兼容推理接口。'
                 : 'Create an endpoint first to test standard compatible inference here.'}
@@ -642,14 +647,14 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
           ) : (
             <div className="space-y-3">
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">
+                <span className="text-sm font-medium text-secondary">
                   {locale === 'zh' ? '测试端点' : 'Target Endpoint'}
                 </span>
                 <div className="relative">
                   <select
                     value={selectedTestEp.id}
                     onChange={(e) => setTestEpId(e.target.value)}
-                    className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                    className="h-10 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                   >
                     {endpoints.map((ep) => (
                       <option key={ep.id} value={ep.id}>
@@ -662,7 +667,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               </label>
 
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">
+                <span className="text-sm font-medium text-secondary">
                   {selectedTestEp.capability === 'rerank'
                     ? 'Query'
                     : selectedTestEp.capability === 'embedding'
@@ -674,20 +679,20 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <input
                   value={testInput}
                   onChange={(e) => setTestInput(e.target.value)}
-                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
 
               {selectedTestEp.capability === 'rerank' && (
                 <label className="block space-y-1">
-                  <span className="text-xs font-medium text-secondary">
+                  <span className="text-sm font-medium text-secondary">
                     {locale === 'zh' ? '候选文档（每行一条）' : 'Documents (one per line)'}
                   </span>
                   <textarea
                     rows={3}
                     value={testDocs}
                     onChange={(e) => setTestDocs(e.target.value)}
-                    className="w-full rounded-md border border-hairline bg-canvas p-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                    className="w-full rounded-md border border-hairline bg-canvas p-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                   />
                 </label>
               )}
@@ -716,7 +721,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               )}
 
               {testOutput && (
-                <pre className="max-h-56 overflow-auto rounded-md border border-hairline bg-canvas p-3 font-mono text-[11px] text-ink">
+                <pre className="max-h-56 overflow-auto rounded-md border border-hairline bg-canvas p-3 font-mono text-[13px] text-ink">
                   {testOutput}
                 </pre>
               )}

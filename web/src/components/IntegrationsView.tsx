@@ -195,7 +195,7 @@ console.log(data);`;
         <div className="flex items-center justify-between border-b border-hairline pb-3">
           <div className="flex items-center gap-2">
             <Key className="h-4 w-4 text-brand" weight="duotone" />
-            <h2 className="text-sm font-semibold text-ink">
+            <h2 className="text-[15px] font-semibold text-ink">
               {locale === 'zh' ? '受限 API Key 管理' : 'Scoped API Keys'}
             </h2>
           </div>
@@ -203,7 +203,7 @@ console.log(data);`;
         </div>
 
         {!hasAdminScope ? (
-          <p className="text-xs text-muted">
+          <p className="text-sm text-muted">
             {locale === 'zh'
               ? '管理 API Key 需要 admin 作用域（请使用 .bootstrap_api_key 连接）。'
               : 'Managing API keys requires admin scope.'}
@@ -234,7 +234,7 @@ console.log(data);`;
                   value={keyName}
                   onChange={(e) => setKeyName(e.target.value)}
                   placeholder="Key name (e.g. linuxband-prod)"
-                  className="h-9 flex-1 rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  className="h-10 flex-1 rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
                 <Button type="submit" variant="primary" disabled={creatingKey}>
                   <Plus className="h-3.5 w-3.5" />
@@ -247,7 +247,7 @@ console.log(data);`;
                   return (
                     <label
                       key={s.id}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-sm cursor-pointer ${
                         checked
                           ? 'border-brand bg-brand-soft text-ink'
                           : 'border-hairline bg-canvas text-muted'
@@ -270,7 +270,7 @@ console.log(data);`;
                   );
                 })}
               </div>
-              <p className="text-[11px] text-muted flex items-center gap-1.5">
+              <p className="text-[13px] text-muted flex items-center gap-1.5">
                 <WarningCircle className="h-3.5 w-3.5 text-warn shrink-0" />
                 {locale === 'zh'
                   ? '安全建议：给外部站点/业务项目签发 Key 时仅勾选 endpoints:invoke（+ jobs:read），切勿随意授予可提交任意脚本的 jobs:write。'
@@ -279,14 +279,14 @@ console.log(data);`;
             </form>
 
             {createdKeyPlaintext && (
-              <div className="rounded-md border border-brand-border bg-brand-soft p-3 space-y-2 text-xs">
+              <div className="rounded-md border border-brand-border bg-brand-soft p-3 space-y-2 text-sm">
                 <div className="font-semibold text-ink">
                   {locale === 'zh'
                     ? '新密钥仅展示这一次，请立即复制保存：'
                     : 'Plaintext key shown once — copy it now:'}
                 </div>
                 <div className="flex items-center gap-2">
-                  <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink">
+                  <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-sm text-ink">
                     {createdKeyPlaintext}
                   </code>
                   <Button
@@ -309,12 +309,12 @@ console.log(data);`;
                 {keysPagination.pageItems.map((k) => (
                   <div
                     key={k.id}
-                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-sm"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-ink">{k.name}</span>
-                        <span className="font-mono text-[11px] text-muted">{k.key_prefix}…</span>
+                        <span className="font-mono text-[13px] text-muted">{k.key_prefix}…</span>
                         {k.revoked_at && (
                           <Badge tone="danger" mono={false}>
                             {locale === 'zh' ? '已吊销' : 'Revoked'}
@@ -372,7 +372,7 @@ console.log(data);`;
         <div className="flex items-center justify-between border-b border-hairline pb-3">
           <div className="flex items-center gap-2">
             <Bell className="h-4 w-4 text-brand" weight="duotone" />
-            <h2 className="text-sm font-semibold text-ink">
+            <h2 className="text-[15px] font-semibold text-ink">
               {locale === 'zh' ? 'Webhook 异步事件回调' : 'Webhook Event Callbacks'}
             </h2>
           </div>
@@ -380,7 +380,7 @@ console.log(data);`;
         </div>
 
         {!hasAdminScope ? (
-          <p className="text-xs text-muted">
+          <p className="text-sm text-muted">
             {locale === 'zh'
               ? '管理 Webhook 需要 webhooks:manage 或 admin 作用域。'
               : 'Managing webhooks requires webhooks:manage or admin scope.'}
@@ -414,13 +414,13 @@ console.log(data);`;
                   value={whName}
                   onChange={(e) => setWhName(e.target.value)}
                   placeholder="Name"
-                  className="h-9 sm:col-span-3 rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  className="h-10 sm:col-span-3 rounded-xl border border-hairline bg-canvas px-3 text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
                 <input
                   value={whUrl}
                   onChange={(e) => setWhUrl(e.target.value)}
                   placeholder="https://your-site.com/api/webhook"
-                  className="h-9 sm:col-span-7 rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  className="h-10 sm:col-span-7 rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
                 <Button
                   type="submit"
@@ -438,7 +438,7 @@ console.log(data);`;
                   return (
                     <label
                       key={ev}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[13px] cursor-pointer ${
                         checked
                           ? 'border-brand bg-brand-soft text-ink'
                           : 'border-hairline bg-canvas text-muted'
@@ -464,14 +464,14 @@ console.log(data);`;
             </form>
 
             {createdWhSecret && (
-              <div className="rounded-md border border-brand-border bg-brand-soft p-3 space-y-1.5 text-xs">
+              <div className="rounded-md border border-brand-border bg-brand-soft p-3 space-y-1.5 text-sm">
                 <div className="font-semibold text-ink">
                   {locale === 'zh'
                     ? 'HMAC 签名密钥（仅展示一次，用于校验 X-ColabCasa-Signature）：'
                     : 'HMAC signing secret (shown once):'}
                 </div>
                 <div className="flex items-center gap-2">
-                  <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink">
+                  <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-sm text-ink">
                     {createdWhSecret}
                   </code>
                   <Button
@@ -506,11 +506,11 @@ console.log(data);`;
                   {webhooksPagination.pageItems.map((wh) => (
                     <div
                       key={wh.id}
-                      className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-sm"
                     >
                       <div className="min-w-0">
                         <div className="font-medium text-ink">{wh.name}</div>
-                        <div className="font-mono text-[11px] text-muted truncate">
+                        <div className="font-mono text-[13px] text-muted truncate">
                           {wh.url}
                         </div>
                       </div>
@@ -585,7 +585,7 @@ console.log(data);`;
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
           <div className="flex items-center gap-2">
             <Code className="h-4 w-4 text-brand" weight="duotone" />
-            <h2 className="text-sm font-semibold text-ink">
+            <h2 className="text-[15px] font-semibold text-ink">
               {locale === 'zh' ? '外部项目一键接入代码' : 'Integration Code Snippets'}
             </h2>
           </div>
@@ -596,7 +596,7 @@ console.log(data);`;
                 <select
                   value={activeEp?.id ?? ''}
                   onChange={(e) => setSnippetEpId(e.target.value)}
-                  className="h-8 appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-[11px] text-ink focus:border-brand focus:bg-surface focus:outline-none cursor-pointer"
+                  className="h-9 appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-[13px] text-ink focus:border-brand focus:bg-surface focus:outline-none cursor-pointer"
                 >
                   {endpoints.map((ep) => (
                     <option key={ep.id} value={ep.id}>
@@ -607,13 +607,13 @@ console.log(data);`;
                 <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
               </div>
             )}
-            <div className="inline-flex rounded-xl border border-hairline bg-canvas p-0.5 text-xs">
+            <div className="inline-flex rounded-xl border border-hairline bg-canvas p-0.5 text-sm">
               {(['python', 'ts', 'curl', 'mcp'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => setSnippetTab(tab)}
-                  className={`rounded-lg px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                  className={`rounded-lg px-2.5 py-1 font-mono text-[13px] transition-colors cursor-pointer ${
                     snippetTab === tab
                       ? 'bg-brand text-white'
                       : 'text-muted hover:text-ink'
@@ -648,7 +648,7 @@ console.log(data);`;
           </div>
         </div>
 
-        <pre className="overflow-x-auto rounded-md border border-hairline bg-canvas p-4 font-mono text-xs leading-relaxed text-ink">
+        <pre className="overflow-x-auto rounded-md border border-hairline bg-canvas p-4 font-mono text-sm leading-relaxed text-ink">
           {snippetCode}
         </pre>
       </Card>

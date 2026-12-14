@@ -824,7 +824,7 @@ export const App: React.FC = () => {
               />
             </svg>
           </span>
-          <span className="text-[14px] font-semibold tracking-[-0.02em] text-ink">
+          <span className="text-[15.5px] font-semibold tracking-[-0.02em] text-ink">
             Colab<span className="text-muted font-normal">.casa</span>
           </span>
         </button>
@@ -842,7 +842,7 @@ export const App: React.FC = () => {
                   setAnchorPopoverOpen(false);
                   onSelect?.();
                 }}
-                className={`relative flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13px] transition-colors cursor-pointer ${
+                className={`relative flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-[14.5px] transition-colors cursor-pointer ${
                   active
                     ? 'bg-brand-soft font-medium text-ink'
                     : 'text-muted hover:bg-subtle/70 hover:text-ink'
@@ -853,7 +853,7 @@ export const App: React.FC = () => {
                 )}
                 <span className="truncate">{item.label}</span>
                 {item.count !== undefined && (
-                  <span className="ml-2 font-mono text-[11px] text-muted tabular">
+                  <span className="ml-2 font-mono text-sm text-muted tabular">
                     {item.count}
                   </span>
                 )}
@@ -866,7 +866,7 @@ export const App: React.FC = () => {
               type="button"
               onClick={() => setMoreNavOpen((v) => !v)}
               aria-expanded={showMoreNav}
-              className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13px] text-muted hover:bg-subtle/70 hover:text-ink transition-colors cursor-pointer"
+              className="flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-[14.5px] text-muted hover:bg-subtle/70 hover:text-ink transition-colors cursor-pointer"
             >
               <span>{locale === 'zh' ? '更多' : 'More'}</span>
               <CaretDown
@@ -887,7 +887,7 @@ export const App: React.FC = () => {
                         setAnchorPopoverOpen(false);
                         onSelect?.();
                       }}
-                      className={`relative flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-[12.5px] transition-colors cursor-pointer ${
+                      className={`relative flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13.5px] transition-colors cursor-pointer ${
                         active
                           ? 'bg-brand-soft font-medium text-ink'
                           : 'text-muted hover:bg-subtle/70 hover:text-ink'
@@ -898,7 +898,7 @@ export const App: React.FC = () => {
                       )}
                       <span className="truncate">{item.label}</span>
                       {item.count !== undefined && (
-                        <span className="ml-2 font-mono text-[11px] text-muted tabular">
+                        <span className="ml-2 font-mono text-sm text-muted tabular">
                           {item.count}
                         </span>
                       )}
@@ -915,7 +915,7 @@ export const App: React.FC = () => {
       <div className="relative pt-4">
         {anchorPopoverOpen && enabled && !authError && (
           <div className="absolute bottom-full left-0 right-0 mb-2 rounded-2xl border border-hairline bg-surface p-3.5 shadow-popover space-y-2.5 z-30 animate-popover-in">
-            <div className="flex items-center justify-between text-[11px]">
+            <div className="flex items-center justify-between text-[13px]">
               <span className="font-medium text-ink">
                 {locale === 'zh' ? '已登记算力账号' : 'Compute Accounts'}
               </span>
@@ -929,7 +929,7 @@ export const App: React.FC = () => {
               </button>
             </div>
             {accounts.length === 0 ? (
-              <p className="text-[11px] text-muted">
+              <p className="text-[13px] text-muted">
                 {locale === 'zh' ? '暂未登记账号' : 'No accounts registered'}
               </p>
             ) : (
@@ -937,7 +937,7 @@ export const App: React.FC = () => {
                 {accounts.map((acc) => (
                   <div
                     key={acc.id}
-                    className="flex items-center justify-between gap-2 rounded-lg bg-subtle/60 px-2.5 py-1.5 text-[11px]"
+                    className="flex items-center justify-between gap-2 rounded-lg bg-subtle/60 px-2.5 py-1.5 text-[13px]"
                   >
                     <span className="truncate font-medium text-ink" title={acc.label}>
                       {acc.id}
@@ -949,7 +949,7 @@ export const App: React.FC = () => {
                 ))}
               </div>
             )}
-            <div className="flex items-center justify-between gap-1.5 border-t border-hairline pt-2 text-[11px]">
+            <div className="flex items-center justify-between gap-1.5 border-t border-hairline pt-2 text-[13px]">
               <button
                 type="button"
                 onClick={() => {
@@ -985,7 +985,7 @@ export const App: React.FC = () => {
             }
           }}
           data-testid="sidebar-cu-anchor"
-          className="flex w-full items-center gap-2 rounded-full border border-hairline bg-surface px-3.5 py-2 text-left text-xs shadow-xs transition-all duration-150 hover:border-border-strong active:scale-[0.985] cursor-pointer"
+          className="flex w-full items-center gap-2 rounded-full border border-hairline bg-surface px-3.5 py-2 text-left text-sm shadow-xs transition-all duration-150 hover:border-border-strong active:scale-[0.985] cursor-pointer"
         >
           <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
             {activeWorkloadCount > 0 && enabled && !authError && !networkError && (
@@ -1003,7 +1003,7 @@ export const App: React.FC = () => {
               }`}
             />
           </span>
-          <span className="truncate font-mono text-[11.5px] font-medium text-ink tabular">
+          <span className="truncate font-mono text-[13px] font-medium text-ink tabular">
             {!enabled
               ? connectionState === 'connecting'
                 ? t.auth.connecting
@@ -1032,7 +1032,7 @@ export const App: React.FC = () => {
           </span>
         </button>
 
-        <div className="mt-2 flex items-center justify-between px-2 text-[11px] text-muted">
+        <div className="mt-2 flex items-center justify-between px-2 text-sm text-muted">
           <span>
             {activeWorkloadCount > 0
               ? locale === 'zh'
@@ -1045,7 +1045,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setShortcutsOpen(true)}
-            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[10px] text-muted hover:bg-subtle hover:text-ink cursor-pointer"
+            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-xs text-muted hover:bg-subtle hover:text-ink cursor-pointer"
             title={locale === 'zh' ? '键盘快捷键 (?)' : 'Keyboard Shortcuts (?)'}
           >
             <Keyboard className="h-3 w-3" />
@@ -1059,7 +1059,7 @@ export const App: React.FC = () => {
   return (
     <div className="min-h-screen bg-zen-canvas text-ink flex">
       {/* Desktop Left Invisible Rail (V03 — 208px transparent rail with 1px hairline) */}
-      <aside className="hidden lg:block w-[208px] shrink-0 border-r border-hairline bg-canvas/80 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-[224px] shrink-0 border-r border-hairline bg-canvas/80 sticky top-0 h-screen">
         {renderSidebarContent()}
       </aside>
 
@@ -1081,7 +1081,7 @@ export const App: React.FC = () => {
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Whisper-Quiet Top Utility Strip */}
         <header
-          className={`sticky top-0 z-30 h-14 px-4 sm:px-8 flex items-center justify-between gap-3 bg-canvas/85 backdrop-blur-md ${
+          className={`sticky top-0 z-30 h-16 px-4 sm:px-8 flex items-center justify-between gap-3 bg-canvas/85 backdrop-blur-md ${
             nav === 'quickstart' ? '' : 'border-b border-hairline/70'
           }`}
         >
@@ -1096,10 +1096,10 @@ export const App: React.FC = () => {
             </button>
             {nav !== 'quickstart' && (
               <div className="min-w-0">
-                <h1 className="truncate text-sm font-semibold tracking-tight text-ink">
+                <h1 className="truncate text-base font-semibold tracking-tight text-ink">
                   {t.titles[nav]}
                 </h1>
-                <p className="hidden sm:block truncate text-[11px] text-muted">
+                <p className="hidden sm:block truncate text-[13px] text-muted">
                   {t.subtitles[nav]}
                 </p>
               </div>
@@ -1111,7 +1111,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setConnModalOpen(true)}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+              className={`inline-flex h-9 items-center gap-2 rounded-full border px-2.5 text-sm font-medium transition-colors cursor-pointer ${
                 connectionState === 'disconnected'
                   ? 'border-brand-border bg-brand-soft text-brand hover:bg-brand-soft/80'
                   : connectionState === 'connecting'
@@ -1151,7 +1151,7 @@ export const App: React.FC = () => {
                 onClick={() => void refreshAll()}
                 aria-label={t.actions.refresh}
                 title={t.actions.refresh}
-                className="flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-transparent text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
               >
                 <ArrowsClockwise
                   className={`h-3.5 w-3.5 transition-transform ${
@@ -1164,7 +1164,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
-              className="h-8 rounded-full border border-transparent px-2.5 font-mono text-[11px] font-medium text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
+              className="h-9 rounded-full border border-transparent px-3 font-mono text-[13px] font-medium text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
             >
               {locale === 'zh' ? 'EN' : '中文'}
             </button>
@@ -1173,7 +1173,7 @@ export const App: React.FC = () => {
               type="button"
               onClick={() => setDark((d) => !d)}
               aria-label="Toggle theme"
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-transparent text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
             >
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
@@ -1183,14 +1183,14 @@ export const App: React.FC = () => {
         {/* Main Workspace Canvas — Calm Centered Reading Width */}
         <main
           className={`flex-1 w-full mx-auto px-4 sm:px-8 pb-14 space-y-6 ${
-            nav === 'quickstart' ? 'max-w-[1000px] pt-3' : 'max-w-[1120px] pt-6'
+            nav === 'quickstart' ? 'max-w-[1080px] pt-3' : 'max-w-[1200px] pt-6'
           }`}
         >
           {/* Toast Notification (aria-live polite) */}
           <div aria-live="polite" aria-atomic="true">
           {toast && (
             <div
-              className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs font-medium animate-panel ${
+              className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-sm font-medium animate-panel ${
                 toast.tone === 'ok'
                   ? 'border-ok/30 bg-ok-soft text-ok'
                   : 'border-danger/30 bg-danger-soft text-danger'
@@ -1298,7 +1298,7 @@ export const App: React.FC = () => {
                   <div className="space-y-1">
                     <div className="flex items-center gap-2">
                       <Plugs className="h-4 w-4 text-brand" weight="duotone" />
-                      <h2 className="text-sm font-semibold text-ink">
+                      <h2 className="text-[15px] font-semibold text-ink">
                         {connectionState === 'connecting'
                           ? locale === 'zh'
                             ? '正在验证本地控制平面连接...'
@@ -1306,7 +1306,7 @@ export const App: React.FC = () => {
                           : t.empty.disconnectedTitle}
                       </h2>
                     </div>
-                    <p className="text-xs text-muted leading-relaxed">
+                    <p className="text-sm text-muted leading-relaxed">
                       {locale === 'zh'
                         ? '本控制台直接连接同源 /api/v1 接口，按以下 3 步即可完成首次算力任务运行：'
                         : 'This console connects to same-origin /api/v1. Follow 3 steps to run your first compute job:'}
@@ -1322,9 +1322,9 @@ export const App: React.FC = () => {
                   </Button>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
                   <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
-                    <div className="font-mono text-[11px] font-semibold text-brand">01</div>
+                    <div className="font-mono text-[13px] font-semibold text-brand">01</div>
                     <div className="font-semibold text-ink">
                       {locale === 'zh' ? '连接本地控制平面' : 'Connect Control Plane'}
                     </div>
@@ -1335,7 +1335,7 @@ export const App: React.FC = () => {
                     </p>
                   </div>
                   <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
-                    <div className="font-mono text-[11px] font-semibold text-muted">02</div>
+                    <div className="font-mono text-[13px] font-semibold text-muted">02</div>
                     <div className="font-semibold text-ink">
                       {locale === 'zh' ? '登记并授权算力账号' : 'Register & Authorize Account'}
                     </div>
@@ -1346,7 +1346,7 @@ export const App: React.FC = () => {
                     </p>
                   </div>
                   <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-1.5">
-                    <div className="font-mono text-[11px] font-semibold text-muted">03</div>
+                    <div className="font-mono text-[13px] font-semibold text-muted">03</div>
                     <div className="font-semibold text-ink">
                       {locale === 'zh' ? '运行零输入基准示例' : 'Run Zero-Input Benchmark'}
                     </div>
@@ -1437,10 +1437,10 @@ export const App: React.FC = () => {
                       {/* Recent Jobs Ledger */}
                       <Card className="overflow-hidden">
                         <div className="flex items-center justify-between border-b border-hairline px-4 py-3">
-                          <h2 className="text-xs font-semibold text-ink">
+                          <h2 className="text-sm font-semibold text-ink">
                             {locale === 'zh' ? '近期任务记录' : 'Recent Compute Ledger'}
                           </h2>
-                          <span className="font-mono text-[11px] text-muted tabular">
+                          <span className="font-mono text-[13px] text-muted tabular">
                             {totalJobsCount} {locale === 'zh' ? '条' : 'total'}
                           </span>
                         </div>
@@ -1477,14 +1477,14 @@ export const App: React.FC = () => {
                                 >
                                   <div className="min-w-0">
                                     <div className="flex items-center gap-2">
-                                      <span className="font-mono text-xs font-medium text-ink">
+                                      <span className="font-mono text-sm font-medium text-ink">
                                         {job.id.slice(0, 8)}
                                       </span>
-                                      <span className="truncate text-xs font-medium text-secondary">
+                                      <span className="truncate text-sm font-medium text-secondary">
                                         {job.template_name ?? 'custom-script'}
                                       </span>
                                     </div>
-                                    <div className="mt-0.5 font-mono text-[11px] text-muted tabular">
+                                    <div className="mt-0.5 font-mono text-[13px] text-muted tabular">
                                       {String(job.payload.accelerator ?? 'CPU')} · est.{' '}
                                       {job.estimated_cu.toFixed(3)} CU ·{' '}
                                       {formatCleanupState(job.runtime_cleanup_state, locale)}
@@ -1515,30 +1515,30 @@ export const App: React.FC = () => {
                       {/* Rate Reference */}
                       <Card className="px-4 py-3.5">
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2.5">
-                          <h2 className="text-xs font-semibold text-ink">
+                          <h2 className="text-sm font-semibold text-ink">
                             {locale === 'zh'
                               ? 'Colab 加速器参考费率'
                               : 'Colab Accelerator Rate Reference'}
                           </h2>
-                          <span className="font-mono text-[11px] text-muted">
+                          <span className="font-mono text-[13px] text-muted">
                             {locale === 'zh' ? '实际扣费以 Google 实时计费为准' : 'Live metering by Google'}
                           </span>
                         </div>
-                        <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono text-xs tabular">
+                        <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono text-sm tabular">
                           <div>
-                            <div className="text-[11px] text-muted">CPU</div>
+                            <div className="text-[13px] text-muted">CPU</div>
                             <div className="mt-0.5 font-medium text-ink">0.10 CU/hr</div>
                           </div>
                           <div>
-                            <div className="text-[11px] text-muted">NVIDIA T4</div>
+                            <div className="text-[13px] text-muted">NVIDIA T4</div>
                             <div className="mt-0.5 font-medium text-ink">1.96 CU/hr</div>
                           </div>
                           <div>
-                            <div className="text-[11px] text-muted">NVIDIA L4</div>
+                            <div className="text-[13px] text-muted">NVIDIA L4</div>
                             <div className="mt-0.5 font-medium text-ink">4.82 CU/hr</div>
                           </div>
                           <div>
-                            <div className="text-[11px] text-muted">NVIDIA A100</div>
+                            <div className="text-[13px] text-muted">NVIDIA A100</div>
                             <div className="mt-0.5 font-medium text-ink">11.77 CU/hr</div>
                           </div>
                         </div>
@@ -1579,7 +1579,7 @@ export const App: React.FC = () => {
                               : 'Search Job ID, template, account (press /)'
                           }
                           aria-label={locale === 'zh' ? '搜索计算任务' : 'Search jobs'}
-                          className="h-9 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                          className="h-10 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                         />
                       </div>
 
@@ -1588,7 +1588,7 @@ export const App: React.FC = () => {
                           value={jobStatusFilter}
                           onChange={(e) => setJobStatusFilter(e.target.value)}
                           aria-label={locale === 'zh' ? '按状态筛选' : 'Filter by status'}
-                          className="h-9 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                          className="h-10 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                         >
                           <option value="all">{locale === 'zh' ? '全部状态' : 'All Status'}</option>
                           {[
@@ -1614,7 +1614,7 @@ export const App: React.FC = () => {
                           value={jobAccountFilter}
                           onChange={(e) => setJobAccountFilter(e.target.value)}
                           aria-label={locale === 'zh' ? '按账号筛选' : 'Filter by account'}
-                          className="h-9 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                          className="h-10 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                         >
                           <option value="all">{locale === 'zh' ? '全部账号' : 'All Accounts'}</option>
                           {accounts.map((a) => (
@@ -1631,7 +1631,7 @@ export const App: React.FC = () => {
                           value={jobTemplateFilter}
                           onChange={(e) => setJobTemplateFilter(e.target.value)}
                           aria-label={locale === 'zh' ? '按模板筛选' : 'Filter by template'}
-                          className="h-9 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                          className="h-10 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                         >
                           <option value="all">{locale === 'zh' ? '全部模板' : 'All Templates'}</option>
                           {templates.map((tpl) => (
@@ -1643,7 +1643,7 @@ export const App: React.FC = () => {
                         <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                       </div>
 
-                      <span className="ml-auto font-mono text-[11px] text-muted tabular">
+                      <span className="ml-auto font-mono text-[13px] text-muted tabular">
                         {jobsPageTotal}/{totalJobsCount}
                         {jobsPageQ.dataUpdatedAt > 0 &&
                           ` · ${new Date(jobsPageQ.dataUpdatedAt).toLocaleTimeString()}`}
@@ -1708,7 +1708,7 @@ export const App: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => setSelectedJobId(job.id)}
-                                  className="font-mono text-xs font-semibold text-brand hover:underline cursor-pointer"
+                                  className="font-mono text-sm font-semibold text-brand hover:underline cursor-pointer"
                                 >
                                   {job.id.slice(0, 8)} · {job.template_name ?? 'custom-script'}
                                 </button>
@@ -1716,7 +1716,7 @@ export const App: React.FC = () => {
                                   {formatJobStatus(job.status, locale)}
                                 </Badge>
                               </div>
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted font-mono tabular">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted font-mono tabular">
                                 <span>
                                   {String(job.payload.accelerator ?? 'CPU')} ·{' '}
                                   {job.estimated_cu.toFixed(3)} CU
@@ -1731,7 +1731,7 @@ export const App: React.FC = () => {
 
                         {/* Desktop Table (>= md) */}
                         <div className="hidden md:block overflow-x-auto">
-                          <table className="w-full text-left text-xs">
+                          <table className="w-full text-left text-sm">
                             <thead className="border-b border-hairline bg-subtle/40 text-muted">
                               <tr>
                                 <th className="px-5 py-3 font-medium">Job ID</th>
@@ -1846,12 +1846,12 @@ export const App: React.FC = () => {
                           >
                             <div className="min-w-0">
                               <div className="flex items-center gap-2">
-                                <span className="font-mono text-xs font-semibold text-ink truncate">
+                                <span className="font-mono text-sm font-semibold text-ink truncate">
                                   {rt.provider_runtime_id ?? rt.attempt_token}
                                 </span>
                                 <Badge tone="neutral">{rt.accelerator}</Badge>
                               </div>
-                              <div className="mt-1 font-mono text-[11px] text-muted">
+                              <div className="mt-1 font-mono text-[13px] text-muted">
                                 account: {rt.account_id} · token: {rt.attempt_token}
                               </div>
                             </div>
@@ -1904,7 +1904,7 @@ export const App: React.FC = () => {
                       {providers.map((p) => (
                         <Card key={p.name} className="p-4 space-y-2.5">
                           <div className="flex items-center justify-between">
-                            <span className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
+                            <span className="font-mono text-sm font-semibold uppercase tracking-wider text-ink">
                               {p.name}
                             </span>
                             <Badge tone="ok" mono={false}>
@@ -1915,7 +1915,7 @@ export const App: React.FC = () => {
                             {p.accelerators.map((accName) => (
                               <span
                                 key={accName}
-                                className="rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-muted"
+                                className="rounded-md border border-hairline bg-canvas px-2 py-0.5 font-mono text-xs text-muted"
                               >
                                 {accName}
                               </span>
@@ -1928,7 +1928,7 @@ export const App: React.FC = () => {
 
                   <Card className="p-4 space-y-3">
                     {!hasAdminScope ? (
-                      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-secondary">
+                      <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-secondary">
                         <span>
                           {locale === 'zh'
                             ? '当前连接的 API Key 缺少 admin 作用域，无法登记或解冻账号。请更换为 Admin Key（.bootstrap_api_key）。'
@@ -1987,7 +1987,7 @@ export const App: React.FC = () => {
                             value={newAccProvider}
                             onChange={(e) => setNewAccProvider(e.target.value)}
                             aria-label="Compute Provider"
-                            className="h-9 w-full sm:w-32 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                            className="h-10 w-full sm:w-32 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                           >
                             {(providers.length > 0
                               ? providers.map((p) => p.name)
@@ -2004,13 +2004,13 @@ export const App: React.FC = () => {
                           value={newAccId}
                           onChange={(e) => setNewAccId(e.target.value)}
                           placeholder="Account ID (e.g. my-colab)"
-                          className="h-9 w-full sm:w-56 rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                          className="h-10 w-full sm:w-60 rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                         />
                         <input
                           value={newAccLabel}
                           onChange={(e) => setNewAccLabel(e.target.value)}
                           placeholder="Label (e.g. My Colab Account / Local GPU)"
-                          className="h-9 flex-1 rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                          className="h-10 flex-1 rounded-xl border border-hairline bg-canvas px-3 text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                         />
                         <Button type="submit" variant="primary">
                           <Plus className="h-3.5 w-3.5" />
@@ -2028,12 +2028,12 @@ export const App: React.FC = () => {
                               ? 'RunPod API Key（rpa_...，加密写入 AES-256-GCM Vault，不入库）'
                               : 'RunPod API Key (rpa_..., encrypted into AES-256-GCM Vault)'
                           }
-                          className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         />
                       )}
 
                       {newAccProvider === 'ssh' && (
-                        <p className="font-mono text-[11px] text-muted">
+                        <p className="font-mono text-[13px] text-muted">
                           {locale === 'zh'
                             ? '提示：为避免私钥经过浏览器，SSH 私钥与 known_hosts 请使用 CLI：colab-casa accounts create <id> <label> --provider ssh --credentials-file ssh.json'
                             : 'Tip: Register SSH credentials via CLI: colab-casa accounts create <id> <label> --provider ssh --credentials-file ssh.json'}
@@ -2043,7 +2043,7 @@ export const App: React.FC = () => {
                     )}
 
                     {lastCreatedColabAcc && (
-                      <div className="rounded-md border border-hairline bg-canvas p-3 space-y-2 text-xs">
+                      <div className="rounded-md border border-hairline bg-canvas p-3 space-y-2 text-sm">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-medium text-ink">
                             {locale === 'zh'
@@ -2059,7 +2059,7 @@ export const App: React.FC = () => {
                           </button>
                         </div>
                         <div className="flex items-center gap-2">
-                          <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink">
+                          <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[13px] text-ink">
                             colab-casa accounts auth {lastCreatedColabAcc}
                           </code>
                           <Button
@@ -2105,15 +2105,15 @@ export const App: React.FC = () => {
                             >
                               <div className="min-w-0">
                                 <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs font-semibold text-ink">
+                                  <span className="font-mono text-sm font-semibold text-ink">
                                     {acc.id}
                                   </span>
                                   <Badge tone="neutral">{acc.provider}</Badge>
-                                  <span className="truncate text-xs text-secondary">
+                                  <span className="truncate text-sm text-secondary">
                                     {acc.label}
                                   </span>
                                 </div>
-                                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted tabular">
+                                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[13px] text-muted tabular">
                                   <span>
                                     {locale === 'zh' ? '可用余额：' : 'Balance: '}
                                     {acc.cu_balance !== null
@@ -2246,7 +2246,7 @@ export const App: React.FC = () => {
             <div className="flex items-center justify-between border-b border-hairline px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <Keyboard className="h-4 w-4 text-brand" weight="duotone" />
-                <h2 id="shortcuts-modal-title" className="text-sm font-semibold text-ink">
+                <h2 id="shortcuts-modal-title" className="text-[15px] font-semibold text-ink">
                   {locale === 'zh' ? '键盘快捷键' : 'Keyboard Shortcuts'}
                 </h2>
               </div>
@@ -2259,7 +2259,7 @@ export const App: React.FC = () => {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-5 space-y-2.5 text-xs">
+            <div className="p-5 space-y-2.5 text-sm">
               {[
                 { key: '/', desc: locale === 'zh' ? '跳转任务列表并聚焦搜索' : 'Jump to Jobs & focus search' },
                 { key: 'r', desc: locale === 'zh' ? '刷新当前页面数据' : 'Refresh current data' },
@@ -2271,12 +2271,12 @@ export const App: React.FC = () => {
                   className="flex items-center justify-between gap-4 py-1 border-b border-hairline/60 last:border-b-0"
                 >
                   <span className="text-secondary">{item.desc}</span>
-                  <kbd className="rounded border border-hairline bg-subtle px-2 py-0.5 font-mono text-[11px] font-semibold text-ink">
+                  <kbd className="rounded border border-hairline bg-subtle px-2 py-0.5 font-mono text-[13px] font-semibold text-ink">
                     {item.key}
                   </kbd>
                 </div>
               ))}
-              <p className="pt-1 text-[11px] text-muted">
+              <p className="pt-1 text-[13px] text-muted">
                 {locale === 'zh'
                   ? '输入框聚焦时自动禁用快捷键；计费确认与危险操作不设单键触发。'
                   : 'Disabled while typing in inputs; cost-bearing & destructive actions have no single-key triggers.'}
