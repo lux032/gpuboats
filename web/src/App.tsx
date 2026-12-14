@@ -5,7 +5,6 @@ import {
   CheckCircle,
   Copy,
   Cpu,
-  Cube,
   Key,
   Keyboard,
   List,
@@ -35,7 +34,6 @@ import {
   RECIPES,
 } from './components/QuickStartView';
 import {
-  GRID_PAGE_SIZES,
   Pagination,
   TABLE_PAGE_SIZES,
   useClientPagination,
@@ -51,7 +49,6 @@ import {
 } from './components/ui/primitives';
 import {
   type A2UIActionEvent,
-  type A2UIComponentNode,
   A2UIMessageProcessor,
   type A2UISurfaceState,
 } from './lib/a2ui';
@@ -78,7 +75,6 @@ type NavKey =
   | 'overview'
   | 'endpoints'
   | 'jobs'
-  | 'templates'
   | 'runtimes'
   | 'accounts'
   | 'integrations';
@@ -284,145 +280,6 @@ function buildOverviewA2UISurface(
   return proc.getSurface('overview_agent_surface')!;
 }
 
-function buildTemplateA2UISurface(
-  tpl: TemplateInfo,
-  locale: Locale,
-  dataModel: Record<string, unknown>
-): A2UISurfaceState {
-  const proc = new A2UIMessageProcessor();
-  const schemaProps = tpl.parameters_schema.properties ?? {};
-  const fieldIds: string[] = [];
-  const dynamicNodes: A2UIComponentNode[] = [];
-
-  for (const [key, prop] of Object.entries(schemaProps)) {
-    const fid = `param_${key}`;
-    fieldIds.push(fid);
-    const ftype =
-      prop.type === 'boolean'
-        ? 'boolean'
-        : prop.type === 'integer' || prop.type === 'number'
-          ? 'number'
-          : 'text';
-    dynamicNodes.push({
-      id: fid,
-      type: 'FormField',
-      props: {
-        bind: key,
-        label: key,
-        fieldType: ftype,
-        placeholder: prop.default !== undefined ? String(prop.default) : `Enter ${key}`,
-      },
-    });
-  }
-
-  const acc = String(dataModel.__accelerator ?? tpl.recommended_accelerators[0] ?? 'T4');
-  const timeoutS = Number(dataModel.__timeout ?? tpl.default_timeout_seconds);
-  const rate = tpl.estimated_cu_per_hour[acc] ?? 0;
-  const estCu = (rate * (timeoutS / 3600)).toFixed(4);
-
-  proc.processMessage({
-    type: 'createSurface',
-    surfaceId: `template_${tpl.name}`,
-    rootId: 'root',
-    catalogVersion: 'colab-casa/v1',
-    dataModel: {
-      __accelerator: acc,
-      __timeout: timeoutS,
-      __budget: 2.0,
-      __estCu: estCu,
-      __sha: tpl.content_sha256.slice(0, 16),
-      ...dataModel,
-    },
-    components: [
-      {
-        id: 'root',
-        type: 'Column',
-        props: { gap: 'md' },
-        children: [
-          'hdr',
-          'desc',
-          'strip',
-          'div1',
-          'f_acc',
-          'f_to',
-          'f_budget',
-          ...fieldIds,
-          'submit',
-        ],
-      },
-      {
-        id: 'hdr',
-        type: 'Row',
-        props: { justify: 'between' },
-        children: ['title', 'ver'],
-      },
-      { id: 'title', type: 'Heading', props: { level: 2, text: tpl.name } },
-      { id: 'ver', type: 'Badge', props: { label: `v${tpl.version}`, tone: 'ok' } },
-      { id: 'desc', type: 'Text', props: { tone: 'muted', text: tpl.description } },
-      {
-        id: 'strip',
-        type: 'MetricStrip',
-        props: {
-          items: [
-            {
-              label: locale === 'zh' ? '预估最大消耗' : 'Est. Max CU',
-              value: '$.__estCu',
-              unit: 'CU',
-            },
-            { label: 'SHA-256', value: '$.__sha' },
-          ],
-        },
-      },
-      { id: 'div1', type: 'Divider' },
-      {
-        id: 'f_acc',
-        type: 'FormField',
-        props: {
-          bind: '__accelerator',
-          label: locale === 'zh' ? '目标加速器' : 'Accelerator',
-          fieldType: 'select',
-          options: Object.keys(tpl.estimated_cu_per_hour),
-        },
-      },
-      {
-        id: 'f_to',
-        type: 'FormField',
-        props: {
-          bind: '__timeout',
-          label: locale === 'zh' ? '超时（秒）' : 'Timeout (seconds)',
-          fieldType: 'number',
-        },
-      },
-      {
-        id: 'f_budget',
-        type: 'FormField',
-        props: {
-          bind: '__budget',
-          label: locale === 'zh' ? 'CU 预算上限' : 'Max CU Budget',
-          fieldType: 'number',
-        },
-      },
-      ...dynamicNodes,
-      {
-        id: 'submit',
-        type: 'ActionButton',
-        props: {
-          actionId: 'run_selected_template',
-          label: locale === 'zh' ? '运行模板任务' : 'Launch Template Job',
-          confirmLabel:
-            locale === 'zh'
-              ? `确认以 ${acc}（预估 ≤ ${estCu} CU）启动 ${tpl.name}？`
-              : `Confirm launching ${tpl.name} on ${acc} (est. <= ${estCu} CU)?`,
-          requiresConfirmation: true,
-          variant: 'primary',
-        },
-      },
-    ],
-  });
-
-  return proc.getSurface(`template_${tpl.name}`)!;
-}
-
 export const App: React.FC = () => {
   const qc = useQueryClient();
   const isFetchingAny = useIsFetching() > 0;
@@ -477,14 +334,7 @@ export const App: React.FC = () => {
   const [copiedAccCmd, setCopiedAccCmd] = useState(false);
   const [toast, setToast] = useState<{ tone: 'ok' | 'danger'; msg: string } | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const [selectedTemplateName, setSelectedTemplateName] = useState<string>('embedding-batch');
   const [overviewData, setOverviewData] = useState<Record<string, unknown>>({});
-  const [templateFormData, setTemplateFormData] = useState<Record<string, unknown>>({
-    model_name: 'BAAI/bge-small-zh-v1.5',
-    batch_size: 16,
-    normalize: true,
-    top_k: 10,
-  });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [newAccId, setNewAccId] = useState('');
   const [newAccLabel, setNewAccLabel] = useState('');
@@ -500,7 +350,6 @@ export const App: React.FC = () => {
   const [endpointPrefill, setEndpointPrefill] = useState<EndpointPrefill | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const jobSearchRef = useRef<HTMLInputElement | null>(null);
-  const templatesTopRef = useRef<HTMLDivElement | null>(null);
   const shortcutsRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(shortcutsRef, shortcutsOpen);
 
@@ -720,7 +569,6 @@ export const App: React.FC = () => {
   );
 
   const overviewJobsPagination = useClientPagination(jobs, 10, TABLE_PAGE_SIZES);
-  const templatesPagination = useClientPagination(templates, 12, GRID_PAGE_SIZES);
   const runtimesPagination = useClientPagination(runtimes, 10, TABLE_PAGE_SIZES);
   const accountsPagination = useClientPagination(accounts, 10, TABLE_PAGE_SIZES);
 
@@ -847,9 +695,6 @@ export const App: React.FC = () => {
     qc.clear();
   };
 
-  const activeTemplate =
-    templates.find((x) => x.name === selectedTemplateName) ?? templates[0] ?? null;
-
   const handleA2UIAction = async (ev: A2UIActionEvent) => {
     setBusyAction(ev.actionId);
     try {
@@ -881,28 +726,6 @@ export const App: React.FC = () => {
         notify('ok', `Job ${created.id.slice(0, 8)} queued`);
         setSelectedJobId(created.id);
         await refreshAll();
-      } else if (ev.actionId === 'run_selected_template') {
-        const tpl = activeTemplate;
-        if (!tpl) return;
-        const schemaKeys = Object.keys(tpl.parameters_schema.properties ?? {});
-        const params: Record<string, unknown> = {};
-        for (const k of schemaKeys) {
-          if (ev.dataModel[k] !== undefined && ev.dataModel[k] !== '') {
-            params[k] = ev.dataModel[k];
-          }
-        }
-        const created = await client.runTemplate(tpl.name, {
-          account_id: primaryAcc,
-          idempotency_key: `tpl-${tpl.name}-${Date.now()}`,
-          accelerator: String(ev.dataModel.__accelerator ?? 'T4'),
-          params,
-          timeout_seconds: Number(ev.dataModel.__timeout ?? tpl.default_timeout_seconds),
-          max_cu_budget: Number(ev.dataModel.__budget ?? 2.0),
-        });
-        notify('ok', `Template job ${created.id.slice(0, 8)} queued`);
-        setSelectedJobId(created.id);
-        setNav('jobs');
-        await refreshAll();
       }
     } catch (err) {
       notify('danger', err instanceof Error ? err.message : String(err));
@@ -914,14 +737,6 @@ export const App: React.FC = () => {
   const overviewSurface = useMemo(
     () => buildOverviewA2UISurface(templates, jobs, accounts.length, locale, overviewData),
     [templates, jobs, accounts.length, locale, overviewData]
-  );
-
-  const templateSurface = useMemo(
-    () =>
-      activeTemplate
-        ? buildTemplateA2UISurface(activeTemplate, locale, templateFormData)
-        : null,
-    [activeTemplate, locale, templateFormData]
   );
 
   const primaryNavItems: Array<{ key: NavKey; label: string; count?: number }> = [
@@ -945,11 +760,6 @@ export const App: React.FC = () => {
 
   const secondaryNavItems: Array<{ key: NavKey; label: string; count?: number }> = [
     { key: 'overview', label: t.nav.overview },
-    {
-      key: 'templates',
-      label: t.nav.templates,
-      count: enabled && !authError ? templates.length : undefined,
-    },
     {
       key: 'runtimes',
       label: t.nav.runtimes,
@@ -1747,103 +1557,6 @@ export const App: React.FC = () => {
                         busyActionId={busyAction}
                       />
                     </div>
-                  </div>
-                </div>
-              )}
-
-              {/* TEMPLATES */}
-              {nav === 'templates' && (
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start animate-panel">
-                  <div ref={templatesTopRef} className="lg:col-span-5 space-y-2.5">
-                    {templatesQ.isLoading ? (
-                      <Card className="p-4 space-y-2.5">
-                        <div className="h-16 rounded bg-subtle animate-pulse" />
-                        <div className="h-16 rounded bg-subtle animate-pulse" />
-                      </Card>
-                    ) : templates.length === 0 ? (
-                      <Card>
-                        <EmptyState
-                          compact
-                          icon={<Cube className="h-4 w-4" />}
-                          title={locale === 'zh' ? '无可用模板' : 'No Templates'}
-                          description={t.empty.templates}
-                        />
-                      </Card>
-                    ) : (
-                      <>
-                        {templatesPagination.pageItems.map((tpl) => {
-                          const selected = activeTemplate?.name === tpl.name;
-                          return (
-                            <button
-                              key={tpl.name}
-                              type="button"
-                              onClick={() => setSelectedTemplateName(tpl.name)}
-                              className={`w-full text-left rounded-lg border p-4 transition-colors cursor-pointer ${
-                                selected
-                                  ? 'border-brand bg-brand-soft/45'
-                                  : 'border-hairline bg-surface hover:border-border-strong hover:bg-subtle/40'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-mono text-xs font-semibold text-ink">
-                                  {tpl.name}
-                                </span>
-                                <Badge tone={selected ? 'brand' : 'neutral'}>v{tpl.version}</Badge>
-                              </div>
-                              <p className="mt-1.5 text-xs text-muted leading-relaxed">
-                                {tpl.description}
-                              </p>
-                              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                                {tpl.recommended_accelerators.map((acc) => (
-                                  <span
-                                    key={acc}
-                                    className="rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-secondary"
-                                  >
-                                    {acc}
-                                  </span>
-                                ))}
-                              </div>
-                            </button>
-                          );
-                        })}
-                        <Pagination
-                          page={templatesPagination.page}
-                          pageSize={templatesPagination.pageSize}
-                          totalItems={templatesPagination.totalItems}
-                          onPageChange={templatesPagination.setPage}
-                          onPageSizeChange={templatesPagination.setPageSize}
-                          pageSizeOptions={templatesPagination.pageSizeOptions}
-                          locale={locale}
-                          variant="standalone"
-                          testId="pagination-templates"
-                          scrollTargetRef={templatesTopRef}
-                        />
-                      </>
-                    )}
-                  </div>
-
-                  <div className="lg:col-span-7">
-                    {templateSurface ? (
-                      <A2UISurface
-                        key={templateSurface.surfaceId}
-                        surface={templateSurface}
-                        locale={locale}
-                        onDataChange={(k, v) =>
-                          setTemplateFormData((prev) => ({ ...prev, [k]: v }))
-                        }
-                        onAction={handleA2UIAction}
-                        busyActionId={busyAction}
-                      />
-                    ) : (
-                      <Card>
-                        <EmptyState
-                          compact
-                          icon={<Cube className="h-4 w-4" />}
-                          title={locale === 'zh' ? '选择左侧模板' : 'Select a Template'}
-                          description={t.empty.templates}
-                        />
-                      </Card>
-                    )}
                   </div>
                 </div>
               )}

@@ -111,6 +111,7 @@ export interface TemplateInfo {
       string,
       {
         type?: string;
+        enum?: string[];
         default?: unknown;
         minimum?: number;
         maximum?: number;

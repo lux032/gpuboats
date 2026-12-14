@@ -8,6 +8,7 @@ import {
   CheckCircle,
   Copy,
   Cpu,
+  Cube,
   Database,
   FileText,
   FilmStrip,
@@ -108,7 +109,7 @@ const GPU_CU_PER_HOUR: Record<string, number> = {
 function formatEst15MinCu(gpu: string): string {
   const rate = GPU_CU_PER_HOUR[gpu] ?? 4.82;
   const cu15 = (rate * 15) / 60;
-  return `~${cu15.toFixed(1)} CU/15m`;
+  return cu15 < 0.1 ? `~${cu15.toFixed(2)} CU/15m` : `~${cu15.toFixed(1)} CU/15m`;
 }
 
 interface CatalogModelCard {
@@ -1438,7 +1439,48 @@ export const RECIPES: RecipeCard[] = [
     descZh: '高速 GPU 语音识别，直接产出带精确时间戳的 JSONL 与标准 SRT 字幕文件。',
     descEn: 'Accelerated GPU speech-to-text outputting timestamped JSONL and SRT subtitles.',
   },
+  {
+    template: 'llm-eval-arena',
+    taskType: 'llm',
+    requiresInput: true,
+    expectedInputName: 'eval_prompts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段，自动依次运行模型 A 与模型 B 并输出对比报告',
+    formatHintEn: 'UTF-8 JSONL with prompt field; evaluates Model A & Model B side by side',
+    defaultModel: 'Qwen/Qwen3.5-9B',
+    defaultQuant: 'awq-4bit',
+    icon: Scales,
+    tags: ['A/B 评测', 'vLLM', 'L4 / A100'],
+    titleZh: '双模型 A/B 盲测对比 (Eval Arena)',
+    titleEn: 'Side-by-Side LLM Eval Arena',
+    descZh: '在同一批提示词上顺序评测两款开源大模型，自动输出 eval_report.md 对比报告。',
+    descEn: 'Run two open LLMs sequentially on your prompt set and export eval_report.md.',
+  },
+  {
+    template: 'gpu-smoke-test',
+    taskType: 'embedding',
+    requiresInput: false,
+    defaultModel: '',
+    defaultQuant: 'fp16',
+    icon: TerminalWindow,
+    tags: ['免输入', '连通性烟测', 'CPU / T4'],
+    titleZh: '显卡与算力环境连通烟测',
+    titleEn: 'GPU & Runtime Smoke Test',
+    descZh: '无需上传任何文件，2 分钟内低成本验证远端 CPU/GPU 分配、CUDA 可用性与产物回传。',
+    descEn: 'Zero-input 2-minute check verifying remote CPU/GPU allocation, CUDA, and artifact download.',
+  },
 ];
+
+interface JsonSchemaProperty {
+  type?: string;
+  description?: string;
+  enum?: string[];
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+}
 
 interface TemplateInputState {
   artifactId: string;
@@ -1527,16 +1569,48 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const catalogTopRef = useRef<HTMLDivElement | null>(null);
   const [moeEngine, setMoeEngine] = useState<'strata' | 'magnitude'>('strata');
-  const [moePack, setMoePack] = useState<'balanced' | 'compact'>('balanced');
+  const [moePack, setMoePack] = useState<'balanced' | 'compact' | 'ultra'>('balanced');
+  const [extraParamsByTemplate, setExtraParamsByTemplate] = useState<
+    Record<string, Record<string, unknown>>
+  >({});
   const [copiedModelId, setCopiedModelId] = useState(false);
   const [confirmingLaunch, setConfirmingLaunch] = useState(false);
   const step = draft.step;
   const setStep = (s: 1 | 2 | 3) => onDraftChange({ step: s });
+
+  // Merge all 14 curated recipes + auto-discover any custom backend templates
+  const allRecipes = useMemo<RecipeCard[]>(() => {
+    const known = new Set(RECIPES.map((r) => r.template));
+    const extras: RecipeCard[] = [];
+    for (const tpl of templates) {
+      if (known.has(tpl.name)) continue;
+      const schemaProps = (tpl.parameters_schema.properties ?? {}) as Record<
+        string,
+        JsonSchemaProperty
+      >;
+      const defaultModelProp = schemaProps.model_name?.default;
+      extras.push({
+        template: tpl.name,
+        taskType: 'llm',
+        requiresInput: tpl.expected_inputs.length > 0,
+        expectedInputName: tpl.expected_inputs[0]?.filename,
+        defaultModel: typeof defaultModelProp === 'string' ? defaultModelProp : '',
+        defaultQuant: 'fp16',
+        icon: Cube,
+        tags: [`v${tpl.version}`, ...tpl.recommended_accelerators.slice(0, 2)],
+        titleZh: tpl.name,
+        titleEn: tpl.name,
+        descZh: tpl.description,
+        descEn: tpl.description,
+      });
+    }
+    return [...RECIPES, ...extras];
+  }, [templates]);
+
   const selectedRecipe = useMemo(
-    () => RECIPES.find((r) => r.template === draft.template) ?? RECIPES[0],
-    [draft.template]
+    () => allRecipes.find((r) => r.template === draft.template) ?? allRecipes[0],
+    [allRecipes, draft.template]
   );
-  const setSelectedRecipe = (rec: RecipeCard) => onDraftChange({ template: rec.template });
   const modelId = draft.modelId;
   const setModelId = (v: string) => onDraftChange({ modelId: v });
   const modelBId = draft.modelBId;
@@ -1584,6 +1658,70 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     () => templates.find((tpl) => tpl.name === selectedRecipe.template) ?? null,
     [templates, selectedRecipe.template]
   );
+
+  const schemaProps = useMemo(
+    () =>
+      ((activeTemplateInfo?.parameters_schema.properties ?? {}) as Record<
+        string,
+        JsonSchemaProperty
+      >),
+    [activeTemplateInfo]
+  );
+  const schemaRequired = useMemo(
+    () => new Set(activeTemplateInfo?.parameters_schema.required ?? []),
+    [activeTemplateInfo]
+  );
+  const hasModelParam = useMemo(() => {
+    const keys = Object.keys(schemaProps);
+    if (keys.length === 0) {
+      return selectedRecipe.template !== 'gpu-smoke-test' && selectedRecipe.template !== 'ocr-pdf-parsing';
+    }
+    return (
+      keys.includes('model_name') ||
+      keys.includes('model_a') ||
+      keys.includes('model_size')
+    );
+  }, [schemaProps, selectedRecipe.template]);
+
+  const extraSchemaFields = useMemo(() => {
+    const managedKeys = new Set<string>(['model_name', 'model_a', 'model_b']);
+    if (
+      selectedRecipe.template === 'llm-batch-inference' ||
+      selectedRecipe.template === 'llm-eval-arena' ||
+      selectedRecipe.template === 'translation-batch'
+    ) {
+      managedKeys.add('quantization');
+    }
+    if (selectedRecipe.template === 'whisper-transcription') {
+      managedKeys.add('model_size');
+    }
+    if (selectedRecipe.template === 'moe-tiered-inference') {
+      managedKeys.add('engine');
+      managedKeys.add('pack');
+    }
+    if (selectedRecipe.template === 'ocr-pdf-parsing') {
+      managedKeys.add('dpi');
+    }
+    return Object.entries(schemaProps)
+      .filter(([key]) => !managedKeys.has(key))
+      .map(([key, spec]) => ({
+        key,
+        spec,
+        required: schemaRequired.has(key),
+      }));
+  }, [schemaProps, schemaRequired, selectedRecipe.template]);
+
+  const currentExtraParams = extraParamsByTemplate[selectedRecipe.template] ?? {};
+  const setExtraParam = (key: string, value: unknown) => {
+    setExtraParamsByTemplate((prev) => ({
+      ...prev,
+      [selectedRecipe.template]: {
+        ...(prev[selectedRecipe.template] ?? {}),
+        [key]: value,
+      },
+    }));
+    setLaunchError(null);
+  };
 
   // Align timeout & allowed accelerators with backend RunTemplateRequest & TemplateInfo
   const maxMinutes = useMemo(() => {
@@ -1653,7 +1791,21 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     setLaunchError(null);
     try {
       let res: EstimateFitResponse;
-      if (selectedRecipe.template === 'ocr-pdf-parsing') {
+      if (selectedRecipe.template === 'gpu-smoke-test' || (!hasModelParam && !modelId.trim())) {
+        res = await client.estimateModelFit({
+          params_b: 0.05,
+          quantization: 'fp16',
+          task_type: 'ocr',
+          context_length: 512,
+          estimated_minutes: minutes,
+          fetch_hf: false,
+        });
+        setEstimateNote(
+          locale === 'zh'
+            ? '轻量化连通性模板：几乎不占用显存，推荐按需使用 CPU (0.10 CU/小时) 或 T4 快速验通。'
+            : 'Lightweight diagnostic template: negligible VRAM usage; CPU (0.10 CU/hr) or T4 recommended.'
+        );
+      } else if (selectedRecipe.template === 'ocr-pdf-parsing') {
         const hasModel = Boolean(modelId.trim());
         res = await client.estimateModelFit(
           hasModel
@@ -1732,6 +1884,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       setEstimateStale(false);
       if (
         !acceleratorTouched &&
+        selectedRecipe.template !== 'gpu-smoke-test' &&
         res.recommended_accelerator &&
         allowedAccelerators.includes(res.recommended_accelerator)
       ) {
@@ -1805,6 +1958,17 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           : `Preflight estimate (${backendEstCu} CU) exceeds hard budget cap (${maxCu.toFixed(1)} CU)`
       );
     }
+    for (const f of extraSchemaFields) {
+      if (!f.required) continue;
+      const raw = currentExtraParams[f.key] ?? f.spec.default;
+      if (raw === undefined || raw === null || String(raw).trim() === '') {
+        items.push(
+          locale === 'zh'
+            ? `高级选项中必填参数 ${f.key} 尚未填写`
+            : `Required template parameter "${f.key}" is empty in Advanced Options`
+        );
+      }
+    }
     return items;
   }, [
     activeAccount,
@@ -1816,6 +1980,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     budgetExceeded,
     backendEstCu,
     maxCu,
+    extraSchemaFields,
+    currentExtraParams,
     locale,
   ]);
 
@@ -1874,21 +2040,55 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       const snapOcrDpi = ocrDpi;
 
       const llmQuant = snapQuant === 'awq-4bit' ? 'awq' : snapQuant === 'fp8' ? 'fp8' : 'auto';
-      let params: Record<string, unknown>;
-      if (snapTemplate === 'llm-batch-inference') {
-        params = { model_name: snapModelA, quantization: llmQuant };
+      const params: Record<string, unknown> = {};
+      if (snapTemplate === 'gpu-smoke-test') {
+        // zero parameters required
+      } else if (snapTemplate === 'llm-batch-inference' || snapTemplate === 'translation-batch') {
+        params.model_name = snapModelA;
+        params.quantization = llmQuant;
       } else if (snapTemplate === 'moe-tiered-inference') {
-        params = { model_name: snapModelA, engine: moeEngine, pack: moePack };
-      } else if (snapTemplate === 'tts-batch') {
-        params = { model_name: snapModelA, voice: 'default', language: locale === 'zh' ? 'zh' : 'auto' };
+        params.model_name = snapModelA;
+        params.engine = moeEngine;
+        params.pack = moePack;
       } else if (snapTemplate === 'llm-eval-arena') {
-        params = { model_a: snapModelA, model_b: snapModelB, quantization: llmQuant };
+        params.model_a = snapModelA;
+        params.model_b = snapModelB;
+        params.quantization = llmQuant;
       } else if (snapTemplate === 'whisper-transcription') {
-        params = { model_size: snapWhisper };
+        params.model_size = snapWhisper;
       } else if (snapTemplate === 'ocr-pdf-parsing') {
-        params = { dpi: snapOcrDpi };
-      } else {
-        params = { model_name: snapModelA };
+        params.dpi = snapOcrDpi;
+      } else if (Object.keys(schemaProps).length === 0 || Object.hasOwn(schemaProps, 'model_name')) {
+        if (snapModelA.trim()) {
+          params.model_name = snapModelA.trim();
+        }
+      }
+
+      // Merge any extra template schema parameters edited by the user (or required defaults)
+      for (const field of extraSchemaFields) {
+        if (!Object.hasOwn(schemaProps, field.key)) continue;
+        const hasEdited = Object.hasOwn(currentExtraParams, field.key);
+        const val = hasEdited ? currentExtraParams[field.key] : field.spec.default;
+        if (val === undefined || val === null) continue;
+        if (field.spec.type === 'boolean') {
+          if (hasEdited || field.required) {
+            params[field.key] = Boolean(val);
+          }
+        } else if (field.spec.type === 'integer') {
+          if (val === '' || (!hasEdited && !field.required)) continue;
+          const n = Math.trunc(Number(val));
+          if (!Number.isNaN(n)) params[field.key] = n;
+        } else if (field.spec.type === 'number') {
+          if (val === '' || (!hasEdited && !field.required)) continue;
+          const n = Number(val);
+          if (!Number.isNaN(n)) params[field.key] = n;
+        } else {
+          const s = String(val).trim();
+          if (!s && !field.required) continue;
+          if (hasEdited || field.required) {
+            params[field.key] = s;
+          }
+        }
       }
 
       const job = await client.runTemplate(snapTemplate, {
@@ -1980,7 +2180,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     `${modelFilter}|${gpuFilter}|${searchQuery}`
   );
 
-  const recipesPagination = useClientPagination(RECIPES, 6, LEDGER_PAGE_SIZES);
+  const recipesPagination = useClientPagination(allRecipes, 6, LEDGER_PAGE_SIZES);
 
   const activeCatalogModel = useMemo(
     () => FULL_MODEL_CATALOG.find((m) => m.id === modelId) ?? null,
@@ -1991,6 +2191,30 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     () => accounts.find((a) => a.id === activeAccount) ?? null,
     [accounts, activeAccount]
   );
+
+  const selectRecipe = (rec: RecipeCard, advanceToStep2 = false) => {
+    const tplInfo = templates.find((t) => t.name === rec.template);
+    const preferredAcc = tplInfo?.recommended_accelerators[0] ?? 'T4';
+    const nextMinutes =
+      rec.template === 'gpu-smoke-test'
+        ? 3
+        : tplInfo
+          ? Math.max(2, Math.min(120, Math.round(tplInfo.default_timeout_seconds / 60)))
+          : 20;
+    onDraftChange({
+      template: rec.template,
+      modelId: rec.defaultModel,
+      quant: rec.defaultQuant,
+      accelerator: preferredAcc,
+      acceleratorTouched: false,
+      minutes: nextMinutes,
+      ...(advanceToStep2 ? { step: 2 } : {}),
+    });
+    setEstimate(null);
+    setEstimateNote(null);
+    setEstimateStale(false);
+    invalidateEstimate();
+  };
 
   const selectCatalogModel = (m: CatalogModelCard, advanceToStep2 = false) => {
     const isBurst = m.preferredGpu === 'A100' || m.preferredGpu === 'G4';
@@ -2019,6 +2243,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     setLaunchError(null);
     setConfirmingLaunch(false);
     setInputsByTemplate({});
+    setExtraParamsByTemplate({});
     setEstimate(null);
     setEstimateStale(false);
     setEstimateNote(null);
@@ -2036,21 +2261,26 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   };
 
   const step2GpuList = useMemo(() => {
-    const core = ['T4', 'L4', 'G4', 'A100'];
+    const recommendsCpu =
+      activeTemplateInfo?.recommended_accelerators.includes('CPU') ?? false;
+    const core = recommendsCpu ? ['CPU', 'T4', 'L4', 'A100'] : ['T4', 'L4', 'G4', 'A100'];
     const merged = core.filter((g) => allowedAccelerators.includes(g));
     for (const g of allowedAccelerators) {
-      if (!merged.includes(g) && g !== 'CPU') merged.push(g);
+      if (!merged.includes(g) && (recommendsCpu || g !== 'CPU')) merged.push(g);
     }
     if (merged.length === 0) return allowedAccelerators;
     return merged.slice(0, 4);
-  }, [allowedAccelerators]);
+  }, [allowedAccelerators, activeTemplateInfo]);
 
   const activeEstimateBar = useMemo(() => {
     const used = estimate?.total_vram_gb ?? null;
-    const cap = matchedEstimateAcc?.vram_gb ?? (accelerator === 'T4' ? 16 : accelerator === 'L4' ? 24 : accelerator === 'G4' ? 96 : accelerator === 'A100' ? 40 : 80);
+    const isCpu = accelerator === 'CPU';
+    const cap =
+      matchedEstimateAcc?.vram_gb ??
+      (isCpu ? 12 : accelerator === 'T4' ? 16 : accelerator === 'L4' ? 24 : accelerator === 'G4' ? 96 : accelerator === 'A100' ? 40 : 80);
     const pct = used !== null && cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
     const blocked = blockedAccelerators.has(accelerator);
-    return { used, cap, pct, blocked };
+    return { used, cap, pct, blocked, isCpu };
   }, [estimate, matchedEstimateAcc, accelerator, blockedAccelerators]);
 
   const hasActiveFilters = modelFilter !== 'all' || gpuFilter !== 'all' || searchQuery.trim().length > 0;
@@ -2172,8 +2402,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     }`}
                   >
                     {locale === 'zh'
-                      ? `场景 (${RECIPES.length})`
-                      : `Recipes (${RECIPES.length})`}
+                      ? `场景 (${allRecipes.length})`
+                      : `Recipes (${allRecipes.length})`}
                   </button>
                 </div>
               </div>
@@ -2365,7 +2595,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               className="border-t border-hairline divide-y divide-hairline"
               data-testid="recipe-catalog-grid"
             >
-              {recipesPagination.pageItems.map((rec) => {
+              {recipesPagination.pageItems.map((rec, idx) => {
                 const Icon = rec.icon;
                 const active = rec.template === selectedRecipe.template;
                 return (
@@ -2373,43 +2603,28 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     key={rec.template}
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
-                      setSelectedRecipe(rec);
-                      setModelId(rec.defaultModel);
-                      setQuant(rec.defaultQuant);
-                      setAcceleratorTouched(false);
-                      setEstimate(null);
-                      setEstimateNote(null);
-                      setEstimateStale(false);
-                      invalidateEstimate();
-                    }}
-                    onDoubleClick={() => {
-                      setSelectedRecipe(rec);
-                      setModelId(rec.defaultModel);
-                      setQuant(rec.defaultQuant);
-                      setAcceleratorTouched(false);
-                      setStep(2);
-                    }}
+                    data-recipe-card={rec.template}
+                    style={{ '--row-idx': idx } as React.CSSProperties}
+                    onClick={() => selectRecipe(rec, false)}
+                    onDoubleClick={() => selectRecipe(rec, true)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        setSelectedRecipe(rec);
-                        setModelId(rec.defaultModel);
-                        setQuant(rec.defaultQuant);
-                        setAcceleratorTouched(false);
-                        if (e.key === 'Enter') setStep(2);
+                        selectRecipe(rec, e.key === 'Enter');
                       }
                     }}
-                    className={`group relative flex min-h-[70px] items-center justify-between gap-4 px-6 sm:px-8 py-3.5 transition-colors cursor-pointer ${
-                      active ? 'bg-brand-soft/80' : 'bg-surface hover:bg-subtle/50'
+                    className={`animate-ledger-row group relative flex min-h-[72px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-3.5 transition-colors duration-150 cursor-pointer ${
+                      active ? 'bg-brand-soft/80' : 'bg-surface hover:bg-subtle/55'
                     }`}
                   >
-                    {active && (
-                      <span className="absolute left-0 top-0 bottom-0 w-[3px] bg-brand" />
-                    )}
+                    <span
+                      className={`absolute left-0 top-0 bottom-0 w-[3px] bg-brand transition-opacity duration-200 ${
+                        active ? 'opacity-100' : 'opacity-0 group-hover:opacity-25'
+                      }`}
+                    />
                     <div className="flex items-center gap-3.5 min-w-0 flex-1">
                       <div
-                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-transform duration-200 ease-out group-hover:scale-[1.04] ${
                           active
                             ? 'border-brand-border bg-brand-soft text-brand'
                             : 'border-hairline bg-subtle text-secondary'
@@ -2418,7 +2633,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         <Icon className="h-4 w-4" weight="duotone" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13.5px] font-semibold text-ink">
+                        <div className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
                           {locale === 'zh' ? rec.titleZh : rec.titleEn}
                         </div>
                         <p className="mt-0.5 truncate text-xs text-muted">
@@ -2426,28 +2641,30 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         </p>
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-4">
-                      <span className="hidden sm:inline font-mono text-[11px] text-muted">
+                    <div className="flex shrink-0 items-center gap-3 sm:gap-4">
+                      <span
+                        className={`hidden sm:inline font-mono text-[11px] transition-colors ${
+                          active
+                            ? 'text-brand font-medium'
+                            : 'text-muted/85 group-hover:text-secondary'
+                        }`}
+                      >
                         {rec.template}
                       </span>
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setSelectedRecipe(rec);
-                          setModelId(rec.defaultModel);
-                          setQuant(rec.defaultQuant);
-                          setAcceleratorTouched(false);
-                          setStep(2);
+                          selectRecipe(rec, true);
                         }}
-                        className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-brand transition-opacity cursor-pointer ${
+                        className={`group/next inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-brand hover:bg-brand-soft transition-all duration-150 cursor-pointer ${
                           active
                             ? 'opacity-100'
                             : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
                         }`}
                       >
                         <span>{locale === 'zh' ? '继续' : 'Next'}</span>
-                        <ArrowRight className="h-3 w-3" />
+                        <ArrowRight className="h-3 w-3 transition-transform duration-150 group-hover/next:translate-x-0.5" />
                       </button>
                     </div>
                   </div>
@@ -2521,35 +2738,49 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(modelId);
-                setCopiedModelId(true);
-                window.setTimeout(() => setCopiedModelId(false), 1800);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-secondary hover:border-border-strong hover:text-ink transition-colors cursor-pointer"
-            >
-              <span className="truncate max-w-[260px]">{modelId}</span>
-              {copiedModelId ? (
-                <Check className="h-3 w-3 text-ok shrink-0" />
-              ) : (
-                <Copy className="h-3 w-3 text-muted shrink-0" />
-              )}
-            </button>
+            {modelId.trim() ? (
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(modelId);
+                  setCopiedModelId(true);
+                  window.setTimeout(() => setCopiedModelId(false), 1800);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-secondary hover:border-border-strong hover:text-ink transition-colors cursor-pointer"
+              >
+                <span className="truncate max-w-[260px]">{modelId}</span>
+                {copiedModelId ? (
+                  <Check className="h-3 w-3 text-ok shrink-0" />
+                ) : (
+                  <Copy className="h-3 w-3 text-muted shrink-0" />
+                )}
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-muted">
+                {selectedRecipe.template}
+                {activeTemplateInfo ? ` · v${activeTemplateInfo.version}` : ''}
+              </span>
+            )}
           </div>
 
-          {/* Model Identity Strip */}
+          {/* Model / Recipe Identity Strip */}
           <div className="flex items-start gap-4 border-b border-hairline pb-5">
-            <ModelBrandLogo
-              logoKey={activeCatalogModel?.logoKey ?? resolveLogoKeyForModelId(modelId)}
-              size="lg"
-              active
-            />
+            {activeCatalogModel || modelId.trim() ? (
+              <ModelBrandLogo
+                logoKey={activeCatalogModel?.logoKey ?? resolveLogoKeyForModelId(modelId)}
+                size="lg"
+                active
+              />
+            ) : (
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-brand-border bg-brand-soft text-brand">
+                <selectedRecipe.icon className="h-5 w-5" weight="duotone" />
+              </div>
+            )}
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
                 <h2 className="text-lg font-semibold tracking-tight text-ink">
-                  {activeCatalogModel?.shortName ?? selectedRecipe.titleZh}
+                  {activeCatalogModel?.shortName ??
+                    (locale === 'zh' ? selectedRecipe.titleZh : selectedRecipe.titleEn)}
                 </h2>
                 <span className="font-mono text-xs text-muted">
                   {activeCatalogModel
@@ -2633,9 +2864,13 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                   <span className="font-mono tabular">
                     {activeEstimateBar.used !== null
-                      ? locale === 'zh'
-                        ? `预计占用 ${activeEstimateBar.used} GB / NVIDIA ${accelerator} ${activeEstimateBar.cap} GB (${activeEstimateBar.pct}%)`
-                        : `Est. ${activeEstimateBar.used} GB / NVIDIA ${accelerator} ${activeEstimateBar.cap} GB (${activeEstimateBar.pct}%)`
+                      ? activeEstimateBar.isCpu
+                        ? locale === 'zh'
+                          ? `纯 CPU 模式 · 预计内存占用 ${activeEstimateBar.used} GB`
+                          : `CPU Mode · Est. ${activeEstimateBar.used} GB RAM`
+                        : locale === 'zh'
+                          ? `预计占用 ${activeEstimateBar.used} GB / NVIDIA ${accelerator} ${activeEstimateBar.cap} GB (${activeEstimateBar.pct}%)`
+                          : `Est. ${activeEstimateBar.used} GB / NVIDIA ${accelerator} ${activeEstimateBar.cap} GB (${activeEstimateBar.pct}%)`
                       : locale === 'zh'
                         ? `目标加速器：${accelerator}（正在读取实时显存预估…）`
                         : `Target: ${accelerator} (loading live VRAM estimate…)`}
@@ -2700,8 +2935,12 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         : null;
                     const isSelected = accelerator === gpu;
                     const isRec =
-                      estAcc?.status === 'recommended' ||
-                      (!estAcc && activeCatalogModel?.preferredGpu === gpu);
+                      selectedRecipe.template === 'gpu-smoke-test'
+                        ? gpu === (activeTemplateInfo?.recommended_accelerators[0] ?? 'CPU')
+                        : estAcc?.status === 'recommended' ||
+                          (!estAcc &&
+                            (activeCatalogModel?.preferredGpu === gpu ||
+                              activeTemplateInfo?.recommended_accelerators[0] === gpu));
                     const isOom =
                       estAcc?.status === 'oom' || estAcc?.status === 'incompatible_arch';
 
@@ -3141,24 +3380,35 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         <span className="block text-[11px] font-medium text-secondary">
                           {locale === 'zh' ? 'Whisper 尺寸' : 'Whisper Size'}
                         </span>
-                        <select
-                          value={whisperSize}
-                          onChange={(e) => {
-                            setWhisperSize(e.target.value);
-                            invalidateEstimate();
-                          }}
-                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
-                        >
-                          <option value="large-v3-turbo">large-v3-turbo (~0.8B)</option>
-                          <option value="large-v3">large-v3 (~1.55B)</option>
-                          <option value="medium">medium (~0.77B)</option>
-                          <option value="small">small (~0.24B)</option>
-                        </select>
+                        <div className="relative">
+                          <select
+                            value={whisperSize}
+                            onChange={(e) => {
+                              setWhisperSize(e.target.value);
+                              invalidateEstimate();
+                            }}
+                            className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                          >
+                            <option value="large-v3-turbo">large-v3-turbo (~0.8B)</option>
+                            <option value="large-v3">large-v3 (~1.55B)</option>
+                            <option value="medium">medium (~0.77B)</option>
+                            <option value="small">small (~0.24B)</option>
+                            <option value="base">base (~0.07B)</option>
+                            <option value="tiny">tiny (~0.04B)</option>
+                          </select>
+                          <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        </div>
                       </label>
-                    ) : (
+                    ) : hasModelParam ? (
                       <label className="block space-y-1">
                         <span className="block text-[11px] font-medium text-secondary">
-                          {locale === 'zh' ? 'Hugging Face 模型 ID' : 'HF Model ID'}
+                          {selectedRecipe.template === 'llm-eval-arena'
+                            ? locale === 'zh'
+                              ? '对比模型 A (HF ID)'
+                              : 'Model A (HF ID)'
+                            : locale === 'zh'
+                              ? 'Hugging Face 模型 ID'
+                              : 'HF Model ID'}
                         </span>
                         <input
                           value={modelId}
@@ -3177,7 +3427,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           ))}
                         </datalist>
                       </label>
-                    )}
+                    ) : null}
 
                     {selectedRecipe.template === 'moe-tiered-inference' && (
                       <div className="grid grid-cols-2 gap-2.5">
@@ -3185,36 +3435,48 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           <span className="block text-[11px] font-medium text-secondary">
                             {locale === 'zh' ? '卸载引擎' : 'Engine'}
                           </span>
-                          <select
-                            value={moeEngine}
-                            onChange={(e) => setMoeEngine(e.target.value as 'strata' | 'magnitude')}
-                            className="h-8 w-full rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
-                          >
-                            <option value="strata">Strata</option>
-                            <option value="magnitude">Magnitude</option>
-                          </select>
+                          <div className="relative">
+                            <select
+                              value={moeEngine}
+                              onChange={(e) => setMoeEngine(e.target.value as 'strata' | 'magnitude')}
+                              className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                            >
+                              <option value="strata">Strata</option>
+                              <option value="magnitude">Magnitude</option>
+                            </select>
+                            <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                          </div>
                         </label>
                         <label className="block space-y-1">
                           <span className="block text-[11px] font-medium text-secondary">
                             {locale === 'zh' ? '显存分级包' : 'VRAM Pack'}
                           </span>
-                          <select
-                            value={moePack}
-                            onChange={(e) => {
-                              const nextPack = e.target.value as 'balanced' | 'compact';
-                              setMoePack(nextPack);
-                              onDraftChange({
-                                quant: nextPack === 'compact' ? 'awq-4bit' : 'bf16',
-                                accelerator: nextPack === 'compact' ? 'T4' : 'L4',
-                                acceleratorTouched: false,
-                              });
-                              invalidateEstimate();
-                            }}
-                            className="h-8 w-full rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
-                          >
-                            <option value="balanced">Balanced (L4)</option>
-                            <option value="compact">Compact (T4)</option>
-                          </select>
+                          <div className="relative">
+                            <select
+                              value={moePack}
+                              onChange={(e) => {
+                                const nextPack = e.target.value as 'balanced' | 'compact' | 'ultra';
+                                setMoePack(nextPack);
+                                onDraftChange({
+                                  quant: nextPack === 'compact' ? 'awq-4bit' : 'bf16',
+                                  accelerator:
+                                    nextPack === 'compact'
+                                      ? 'T4'
+                                      : nextPack === 'ultra'
+                                        ? 'A100'
+                                        : 'L4',
+                                  acceleratorTouched: false,
+                                });
+                                invalidateEstimate();
+                              }}
+                              className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                            >
+                              <option value="balanced">Balanced (L4)</option>
+                              <option value="compact">Compact (T4)</option>
+                              <option value="ultra">Ultra (A100/G4)</option>
+                            </select>
+                            <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                          </div>
                         </label>
                       </div>
                     )}
@@ -3231,7 +3493,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             setOcrDpi(Number(e.target.value) || 150);
                             invalidateEstimate();
                           }}
-                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                         />
                       </label>
                     )}
@@ -3239,7 +3501,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     {selectedRecipe.template === 'llm-eval-arena' && (
                       <label className="block space-y-1">
                         <span className="block text-[11px] font-medium text-secondary">
-                          {locale === 'zh' ? '对比模型 B' : 'Model B'}
+                          {locale === 'zh' ? '对比模型 B (HF ID)' : 'Model B (HF ID)'}
                         </span>
                         <input
                           value={modelBId}
@@ -3248,9 +3510,135 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             invalidateEstimate();
                           }}
                           list="casa-model-presets"
-                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                         />
                       </label>
+                    )}
+
+                    {/* Dynamic Schema Parameters from backend template.yaml */}
+                    {extraSchemaFields.length > 0 && (
+                      <div
+                        className="border-t border-hairline pt-3 space-y-2.5"
+                        data-testid="template-schema-params"
+                      >
+                        <div className="flex items-center justify-between text-[11px] text-muted">
+                          <span className="font-medium text-secondary">
+                            {locale === 'zh'
+                              ? `模板专属参数 (${selectedRecipe.template})`
+                              : `Template Parameters (${selectedRecipe.template})`}
+                          </span>
+                          <span className="font-mono">{extraSchemaFields.length}</span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          {extraSchemaFields.map(({ key, spec, required }) => {
+                            const val = Object.hasOwn(currentExtraParams, key)
+                              ? currentExtraParams[key]
+                              : (spec.default ?? '');
+                            const isWide =
+                              key === 'system_prompt' ||
+                              key === 'model_revision' ||
+                              spec.type === 'boolean';
+
+                            if (spec.type === 'boolean') {
+                              return (
+                                <label
+                                  key={key}
+                                  className="col-span-2 flex cursor-pointer items-center justify-between rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs"
+                                >
+                                  <span className="font-mono text-[11px] text-secondary">
+                                    {key}
+                                  </span>
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(val)}
+                                    onChange={(e) => setExtraParam(key, e.target.checked)}
+                                    className="h-3.5 w-3.5 accent-brand"
+                                  />
+                                </label>
+                              );
+                            }
+
+                            if (Array.isArray(spec.enum) && spec.enum.length > 0) {
+                              return (
+                                <label
+                                  key={key}
+                                  className={`block space-y-1 ${isWide ? 'col-span-2' : ''}`}
+                                >
+                                  <span className="block font-mono text-[11px] text-secondary">
+                                    {key}
+                                    {required && <span className="ml-0.5 text-danger">*</span>}
+                                  </span>
+                                  <div className="relative">
+                                    <select
+                                      value={String(val || spec.enum[0])}
+                                      onChange={(e) => setExtraParam(key, e.target.value)}
+                                      className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                                    >
+                                      {spec.enum.map((opt) => (
+                                        <option key={opt} value={opt}>
+                                          {opt}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                                  </div>
+                                </label>
+                              );
+                            }
+
+                            if (spec.type === 'integer' || spec.type === 'number') {
+                              return (
+                                <label
+                                  key={key}
+                                  className={`block space-y-1 ${isWide ? 'col-span-2' : ''}`}
+                                >
+                                  <span className="block font-mono text-[11px] text-secondary">
+                                    {key}
+                                    {required && <span className="ml-0.5 text-danger">*</span>}
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={spec.minimum}
+                                    max={spec.maximum}
+                                    step={spec.type === 'number' ? 'any' : 1}
+                                    value={val === undefined || val === null ? '' : String(val)}
+                                    placeholder={
+                                      spec.default !== undefined ? String(spec.default) : ''
+                                    }
+                                    onChange={(e) => setExtraParam(key, e.target.value)}
+                                    className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                                  />
+                                </label>
+                              );
+                            }
+
+                            return (
+                              <label
+                                key={key}
+                                className={`block space-y-1 ${isWide ? 'col-span-2' : ''}`}
+                              >
+                                <span className="block font-mono text-[11px] text-secondary">
+                                  {key}
+                                  {required && <span className="ml-0.5 text-danger">*</span>}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={val === undefined || val === null ? '' : String(val)}
+                                  placeholder={
+                                    spec.default !== undefined && String(spec.default) !== ''
+                                      ? String(spec.default)
+                                      : locale === 'zh'
+                                        ? '可选'
+                                        : 'optional'
+                                  }
+                                  onChange={(e) => setExtraParam(key, e.target.value)}
+                                  className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink placeholder:text-muted/60 focus:border-brand focus:outline-none"
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
@@ -3334,6 +3722,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 )}
 
                 {onDeployAsEndpoint &&
+                  hasModelParam &&
+                  Boolean(modelId.trim()) &&
+                  selectedRecipe.template !== 'gpu-smoke-test' &&
+                  selectedRecipe.template !== 'llm-eval-arena' &&
                   ['embedding', 'rerank', 'llm'].includes(selectedRecipe.taskType) && (
                     <Button
                       variant="secondary"
