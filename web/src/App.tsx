@@ -3,9 +3,7 @@ import {
   CaretDown,
   CaretRight,
   CheckCircle,
-  Copy,
   Cpu,
-  Key,
   Keyboard,
   List,
   ListBullets,
@@ -13,8 +11,6 @@ import {
   Moon,
   Plugs,
   PlugsConnected,
-  Plus,
-  ShieldCheck,
   Sun,
   WarningCircle,
   X,
@@ -22,6 +18,7 @@ import {
 import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
+import { AccountsView } from './components/AccountsView';
 import { ConnectionModal, type ConnectionState } from './components/ConnectionModal';
 import { EndpointsView } from './components/EndpointsView';
 import { IntegrationsView } from './components/IntegrationsView';
@@ -60,11 +57,9 @@ import {
   type ConnectionProbeResult,
   type JobRecord,
   type TemplateInfo,
-  type UsageSnapshot,
 } from './lib/api';
 import {
   copy,
-  formatAccountStatus,
   formatCleanupState,
   formatJobStatus,
   formatRuntimeState,
@@ -302,7 +297,6 @@ export const App: React.FC = () => {
   const isFetchingAny = useIsFetching() > 0;
   const [nav, setNav] = useState<NavKey>('quickstart');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [moreNavOpen, setMoreNavOpen] = useState(false);
   const [anchorPopoverOpen, setAnchorPopoverOpen] = useState(false);
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [locale, setLocale] = useState<Locale>(() =>
@@ -346,17 +340,10 @@ export const App: React.FC = () => {
   );
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [hasAdminScope, setHasAdminScope] = useState<boolean>(false);
-  const [usageSnapshots, setUsageSnapshots] = useState<Record<string, UsageSnapshot>>({});
-  const [lastCreatedColabAcc, setLastCreatedColabAcc] = useState<string | null>(null);
-  const [copiedAccCmd, setCopiedAccCmd] = useState(false);
   const [toast, setToast] = useState<{ tone: 'ok' | 'danger'; msg: string } | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [overviewData, setOverviewData] = useState<Record<string, unknown>>({});
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [newAccId, setNewAccId] = useState('');
-  const [newAccLabel, setNewAccLabel] = useState('');
-  const [newAccProvider, setNewAccProvider] = useState('colab');
-  const [newAccApiKey, setNewAccApiKey] = useState('');
   const [jobSearch, setJobSearch] = useState('');
   const [debouncedJobSearch, setDebouncedJobSearch] = useState('');
   const [jobStatusFilter, setJobStatusFilter] = useState<string>('all');
@@ -587,7 +574,6 @@ export const App: React.FC = () => {
 
   const overviewJobsPagination = useClientPagination(jobs, 10, TABLE_PAGE_SIZES);
   const runtimesPagination = useClientPagination(runtimes, 10, TABLE_PAGE_SIZES);
-  const accountsPagination = useClientPagination(accounts, 10, TABLE_PAGE_SIZES);
 
   const handleReuseJobTemplate = (job: JobRecord) => {
     const rec = RECIPES.find((r) => r.template === job.template_name);
@@ -612,12 +598,6 @@ export const App: React.FC = () => {
     setSelectedJobId(null);
     setNav('quickstart');
   };
-
-  useEffect(() => {
-    if (providers.length > 0 && !providers.some((p) => p.name === newAccProvider)) {
-      setNewAccProvider(providers[0].name);
-    }
-  }, [providers, newAccProvider]);
 
   // Runtime 401 -> auth_error + clear cache; network/5xx -> network_error (keep key)
   useEffect(() => {
@@ -767,7 +747,8 @@ export const App: React.FC = () => {
     [templates, jobs, accounts.length, locale, overviewData]
   );
 
-  const primaryNavItems: Array<{ key: NavKey; label: string; count?: number }> = [
+  // Flat 7-item top-level navigation (no collapsible More submenu)
+  const navItems: Array<{ key: NavKey; label: string; count?: number }> = [
     { key: 'quickstart', label: t.nav.quickstart },
     {
       key: 'endpoints',
@@ -784,10 +765,6 @@ export const App: React.FC = () => {
       label: locale === 'zh' ? '账号' : 'Accounts',
       count: enabled && !authError ? accounts.length : undefined,
     },
-  ];
-
-  const secondaryNavItems: Array<{ key: NavKey; label: string; count?: number }> = [
-    { key: 'overview', label: t.nav.overview },
     {
       key: 'runtimes',
       label: t.nav.runtimes,
@@ -797,10 +774,8 @@ export const App: React.FC = () => {
           : undefined,
     },
     { key: 'integrations', label: t.nav.integrations },
+    { key: 'overview', label: t.nav.overview },
   ];
-
-  const isSecondaryNavActive = secondaryNavItems.some((item) => item.key === nav);
-  const showMoreNav = moreNavOpen || isSecondaryNavActive;
 
   const knownBalanceAccounts = accounts.filter((a) => a.cu_balance !== null);
   const totalCuBalance = knownBalanceAccounts.reduce((sum, a) => sum + (a.cu_balance ?? 0), 0);
@@ -857,14 +832,15 @@ export const App: React.FC = () => {
           </span>
         </button>
 
-        {/* Primary 4 Quiet Text Navigation Items + Collapsible More */}
-        <nav className="space-y-0.5" aria-label="Main Navigation">
-          {primaryNavItems.map((item) => {
+        {/* Flat 7 Top-Level Navigation Items */}
+        <nav className="space-y-0.5" aria-label="Main Navigation" data-testid="main-sidebar-nav">
+          {navItems.map((item) => {
             const active = nav === item.key;
             return (
               <button
                 key={item.key}
                 type="button"
+                data-nav-key={item.key}
                 onClick={() => {
                   setNav(item.key);
                   setAnchorPopoverOpen(false);
@@ -888,54 +864,6 @@ export const App: React.FC = () => {
               </button>
             );
           })}
-
-          <div className="pt-2">
-            <button
-              type="button"
-              onClick={() => setMoreNavOpen((v) => !v)}
-              aria-expanded={showMoreNav}
-              className="flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-[14.5px] text-muted hover:bg-subtle/70 hover:text-ink transition-colors cursor-pointer"
-            >
-              <span>{locale === 'zh' ? '更多' : 'More'}</span>
-              <CaretDown
-                className={`h-3.5 w-3.5 transition-transform ${showMoreNav ? 'rotate-180' : ''}`}
-              />
-            </button>
-
-            {showMoreNav && (
-              <div className="mt-0.5 space-y-0.5 pl-2">
-                {secondaryNavItems.map((item) => {
-                  const active = nav === item.key;
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => {
-                        setNav(item.key);
-                        setAnchorPopoverOpen(false);
-                        onSelect?.();
-                      }}
-                      className={`relative flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13.5px] transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-brand-soft font-medium text-ink'
-                          : 'text-muted hover:bg-subtle/70 hover:text-ink'
-                      }`}
-                    >
-                      {active && (
-                        <span className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-r bg-brand" />
-                      )}
-                      <span className="truncate">{item.label}</span>
-                      {item.count !== undefined && (
-                        <span className="ml-2 font-mono text-sm text-muted tabular">
-                          {item.count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
         </nav>
       </div>
 
@@ -1110,7 +1038,10 @@ export const App: React.FC = () => {
         {/* Whisper-Quiet Top Utility Strip */}
         <header
           className={`sticky top-0 z-30 px-4 sm:px-8 flex items-center justify-between gap-3 bg-canvas/85 backdrop-blur-md ${
-            nav === 'quickstart' || nav === 'endpoints'
+            nav === 'quickstart' ||
+            nav === 'endpoints' ||
+            nav === 'accounts' ||
+            nav === 'integrations'
               ? 'h-12'
               : 'h-14 border-b border-hairline/70'
           }`}
@@ -1124,7 +1055,10 @@ export const App: React.FC = () => {
             >
               <List className="h-4 w-4" />
             </button>
-            {nav !== 'quickstart' && nav !== 'endpoints' && (
+            {nav !== 'quickstart' &&
+              nav !== 'endpoints' &&
+              nav !== 'accounts' &&
+              nav !== 'integrations' && (
               <div className="min-w-0">
                 <h1 className="truncate text-base font-semibold tracking-tight text-ink">
                   {t.titles[nav]}
@@ -1215,7 +1149,7 @@ export const App: React.FC = () => {
           className={`flex-1 w-full mx-auto px-4 sm:px-8 space-y-5 ${
             nav === 'quickstart'
               ? 'max-w-[1080px] pt-1 pb-6'
-              : nav === 'endpoints'
+              : nav === 'endpoints' || nav === 'accounts' || nav === 'integrations'
                 ? 'max-w-[1040px] pt-2 pb-10'
                 : 'max-w-[1200px] pt-6 pb-14'
           }`}
@@ -1449,6 +1383,7 @@ export const App: React.FC = () => {
                   hasAdminScope={hasAdminScope}
                   endpoints={endpoints}
                   onNotify={notify}
+                  onNavigate={(target) => setNav(target)}
                 />
               )}
 
@@ -1932,318 +1867,20 @@ export const App: React.FC = () => {
               )}
 
               {/* ACCOUNTS */}
+              {/* ACCOUNTS */}
               {nav === 'accounts' && (
-                <div className="space-y-5 animate-panel">
-                  {providers.length > 0 && (
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      {providers.map((p) => (
-                        <Card key={p.name} className="p-4 space-y-2.5">
-                          <div className="flex items-center justify-between">
-                            <span className="font-mono text-sm font-semibold uppercase tracking-wider text-ink">
-                              {p.name}
-                            </span>
-                            <Badge tone="ok" mono={false}>
-                              {p.supports_usage_query ? 'Metered' : 'Self-Hosted'}
-                            </Badge>
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {p.accelerators.map((accName) => (
-                              <span
-                                key={accName}
-                                className="rounded-md border border-hairline bg-canvas px-2 py-0.5 font-mono text-xs text-muted"
-                              >
-                                {accName}
-                              </span>
-                            ))}
-                          </div>
-                        </Card>
-                      ))}
-                    </div>
-                  )}
-
-                  <Card className="p-4 space-y-3">
-                    {!hasAdminScope ? (
-                      <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-secondary">
-                        <span>
-                          {locale === 'zh'
-                            ? '当前连接的 API Key 缺少 admin 作用域，无法登记或解冻账号。请更换为 Admin Key（.bootstrap_api_key）。'
-                            : 'Current API key lacks admin scope. Reconnect with an Admin Key (.bootstrap_api_key) to register or unfreeze accounts.'}
-                        </span>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => setConnModalOpen(true)}
-                        >
-                          {t.auth.manage}
-                        </Button>
-                      </div>
-                    ) : (
-                    <form
-                      className="space-y-3"
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        if (!newAccId.trim() || !newAccLabel.trim()) return;
-                        if (newAccProvider === 'runpod' && !newAccApiKey.trim()) {
-                          notify(
-                            'danger',
-                            locale === 'zh'
-                              ? 'RunPod 账号需要填写 API Key（将加密存入本地 Vault）'
-                              : 'RunPod accounts require an API key (encrypted into local Vault)'
-                          );
-                          return;
-                        }
-                        try {
-                          const creds =
-                            newAccProvider === 'runpod'
-                              ? { api_key: newAccApiKey.trim() }
-                              : undefined;
-                          const created = await client.createAccount(
-                            newAccId.trim(),
-                            newAccLabel.trim(),
-                            newAccProvider,
-                            creds
-                          );
-                          setNewAccId('');
-                          setNewAccLabel('');
-                          setNewAccApiKey('');
-                          if (newAccProvider === 'colab') {
-                            setLastCreatedColabAcc(created.id);
-                          }
-                          notify('ok', `Account record ${created.id} created (${newAccProvider})`);
-                          await refreshAll();
-                        } catch (err) {
-                          notify('danger', err instanceof Error ? err.message : String(err));
-                        }
-                      }}
-                    >
-                      <div className="flex flex-col sm:flex-row gap-2.5">
-                        <div className="relative">
-                          <select
-                            value={newAccProvider}
-                            onChange={(e) => setNewAccProvider(e.target.value)}
-                            aria-label="Compute Provider"
-                            className="h-10 w-full sm:w-32 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
-                          >
-                            {(providers.length > 0
-                              ? providers.map((p) => p.name)
-                              : ['colab', 'ssh', 'runpod']
-                            ).map((name) => (
-                              <option key={name} value={name}>
-                                {name}
-                              </option>
-                            ))}
-                          </select>
-                          <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                        </div>
-                        <input
-                          value={newAccId}
-                          onChange={(e) => setNewAccId(e.target.value)}
-                          placeholder="Account ID (e.g. my-colab)"
-                          className="h-10 w-full sm:w-60 rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
-                        />
-                        <input
-                          value={newAccLabel}
-                          onChange={(e) => setNewAccLabel(e.target.value)}
-                          placeholder="Label (e.g. My Colab Account / Local GPU)"
-                          className="h-10 flex-1 rounded-xl border border-hairline bg-canvas px-3 text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
-                        />
-                        <Button type="submit" variant="primary">
-                          <Plus className="h-3.5 w-3.5" />
-                          {locale === 'zh' ? '登记账号' : 'Register'}
-                        </Button>
-                      </div>
-
-                      {newAccProvider === 'runpod' && (
-                        <input
-                          type="password"
-                          value={newAccApiKey}
-                          onChange={(e) => setNewAccApiKey(e.target.value)}
-                          placeholder={
-                            locale === 'zh'
-                              ? 'RunPod API Key（rpa_...，加密写入 AES-256-GCM Vault，不入库）'
-                              : 'RunPod API Key (rpa_..., encrypted into AES-256-GCM Vault)'
-                          }
-                          className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
-                        />
-                      )}
-
-                      {newAccProvider === 'ssh' && (
-                        <p className="font-mono text-[13px] text-muted">
-                          {locale === 'zh'
-                            ? '提示：为避免私钥经过浏览器，SSH 私钥与 known_hosts 请使用 CLI：colab-casa accounts create <id> <label> --provider ssh --credentials-file ssh.json'
-                            : 'Tip: Register SSH credentials via CLI: colab-casa accounts create <id> <label> --provider ssh --credentials-file ssh.json'}
-                        </p>
-                      )}
-                    </form>
-                    )}
-
-                    {lastCreatedColabAcc && (
-                      <div className="rounded-md border border-hairline bg-canvas p-3 space-y-2 text-sm">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-ink">
-                            {locale === 'zh'
-                              ? `账号记录 ${lastCreatedColabAcc} 已创建 · 真实 Colab 需完成 OAuth 授权`
-                              : `Account record ${lastCreatedColabAcc} created · Complete OAuth for real Colab`}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setLastCreatedColabAcc(null)}
-                            className="text-muted hover:text-ink cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[13px] text-ink">
-                            colab-casa accounts auth {lastCreatedColabAcc}
-                          </code>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => {
-                              void navigator.clipboard?.writeText(
-                                `colab-casa accounts auth ${lastCreatedColabAcc}`
-                              );
-                              setCopiedAccCmd(true);
-                              window.setTimeout(() => setCopiedAccCmd(false), 2000);
-                            }}
-                          >
-                            <Copy className="h-3.5 w-3.5" />
-                            {copiedAccCmd
-                              ? locale === 'zh'
-                                ? '已复制'
-                                : 'Copied'
-                              : locale === 'zh'
-                                ? '复制命令'
-                                : 'Copy'}
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                  </Card>
-
-                  <Card className="overflow-hidden">
-                    {accounts.length === 0 ? (
-                      <EmptyState
-                        compact
-                        icon={<Key className="h-4 w-4" />}
-                        title={locale === 'zh' ? '暂无已登记账号' : 'No Accounts Registered'}
-                        description={t.empty.accounts}
-                      />
-                    ) : (
-                      <>
-                        <div className="divide-y divide-hairline">
-                          {accountsPagination.pageItems.map((acc) => (
-                            <div
-                              key={acc.id}
-                              className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-4"
-                            >
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-sm font-semibold text-ink">
-                                    {acc.id}
-                                  </span>
-                                  <Badge tone="neutral">{acc.provider}</Badge>
-                                  <span className="truncate text-sm text-secondary">
-                                    {acc.label}
-                                  </span>
-                                </div>
-                                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[13px] text-muted tabular">
-                                  <span>
-                                    {locale === 'zh' ? '可用余额：' : 'Balance: '}
-                                    {acc.cu_balance !== null
-                                      ? `${acc.cu_balance.toFixed(2)} CU`
-                                      : t.metrics.unavailable}
-                                  </span>
-                                  {usageSnapshots[acc.id] && (() => {
-                                    const snap = usageSnapshots[acc.id];
-                                    const ageSec = Math.max(
-                                      0,
-                                      Math.floor(Date.now() / 1000 - snap.sampled_at)
-                                    );
-                                    const stale = ageSec > 900;
-                                    return (
-                                      <>
-                                        <span>
-                                          ·{' '}
-                                          {new Date(snap.sampled_at * 1000).toLocaleTimeString()}
-                                        </span>
-                                        {snap.usage_rate_per_hr !== null && (
-                                          <span>· {snap.usage_rate_per_hr.toFixed(2)} CU/hr</span>
-                                        )}
-                                        {stale && (
-                                          <Badge tone="warn" mono={false}>
-                                            {locale === 'zh' ? '余额已陈旧' : 'Stale'}
-                                          </Badge>
-                                        )}
-                                      </>
-                                    );
-                                  })()}
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-2">
-                                <Badge tone={statusToTone(acc.status)} mono={false}>
-                                  {formatAccountStatus(acc.status, locale)}
-                                </Badge>
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  onClick={async () => {
-                                    try {
-                                      const res = await client.syncUsage(acc.id);
-                                      setUsageSnapshots((prev) => ({ ...prev, [acc.id]: res }));
-                                      notify('ok', `Balance synced: ${res.cu_balance} CU`);
-                                      await refreshAll();
-                                    } catch (err) {
-                                      notify(
-                                        'danger',
-                                        err instanceof Error ? err.message : String(err)
-                                      );
-                                    }
-                                  }}
-                                >
-                                  {t.actions.syncUsage}
-                                </Button>
-                                {acc.status === 'frozen' && hasAdminScope && (
-                                  <Button
-                                    variant="primary"
-                                    size="sm"
-                                    onClick={async () => {
-                                      try {
-                                        await client.unfreezeAccount(acc.id);
-                                        notify('ok', `Account ${acc.id} unfrozen`);
-                                        await refreshAll();
-                                      } catch (err) {
-                                        notify(
-                                          'danger',
-                                          err instanceof Error ? err.message : String(err)
-                                        );
-                                      }
-                                    }}
-                                  >
-                                    <ShieldCheck className="h-3.5 w-3.5" />
-                                    {t.actions.unfreeze}
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                        <Pagination
-                          page={accountsPagination.page}
-                          pageSize={accountsPagination.pageSize}
-                          totalItems={accountsPagination.totalItems}
-                          onPageChange={accountsPagination.setPage}
-                          onPageSizeChange={accountsPagination.setPageSize}
-                          pageSizeOptions={accountsPagination.pageSizeOptions}
-                          locale={locale}
-                          variant="footer"
-                          testId="pagination-accounts"
-                        />
-                      </>
-                    )}
-                  </Card>
-                </div>
+                <AccountsView
+                  client={client}
+                  locale={locale}
+                  hasAdminScope={hasAdminScope}
+                  accounts={accounts}
+                  providers={providers}
+                  isLoading={accountsQ.isLoading}
+                  onNotify={notify}
+                  onRefresh={refreshAll}
+                  onOpenConnectionModal={() => setConnModalOpen(true)}
+                  onNavigate={(target) => setNav(target)}
+                />
               )}
             </>
           )}

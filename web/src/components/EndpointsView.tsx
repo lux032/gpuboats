@@ -1846,8 +1846,8 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-muted">
                     {locale === 'zh'
-                      ? '提示：可在「更多 → 接入集成」签发仅含 endpoints:invoke 作用域的受限密钥。'
-                      : 'Tip: Mint a scoped endpoints:invoke key under More → Integrations.'}
+                      ? '提示：可在左侧「接入集成」签发仅含 endpoints:invoke 作用域的受限密钥。'
+                      : 'Tip: Mint a scoped endpoints:invoke key under Integrations.'}
                   </span>
                   <Button
                     variant="secondary"
