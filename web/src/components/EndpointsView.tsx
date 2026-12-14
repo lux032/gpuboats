@@ -15,6 +15,12 @@ import type {
 import { formatEndpointState, type Locale } from '../lib/i18n';
 import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
 import type { EndpointPrefill } from './QuickStartView';
+import {
+  GRID_PAGE_SIZES,
+  Pagination,
+  TABLE_PAGE_SIZES,
+  useClientPagination,
+} from './ui/Pagination';
 import { Badge, Button, Card, EmptyState, ErrorNotice } from './ui/primitives';
 
 const ENDPOINT_PRESETS = [
@@ -243,6 +249,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     }
   };
 
+  const presetsPagination = useClientPagination(ENDPOINT_PRESETS, 12, GRID_PAGE_SIZES);
+  const endpointsPagination = useClientPagination(endpoints, 10, TABLE_PAGE_SIZES);
+
   return (
     <div className="space-y-5 animate-panel">
       {/* Create On-Demand Endpoint */}
@@ -257,7 +266,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {ENDPOINT_PRESETS.map((p) => (
+            {presetsPagination.pageItems.map((p) => (
               <button
                 key={p.id}
                 type="button"
@@ -280,6 +289,18 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
             ))}
           </div>
         </div>
+        <Pagination
+          page={presetsPagination.page}
+          pageSize={presetsPagination.pageSize}
+          totalItems={presetsPagination.totalItems}
+          onPageChange={presetsPagination.setPage}
+          onPageSizeChange={presetsPagination.setPageSize}
+          pageSizeOptions={presetsPagination.pageSizeOptions}
+          locale={locale}
+          variant="standalone"
+          compact
+          testId="pagination-endpoint-presets"
+        />
 
         {!hasAdminScope ? (
           <p className="text-xs text-muted">
@@ -465,8 +486,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               }
             />
           ) : (
-            <div className="divide-y divide-hairline">
-              {endpoints.map((ep) => (
+            <>
+              <div className="divide-y divide-hairline">
+                {endpointsPagination.pageItems.map((ep) => (
                 <div
                   key={ep.id}
                   className="p-4 flex flex-wrap items-center justify-between gap-3"
@@ -577,7 +599,19 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   </div>
                 </div>
               ))}
-            </div>
+              </div>
+              <Pagination
+                page={endpointsPagination.page}
+                pageSize={endpointsPagination.pageSize}
+                totalItems={endpointsPagination.totalItems}
+                onPageChange={endpointsPagination.setPage}
+                onPageSizeChange={endpointsPagination.setPageSize}
+                pageSizeOptions={endpointsPagination.pageSizeOptions}
+                locale={locale}
+                variant="footer"
+                testId="pagination-endpoints"
+              />
+            </>
           )}
         </Card>
 

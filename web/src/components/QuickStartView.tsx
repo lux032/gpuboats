@@ -53,6 +53,7 @@ import {
   type ModelLogoKey,
   resolveLogoKeyForModelId,
 } from './ModelBrandLogo';
+import { GRID_PAGE_SIZES, Pagination, useClientPagination } from './ui/Pagination';
 import {
   Badge,
   Button,
@@ -1535,6 +1536,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const [modelFilter, setModelFilter] = useState<string>('all');
   const [gpuFilter, setGpuFilter] = useState<'all' | 't4' | 'l4' | 'burst'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const catalogTopRef = useRef<HTMLDivElement | null>(null);
   const [moeEngine, setMoeEngine] = useState<'strata' | 'magnitude'>('strata');
   const [moePack, setMoePack] = useState<'balanced' | 'compact'>('balanced');
   const step = draft.step;
@@ -2118,6 +2120,15 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     });
   }, [modelFilter, gpuFilter, searchQuery]);
 
+  const modelsPagination = useClientPagination(
+    filteredModels,
+    12,
+    GRID_PAGE_SIZES,
+    `${modelFilter}|${gpuFilter}|${searchQuery}`
+  );
+
+  const recipesPagination = useClientPagination(RECIPES, 12, GRID_PAGE_SIZES);
+
   const activeCatalogModel = useMemo(
     () => FULL_MODEL_CATALOG.find((m) => m.id === modelId) ?? null,
     [modelId]
@@ -2191,8 +2202,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       {/* STEP 1: Template Cards + Dynamic Config & VRAM/CU Preflight */}
       {step === 1 && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* Left: Full 28-Model Catalog OR Task Recipes */}
-          <div className="xl:col-span-7 space-y-3">
+          {/* Left: Full 60-Model Catalog OR Task Recipes */}
+          <div ref={catalogTopRef} className="xl:col-span-7 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex rounded-md border border-hairline bg-surface p-0.5 text-xs">
                 <button
@@ -2284,8 +2295,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   </div>
                   <span className="font-mono text-[11px] text-muted tabular">
                     {locale === 'zh'
-                      ? `显示 ${filteredModels.length} / ${FULL_MODEL_CATALOG.length}`
-                      : `${filteredModels.length} / ${FULL_MODEL_CATALOG.length}`}
+                      ? `匹配 ${filteredModels.length} / ${FULL_MODEL_CATALOG.length}`
+                      : `${filteredModels.length} / ${FULL_MODEL_CATALOG.length} matched`}
                   </span>
                 </div>
 
@@ -2341,8 +2352,9 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   </Button>
                 </div>
               ) : (
+              <>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" data-testid="model-catalog-grid">
-                {filteredModels.map((m) => {
+                {modelsPagination.pageItems.map((m) => {
                   const active = modelId === m.id && selectedRecipe.template === m.template;
                   return (
                     <button
@@ -2430,10 +2442,24 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   );
                 })}
               </div>
+              <Pagination
+                page={modelsPagination.page}
+                pageSize={modelsPagination.pageSize}
+                totalItems={modelsPagination.totalItems}
+                onPageChange={modelsPagination.setPage}
+                onPageSizeChange={modelsPagination.setPageSize}
+                pageSizeOptions={modelsPagination.pageSizeOptions}
+                locale={locale}
+                variant="standalone"
+                testId="pagination-models"
+                scrollTargetRef={catalogTopRef}
+              />
+              </>
               )
             ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {RECIPES.map((rec) => {
+            <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" data-testid="recipe-catalog-grid">
+              {recipesPagination.pageItems.map((rec) => {
                 const Icon = rec.icon;
                 const active = rec.template === selectedRecipe.template;
                 return (
@@ -2502,6 +2528,19 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 );
               })}
             </div>
+            <Pagination
+              page={recipesPagination.page}
+              pageSize={recipesPagination.pageSize}
+              totalItems={recipesPagination.totalItems}
+              onPageChange={recipesPagination.setPage}
+              onPageSizeChange={recipesPagination.setPageSize}
+              pageSizeOptions={recipesPagination.pageSizeOptions}
+              locale={locale}
+              variant="standalone"
+              testId="pagination-recipes"
+              scrollTargetRef={catalogTopRef}
+            />
+            </>
             )}
           </div>
 

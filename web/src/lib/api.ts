@@ -284,6 +284,22 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
   });
 }
 
+export interface JobsPageParams {
+  limit?: number;
+  offset?: number;
+  status?: string;
+  accountId?: string;
+  templateName?: string;
+  q?: string;
+}
+
+export interface JobsPageResult {
+  items: JobRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 export class ApiClient {
   private apiKey: string;
 
@@ -291,7 +307,10 @@ export class ApiClient {
     this.apiKey = apiKey;
   }
 
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+  private async requestWithResponse<T>(
+    path: string,
+    init?: RequestInit
+  ): Promise<{ data: T; headers: Headers }> {
     const headers = new Headers(init?.headers);
     if (this.apiKey) {
       headers.set('Authorization', `Bearer ${this.apiKey}`);
@@ -313,7 +332,12 @@ export class ApiClient {
     if (!resp.ok) {
       throw await parseErrorResponse(resp);
     }
-    return (await resp.json()) as T;
+    return { data: (await resp.json()) as T, headers: resp.headers };
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const { data } = await this.requestWithResponse<T>(path, init);
+    return data;
   }
 
   async probeConnection(): Promise<ConnectionProbeResult> {
@@ -411,6 +435,27 @@ export class ApiClient {
 
   listJobs(limit = 50): Promise<JobRecord[]> {
     return this.request(`/api/v1/jobs?limit=${limit}`);
+  }
+
+  async listJobsPage(params: JobsPageParams = {}): Promise<JobsPageResult> {
+    const limit = Math.max(1, Math.min(200, params.limit ?? 10));
+    const offset = Math.max(0, params.offset ?? 0);
+    const qs = new URLSearchParams();
+    qs.set('limit', String(limit));
+    qs.set('offset', String(offset));
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.accountId && params.accountId !== 'all') qs.set('account_id', params.accountId);
+    if (params.templateName && params.templateName !== 'all') {
+      qs.set('template_name', params.templateName);
+    }
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim());
+
+    const { data, headers } = await this.requestWithResponse<JobRecord[]>(
+      `/api/v1/jobs?${qs.toString()}`
+    );
+    const headerTotal = Number(headers.get('X-Total-Count'));
+    const total = Number.isFinite(headerTotal) && headerTotal >= 0 ? headerTotal : data.length;
+    return { items: data, total, limit, offset };
   }
 
   getJob(jobId: string): Promise<JobRecord> {

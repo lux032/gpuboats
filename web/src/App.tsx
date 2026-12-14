@@ -38,6 +38,12 @@ import {
   RECIPES,
 } from './components/QuickStartView';
 import {
+  GRID_PAGE_SIZES,
+  Pagination,
+  TABLE_PAGE_SIZES,
+  useClientPagination,
+} from './components/ui/Pagination';
+import {
   Badge,
   Button,
   Card,
@@ -485,14 +491,32 @@ export const App: React.FC = () => {
   const [newAccProvider, setNewAccProvider] = useState('colab');
   const [newAccApiKey, setNewAccApiKey] = useState('');
   const [jobSearch, setJobSearch] = useState('');
+  const [debouncedJobSearch, setDebouncedJobSearch] = useState('');
   const [jobStatusFilter, setJobStatusFilter] = useState<string>('all');
   const [jobAccountFilter, setJobAccountFilter] = useState<string>('all');
   const [jobTemplateFilter, setJobTemplateFilter] = useState<string>('all');
+  const [jobPage, setJobPage] = useState(1);
+  const [jobPageSize, setJobPageSize] = useState<number>(TABLE_PAGE_SIZES[0]);
   const [endpointPrefill, setEndpointPrefill] = useState<EndpointPrefill | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const jobSearchRef = useRef<HTMLInputElement | null>(null);
+  const templatesTopRef = useRef<HTMLDivElement | null>(null);
   const shortcutsRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(shortcutsRef, shortcutsOpen);
+
+  useEffect(() => {
+    const trimmed = jobSearch.trim();
+    if (!trimmed) {
+      setDebouncedJobSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedJobSearch(trimmed), 200);
+    return () => window.clearTimeout(timer);
+  }, [jobSearch]);
+
+  useEffect(() => {
+    setJobPage(1);
+  }, [debouncedJobSearch, jobStatusFilter, jobAccountFilter, jobTemplateFilter, jobPageSize]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -624,8 +648,33 @@ export const App: React.FC = () => {
   });
   const jobsQ = useQuery({
     queryKey: ['jobs', apiKey],
-    queryFn: () => client.listJobs(100),
+    queryFn: () => client.listJobsPage({ limit: 50, offset: 0 }),
     enabled,
+    refetchInterval: 4000,
+    refetchIntervalInBackground: false,
+  });
+  const jobsPageQ = useQuery({
+    queryKey: [
+      'jobs-page',
+      apiKey,
+      jobPage,
+      jobPageSize,
+      jobStatusFilter,
+      jobAccountFilter,
+      jobTemplateFilter,
+      debouncedJobSearch,
+    ],
+    queryFn: () =>
+      client.listJobsPage({
+        limit: jobPageSize,
+        offset: (jobPage - 1) * jobPageSize,
+        status: jobStatusFilter,
+        accountId: jobAccountFilter,
+        templateName: jobTemplateFilter,
+        q: debouncedJobSearch,
+      }),
+    enabled: enabled && nav === 'jobs',
+    placeholderData: (prev) => prev,
     refetchInterval: 4000,
     refetchIntervalInBackground: false,
   });
@@ -644,34 +693,36 @@ export const App: React.FC = () => {
     refetchIntervalInBackground: false,
   });
 
-  const selectedJob = useMemo(
-    () => (jobsQ.data ?? []).find((j) => j.id === selectedJobId) ?? null,
-    [jobsQ.data, selectedJobId]
-  );
-
   const presets = presetsQ.data ?? [];
   const providers = providersQ.data ?? [];
   const accounts = accountsQ.data ?? [];
   const templates = templatesQ.data ?? [];
-  const jobs = jobsQ.data ?? [];
+  const jobs = jobsQ.data?.items ?? [];
+  const totalJobsCount = jobsQ.data?.total ?? jobs.length;
+  const pagedJobs = jobsPageQ.data?.items ?? [];
+  const jobsPageTotal = jobsPageQ.data?.total ?? pagedJobs.length;
   const runtimes = runtimesQ.data ?? [];
   const endpoints = endpointsQ.data ?? [];
 
-  const filteredJobs = useMemo(() => {
-    const q = jobSearch.trim().toLowerCase();
-    return jobs.filter((job) => {
-      if (jobStatusFilter !== 'all' && job.status !== jobStatusFilter) return false;
-      if (jobAccountFilter !== 'all' && job.account_id !== jobAccountFilter) return false;
-      if (jobTemplateFilter !== 'all' && (job.template_name ?? '') !== jobTemplateFilter) {
-        return false;
-      }
-      if (q) {
-        const hay = `${job.id} ${job.template_name ?? ''} ${job.account_id}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [jobs, jobSearch, jobStatusFilter, jobAccountFilter, jobTemplateFilter]);
+  useEffect(() => {
+    const maxPages = Math.max(1, Math.ceil(jobsPageTotal / jobPageSize));
+    if (jobPage > maxPages) {
+      setJobPage(maxPages);
+    }
+  }, [jobsPageTotal, jobPageSize, jobPage]);
+
+  const selectedJob = useMemo(
+    () =>
+      pagedJobs.find((j) => j.id === selectedJobId) ??
+      jobs.find((j) => j.id === selectedJobId) ??
+      null,
+    [pagedJobs, jobs, selectedJobId]
+  );
+
+  const overviewJobsPagination = useClientPagination(jobs, 10, TABLE_PAGE_SIZES);
+  const templatesPagination = useClientPagination(templates, 12, GRID_PAGE_SIZES);
+  const runtimesPagination = useClientPagination(runtimes, 10, TABLE_PAGE_SIZES);
+  const accountsPagination = useClientPagination(accounts, 10, TABLE_PAGE_SIZES);
 
   const handleReuseJobTemplate = (job: JobRecord) => {
     const rec = RECIPES.find((r) => r.template === job.template_name);
@@ -710,6 +761,7 @@ export const App: React.FC = () => {
       providersQ.error,
       accountsQ.error,
       jobsQ.error,
+      jobsPageQ.error,
       runtimesQ.error,
       templatesQ.error,
     ].filter(Boolean);
@@ -733,6 +785,7 @@ export const App: React.FC = () => {
     providersQ.error,
     accountsQ.error,
     jobsQ.error,
+    jobsPageQ.error,
     runtimesQ.error,
     templatesQ.error,
     qc,
@@ -890,7 +943,7 @@ export const App: React.FC = () => {
           key: 'jobs',
           label: t.nav.jobs,
           icon: ListBullets,
-          count: enabled && !authError ? jobs.length : undefined,
+          count: enabled && !authError ? totalJobsCount : undefined,
         },
         {
           key: 'templates',
@@ -1402,7 +1455,7 @@ export const App: React.FC = () => {
                             {locale === 'zh' ? '近期任务记录' : 'Recent Compute Ledger'}
                           </h2>
                           <span className="font-mono text-[11px] text-muted tabular">
-                            {jobs.length} {locale === 'zh' ? '条' : 'total'}
+                            {totalJobsCount} {locale === 'zh' ? '条' : 'total'}
                           </span>
                         </div>
                         {jobsQ.isLoading ? (
@@ -1427,35 +1480,49 @@ export const App: React.FC = () => {
                             }
                           />
                         ) : (
-                          <div className="divide-y divide-hairline">
-                            {jobs.slice(0, 8).map((job) => (
-                              <button
-                                key={job.id}
-                                type="button"
-                                onClick={() => setSelectedJobId(job.id)}
-                                className="w-full px-4 py-3 flex items-center justify-between gap-4 text-left hover:bg-subtle/60 transition-colors cursor-pointer"
-                              >
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
-                                    <span className="font-mono text-xs font-medium text-ink">
-                                      {job.id.slice(0, 8)}
-                                    </span>
-                                    <span className="truncate text-xs font-medium text-secondary">
-                                      {job.template_name ?? 'custom-script'}
-                                    </span>
+                          <>
+                            <div className="divide-y divide-hairline">
+                              {overviewJobsPagination.pageItems.map((job) => (
+                                <button
+                                  key={job.id}
+                                  type="button"
+                                  onClick={() => setSelectedJobId(job.id)}
+                                  className="w-full px-4 py-3 flex items-center justify-between gap-4 text-left hover:bg-subtle/60 transition-colors cursor-pointer"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                      <span className="font-mono text-xs font-medium text-ink">
+                                        {job.id.slice(0, 8)}
+                                      </span>
+                                      <span className="truncate text-xs font-medium text-secondary">
+                                        {job.template_name ?? 'custom-script'}
+                                      </span>
+                                    </div>
+                                    <div className="mt-0.5 font-mono text-[11px] text-muted tabular">
+                                      {String(job.payload.accelerator ?? 'CPU')} · est.{' '}
+                                      {job.estimated_cu.toFixed(3)} CU ·{' '}
+                                      {formatCleanupState(job.runtime_cleanup_state, locale)}
+                                    </div>
                                   </div>
-                                  <div className="mt-0.5 font-mono text-[11px] text-muted tabular">
-                                    {String(job.payload.accelerator ?? 'CPU')} · est.{' '}
-                                    {job.estimated_cu.toFixed(3)} CU ·{' '}
-                                    {formatCleanupState(job.runtime_cleanup_state, locale)}
-                                  </div>
-                                </div>
-                                <Badge tone={statusToTone(job.status)} mono={false}>
-                                  {formatJobStatus(job.status, locale)}
-                                </Badge>
-                              </button>
-                            ))}
-                          </div>
+                                  <Badge tone={statusToTone(job.status)} mono={false}>
+                                    {formatJobStatus(job.status, locale)}
+                                  </Badge>
+                                </button>
+                              ))}
+                            </div>
+                            <Pagination
+                              page={overviewJobsPagination.page}
+                              pageSize={overviewJobsPagination.pageSize}
+                              totalItems={overviewJobsPagination.totalItems}
+                              onPageChange={overviewJobsPagination.setPage}
+                              onPageSizeChange={overviewJobsPagination.setPageSize}
+                              pageSizeOptions={overviewJobsPagination.pageSizeOptions}
+                              locale={locale}
+                              variant="footer"
+                              compact
+                              testId="pagination-overview-jobs"
+                            />
+                          </>
                         )}
                       </Card>
 
@@ -1511,7 +1578,7 @@ export const App: React.FC = () => {
               {/* TEMPLATES */}
               {nav === 'templates' && (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start animate-panel">
-                  <div className="lg:col-span-5 space-y-2.5">
+                  <div ref={templatesTopRef} className="lg:col-span-5 space-y-2.5">
                     {templatesQ.isLoading ? (
                       <Card className="p-4 space-y-2.5">
                         <div className="h-16 rounded bg-subtle animate-pulse" />
@@ -1527,41 +1594,55 @@ export const App: React.FC = () => {
                         />
                       </Card>
                     ) : (
-                      templates.map((tpl) => {
-                        const selected = activeTemplate?.name === tpl.name;
-                        return (
-                          <button
-                            key={tpl.name}
-                            type="button"
-                            onClick={() => setSelectedTemplateName(tpl.name)}
-                            className={`w-full text-left rounded-lg border p-4 transition-colors cursor-pointer ${
-                              selected
-                                ? 'border-brand bg-brand-soft/45'
-                                : 'border-hairline bg-surface hover:border-border-strong hover:bg-subtle/40'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono text-xs font-semibold text-ink">
-                                {tpl.name}
-                              </span>
-                              <Badge tone={selected ? 'brand' : 'neutral'}>v{tpl.version}</Badge>
-                            </div>
-                            <p className="mt-1.5 text-xs text-muted leading-relaxed">
-                              {tpl.description}
-                            </p>
-                            <div className="mt-2.5 flex flex-wrap gap-1.5">
-                              {tpl.recommended_accelerators.map((acc) => (
-                                <span
-                                  key={acc}
-                                  className="rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-secondary"
-                                >
-                                  {acc}
+                      <>
+                        {templatesPagination.pageItems.map((tpl) => {
+                          const selected = activeTemplate?.name === tpl.name;
+                          return (
+                            <button
+                              key={tpl.name}
+                              type="button"
+                              onClick={() => setSelectedTemplateName(tpl.name)}
+                              className={`w-full text-left rounded-lg border p-4 transition-colors cursor-pointer ${
+                                selected
+                                  ? 'border-brand bg-brand-soft/45'
+                                  : 'border-hairline bg-surface hover:border-border-strong hover:bg-subtle/40'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-xs font-semibold text-ink">
+                                  {tpl.name}
                                 </span>
-                              ))}
-                            </div>
-                          </button>
-                        );
-                      })
+                                <Badge tone={selected ? 'brand' : 'neutral'}>v{tpl.version}</Badge>
+                              </div>
+                              <p className="mt-1.5 text-xs text-muted leading-relaxed">
+                                {tpl.description}
+                              </p>
+                              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                                {tpl.recommended_accelerators.map((acc) => (
+                                  <span
+                                    key={acc}
+                                    className="rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-secondary"
+                                  >
+                                    {acc}
+                                  </span>
+                                ))}
+                              </div>
+                            </button>
+                          );
+                        })}
+                        <Pagination
+                          page={templatesPagination.page}
+                          pageSize={templatesPagination.pageSize}
+                          totalItems={templatesPagination.totalItems}
+                          onPageChange={templatesPagination.setPage}
+                          onPageSizeChange={templatesPagination.setPageSize}
+                          pageSizeOptions={templatesPagination.pageSizeOptions}
+                          locale={locale}
+                          variant="standalone"
+                          testId="pagination-templates"
+                          scrollTargetRef={templatesTopRef}
+                        />
+                      </>
                     )}
                   </div>
 
@@ -1674,31 +1755,24 @@ export const App: React.FC = () => {
                       </div>
 
                       <span className="ml-auto font-mono text-[11px] text-muted tabular">
-                        {filteredJobs.length}/{jobs.length}
-                        {jobsQ.dataUpdatedAt > 0 &&
-                          ` · ${new Date(jobsQ.dataUpdatedAt).toLocaleTimeString()}`}
+                        {jobsPageTotal}/{totalJobsCount}
+                        {jobsPageQ.dataUpdatedAt > 0 &&
+                          ` · ${new Date(jobsPageQ.dataUpdatedAt).toLocaleTimeString()}`}
                       </span>
                     </div>
-                    {jobs.length >= 100 && (
-                      <p className="mt-2 text-[11px] text-muted">
-                        {locale === 'zh'
-                          ? '当前仅拉取最近 100 条任务记录。'
-                          : 'Showing the most recent 100 jobs.'}
-                      </p>
-                    )}
                   </Card>
 
                   <Card className="overflow-hidden">
-                    {jobsQ.isLoading ? (
+                    {jobsPageQ.isLoading && !jobsPageQ.data ? (
                       <div className="p-5 space-y-2.5">
                         <div className="h-10 rounded bg-subtle animate-pulse" />
                         <div className="h-10 rounded bg-subtle animate-pulse" />
                       </div>
-                    ) : filteredJobs.length === 0 ? (
+                    ) : pagedJobs.length === 0 ? (
                       <EmptyState
                         icon={<ListBullets className="h-5 w-5" />}
                         title={
-                          jobs.length === 0
+                          totalJobsCount === 0
                             ? locale === 'zh'
                               ? '暂无计算任务'
                               : 'No Compute Jobs'
@@ -1707,14 +1781,14 @@ export const App: React.FC = () => {
                               : 'No Matching Jobs'
                         }
                         description={
-                          jobs.length === 0
+                          totalJobsCount === 0
                             ? t.empty.jobs
                             : locale === 'zh'
                               ? '请调整上方筛选条件或清空搜索关键词。'
                               : 'Adjust your filters or clear the search query.'
                         }
                         action={
-                          jobs.length === 0 ? (
+                          totalJobsCount === 0 ? (
                             <Button variant="primary" onClick={() => setNav('quickstart')}>
                               {t.nav.quickstart}
                             </Button>
@@ -1723,9 +1797,11 @@ export const App: React.FC = () => {
                               variant="secondary"
                               onClick={() => {
                                 setJobSearch('');
+                                setDebouncedJobSearch('');
                                 setJobStatusFilter('all');
                                 setJobAccountFilter('all');
                                 setJobTemplateFilter('all');
+                                setJobPage(1);
                               }}
                             >
                               {locale === 'zh' ? '重置筛选' : 'Reset Filters'}
@@ -1737,7 +1813,7 @@ export const App: React.FC = () => {
                       <>
                         {/* Mobile Vertical Card List (< md) */}
                         <div className="divide-y divide-hairline md:hidden">
-                          {filteredJobs.map((job) => (
+                          {pagedJobs.map((job) => (
                             <div key={job.id} className="p-4 space-y-2">
                               <div className="flex items-center justify-between gap-2">
                                 <button
@@ -1788,7 +1864,7 @@ export const App: React.FC = () => {
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-hairline">
-                              {filteredJobs.map((job) => (
+                              {pagedJobs.map((job) => (
                                 <tr
                                   key={job.id}
                                   className="hover:bg-subtle/60 transition-colors"
@@ -1829,6 +1905,21 @@ export const App: React.FC = () => {
                             </tbody>
                           </table>
                         </div>
+
+                        <Pagination
+                          page={jobPage}
+                          pageSize={jobPageSize}
+                          totalItems={jobsPageTotal}
+                          onPageChange={setJobPage}
+                          onPageSizeChange={(nextSize) => {
+                            setJobPageSize(nextSize);
+                            setJobPage(1);
+                          }}
+                          pageSizeOptions={TABLE_PAGE_SIZES}
+                          locale={locale}
+                          variant="footer"
+                          testId="pagination-jobs"
+                        />
                       </>
                     )}
                   </Card>
@@ -1850,48 +1941,61 @@ export const App: React.FC = () => {
                       description={t.empty.runtimes}
                     />
                   ) : (
-                    <div className="divide-y divide-hairline">
-                      {runtimes.map((rt) => (
-                        <div
-                          key={rt.id}
-                          className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-4"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-xs font-semibold text-ink truncate">
-                                {rt.provider_runtime_id ?? rt.attempt_token}
-                              </span>
-                              <Badge tone="neutral">{rt.accelerator}</Badge>
+                    <>
+                      <div className="divide-y divide-hairline">
+                        {runtimesPagination.pageItems.map((rt) => (
+                          <div
+                            key={rt.id}
+                            className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-4"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs font-semibold text-ink truncate">
+                                  {rt.provider_runtime_id ?? rt.attempt_token}
+                                </span>
+                                <Badge tone="neutral">{rt.accelerator}</Badge>
+                              </div>
+                              <div className="mt-1 font-mono text-[11px] text-muted">
+                                account: {rt.account_id} · token: {rt.attempt_token}
+                              </div>
                             </div>
-                            <div className="mt-1 font-mono text-[11px] text-muted">
-                              account: {rt.account_id} · token: {rt.attempt_token}
+                            <div className="flex items-center gap-2.5">
+                              <Badge tone={statusToTone(rt.state)} mono={false}>
+                                {formatRuntimeState(rt.state, locale)}
+                              </Badge>
+                              {rt.state !== 'stopped' && (
+                                <Button
+                                  variant="danger"
+                                  size="sm"
+                                  onClick={async () => {
+                                    try {
+                                      await client.stopRuntime(rt.id);
+                                      notify('ok', `Stopped ${rt.attempt_token}`);
+                                      await refreshAll();
+                                    } catch (err) {
+                                      notify('danger', String(err));
+                                    }
+                                  }}
+                                >
+                                  {t.actions.stop}
+                                </Button>
+                              )}
                             </div>
                           </div>
-                          <div className="flex items-center gap-2.5">
-                            <Badge tone={statusToTone(rt.state)} mono={false}>
-                              {formatRuntimeState(rt.state, locale)}
-                            </Badge>
-                            {rt.state !== 'stopped' && (
-                              <Button
-                                variant="danger"
-                                size="sm"
-                                onClick={async () => {
-                                  try {
-                                    await client.stopRuntime(rt.id);
-                                    notify('ok', `Stopped ${rt.attempt_token}`);
-                                    await refreshAll();
-                                  } catch (err) {
-                                    notify('danger', String(err));
-                                  }
-                                }}
-                              >
-                                {t.actions.stop}
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+                        ))}
+                      </div>
+                      <Pagination
+                        page={runtimesPagination.page}
+                        pageSize={runtimesPagination.pageSize}
+                        totalItems={runtimesPagination.totalItems}
+                        onPageChange={runtimesPagination.setPage}
+                        onPageSizeChange={runtimesPagination.setPageSize}
+                        pageSizeOptions={runtimesPagination.pageSizeOptions}
+                        locale={locale}
+                        variant="footer"
+                        testId="pagination-runtimes"
+                      />
+                    </>
                   )}
                 </Card>
               )}
@@ -2096,86 +2200,68 @@ export const App: React.FC = () => {
                         description={t.empty.accounts}
                       />
                     ) : (
-                      <div className="divide-y divide-hairline">
-                        {accounts.map((acc) => (
-                          <div
-                            key={acc.id}
-                            className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-4"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono text-xs font-semibold text-ink">
-                                  {acc.id}
-                                </span>
-                                <Badge tone="neutral">{acc.provider}</Badge>
-                                <span className="truncate text-xs text-secondary">
-                                  {acc.label}
-                                </span>
-                              </div>
-                              <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted tabular">
-                                <span>
-                                  {locale === 'zh' ? '可用余额：' : 'Balance: '}
-                                  {acc.cu_balance !== null
-                                    ? `${acc.cu_balance.toFixed(2)} CU`
-                                    : t.metrics.unavailable}
-                                </span>
-                                {usageSnapshots[acc.id] && (() => {
-                                  const snap = usageSnapshots[acc.id];
-                                  const ageSec = Math.max(
-                                    0,
-                                    Math.floor(Date.now() / 1000 - snap.sampled_at)
-                                  );
-                                  const stale = ageSec > 900;
-                                  return (
-                                    <>
-                                      <span>
-                                        ·{' '}
-                                        {new Date(snap.sampled_at * 1000).toLocaleTimeString()}
-                                      </span>
-                                      {snap.usage_rate_per_hr !== null && (
-                                        <span>· {snap.usage_rate_per_hr.toFixed(2)} CU/hr</span>
-                                      )}
-                                      {stale && (
-                                        <Badge tone="warn" mono={false}>
-                                          {locale === 'zh' ? '余额已陈旧' : 'Stale'}
-                                        </Badge>
-                                      )}
-                                    </>
-                                  );
-                                })()}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <Badge tone={statusToTone(acc.status)} mono={false}>
-                                {formatAccountStatus(acc.status, locale)}
-                              </Badge>
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                onClick={async () => {
-                                  try {
-                                    const res = await client.syncUsage(acc.id);
-                                    setUsageSnapshots((prev) => ({ ...prev, [acc.id]: res }));
-                                    notify('ok', `Balance synced: ${res.cu_balance} CU`);
-                                    await refreshAll();
-                                  } catch (err) {
-                                    notify(
-                                      'danger',
-                                      err instanceof Error ? err.message : String(err)
+                      <>
+                        <div className="divide-y divide-hairline">
+                          {accountsPagination.pageItems.map((acc) => (
+                            <div
+                              key={acc.id}
+                              className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-4"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono text-xs font-semibold text-ink">
+                                    {acc.id}
+                                  </span>
+                                  <Badge tone="neutral">{acc.provider}</Badge>
+                                  <span className="truncate text-xs text-secondary">
+                                    {acc.label}
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted tabular">
+                                  <span>
+                                    {locale === 'zh' ? '可用余额：' : 'Balance: '}
+                                    {acc.cu_balance !== null
+                                      ? `${acc.cu_balance.toFixed(2)} CU`
+                                      : t.metrics.unavailable}
+                                  </span>
+                                  {usageSnapshots[acc.id] && (() => {
+                                    const snap = usageSnapshots[acc.id];
+                                    const ageSec = Math.max(
+                                      0,
+                                      Math.floor(Date.now() / 1000 - snap.sampled_at)
                                     );
-                                  }
-                                }}
-                              >
-                                {t.actions.syncUsage}
-                              </Button>
-                              {acc.status === 'frozen' && hasAdminScope && (
+                                    const stale = ageSec > 900;
+                                    return (
+                                      <>
+                                        <span>
+                                          ·{' '}
+                                          {new Date(snap.sampled_at * 1000).toLocaleTimeString()}
+                                        </span>
+                                        {snap.usage_rate_per_hr !== null && (
+                                          <span>· {snap.usage_rate_per_hr.toFixed(2)} CU/hr</span>
+                                        )}
+                                        {stale && (
+                                          <Badge tone="warn" mono={false}>
+                                            {locale === 'zh' ? '余额已陈旧' : 'Stale'}
+                                          </Badge>
+                                        )}
+                                      </>
+                                    );
+                                  })()}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <Badge tone={statusToTone(acc.status)} mono={false}>
+                                  {formatAccountStatus(acc.status, locale)}
+                                </Badge>
                                 <Button
-                                  variant="primary"
+                                  variant="secondary"
                                   size="sm"
                                   onClick={async () => {
                                     try {
-                                      await client.unfreezeAccount(acc.id);
-                                      notify('ok', `Account ${acc.id} unfrozen`);
+                                      const res = await client.syncUsage(acc.id);
+                                      setUsageSnapshots((prev) => ({ ...prev, [acc.id]: res }));
+                                      notify('ok', `Balance synced: ${res.cu_balance} CU`);
                                       await refreshAll();
                                     } catch (err) {
                                       notify(
@@ -2185,14 +2271,45 @@ export const App: React.FC = () => {
                                     }
                                   }}
                                 >
-                                  <ShieldCheck className="h-3.5 w-3.5" />
-                                  {t.actions.unfreeze}
+                                  {t.actions.syncUsage}
                                 </Button>
-                              )}
+                                {acc.status === 'frozen' && hasAdminScope && (
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    onClick={async () => {
+                                      try {
+                                        await client.unfreezeAccount(acc.id);
+                                        notify('ok', `Account ${acc.id} unfrozen`);
+                                        await refreshAll();
+                                      } catch (err) {
+                                        notify(
+                                          'danger',
+                                          err instanceof Error ? err.message : String(err)
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    <ShieldCheck className="h-3.5 w-3.5" />
+                                    {t.actions.unfreeze}
+                                  </Button>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        ))}
-                      </div>
+                          ))}
+                        </div>
+                        <Pagination
+                          page={accountsPagination.page}
+                          pageSize={accountsPagination.pageSize}
+                          totalItems={accountsPagination.totalItems}
+                          onPageChange={accountsPagination.setPage}
+                          onPageSizeChange={accountsPagination.setPageSize}
+                          pageSizeOptions={accountsPagination.pageSizeOptions}
+                          locale={locale}
+                          variant="footer"
+                          testId="pagination-accounts"
+                        />
+                      </>
                     )}
                   </Card>
                 </div>

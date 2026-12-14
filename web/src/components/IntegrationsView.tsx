@@ -12,6 +12,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import React, { useState } from 'react';
 import type { ApiClient, ModelEndpointRecord } from '../lib/api';
 import type { Locale } from '../lib/i18n';
+import { Pagination, TABLE_PAGE_SIZES, useClientPagination } from './ui/Pagination';
 import { Badge, Button, Card, EmptyState } from './ui/primitives';
 
 const ALL_SCOPES = [
@@ -77,6 +78,9 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
     queryFn: () => client.listWebhooks(),
     enabled: Boolean(apiKey && hasAdminScope),
   });
+
+  const keysPagination = useClientPagination(keysQ.data ?? [], 10, TABLE_PAGE_SIZES);
+  const webhooksPagination = useClientPagination(webhooksQ.data ?? [], 10, TABLE_PAGE_SIZES);
 
   const origin =
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000';
@@ -298,50 +302,64 @@ console.log(data);`;
               </div>
             )}
 
-            <div className="divide-y divide-hairline rounded-md border border-hairline bg-canvas">
-              {(keysQ.data ?? []).map((k) => (
-                <div
-                  key={k.id}
-                  className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium text-ink">{k.name}</span>
-                      <span className="font-mono text-[11px] text-muted">{k.key_prefix}…</span>
-                      {k.revoked_at && (
-                        <Badge tone="danger" mono={false}>
-                          {locale === 'zh' ? '已吊销' : 'Revoked'}
-                        </Badge>
-                      )}
+            <div className="overflow-hidden rounded-md border border-hairline bg-canvas">
+              <div className="divide-y divide-hairline">
+                {keysPagination.pageItems.map((k) => (
+                  <div
+                    key={k.id}
+                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-ink">{k.name}</span>
+                        <span className="font-mono text-[11px] text-muted">{k.key_prefix}…</span>
+                        {k.revoked_at && (
+                          <Badge tone="danger" mono={false}>
+                            {locale === 'zh' ? '已吊销' : 'Revoked'}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {k.scopes.map((sc) => (
+                          <Badge key={sc} tone="neutral">
+                            {sc}
+                          </Badge>
+                        ))}
+                      </div>
                     </div>
-                    <div className="mt-1 flex flex-wrap gap-1">
-                      {k.scopes.map((sc) => (
-                        <Badge key={sc} tone="neutral">
-                          {sc}
-                        </Badge>
-                      ))}
-                    </div>
+                    {!k.revoked_at && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-danger"
+                        onClick={async () => {
+                          try {
+                            await client.revokeApiKey(k.id);
+                            onNotify('ok', `Revoked ${k.name}`);
+                            await qc.invalidateQueries({ queryKey: ['api-keys'] });
+                          } catch (err) {
+                            onNotify('danger', err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      >
+                        {locale === 'zh' ? '吊销' : 'Revoke'}
+                      </Button>
+                    )}
                   </div>
-                  {!k.revoked_at && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-danger"
-                      onClick={async () => {
-                        try {
-                          await client.revokeApiKey(k.id);
-                          onNotify('ok', `Revoked ${k.name}`);
-                          await qc.invalidateQueries({ queryKey: ['api-keys'] });
-                        } catch (err) {
-                          onNotify('danger', err instanceof Error ? err.message : String(err));
-                        }
-                      }}
-                    >
-                      {locale === 'zh' ? '吊销' : 'Revoke'}
-                    </Button>
-                  )}
-                </div>
-              ))}
+                ))}
+              </div>
+              <Pagination
+                page={keysPagination.page}
+                pageSize={keysPagination.pageSize}
+                totalItems={keysPagination.totalItems}
+                onPageChange={keysPagination.setPage}
+                onPageSizeChange={keysPagination.setPageSize}
+                pageSizeOptions={keysPagination.pageSizeOptions}
+                locale={locale}
+                variant="footer"
+                compact
+                testId="pagination-api-keys"
+              />
             </div>
           </>
         )}
@@ -481,65 +499,79 @@ console.log(data);`;
                 }
               />
             ) : (
-              <div className="divide-y divide-hairline rounded-md border border-hairline bg-canvas">
-                {(webhooksQ.data ?? []).map((wh) => (
-                  <div
-                    key={wh.id}
-                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-ink">{wh.name}</div>
-                      <div className="font-mono text-[11px] text-muted truncate">
-                        {wh.url}
+              <div className="overflow-hidden rounded-md border border-hairline bg-canvas">
+                <div className="divide-y divide-hairline">
+                  {webhooksPagination.pageItems.map((wh) => (
+                    <div
+                      key={wh.id}
+                      className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-ink">{wh.name}</div>
+                        <div className="font-mono text-[11px] text-muted truncate">
+                          {wh.url}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={testingWhId === wh.id}
+                          onClick={async () => {
+                            setTestingWhId(wh.id);
+                            try {
+                              const r = await client.testWebhook(wh.id);
+                              onNotify(
+                                r.status === 'delivered' ? 'ok' : 'danger',
+                                `Webhook test: ${r.status} (HTTP ${r.http_status ?? 'N/A'}${r.error_class ? `, ${r.error_class}` : ''})`
+                              );
+                            } catch (err) {
+                              onNotify(
+                                'danger',
+                                err instanceof Error ? err.message : String(err)
+                              );
+                            } finally {
+                              setTestingWhId(null);
+                            }
+                          }}
+                        >
+                          <PaperPlaneTilt className="h-3.5 w-3.5" />
+                          {locale === 'zh' ? '发送测试' : 'Test'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={async () => {
+                            try {
+                              await client.deleteWebhook(wh.id);
+                              onNotify('ok', `Deleted webhook ${wh.name}`);
+                              await qc.invalidateQueries({ queryKey: ['webhooks'] });
+                            } catch (err) {
+                              onNotify(
+                                'danger',
+                                err instanceof Error ? err.message : String(err)
+                              );
+                            }
+                          }}
+                        >
+                          <Trash className="h-3.5 w-3.5 text-danger" />
+                        </Button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={testingWhId === wh.id}
-                        onClick={async () => {
-                          setTestingWhId(wh.id);
-                          try {
-                            const r = await client.testWebhook(wh.id);
-                            onNotify(
-                              r.status === 'delivered' ? 'ok' : 'danger',
-                              `Webhook test: ${r.status} (HTTP ${r.http_status ?? 'N/A'}${r.error_class ? `, ${r.error_class}` : ''})`
-                            );
-                          } catch (err) {
-                            onNotify(
-                              'danger',
-                              err instanceof Error ? err.message : String(err)
-                            );
-                          } finally {
-                            setTestingWhId(null);
-                          }
-                        }}
-                      >
-                        <PaperPlaneTilt className="h-3.5 w-3.5" />
-                        {locale === 'zh' ? '发送测试' : 'Test'}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={async () => {
-                          try {
-                            await client.deleteWebhook(wh.id);
-                            onNotify('ok', `Deleted webhook ${wh.name}`);
-                            await qc.invalidateQueries({ queryKey: ['webhooks'] });
-                          } catch (err) {
-                            onNotify(
-                              'danger',
-                              err instanceof Error ? err.message : String(err)
-                            );
-                          }
-                        }}
-                      >
-                        <Trash className="h-3.5 w-3.5 text-danger" />
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
+                <Pagination
+                  page={webhooksPagination.page}
+                  pageSize={webhooksPagination.pageSize}
+                  totalItems={webhooksPagination.totalItems}
+                  onPageChange={webhooksPagination.setPage}
+                  onPageSizeChange={webhooksPagination.setPageSize}
+                  pageSizeOptions={webhooksPagination.pageSizeOptions}
+                  locale={locale}
+                  variant="footer"
+                  compact
+                  testId="pagination-webhooks"
+                />
               </div>
             )}
           </>

@@ -21,6 +21,7 @@ import {
 } from '../lib/i18n';
 import { RECIPES } from './QuickStartView';
 import { useFocusTrap } from '../lib/useFocusTrap';
+import { Pagination, TABLE_PAGE_SIZES, useClientPagination } from './ui/Pagination';
 import { Badge, Button, ErrorNotice, statusToTone } from './ui/primitives';
 
 const MAX_LOG_BUFFER_CHARS = 262_144; // 256 KB display cap
@@ -157,6 +158,13 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
     refetchInterval: isTerminal ? false : 6000,
     refetchIntervalInBackground: false,
   });
+
+  const artifactsPagination = useClientPagination(
+    jobArtifactsQ.data ?? [],
+    10,
+    TABLE_PAGE_SIZES,
+    jobId ?? ''
+  );
 
   useEffect(() => {
     if (jobId && isTerminal && !prevTerminalRef.current) {
@@ -406,51 +414,65 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
                     : 'Job in progress — artifacts will refresh automatically on completion.'}
               </p>
             ) : (
-              <div className="divide-y divide-hairline rounded-md border border-hairline bg-canvas">
-                {(jobArtifactsQ.data as ArtifactRecord[]).map((art) => (
-                  <div
-                    key={art.id}
-                    className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div
-                        className="font-mono font-medium text-ink truncate"
-                        title={art.filename}
-                      >
-                        {art.filename}
-                      </div>
-                      <div className="font-mono text-[10px] text-muted tabular">
-                        {art.direction} · {formatBytes(art.size_bytes)} · sha256:
-                        {art.sha256.slice(0, 12)}
-                      </div>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={downloadingId === art.id}
-                      onClick={async () => {
-                        setDownloadingId(art.id);
-                        setDownloadError(null);
-                        try {
-                          await client.downloadArtifact(art.id, art.filename);
-                        } catch (err) {
-                          setDownloadError(
-                            err instanceof Error ? err.message : String(err)
-                          );
-                        } finally {
-                          setDownloadingId(null);
-                        }
-                      }}
+              <div className="overflow-hidden rounded-md border border-hairline bg-canvas">
+                <div className="divide-y divide-hairline">
+                  {(artifactsPagination.pageItems as ArtifactRecord[]).map((art) => (
+                    <div
+                      key={art.id}
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
                     >
-                      <DownloadSimple className="h-3.5 w-3.5" />
-                      {downloadingId === art.id
-                        ? locale === 'zh'
-                          ? '下载中...'
-                          : 'Downloading...'
-                        : t.actions.download}
-                    </Button>
-                  </div>
-                ))}
+                      <div className="min-w-0">
+                        <div
+                          className="font-mono font-medium text-ink truncate"
+                          title={art.filename}
+                        >
+                          {art.filename}
+                        </div>
+                        <div className="font-mono text-[10px] text-muted tabular">
+                          {art.direction} · {formatBytes(art.size_bytes)} · sha256:
+                          {art.sha256.slice(0, 12)}
+                        </div>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={downloadingId === art.id}
+                        onClick={async () => {
+                          setDownloadingId(art.id);
+                          setDownloadError(null);
+                          try {
+                            await client.downloadArtifact(art.id, art.filename);
+                          } catch (err) {
+                            setDownloadError(
+                              err instanceof Error ? err.message : String(err)
+                            );
+                          } finally {
+                            setDownloadingId(null);
+                          }
+                        }}
+                      >
+                        <DownloadSimple className="h-3.5 w-3.5" />
+                        {downloadingId === art.id
+                          ? locale === 'zh'
+                            ? '下载中...'
+                            : 'Downloading...'
+                          : t.actions.download}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+                <Pagination
+                  page={artifactsPagination.page}
+                  pageSize={artifactsPagination.pageSize}
+                  totalItems={artifactsPagination.totalItems}
+                  onPageChange={artifactsPagination.setPage}
+                  onPageSizeChange={artifactsPagination.setPageSize}
+                  pageSizeOptions={artifactsPagination.pageSizeOptions}
+                  locale={locale}
+                  variant="footer"
+                  compact
+                  testId="pagination-artifacts"
+                />
               </div>
             )}
           </div>

@@ -115,3 +115,100 @@ def test_rest_api_end_to_end(tmp_path: Path) -> None:
         r_logs = client.get(f"/api/v1/jobs/{job_id}/logs", headers=ro_hdr)
         assert r_logs.status_code == 200
         assert "[mock] Execution succeeded" in r_logs.json()["content"]
+
+
+def test_list_jobs_pagination_and_filters(tmp_path: Path) -> None:
+    admin_key = "cc_test0001_paginationsecretkey1234567890"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "shm",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    provider = MockProvider(cfg.log_dir)
+    app = create_app(cfg, provider=provider, start_scheduler=False)
+
+    with TestClient(app) as client:
+        auth_hdr = {"Authorization": f"Bearer {admin_key}"}
+        for acc_id in ("acc-a", "acc-b"):
+            r_acc = client.post(
+                "/api/v1/accounts",
+                headers=auth_hdr,
+                json={"id": acc_id, "label": acc_id},
+            )
+            assert r_acc.status_code == 201
+
+        created_ids: list[str] = []
+        for idx in range(15):
+            acc = "acc-a" if idx < 10 else "acc-b"
+            if idx % 3 == 0:
+                resp = client.post(
+                    "/api/v1/templates/gpu-smoke-test/run",
+                    headers=auth_hdr,
+                    json={
+                        "account_id": acc,
+                        "idempotency_key": f"tpl-page-{idx}",
+                        "accelerator": "T4",
+                        "timeout_seconds": 120,
+                        "max_cu_budget": 1.0,
+                        "params": {},
+                    },
+                )
+            else:
+                resp = client.post(
+                    "/api/v1/jobs",
+                    headers=auth_hdr,
+                    json={
+                        "account_id": acc,
+                        "idempotency_key": f"job-page-{idx}",
+                        "accelerator": "T4",
+                        "script_content": f"print({idx})",
+                        "timeout_seconds": 120,
+                        "max_cu_budget": 1.0,
+                    },
+                )
+            assert resp.status_code == 202
+            created_ids.append(resp.json()["id"])
+
+        # Paginated pages are disjoint and cover all 15 jobs
+        page1 = client.get("/api/v1/jobs?limit=5&offset=0", headers=auth_hdr)
+        page2 = client.get("/api/v1/jobs?limit=5&offset=5", headers=auth_hdr)
+        page3 = client.get("/api/v1/jobs?limit=5&offset=10", headers=auth_hdr)
+        page4 = client.get("/api/v1/jobs?limit=5&offset=15", headers=auth_hdr)
+        for r, expected_offset in ((page1, "0"), (page2, "5"), (page3, "10"), (page4, "15")):
+            assert r.status_code == 200
+            assert r.headers["X-Total-Count"] == "15"
+            assert r.headers["X-Page-Limit"] == "5"
+            assert r.headers["X-Page-Offset"] == expected_offset
+        seen = [j["id"] for r in (page1, page2, page3) for j in r.json()]
+        assert len(seen) == 15
+        assert set(seen) == set(created_ids)
+        assert page4.json() == []
+
+        # Filter by account_id + template_name + status
+        r_acc_b = client.get(
+            "/api/v1/jobs?limit=10&offset=0&account_id=acc-b&status=queued",
+            headers=auth_hdr,
+        )
+        assert r_acc_b.status_code == 200
+        assert r_acc_b.headers["X-Total-Count"] == "5"
+        assert all(j["account_id"] == "acc-b" for j in r_acc_b.json())
+
+        r_tpl = client.get(
+            "/api/v1/jobs?limit=10&offset=0&template_name=gpu-smoke-test",
+            headers=auth_hdr,
+        )
+        assert r_tpl.status_code == 200
+        assert r_tpl.headers["X-Total-Count"] == "5"
+        assert len(r_tpl.json()) == 5
+
+        # Search query q and LIKE wildcard escaping
+        sample_prefix = created_ids[0][:10]
+        r_search = client.get(f"/api/v1/jobs?q={sample_prefix}", headers=auth_hdr)
+        assert r_search.status_code == 200
+        assert any(j["id"] == created_ids[0] for j in r_search.json())
+
+        r_wild = client.get("/api/v1/jobs?q=%25", headers=auth_hdr)
+        assert r_wild.status_code == 200
+        assert r_wild.headers["X-Total-Count"] == "0"
+        assert r_wild.json() == []

@@ -708,8 +708,28 @@ class Storage:
         await cur.close()
         return self._row_to_job(row) if row is not None else None
 
-    async def list_jobs(self, limit: int = 50) -> list[JobRecord]:
+    @staticmethod
+    def _like_pattern(q: str | None) -> str | None:
+        if q is None:
+            return None
+        cleaned = q.strip().lower()
+        if not cleaned:
+            return None
+        escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
+
+    async def list_jobs(
+        self,
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        status: str | None = None,
+        account_id: str | None = None,
+        template_name: str | None = None,
+        q: str | None = None,
+    ) -> list[JobRecord]:
         conn = self._require_conn()
+        pattern = self._like_pattern(q)
         cur = await conn.execute(
             """
             SELECT id, account_id, idempotency_key, payload_hash, template_name,
@@ -718,13 +738,78 @@ class Storage:
                    timeout_seconds, max_cu_budget, estimated_cu,
                    error_code, error_message, created_at, updated_at,
                    started_at, finished_at
-            FROM jobs ORDER BY created_at DESC LIMIT ?
+            FROM jobs
+            WHERE (? IS NULL OR status = ?)
+              AND (? IS NULL OR account_id = ?)
+              AND (? IS NULL OR template_name = ?)
+              AND (
+                  ? IS NULL
+                  OR lower(id) LIKE ? ESCAPE '\\'
+                  OR lower(account_id) LIKE ? ESCAPE '\\'
+                  OR lower(COALESCE(template_name, '')) LIKE ? ESCAPE '\\'
+              )
+            ORDER BY created_at DESC, id DESC
+            LIMIT ? OFFSET ?
             """,
-            (limit,),
+            (
+                status,
+                status,
+                account_id,
+                account_id,
+                template_name,
+                template_name,
+                pattern,
+                pattern,
+                pattern,
+                pattern,
+                limit,
+                offset,
+            ),
         )
         rows = await cur.fetchall()
         await cur.close()
         return [self._row_to_job(r) for r in rows]
+
+    async def count_jobs(
+        self,
+        *,
+        status: str | None = None,
+        account_id: str | None = None,
+        template_name: str | None = None,
+        q: str | None = None,
+    ) -> int:
+        conn = self._require_conn()
+        pattern = self._like_pattern(q)
+        cur = await conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM jobs
+            WHERE (? IS NULL OR status = ?)
+              AND (? IS NULL OR account_id = ?)
+              AND (? IS NULL OR template_name = ?)
+              AND (
+                  ? IS NULL
+                  OR lower(id) LIKE ? ESCAPE '\\'
+                  OR lower(account_id) LIKE ? ESCAPE '\\'
+                  OR lower(COALESCE(template_name, '')) LIKE ? ESCAPE '\\'
+              )
+            """,
+            (
+                status,
+                status,
+                account_id,
+                account_id,
+                template_name,
+                template_name,
+                pattern,
+                pattern,
+                pattern,
+                pattern,
+            ),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return int(row[0]) if row is not None else 0
 
     # --- Runtimes ---
 

@@ -904,9 +904,64 @@ class ControlPlaneServices:
             raise ServiceError("JOB_NOT_FOUND", f"Job '{job_id}' not found", status_code=404)
         return self._redact_job(job)
 
-    async def list_jobs(self, limit: int = 50) -> list[JobRecord]:
-        jobs = await self.storage.list_jobs(limit=min(max(limit, 1), 200))
-        return [self._redact_job(j) for j in jobs]
+    @staticmethod
+    def _clean_optional_filter(value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    async def list_jobs(
+        self,
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        status: str | None = None,
+        account_id: str | None = None,
+        template_name: str | None = None,
+        q: str | None = None,
+    ) -> list[JobRecord]:
+        items, _total = await self.list_jobs_page(
+            limit=limit,
+            offset=offset,
+            status=status,
+            account_id=account_id,
+            template_name=template_name,
+            q=q,
+        )
+        return items
+
+    async def list_jobs_page(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        account_id: str | None = None,
+        template_name: str | None = None,
+        q: str | None = None,
+    ) -> tuple[list[JobRecord], int]:
+        clamped_limit = min(max(limit, 1), 200)
+        clamped_offset = max(offset, 0)
+        st = self._clean_optional_filter(status)
+        acc = self._clean_optional_filter(account_id)
+        tpl = self._clean_optional_filter(template_name)
+        query = self._clean_optional_filter(q)
+        total = await self.storage.count_jobs(
+            status=st,
+            account_id=acc,
+            template_name=tpl,
+            q=query,
+        )
+        jobs = await self.storage.list_jobs(
+            limit=clamped_limit,
+            offset=clamped_offset,
+            status=st,
+            account_id=acc,
+            template_name=tpl,
+            q=query,
+        )
+        return [self._redact_job(j) for j in jobs], total
 
     async def cancel_job(self, job_id: str) -> JobRecord:
         existing = await self.get_job(job_id)

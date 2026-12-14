@@ -356,11 +356,28 @@ async def submit_job(
 
 @router.get("/api/v1/jobs", response_model=list[JobRecord])
 async def list_jobs(
+    response: Response,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[ApiKeyRecord, require_scope("jobs:read")],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    status: Annotated[str | None, Query(max_length=64)] = None,
+    account_id: Annotated[str | None, Query(max_length=128)] = None,
+    template_name: Annotated[str | None, Query(max_length=128)] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
 ) -> list[JobRecord]:
-    return await services.list_jobs(limit=limit)
+    items, total = await services.list_jobs_page(
+        limit=limit,
+        offset=offset,
+        status=status,
+        account_id=account_id,
+        template_name=template_name,
+        q=q,
+    )
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Page-Limit"] = str(limit)
+    response.headers["X-Page-Offset"] = str(offset)
+    return items
 
 
 @router.get("/api/v1/jobs/{job_id}", response_model=JobRecord)
