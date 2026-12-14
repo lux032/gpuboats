@@ -1983,7 +1983,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     if (!activeAccount) {
       items.push(
         locale === 'zh'
-          ? '尚未选择算力执行账号（请在左侧快捷登记或前往账号页添加）'
+          ? '尚未选择算力平台账号（请在左侧快捷登记或前往「算力平台」页添加）'
           : 'No compute account selected'
       );
     }

@@ -424,27 +424,27 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           <h1 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-ink">
             {activeTab === 'list'
               ? locale === 'zh'
-                ? '算力账号与授权'
-                : 'Compute Accounts & Auth'
+                ? '算力平台'
+                : 'Compute Platforms'
               : locale === 'zh'
-                ? '添加算力账号'
-                : 'Add Compute Account'}
+                ? '接入新算力平台'
+                : 'Connect Compute Platform'}
           </h1>
           <p className="text-sm text-muted">
             {activeTab === 'list'
               ? locale === 'zh'
-                ? '统一管理 Google Colab、RunPod 与自建 GPU 账号；所有授权凭据均以 AES-256-GCM 加密存在本机 Vault'
-                : 'Manage Google Colab, RunPod, and SSH GPU accounts; credentials stay encrypted in local Vault'
+                ? '统一管理已接入的云端与本地 GPU 算力平台；所有授权凭据均以 AES-256-GCM 加密存在本机 Vault'
+                : 'Manage connected cloud and local GPU platforms; credentials stay encrypted in local Vault'
               : locale === 'zh'
-                ? '按三步选好算力来源、登记并验证，全程不经过浏览器传输 Google 密码或 SSH 私钥'
-                : 'Follow 3 steps to pick a provider, register, and verify—zero browser password exposure'}
+                ? '按三步选好算力平台、登记并验证，全程不经过浏览器传输 Google 密码或 SSH 私钥'
+                : 'Follow 3 steps to pick a platform, register, and verify—zero browser password exposure'}
           </p>
         </div>
 
         <div
           className="inline-flex items-center gap-1 rounded-2xl border border-hairline bg-surface p-1 shadow-xs"
           role="tablist"
-          aria-label={locale === 'zh' ? '账号视图切换' : 'Account view switch'}
+          aria-label={locale === 'zh' ? '算力平台视图切换' : 'Platform view switch'}
         >
           <button
             type="button"
@@ -461,7 +461,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 : 'text-muted hover:text-ink'
             }`}
           >
-            <span>{locale === 'zh' ? '已登记账号' : 'Accounts'}</span>
+            <span>{locale === 'zh' ? '已接入平台' : 'Connected'}</span>
             <span
               className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 font-mono text-xs tabular ${
                 activeTab === 'list' ? 'bg-brand text-white' : 'bg-subtle text-secondary'
@@ -483,7 +483,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             }`}
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>{locale === 'zh' ? '添加算力账号' : 'Add Account'}</span>
+            <span>{locale === 'zh' ? '接入新平台' : 'Add Platform'}</span>
           </button>
         </div>
       </div>
@@ -499,8 +499,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               <div className="flex flex-wrap items-center gap-2.5 text-sm">
                 <span className="font-semibold text-ink">
                   {locale === 'zh'
-                    ? `共 ${accounts.length} 个算力账号`
-                    : `${accounts.length} Registered Accounts`}
+                    ? `已接入 ${accounts.length} 个算力平台账号`
+                    : `${accounts.length} Connected Platform Accounts`}
                 </span>
                 {accounts.length > 0 && (
                   <>
@@ -516,7 +516,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
               <Button variant="primary" size="sm" onClick={startFreshWizard}>
                 <Plus className="h-3.5 w-3.5" />
-                {locale === 'zh' ? '添加算力账号' : 'Add Account'}
+                {locale === 'zh' ? '接入新平台' : 'Add Platform'}
               </Button>
             </div>
 
@@ -528,7 +528,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             ) : accounts.length === 0 ? (
               <EmptyState
                 icon={<Key className="h-5 w-5 text-brand" weight="duotone" />}
-                title={locale === 'zh' ? '还没有登记算力账号' : 'No Compute Accounts Yet'}
+                title={locale === 'zh' ? '还没有接入算力平台' : 'No Compute Platforms Connected'}
                 description={
                   locale === 'zh'
                     ? '先接入你的 Google Colab、RunPod 或自建 GPU 节点，即可使用「快速开始」与「按需模型端点」。'
@@ -537,7 +537,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 action={
                   <Button variant="primary" onClick={startFreshWizard}>
                     <Plus className="h-4 w-4" />
-                    {locale === 'zh' ? '开始 3 步添加第一个账号' : 'Add Your First Account'}
+                    {locale === 'zh' ? '开始 3 步接入第一个平台' : 'Connect First Platform'}
                   </Button>
                 }
               />

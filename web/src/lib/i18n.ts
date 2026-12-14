@@ -96,7 +96,7 @@ export const copy = {
       endpoints: '模型端点',
       jobs: '计算任务',
       runtimes: '运行实例',
-      accounts: '账号与凭证',
+      accounts: '算力平台',
       integrations: '接入集成',
     },
     titles: {
@@ -105,7 +105,7 @@ export const copy = {
       endpoints: '按需模型端点',
       jobs: '计算任务',
       runtimes: '运行实例',
-      accounts: '账号与凭证',
+      accounts: '算力平台',
       integrations: '接入集成',
     },
     subtitles: {
@@ -114,7 +114,7 @@ export const copy = {
       endpoints: 'Scale-to-Zero 按需推理端点（OpenAI / Cohere 兼容），空闲自动休眠归零消耗',
       jobs: '查看全部任务执行状态、脱敏日志、Checkpoint 与产物校验',
       runtimes: '追踪远端计算实例与释放审计，防止孤儿实例持续计费',
-      accounts: '管理 Google Colab、SSH 与 RunPod 加密凭据账号及预算护栏',
+      accounts: '统一管理已接入的算力平台账号、实时余额与本地加密授权凭据',
       integrations: '管理受限 API Key、Webhook 异步回调与外部项目一键对接代码',
     },
     metrics: {
@@ -158,7 +158,7 @@ export const copy = {
       disconnectedBody: '请点击右上角「未连接」按钮输入本地或远端控制平面的 Bearer API Key。',
       jobs: '暂无计算任务。可从「快速开始」选择开源模型或场景发起首个任务。',
       runtimes: '当前无活跃或历史实例，零闲置算力消耗。',
-      accounts: '尚未登记任何算力账号。请在上方表单添加 Colab、SSH 或 RunPod 账号。',
+      accounts: '尚未接入任何算力平台。请在「接入新平台」中按 3 步完成授权登记。',
     },
   },
   en: {
@@ -174,7 +174,7 @@ export const copy = {
       endpoints: 'Endpoints',
       jobs: 'Jobs',
       runtimes: 'Runtimes',
-      accounts: 'Accounts',
+      accounts: 'Platforms',
       integrations: 'Integrations',
     },
     titles: {
@@ -183,7 +183,7 @@ export const copy = {
       endpoints: 'On-Demand Endpoints',
       jobs: 'Compute Jobs',
       runtimes: 'Managed Runtimes',
-      accounts: 'Accounts & Credentials',
+      accounts: 'Compute Platforms',
       integrations: 'Integrations',
     },
     subtitles: {
@@ -192,7 +192,7 @@ export const copy = {
       endpoints: 'Scale-to-Zero OpenAI/Cohere-compatible model endpoints with idle auto-sleep',
       jobs: 'Inspect job lifecycle, sanitized logs, checkpoints, and verified artifacts',
       runtimes: 'Audit remote compute sessions and verify clean GPU release',
-      accounts: 'Manage Google Colab, SSH, and RunPod vault accounts and budgets',
+      accounts: 'Manage connected compute platform accounts, live balances, and encrypted Vault credentials',
       integrations: 'Manage scoped API keys, HMAC webhooks, and external integration snippets',
     },
     metrics: {

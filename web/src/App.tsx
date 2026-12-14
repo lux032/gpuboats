@@ -704,7 +704,7 @@ export const App: React.FC = () => {
       if (!primaryAcc) {
         notify(
           'danger',
-          locale === 'zh' ? '请先在「账号与凭证」页登记算力账号' : 'Create an account first'
+          locale === 'zh' ? '请先在「算力平台」页接入算力账号' : 'Connect a compute platform first'
         );
         return;
       }
@@ -762,7 +762,7 @@ export const App: React.FC = () => {
     },
     {
       key: 'accounts',
-      label: locale === 'zh' ? '账号' : 'Accounts',
+      label: locale === 'zh' ? '算力平台' : 'Platforms',
       count: enabled && !authError ? accounts.length : undefined,
     },
     {
@@ -873,7 +873,7 @@ export const App: React.FC = () => {
           <div className="absolute bottom-full left-0 right-0 mb-2 rounded-2xl border border-hairline bg-surface p-3.5 shadow-popover space-y-2.5 z-30 animate-popover-in">
             <div className="flex items-center justify-between text-[13px]">
               <span className="font-medium text-ink">
-                {locale === 'zh' ? '已登记算力账号' : 'Compute Accounts'}
+                {locale === 'zh' ? '已接入算力平台' : 'Compute Platforms'}
               </span>
               <button
                 type="button"
@@ -915,7 +915,7 @@ export const App: React.FC = () => {
                 }}
                 className="text-brand hover:underline cursor-pointer"
               >
-                {locale === 'zh' ? '管理账号' : 'Accounts'}
+                {locale === 'zh' ? '管理算力平台' : 'Platforms'}
               </button>
               <button
                 type="button"

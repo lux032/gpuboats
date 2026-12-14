@@ -596,8 +596,8 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       onNotify(
         'danger',
         locale === 'zh'
-          ? '请先在左侧「账号」页登记一个算力账号后再创建端点。'
-          : 'Please register an account in Accounts before creating an endpoint.'
+          ? '请先在左侧「算力平台」页接入一个算力账号后再创建端点。'
+          : 'Please connect a platform in Platforms before creating an endpoint.'
       );
       return;
     }
@@ -1399,8 +1399,8 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                         <span className="inline-flex items-center gap-1 text-xs font-medium text-warn">
                           <WarningCircle className="h-3.5 w-3.5" />
                           {locale === 'zh'
-                            ? '尚未登记算力账号（请先在左侧「账号」页添加）'
-                            : 'No compute account registered yet'}
+                            ? '尚未接入算力平台（请先在左侧「算力平台」页添加）'
+                            : 'No compute platform connected yet'}
                         </span>
                       )}
                       {!hasAdminScope && (
