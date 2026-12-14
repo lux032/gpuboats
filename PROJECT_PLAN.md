@@ -1,8 +1,8 @@
-# Colab.casa 项目总规划（PROJECT_PLAN.md）
+# GPU.Boats 项目总规划（PROJECT_PLAN.md）
 
 **文档版本：** v1.0（基于 Phase 0 POC 实测与最新 Stable/LTS 生态定稿）  
 **制定日期：** 2026-12-13  
-**项目名称：** Colab.casa（`colab.casa`）  
+**项目名称：** GPU.Boats（`gpu.boats`）  
 **项目性质：** 开源（建议 Apache-2.0）、自托管、AI Native GPU Compute Control Plane
 
 ---
@@ -10,10 +10,10 @@
 ## 1. 产品定位与差异化
 
 ### 1.1 核心定位
-**Colab.casa** 是面向独立开发者、小型 AI 团队及 AI Harness（Antigravity、Claude Code、Codex、OpenCode 等）的自托管轻量化 GPU 算力控制平面。
+**GPU.Boats** 是面向独立开发者、小型 AI 团队及 AI Harness（Antigravity、Claude Code、Codex、OpenCode 等）的自托管轻量化 GPU 算力控制平面。
 
-- **职责边界**：AI Harness 负责智能规划、脚本编写与结果分析；**Colab.casa 负责确定性执行、异步队列状态机、CU 预算预检与尽力止损、产物与模板管理、异常恢复与已确认归属实例的自动回收**。
-- **与官方 `googlecolab/colab-mcp` 的区别**：官方 `colab-mcp` 偏向连接浏览器交互式 Notebook 会话；Colab.casa 面向**无头批处理与自动化算力治理**，提供持久化任务状态、幂等提交、成本熔断、模板化模型运行（Embedding / Rerank / OCR / Whisper）与未来多 Provider 统一抽象。
+- **职责边界**：AI Harness 负责智能规划、脚本编写与结果分析；**GPU.Boats 负责确定性执行、异步队列状态机、CU 预算预检与尽力止损、产物与模板管理、异常恢复与已确认归属实例的自动回收**。
+- **与官方 `googlecolab/colab-mcp` 的区别**：官方 `colab-mcp` 偏向连接浏览器交互式 Notebook 会话；GPU.Boats 面向**无头批处理与自动化算力治理**，提供持久化任务状态、幂等提交、成本熔断、模板化模型运行（Embedding / Rerank / OCR / Whisper）与未来多 Provider 统一抽象。
 - **明确不做**：可视化拖拽 DAG 工作流画布（不做 GPU 版 n8n）、自研大模型聊天平台、K8s 大规模集群调度、永久在线 Colab 生产 API 托管、多账号自动轮换绕过限制。
 
 ### 1.2 核心设计原则
@@ -51,18 +51,18 @@
 ## 3. 分阶段研发路线图
 
 ### Phase 0：技术可行性验证（✅ 已完成）
-- 在独立隔离环境创建 `colab-casa-dev` 开发机并打零凭证快照 `clean-base`。
+- 在独立隔离环境创建 `gpu-boats-dev` 开发机并打零凭证快照 `clean-base`。
 - 完成 Python 3.15.3 全依赖验证、`aiosqlite` vs `pyturso` 调度压测、无头 `oauth2` 加密托管、CPU 全生命周期、孤儿回收及 1 次受控 T4 GPU `embedding-batch` 实测（详见 `docs/POC_REPORT.md`）。
 
 ### Phase 1：核心 Control Plane 与 CLI MVP
-- **目标**：通过 REST API 与 `colab-casa` CLI 稳定提交、追踪、取消、回收真实 Colab 计算任务。
+- **目标**：通过 REST API 与 `gpu-boats` CLI 稳定提交、追踪、取消、回收真实 Colab 计算任务。
 - **交付内容**：
-  - 正式工程骨架（`src/colab_casa/`），引入 `Tach` 强制模块边界与 `prek` 本地门禁。
+  - 正式工程骨架（`src/gpu_boats/`），引入 `Tach` 强制模块边界与 `prek` 本地门禁。
   - SQLite (`aiosqlite` WAL) 正式迁移体系（`accounts` / `jobs` / `runtimes` / `job_events` / `artifacts` / `usage_snapshots` / `api_keys`）。
   - 单进程单写异步调度器（Granian `workers=1` + `flock` + `lease_epoch` 围栏 + 取消协议 + Reconciler）。
   - `ColabAdapter`（双目录隔离 + 管道层流式日志脱敏 + 0.8.1 输出解析器与 Golden 单测）+ `MockProvider`。
   - 单管理员登录（Argon2id）+ API Key 鉴权。
-  - REST API `/api/v1/*` + SSE 实时日志流 + `colab-casa` CLI（支持 JSON 输出与 Exit Code）。
+  - REST API `/api/v1/*` + SSE 实时日志流 + `gpu-boats` CLI（支持 JSON 输出与 Exit Code）。
 
 ### Phase 2：可靠性加固与模板系统内核
 - **目标**：长时间任务可靠运行、异常全自动止损、核心模型模板一键可用。
@@ -82,7 +82,7 @@
 - **目标**：让 Antigravity / Claude Code / Codex 自主完成算力查询、模板提交、日志排查与成果回传。
 - **交付内容**：
   - **FastMCP 4 Server**（本地 stdio + 远程带鉴权 Streamable HTTP），提供原子工具（`list_templates`、`run_template`、`submit_job`、`get_job_status`、`get_job_logs`、`cancel_job`、`download_artifact`、`get_usage` 等）。
-  - 官方 Agent Skill（`skills/colab-casa-operator/SKILL.md`）与接入指引。
+  - 官方 Agent Skill（`skills/gpu-boats-operator/SKILL.md`）与接入指引。
   - **A2UI（`@a2ui/react`）局部增强**：在模板结果页与失败诊断面板接入声明式 A2UI 渲染层（具体组件符号在 Phase 3.5 按官方最新文档核实），将 shadcn/ui 组件注册为 Trusted Catalog，所有消耗资源的交互动作须经服务端鉴权、预算校验与人类显式确认。
 
 ### Phase 5：扩展模板与对象存储
@@ -109,5 +109,5 @@
 
 ## 5. 部署与备份策略
 
-- **部署形态**：提供 Docker Compose（内含 `colab-casa` 应用容器 + 可选 `Caddy 2.10+` TLS 1.3 PQC 反代容器）及 Debian 13 原生 `systemd` 部署脚本。
+- **部署形态**：提供 Docker Compose（内含 `gpu-boats` 应用容器 + 可选 `Caddy 2.10+` TLS 1.3 PQC 反代容器）及 Debian 13 原生 `systemd` 部署脚本。
 - **一致性备份**：SQLite 必须使用 `sqlite3 .backup` 或在线 Backup API 进行一致性快照，严禁运行时直接 `cp` 正在写入的 WAL 数据库文件；加密主密钥与密文库分离备份。

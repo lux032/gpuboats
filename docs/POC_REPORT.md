@@ -1,7 +1,7 @@
-# Colab.casa Phase 0 POC 实测报告
+# GPU.Boats Phase 0 POC 实测报告
 
 **报告日期：** 2026-12-13  
-**执行环境：** 独立隔离开发虚拟机 `colab-casa-dev`（Debian 13 Trixie，4 vCPU / 4 GiB RAM / 32 GiB 磁盘，私有 NAT 内网，零凭证基线快照 `clean-base`）  
+**执行环境：** 独立隔离开发虚拟机 `gpu-boats-dev`（Debian 13 Trixie，4 vCPU / 4 GiB RAM / 32 GiB 磁盘，私有 NAT 内网，零凭证基线快照 `clean-base`）  
 **总体结论：** **全部 4 项硬门禁（Gate 1 ~ Gate 4）实测通过（GO）**，具备进入 Phase 1 正式开发的全部技术与实测前提。
 
 ---
@@ -48,7 +48,7 @@
   - `keyrings.alt`（`PlaintextKeyring`）读取 `$XDG_DATA_HOME/python_keyring/keyring_pass.cfg`。
 - **决策**：采用 **双目录分离隔离模型**：
   1. **`$HOME`** 指向按账号持久化的 `0700` 目录（`data/state/<account_id>/home`），仅保存 `sessions.json` 与 CLI 历史，启动前强制清理 legacy `token.json`，**实测确认不含任何 OAuth Token**；
-  2. **`$XDG_DATA_HOME`** 指向 `/dev/shm/colab-casa-run/<run_dir>/data`（`0700` tmpfs），仅在单次 CLI 调用窗口内从 AES-256-GCM 密文解密，退出后立即加密回写并覆写删除，主进程启动时自动清扫残留目录。
+  2. **`$XDG_DATA_HOME`** 指向 `/dev/shm/gpu-boats-run/<run_dir>/data`（`0700` tmpfs），仅在单次 CLI 调用窗口内从 AES-256-GCM 密文解密，退出后立即加密回写并覆写删除，主进程启动时自动清扫残留目录。
 
 ### ADR-03：孤儿 Runtime 识别与回收机制
 - **实测发现**：
@@ -67,8 +67,8 @@
 
 - CLI 真实输出样本已归档至 `poc/fixtures/`（`whoami.txt`、`usage.txt`、`sessions.txt`、`sessions_active.txt`、`new_cpu.txt`）。
 - 实测账户余量与扣费监控：测试前后余额均为 `2540.23 compute units`，结束时 `Usage rate: 0.00/hr`、`Active assignments: 0`。
-- 安全扫描验证（限定范围：本次扫描覆盖 `/dev/shm/colab-casa-run/`、`data/state/` 持久化 `HOME` 及 `data/logs/*.log`，特征模式为 `ya29.`、`1//`、`refresh_token`；不包含内存转储或内核级擦除证明）：
-  - `/dev/shm/colab-casa-run/` 残留目录数：`0`；
+- 安全扫描验证（限定范围：本次扫描覆盖 `/dev/shm/gpu-boats-run/`、`data/state/` 持久化 `HOME` 及 `data/logs/*.log`，特征模式为 `ya29.`、`1//`、`refresh_token`；不包含内存转储或内核级擦除证明）：
+  - `/dev/shm/gpu-boats-run/` 残留目录数：`0`；
   - `data/state/` 持久化 `HOME` 扫描命中：`0`；
   - `data/logs/*.log` 扫描命中：`0`。
 

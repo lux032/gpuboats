@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from colab_casa.config import Settings
-from colab_casa.models import AccountStatus, CleanupState, JobStatus
-from colab_casa.providers.mock import MockProvider
-from colab_casa.scheduler import Scheduler
-from colab_casa.storage import Storage
+from gpu_boats.config import Settings
+from gpu_boats.models import AccountStatus, CleanupState, JobStatus
+from gpu_boats.providers.mock import MockProvider
+from gpu_boats.scheduler import Scheduler
+from gpu_boats.storage import Storage
 
 
 def _make_settings(tmp_path: Path) -> Settings:

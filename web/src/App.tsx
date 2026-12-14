@@ -21,6 +21,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { A2UISurface } from './components/A2UISurface';
 import { AccountsView } from './components/AccountsView';
 import { AuthScreen } from './components/AuthScreen';
+import { BrandMark, BrandWordmark } from './components/BrandMark';
 import { EndpointsView } from './components/EndpointsView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { JobInspectorDrawer } from './components/JobInspectorDrawer';
@@ -112,7 +113,7 @@ function buildOverviewA2UISurface(
       type: 'createSurface',
       surfaceId: 'overview_agent_surface',
       rootId: 'root',
-      catalogVersion: 'colab-casa/v1',
+      catalogVersion: 'gpu-boats/v1',
       dataModel: {
         jobId: failedJob.id.slice(0, 8),
         errCode: failedJob.error_code ?? 'UNKNOWN_ERROR',
@@ -182,7 +183,7 @@ function buildOverviewA2UISurface(
       type: 'createSurface',
       surfaceId: 'overview_agent_surface',
       rootId: 'root',
-      catalogVersion: 'colab-casa/v1',
+      catalogVersion: 'gpu-boats/v1',
       dataModel: {
         templateName: defaultTemplate,
         accelerator: 'CPU',
@@ -307,10 +308,10 @@ export const App: React.FC = () => {
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
   const [locale, setLocale] = useState<Locale>(() =>
-    localStorage.getItem('colab_casa_locale') === 'en' ? 'en' : 'zh'
+    localStorage.getItem('gpu_boats_locale') === 'en' ? 'en' : 'zh'
   );
   const [dark, setDark] = useState<boolean>(() =>
-    localStorage.getItem('colab_casa_theme') === 'dark'
+    localStorage.getItem('gpu_boats_theme') === 'dark'
   );
   const [draftRestored, setDraftRestored] = useState<boolean>(false);
   const [qsDraft, setQsDraft] = useState<QuickStartDraft>(DEFAULT_QUICKSTART_DRAFT);
@@ -355,15 +356,15 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
-    localStorage.setItem('colab_casa_theme', dark ? 'dark' : 'light');
+    localStorage.setItem('gpu_boats_theme', dark ? 'dark' : 'light');
   }, [dark]);
 
   useEffect(() => {
-    localStorage.setItem('colab_casa_locale', locale);
+    localStorage.setItem('gpu_boats_locale', locale);
   }, [locale]);
 
   const draftStorageKey = useCallback(
-    (uid: string) => `colab_casa_qs_draft_v2:${uid}`,
+    (uid: string) => `gpu_boats_qs_draft_v2:${uid}`,
     []
   );
 
@@ -410,6 +411,7 @@ export const App: React.FC = () => {
       setDraftRestored(false);
       setQsDraft(DEFAULT_QUICKSTART_DRAFT);
       try {
+        sessionStorage.removeItem('gpu_boats_qs_draft_v1');
         sessionStorage.removeItem('colab_casa_qs_draft_v1');
         const targetUid = clearPersistedForUserId ?? authUser?.id;
         if (targetUid) {
@@ -432,7 +434,9 @@ export const App: React.FC = () => {
   // Proactively wipe any legacy browser API key and un-namespaced draft left from older builds
   useEffect(() => {
     try {
+      localStorage.removeItem('gpu_boats_api_key');
       localStorage.removeItem('colab_casa_api_key');
+      sessionStorage.removeItem('gpu_boats_qs_draft_v1');
       sessionStorage.removeItem('colab_casa_qs_draft_v1');
     } catch {
       // ignore
@@ -917,7 +921,7 @@ export const App: React.FC = () => {
   const renderSidebarContent = (onSelect?: () => void) => (
     <div className="flex h-full flex-col justify-between px-3 py-5">
       <div>
-        {/* Bespoke Scale-to-Zero Aperture Brand Mark */}
+        {/* Bespoke GPU.Boats Hull & Core Brand Mark */}
         <button
           type="button"
           onClick={() => {
@@ -926,33 +930,19 @@ export const App: React.FC = () => {
           }}
           className="mb-8 flex items-center gap-2.5 px-2.5 text-left cursor-pointer group"
         >
-          <span className="relative flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] border border-hairline bg-surface shadow-xs transition-all duration-200 group-hover:border-brand/50 group-hover:scale-[1.03]">
-            <svg viewBox="0 0 20 20" className="h-3.5 w-3.5" aria-hidden="true">
-              <path
-                d="M14.2 6.4A5.5 5.5 0 1 0 14.2 13.6"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                className="text-ink"
-              />
-              <circle
-                cx="10"
-                cy="10"
-                r="2.1"
-                className={
-                  activeWorkloadCount > 0
-                    ? 'fill-brand'
-                    : enabled && !networkError
-                      ? 'fill-ok'
-                      : 'fill-brand'
-                }
-              />
-            </svg>
+          <span className="relative flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-[7px] border border-hairline bg-surface shadow-xs transition-all duration-200 group-hover:border-brand/50 group-hover:scale-[1.03]">
+            <BrandMark
+              className="h-4 w-4"
+              beaconClassName={
+                activeWorkloadCount > 0
+                  ? 'fill-brand'
+                  : enabled && !networkError
+                    ? 'fill-ok'
+                    : 'fill-brand'
+              }
+            />
           </span>
-          <span className="text-[15.5px] font-semibold tracking-[-0.02em] text-ink">
-            Colab<span className="text-muted font-normal">.casa</span>
-          </span>
+          <BrandWordmark size="sm" />
         </button>
 
         {/* Flat 7 Top-Level Navigation Items */}

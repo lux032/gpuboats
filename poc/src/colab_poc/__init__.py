@@ -1,1 +1,1 @@
-"""Colab.casa Phase 0 POC package."""
+"""GPU.Boats Phase 0 POC package."""

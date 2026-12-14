@@ -13,7 +13,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 KEYRING_BACKEND = "keyrings.alt.file.PlaintextKeyring"
-DEFAULT_RUN_ROOT = Path("/dev/shm/colab-casa-run")  # noqa: S108 - strict 0700 tmpfs subdir
+DEFAULT_RUN_ROOT = Path("/dev/shm/gpu-boats-run")  # noqa: S108 - strict 0700 tmpfs subdir
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),

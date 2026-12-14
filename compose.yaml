@@ -1,33 +1,33 @@
 services:
-  colab-casa:
+  gpu-boats:
     build: .
-    container_name: colab-casa
+    container_name: gpu-boats
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     environment:
-      COLAB_CASA_DATA_DIR: /data
-      COLAB_CASA_RUN_ROOT: /dev/shm/colab-casa-run
-      COLAB_CASA_PROVIDER_MODE: ${COLAB_CASA_PROVIDER_MODE:-colab}
-      COLAB_CASA_BOOTSTRAP_API_KEY: ${COLAB_CASA_BOOTSTRAP_API_KEY:-}
-      COLAB_CASA_ALTCHA_ENABLED: ${COLAB_CASA_ALTCHA_ENABLED:-true}
-      COLAB_CASA_SESSION_TTL_HOURS: ${COLAB_CASA_SESSION_TTL_HOURS:-168}
-      COLAB_CASA_COOKIE_SECURE: ${COLAB_CASA_COOKIE_SECURE:-always}
-      COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH: ${COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH:-false}
-      COLAB_CASA_TRUST_PROXY_HEADERS: ${COLAB_CASA_TRUST_PROXY_HEADERS:-true}
-      COLAB_CASA_TRUSTED_PROXY_CIDRS: ${COLAB_CASA_TRUSTED_PROXY_CIDRS:-172.30.99.2/32}
-      COLAB_CASA_ALLOWED_ORIGINS: ${COLAB_CASA_ALLOWED_ORIGINS:-https://${COLAB_CASA_DOMAIN:-localhost}}
-      COLAB_CASA_ADMIN_USERNAME: ${COLAB_CASA_ADMIN_USERNAME:-}
-      COLAB_CASA_ADMIN_PASSWORD: ${COLAB_CASA_ADMIN_PASSWORD:-}
-      COLAB_CASA_ARTIFACT_BACKEND: ${COLAB_CASA_ARTIFACT_BACKEND:-local}
-      COLAB_CASA_S3_ENDPOINT_URL: ${COLAB_CASA_S3_ENDPOINT_URL:-}
-      COLAB_CASA_S3_BUCKET: ${COLAB_CASA_S3_BUCKET:-}
-      COLAB_CASA_S3_REGION: ${COLAB_CASA_S3_REGION:-auto}
-      COLAB_CASA_S3_PREFIX: ${COLAB_CASA_S3_PREFIX:-colab-casa/}
-      COLAB_CASA_S3_ACCESS_KEY_ID: ${COLAB_CASA_S3_ACCESS_KEY_ID:-}
-      COLAB_CASA_S3_SECRET_ACCESS_KEY: ${COLAB_CASA_S3_SECRET_ACCESS_KEY:-}
+      GPU_BOATS_DATA_DIR: /data
+      GPU_BOATS_RUN_ROOT: /dev/shm/gpu-boats-run
+      GPU_BOATS_PROVIDER_MODE: ${GPU_BOATS_PROVIDER_MODE:-colab}
+      GPU_BOATS_BOOTSTRAP_API_KEY: ${GPU_BOATS_BOOTSTRAP_API_KEY:-}
+      GPU_BOATS_ALTCHA_ENABLED: ${GPU_BOATS_ALTCHA_ENABLED:-true}
+      GPU_BOATS_SESSION_TTL_HOURS: ${GPU_BOATS_SESSION_TTL_HOURS:-168}
+      GPU_BOATS_COOKIE_SECURE: ${GPU_BOATS_COOKIE_SECURE:-always}
+      GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH: ${GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH:-false}
+      GPU_BOATS_TRUST_PROXY_HEADERS: ${GPU_BOATS_TRUST_PROXY_HEADERS:-true}
+      GPU_BOATS_TRUSTED_PROXY_CIDRS: ${GPU_BOATS_TRUSTED_PROXY_CIDRS:-172.30.99.2/32}
+      GPU_BOATS_ALLOWED_ORIGINS: ${GPU_BOATS_ALLOWED_ORIGINS:-https://${GPU_BOATS_DOMAIN:-localhost}}
+      GPU_BOATS_ADMIN_USERNAME: ${GPU_BOATS_ADMIN_USERNAME:-}
+      GPU_BOATS_ADMIN_PASSWORD: ${GPU_BOATS_ADMIN_PASSWORD:-}
+      GPU_BOATS_ARTIFACT_BACKEND: ${GPU_BOATS_ARTIFACT_BACKEND:-local}
+      GPU_BOATS_S3_ENDPOINT_URL: ${GPU_BOATS_S3_ENDPOINT_URL:-}
+      GPU_BOATS_S3_BUCKET: ${GPU_BOATS_S3_BUCKET:-}
+      GPU_BOATS_S3_REGION: ${GPU_BOATS_S3_REGION:-auto}
+      GPU_BOATS_S3_PREFIX: ${GPU_BOATS_S3_PREFIX:-gpu-boats/}
+      GPU_BOATS_S3_ACCESS_KEY_ID: ${GPU_BOATS_S3_ACCESS_KEY_ID:-}
+      GPU_BOATS_S3_SECRET_ACCESS_KEY: ${GPU_BOATS_S3_SECRET_ACCESS_KEY:-}
     volumes:
-      - colab_casa_data:/data
+      - gpu_boats_data:/data
     tmpfs:
       - /dev/shm:rw,noexec,nosuid,size=512m,mode=1777
     expose:
@@ -38,12 +38,12 @@ services:
 
   caddy:
     image: caddy:2.10-alpine
-    container_name: colab-casa-caddy
+    container_name: gpu-boats-caddy
     restart: unless-stopped
     depends_on:
-      - colab-casa
+      - gpu-boats
     environment:
-      COLAB_CASA_DOMAIN: ${COLAB_CASA_DOMAIN:-localhost}
+      GPU_BOATS_DOMAIN: ${GPU_BOATS_DOMAIN:-localhost}
     ports:
       - "80:80"
       - "443:443"
@@ -63,6 +63,6 @@ networks:
         - subnet: 172.30.99.0/28
 
 volumes:
-  colab_casa_data:
+  gpu_boats_data:
   caddy_data:
   caddy_config:

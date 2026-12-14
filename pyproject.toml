@@ -1,8 +1,8 @@
 [project]
-name = "colab-casa"
+name = "gpu-boats"
 version = "0.2.1"
-description = "Self-hosted AI Native GPU Compute Control Plane for Google Colab and beyond"
-readme = "PROJECT_PLAN.md"
+description = "Self-hosted AI Native GPU Compute Control Plane across Google Colab, AutoDL, CompShare, RunPod, Kaggle, Modal, and SSH"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.15.3,<3.16"
 dependencies = [
@@ -23,8 +23,13 @@ dependencies = [
     "typer>=0.29.0",
 ]
 
+[project.urls]
+Homepage = "https://gpu.boats"
+Repository = "https://github.com/web-casa/gpuboats"
+
 [project.scripts]
-colab-casa = "colab_casa.cli:app"
+gpu-boats = "gpu_boats.cli:app"
+gpuboats = "gpu_boats.cli:app"
 
 [dependency-groups]
 dev = [
@@ -42,10 +47,10 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/colab_casa"]
+packages = ["src/gpu_boats"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"templates" = "colab_casa/_bundled_templates"
+"templates" = "gpu_boats/_bundled_templates"
 
 [tool.ruff]
 line-length = 100
@@ -62,7 +67,7 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
 
 [tool.deptry]
-known_first_party = ["colab_casa"]
+known_first_party = ["gpu_boats"]
 
 [tool.deptry.per_rule_ignores]
 DEP002 = ["granian", "python-multipart"]

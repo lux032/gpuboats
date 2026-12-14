@@ -16,13 +16,13 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "600"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "600"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-dpi = int(os.environ.get("CASA_DPI", "150"))
-ocr_fallback = os.environ.get("CASA_OCR_FALLBACK", "true").lower() == "true"
-max_pages = int(os.environ.get("CASA_MAX_PAGES", "500"))
+dpi = int(os.environ.get("GPUBOATS_DPI", "150"))
+ocr_fallback = os.environ.get("GPUBOATS_OCR_FALLBACK", "true").lower() == "true"
+max_pages = int(os.environ.get("GPUBOATS_MAX_PAGES", "500"))
 
 t0 = time.time()
 pip_timeout = min(180, max(30, timeout_s // 2))
@@ -48,7 +48,7 @@ import fitz
 from rapidocr_onnxruntime import RapidOCR
 
 ocr_engine = RapidOCR() if ocr_fallback else None
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 doc = fitz.open(str(WORKDIR / "input.pdf"))
 total_pages = min(len(doc), max_pages)
 

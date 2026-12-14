@@ -12,7 +12,7 @@ from colab_poc.credentials import CredentialVault
 from colab_poc.store import JobStore, new_id
 from colab_poc.templates import load_template
 
-DATA_DIR = Path.home() / "colab-casa" / "poc_data"
+DATA_DIR = Path.home() / "gpu-boats" / "poc_data"
 POC_ROOT = Path(__file__).resolve().parent.parent
 ACCOUNT_ID = "acc-primary"
 
@@ -126,7 +126,7 @@ async def main() -> int:
 
             sample_in = DATA_DIR / "sample_input.jsonl"
             samples = [
-                {"id": f"doc-{i}", "text": f"Colab.casa 自托管 GPU 算力平台测试文本 #{i}"}
+                {"id": f"doc-{i}", "text": f"GPU.Boats 自托管 GPU 算力平台测试文本 #{i}"}
                 for i in range(10)
             ]
             sample_in.write_text(

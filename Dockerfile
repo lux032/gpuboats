@@ -12,29 +12,29 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
     && apt-get install -y -qq --no-install-recommends curl ca-certificates git openssh-client \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 10001 -s /bin/bash casa \
+    && useradd -m -u 10001 -s /bin/bash boats \
     && mkdir -p /app /data \
-    && chown -R casa:casa /app /data
+    && chown -R boats:boats /app /data
 
-USER casa
+USER boats
 WORKDIR /app
-ENV PATH="/home/casa/.local/bin:${PATH}"
+ENV PATH="/home/boats/.local/bin:${PATH}"
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && uv python install 3.15.3 \
     && uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 google-colab-cli==0.8.1
 
-COPY --chown=casa:casa pyproject.toml uv.lock README.md PROJECT_PLAN.md ./
-COPY --chown=casa:casa src ./src
-COPY --chown=casa:casa templates ./templates
-COPY --chown=casa:casa --from=web-builder /build/web/dist ./web/dist
+COPY --chown=boats:boats pyproject.toml uv.lock README.md PROJECT_PLAN.md ./
+COPY --chown=boats:boats src ./src
+COPY --chown=boats:boats templates ./templates
+COPY --chown=boats:boats --from=web-builder /build/web/dist ./web/dist
 
 RUN uv sync --python 3.15.3 --locked --no-dev
 
-ENV COLAB_CASA_DATA_DIR=/data
-ENV COLAB_CASA_RUN_ROOT=/dev/shm/colab-casa-run
-ENV COLAB_CASA_HOST=0.0.0.0
-ENV COLAB_CASA_PORT=8000
+ENV GPU_BOATS_DATA_DIR=/data
+ENV GPU_BOATS_RUN_ROOT=/dev/shm/gpu-boats-run
+ENV GPU_BOATS_HOST=0.0.0.0
+ENV GPU_BOATS_PORT=8000
 
 EXPOSE 8000
-CMD ["uv", "run", "granian", "--interface", "asgi", "--workers", "1", "--host", "0.0.0.0", "--port", "8000", "colab_casa.app:app"]
+CMD ["uv", "run", "granian", "--interface", "asgi", "--workers", "1", "--host", "0.0.0.0", "--port", "8000", "gpu_boats.app:app"]

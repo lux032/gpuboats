@@ -1,8 +1,8 @@
-# Colab.casa Phase 0 POC 实施方案（Python 3.15 + 纯自建）
+# GPU.Boats Phase 0 POC 实施方案（Python 3.15 + 纯自建）
 
 **文档版本：** v0.2（已基于 Pi / DeepSeek V4.1 Flash 独立评审修正）  
 **制定日期：** 2026-12-13  
-**项目名称：** Colab.casa（`colab.casa`）  
+**项目名称：** GPU.Boats（`gpu.boats`）  
 **技术路线：** Python 3.15.3（标准构建）+ FastAPI + Granian（`>=2.8.0`）+ 纯自建单表异步调度 + 本地嵌入式 Turso (`pyturso`) 优先（`aiosqlite` 对照）+ `google-colab-cli` (Managed Runtime + headless `oauth2`) + 声明式模板系统
 
 ---
@@ -20,13 +20,13 @@ Phase 0 仅验证决定后续架构成败的 4 个核心假设，不开发完整
 
 ---
 
-## 2. OVH PVE 开发 VM 规划（`VM 290: colab-casa-dev`）
+## 2. OVH PVE 开发 VM 规划（`VM 290: gpu-boats-dev`）
 
 所有 Phase 0 开发与验证均在独立隔离的 Debian 13 开发 VM 中执行，确保本地宿主机零污染。
 
 | 参数 | 配置 | 安全与隔离约束 |
 |---|---|---|
-| **VMID / Name** | `colab-casa-dev` | 独立隔离开发机，确认无 IP 与端口冲突 |
+| **VMID / Name** | `gpu-boats-dev` | 独立隔离开发机，确认无 IP 与端口冲突 |
 | **系统镜像** | 官方 Debian 13 genericcloud（核对 SHA512 校验和） | 不复用未知状态的旧镜像；Cloud-Init 仅注入 SSH 公钥，禁用密码登录与 root SSH |
 | **CPU / 内存 / 磁盘** | 4 vCPU (`host`) / 4096 MiB RAM / 32 GiB (sparse) | 确认 `/dev/shm` 容量 |
 | **网络** | 私有 NAT 内网（如 `10.20.0.x/24`） | 仅 NAT 内网，不暴露公网端口，**严禁修改宿主机防火墙与网络配置** |
@@ -121,12 +121,12 @@ Phase 0 仅验证决定后续架构成败的 4 个核心假设，不开发完整
 ### 5.1 威胁模型与凭证加密托管（Fail-Closed）
 - **威胁模型声明**：单机 `0600` 主密钥 + `AES-256-GCM` 密文用于防范**误提交 Git、备份外泄、非授权用户读取与日志泄露**；无法防范同宿主机 root 接管（后续生产若需更高隔离再接入 `systemd-creds` / KMS）。
 - **控制平面单一真源托管**：
-  1. 代码内强制写死 `PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring`，并按 `account_id` 隔离创建临时 `0700` 运行目录（位于专用目录 `/dev/shm/colab-casa-run/<account_id>-<pid>-<rand>`）。
+  1. 代码内强制写死 `PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring`，并按 `account_id` 隔离创建临时 `0700` 运行目录（位于专用目录 `/dev/shm/gpu-boats-run/<account_id>-<pid>-<rand>`）。
   2. 显式隔离 `HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`，并**显式传参 `-c <临时目录>/oauth_config.json`**（同时清理临时 HOME 内可能存在的 legacy `token.json`），避免 `HOME` 切换引发隐式认证语义漂移。
   3. **Fail-Closed 探针**：首次执行前验证 keyring 后端实际生效（读写探针），失败直接中止，绝不降级到真实用户 HOME。
   4. **最小化明文窗口 + SIGKILL 残留清扫**：
      - 每次 CLI 调用前解密密文到临时目录；退出后立即回读（若 token 刷新则重新 `AES-256-GCM` 原子覆盖密文）并 `shred`/unlink 临时目录。
-     - **启动清扫**：主进程启动时第一时间扫描并彻底删除 `/dev/shm/colab-casa-run/` 下所有历史残留目录（防 `kill -9` 跳过 `finally` 导致明文常驻 tmpfs）。
+     - **启动清扫**：主进程启动时第一时间扫描并彻底删除 `/dev/shm/gpu-boats-run/` 下所有历史残留目录（防 `kill -9` 跳过 `finally` 导致明文常驻 tmpfs）。
   5. **管道层流式日志脱敏（先过滤再落盘）**：`stdout`/`stderr` 在内存中逐行过脱敏过滤器（屏蔽 `Bearer`、`ya29.`、`1//` refresh token、Cookie 等模式及已知 token 指纹）后，才写入 `0700` 权限的 `data/logs/{job_id}.log`，绝不先落明文再清洗。
 
 ### 5.2 Managed Runtime 全链路与孤儿回收
@@ -136,7 +136,7 @@ Phase 0 仅验证决定后续架构成败的 4 个核心假设，不开发完整
    - 若实测 CLI 支持自定义名称/标签：统一使用 `casa-<job_short_id>` 前缀，实现精准归属识别与自动回收。
    - 若实测 CLI 不支持命名：POC 明确采用“测试账号独占托管 + 创建时间窗核对”，并在 `POC_REPORT.md` 如实记录限制，不空口声称多用途共享账号下“绝不误杀”。
 4. **故障与成本护栏测试**：
-   - CPU Runtime 跑通完整闭环 + 取消测试 + `kill -9` 孤儿回收测试（并断言 `/dev/shm/colab-casa-run/` 与 `data/logs/` 无明文 token 残留）。
+   - CPU Runtime 跑通完整闭环 + 取消测试 + `kill -9` 孤儿回收测试（并断言 `/dev/shm/gpu-boats-run/` 与 `data/logs/` 无明文 token 残留）。
    - **GPU 烟测硬熔断**：代码层内置 POC 计数器，默认仅允许启动 **1 次 T4/L4**（超过需显式环境变量解锁），且强制双端超时（本地 10 分钟 watchdog + 远端脚本 `signal.alarm`）。
 
 ---
@@ -170,7 +170,7 @@ poc/templates/
 - `docs/POC_REPORT.md`（Python 3.15 兼容矩阵、数据库压测与 ADR、无头 OAuth2 与安全验证报告、孤儿回收日志、模板原型实测结果）
 
 ### 退出标准
-- [ ] `VM 290`（`colab-casa-dev`）独立运行，`clean-base` 快照零 secret，本地 Debian 零污染。
+- [ ] `VM 290`（`gpu-boats-dev`）独立运行，`clean-base` 快照零 secret，本地 Debian 零污染。
 - [ ] `ruff check`、`ty check`、`pytest` 全通过，所有依赖版本与 wheel tag 已记录锁定。
 - [ ] Gate 2 通过：单进程单写 + `lease_epoch` 围栏 + 20 并发读写 + 取消 + `SIGKILL` 崩溃恢复全通过，数据库最终选型拍板。
 - [ ] Gate 3 通过：真实 `colab --auth oauth2` 跑通，`kill -9` 后重启验证 `/dev/shm` 与日志目录零明文 token 残留，CPU 闭环 + 孤儿回收 + 1 次受控 GPU 烟测通过。

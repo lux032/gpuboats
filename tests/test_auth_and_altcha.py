@@ -11,12 +11,12 @@ from typing import Any
 import httpx
 import pytest
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.models import CreateAccountRequest, UserRole
-from colab_casa.providers import MockProvider
-from colab_casa.recovery import offline_create_admin, offline_reset_password
-from colab_casa.security import (
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.models import CreateAccountRequest, UserRole
+from gpu_boats.providers import MockProvider
+from gpu_boats.recovery import offline_create_admin, offline_reset_password
+from gpu_boats.security import (
     AltchaCrypto,
     AltchaError,
     AuthCrypto,
@@ -36,7 +36,7 @@ async def _make_app(tmp_path: Path, **overrides: Any) -> tuple[Settings, Any]:
         data_dir=data_dir,
         run_root=run_root,
         provider_mode="mock",
-        bootstrap_api_key="cc_test0000_admin_bootstrap_secret_key_for_tests",
+        bootstrap_api_key="gb_test0000_admin_bootstrap_secret_key_for_tests",
         **overrides,
     )
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
@@ -421,7 +421,7 @@ async def test_proxy_trust_boundary_and_https_transport_enforcement(tmp_path: Pa
         tmp_path / "proxied",
         trust_proxy_headers=True,
         trusted_proxy_cidrs="172.30.99.2/32",
-        allowed_origins="https://colab.casa",
+        allowed_origins="https://gpu.boats",
         cookie_secure="always",
     )
     async with app2.router.lifespan_context(app2):
@@ -429,11 +429,11 @@ async def test_proxy_trust_boundary_and_https_transport_enforcement(tmp_path: Pa
         assert token2 is not None
         caddy_transport = httpx.ASGITransport(app=app2, client=("172.30.99.2", 44321))
         async with httpx.AsyncClient(
-            transport=caddy_transport, base_url="http://colab-casa:8000"
+            transport=caddy_transport, base_url="http://gpu-boats:8000"
         ) as proxied:
             proxy_hdrs = {
-                "Host": "colab.casa",
-                "Origin": "https://colab.casa",
+                "Host": "gpu.boats",
+                "Origin": "https://gpu.boats",
                 "X-Forwarded-Proto": "https",
                 "X-Forwarded-For": "192.168.50.25, 172.30.99.2",
             }
@@ -645,7 +645,7 @@ async def test_csrf_origin_content_type_and_session_rotation_and_last_admin(
             me = await _setup_initial_admin(client, token)
             owner_id = str(me["user"]["id"])
             old_csrf = str(me["csrf_token"])
-            old_cookie = client.cookies.get("colab_casa_session")
+            old_cookie = client.cookies.get("gpu_boats_session")
             assert old_cookie
 
             # Missing CSRF on cookie write must fail 403
@@ -704,14 +704,14 @@ async def test_csrf_origin_content_type_and_session_rotation_and_last_admin(
                 )
                 assert r_cp.status_code == 200
                 new_csrf = str(r_cp.json()["csrf_token"])
-                new_cookie = client.cookies.get("colab_casa_session")
+                new_cookie = client.cookies.get("gpu_boats_session")
                 assert new_csrf != old_csrf
                 assert new_cookie and new_cookie != old_cookie
 
                 assert (await client.get("/api/v1/auth/me")).status_code == 200
                 assert (await other_dev.get("/api/v1/auth/me")).status_code == 401
                 r_old_replay = await other_dev.get(
-                    "/api/v1/auth/me", headers={"Cookie": f"colab_casa_session={old_cookie}"}
+                    "/api/v1/auth/me", headers={"Cookie": f"gpu_boats_session={old_cookie}"}
                 )
                 assert r_old_replay.status_code == 401
 

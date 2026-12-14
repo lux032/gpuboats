@@ -1406,7 +1406,7 @@ export const RECIPES: RecipeCard[] = [
     requiresInput: true,
     expectedInputName: 'texts.jsonl',
     acceptedExtensions: ['.jsonl'],
-    formatHintZh: 'UTF-8 JSONL，每行含 id 与 text 字段，如 {"id":"clip-1","text":"欢迎使用 Colab.casa"}',
+    formatHintZh: 'UTF-8 JSONL，每行含 id 与 text 字段，如 {"id":"clip-1","text":"欢迎使用 GPU.Boats"}',
     formatHintEn: 'UTF-8 JSONL with id and text fields for batch neural WAV synthesis',
     defaultModel: 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice',
     defaultQuant: 'fp16',
@@ -3359,14 +3359,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   </div>
                   <div className="flex items-center gap-2">
                     <code className="flex-1 truncate rounded-lg border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[13px] text-ink">
-                      colab-casa accounts auth {justRegisteredColabId}
+                      gpu-boats accounts auth {justRegisteredColabId}
                     </code>
                     <Button
                       variant="secondary"
                       size="sm"
                       onClick={() => {
                         void navigator.clipboard?.writeText(
-                          `colab-casa accounts auth ${justRegisteredColabId}`
+                          `gpu-boats accounts auth ${justRegisteredColabId}`
                         );
                         setCopiedAuthCmd(true);
                         window.setTimeout(() => setCopiedAuthCmd(false), 2000);
@@ -3604,10 +3604,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             setModelId(e.target.value);
                             invalidateEstimate();
                           }}
-                          list="casa-model-presets"
+                          list="boats-model-presets"
                           className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         />
-                        <datalist id="casa-model-presets">
+                        <datalist id="boats-model-presets">
                           {presets.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.display_name} ({p.params_b}B)
@@ -3697,7 +3697,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             setModelBId(e.target.value);
                             invalidateEstimate();
                           }}
-                          list="casa-model-presets"
+                          list="boats-model-presets"
                           className="h-9 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-sm text-ink focus:border-brand focus:outline-none"
                         />
                       </label>

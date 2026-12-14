@@ -1,4 +1,4 @@
-# Colab.casa 系统架构设计（ARCHITECTURE.md）
+# GPU.Boats 系统架构设计（ARCHITECTURE.md）
 
 **文档版本：** v1.0（基于 Phase 0 实测与 ADR 定稿）  
 **制定日期：** 2026-12-13
@@ -19,7 +19,7 @@ flowchart TD
         Caddy["Caddy 2.10+ (TLS 1.3 / X25519MLKEM768)"]
     end
 
-    subgraph ControlPlane["Colab.casa Control Plane (Python 3.15.3 / Granian workers=1 / flock)"]
+    subgraph ControlPlane["GPU.Boats Control Plane (Python 3.15.3 / Granian workers=1 / flock)"]
         API["FastAPI 0.168 REST + SSE"]
         MCP["FastMCP 4.2 (stdio / Streamable HTTP)"]
         SVC["Unified Domain Services (Job / Template / Account / Budget / Artifact)"]
@@ -137,7 +137,7 @@ stateDiagram-v2
 - **独立 `uv tool` 隔离**：`google-colab-cli==0.8.1` + `keyrings-alt==5.0.2` 安装在独立工具环境，不与控制平面 venv 混装；全部调用经 `asyncio.create_subprocess_exec`（参数列表，禁 `shell=True`，开启 `start_new_session=True`）。
 - **双目录隔离模型（ADR-02）**：
   - `$HOME` = `data/state/<account_id>/home`（`0700` 持久化，供 `colab_cli/state.py` 维护 `~/.config/colab-cli/sessions.json`，零 token）；
-  - `$XDG_DATA_HOME` = `/dev/shm/colab-casa-run/<account_id>-<pid>-<rand>/data`（`0700` tmpfs，单次调用窗口解密注入 `PlaintextKeyring`，退出立即回写密文并清零删除）。
+  - `$XDG_DATA_HOME` = `/dev/shm/gpu-boats-run/<account_id>-<pid>-<rand>/data`（`0700` tmpfs，单次调用窗口解密注入 `PlaintextKeyring`，退出立即回写密文并清零删除）。
 - **唯一归属命名与 Endpoint 绑定**：使用 16 位以上高熵唯一 `attempt_token` 命名（`casa-<attempt_token>`，避免短 ID 碰撞）；`colab new --session casa-<attempt_token>` 成功后，立刻在账号级互斥锁保护下解析持久化 `sessions.json`，取出真实远端 Endpoint（`m-s-...`）写入 `runtimes.provider_runtime_id`。
 - **输出契约解析**：针对 `0.8.1` 的人类可读输出（`Current balance: ...`、`[name] m-s-... | Hardware: ...`）编写专用解析器，并配合 `fixtures/` Golden 回归测试。
 
@@ -160,7 +160,7 @@ templates/
 
 - **`template.yaml` 契约**：定义 `name`、`version`、`entrypoint`、`recommended_accelerators`、`default_timeout_seconds`、`max_timeout_seconds`、`estimated_cu_per_hour`、`parameters`（标准 JSON Schema）、`inputs`、`outputs`、`ui_hints`（供前端与 A2UI 渲染）。
 - **一处定义、四端复用**：同一份 `template.yaml` 同时驱动：① REST API 请求校验；② Web UI 动态表单；③ CLI 参数校验；④ FastMCP `run_template` Tool Schema。
-- **执行安全**：模板脚本必须内置 `signal.alarm(CASA_TIMEOUT_SECONDS)` 远端自杀保护，与本地 watchdog 形成双端超时；远端依赖固定精确版本，禁止无锁 `pip install`。
+- **执行安全**：模板脚本必须内置 `signal.alarm(GPUBOATS_TIMEOUT_SECONDS)` 远端自杀保护，与本地 watchdog 形成双端超时；远端依赖固定精确版本，禁止无锁 `pip install`。
 
 ---
 

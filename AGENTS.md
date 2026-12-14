@@ -1,12 +1,12 @@
-# Colab.casa 开发 Agent 工程契约（AGENTS.md）
+# GPU.Boats 开发 Agent 工程契约（AGENTS.md）
 
-本文件面向参与 **Colab.casa** 开发的 AI Coding Agent（Antigravity、Claude Code、Codex 等）。在编写或修改任何代码前，必须严格遵守以下经过 Phase 0 实测验证的工程约束，避免 API 幻觉与架构退化。
+本文件面向参与 **GPU.Boats** 开发的 AI Coding Agent（Antigravity、Claude Code、Codex 等）。在编写或修改任何代码前，必须严格遵守以下经过 Phase 0 实测验证的工程约束，避免 API 幻觉与架构退化。
 
 ---
 
 ## 1. 开发与测试环境隔离红线
 
-- **禁止污染本地宿主机**：所有依赖安装、测试运行、服务启动与 Colab 授权验证，**应在隔离的开发虚拟机或容器（如 `colab-casa-dev` VM）上执行**。
+- **禁止污染本地宿主机**：所有依赖安装、测试运行、服务启动与 Colab 授权验证，**应在隔离的开发虚拟机或容器（如 `gpu-boats-dev` VM）上执行**。
 - 本地工作区仅用于源码编辑、Git 版本控制与向隔离开发机同步（`rsync`）。
 - 严禁修改宿主机防火墙、网络配置或受保护文件；严禁在开发机中给运行用户赋 `docker` 组权限。
 
@@ -30,7 +30,7 @@
 - **禁止 f-string 拼 SQL**：一律使用静态参数化 SQL，通过 `COALESCE` 处理可选更新字段。
 
 ### 2.3 FastAPI `0.168.x` + Granian `2.8.x` + FastMCP `4.2.x`
-- Granian 启动命令：`granian --interface asgi --workers 1 --host 127.0.0.1 --port 8000 colab_casa.app:app`（单写模式严禁擅自调大 `--workers`）。
+- Granian 启动命令：`granian --interface asgi --workers 1 --host 127.0.0.1 --port 8000 gpu_boats.app:app`（单写模式严禁擅自调大 `--workers`）。
 - FastMCP 4 用法：本地 `stdio` MCP 作为独立转发进程经 REST API 调用 Control Plane（严禁在 stdio MCP 进程内重复启动调度器）；工具必须原子非阻塞，严禁在工具内阻塞等待长时间 GPU 计算。
 
 ### 2.4 `google-colab-cli 0.8.1` 实测用法（禁止臆造参数）

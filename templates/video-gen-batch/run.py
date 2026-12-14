@@ -16,18 +16,18 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "1200"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "1200"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "Wan-AI/Wan2.2-TI2V-5B")
-num_frames = int(os.environ.get("CASA_NUM_FRAMES", "49"))
-fps = int(os.environ.get("CASA_FPS", "16"))
-width = int(os.environ.get("CASA_WIDTH", "832"))
-height = int(os.environ.get("CASA_HEIGHT", "480"))
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "Wan-AI/Wan2.2-TI2V-5B")
+num_frames = int(os.environ.get("GPUBOATS_NUM_FRAMES", "49"))
+fps = int(os.environ.get("GPUBOATS_FPS", "16"))
+width = int(os.environ.get("GPUBOATS_WIDTH", "832"))
+height = int(os.environ.get("GPUBOATS_HEIGHT", "480"))
 
 t0 = time.time()
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_path = WORKDIR / "prompts.jsonl"
 
 records: list[dict[str, object]] = []

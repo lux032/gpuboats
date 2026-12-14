@@ -1,7 +1,7 @@
-# Colab.casa 前端用户体验（UX）五阶段精细化改造方案（Pi Review 修正版 v1.1）
+# GPU.Boats 前端用户体验（UX）五阶段精细化改造方案（Pi Review 修正版 v1.1）
 
 > **编制日期**：2026-12-13  
-> **修订说明**：已完成独立 `pi-review`（`opencode-go/deepseek-v4.1-flash`，只读核对 `web/src/` 与 `src/colab_casa/`），全量吸收 1 项 P0、9 项 P1 与 9 项 P2 审查建议并修正契约错配与阶段依赖顺序。  
+> **修订说明**：已完成独立 `pi-review`（`opencode-go/deepseek-v4.1-flash`，只读核对 `web/src/` 与 `src/gpu_boats/`），全量吸收 1 项 P0、9 项 P1 与 9 项 P2 审查建议并修正契约错配与阶段依赖顺序。  
 > **覆盖范围**：完整落地 Codex UX 评审的全部 **21 项建议（P0 × 7、P1 × 9、P2 × 5）**  
 > **实施约束**：**不修改后端 API 契约**（完全复用现有 `/api/v1/providers`、`/api/v1/api-keys`、`/api/v1/jobs`、`/api/v1/jobs/{id}/logs?offset=...`），零模拟数据，每个 Phase 均在 `VM 291` 构建并通过 Playwright 实机验证。
 
@@ -41,7 +41,7 @@
 3. **冷启动 3 步指引 & 账号登记/授权解耦（Codex P0 #2, P1 #8 + Pi P2-5）**
    - 未连接首屏展示 3 步路线：**① 连接本地控制平面（明确标注同源 `/api/v1` 与 `.bootstrap_api_key` 路径） → ② 登记并完成账号授权 → ③ 运行零输入示例**。
    - 移除 `Google AI Ultra` 预设名称，改为中性占位 `My Colab Account`。
-   - 登记 `colab` 账号后明确提示「账号记录已创建，尚未完成 Google OAuth 授权」，提供可一键复制的 `colab-casa accounts auth <id>` 命令与「刷新状态 / 同步余额」按钮。
+   - 登记 `colab` 账号后明确提示「账号记录已创建，尚未完成 Google OAuth 授权」，提供可一键复制的 `gpu-boats accounts auth <id>` 命令与「刷新状态 / 同步余额」按钮。
    - `syncUsage` 保留后端返回的 `sampled_at` 与 `usage_rate_per_hr`，在账号页展示最近采样时间与陈旧提示（超 900s 标注“余额已陈旧，建议重新同步”）。
 
 ---
@@ -51,7 +51,7 @@
 **涉及文件**：`web/src/lib/i18n.ts`、`web/src/components/ui/primitives.tsx`、`web/src/components/QuickStartView.tsx`、`web/src/App.tsx`
 
 1. **全量 12 种后端状态与术语双语映射（前移至 Phase 2，Pi P1-9 & P2-6）**
-   - 镜像后端 `src/colab_casa/models.py` 的全部 12 种 `JobStatus` 与 `TERMINAL_JOB_STATUSES`（`succeeded` / `failed` / `cancelled` / `interrupted` / `unknown`），补齐 `statusToTone` 与中英文标签（含 `stopping`、`cancel_requested`、`cleanup_unknown`、`auth_expired`、`frozen`）。
+   - 镜像后端 `src/gpu_boats/models.py` 的全部 12 种 `JobStatus` 与 `TERMINAL_JOB_STATUSES`（`succeeded` / `failed` / `cancelled` / `interrupted` / `unknown`），补齐 `statusToTone` 与中英文标签（含 `stopping`、`cancel_requested`、`cleanup_unknown`、`auth_expired`、`frozen`）。
    - 为 `CU`、`量化`、`Artifact` 提供简短行内/悬浮释义。
 2. **修复体检竞态与参数快照绑定（Codex P0 #5 + Pi P1-8）**
    - `invalidateEstimate()` 同步执行 `setEstimating(false)`，根除体检中改参导致按钮卡死的竞态。

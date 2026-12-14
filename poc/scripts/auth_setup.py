@@ -9,7 +9,7 @@ from pathlib import Path
 
 from colab_poc.credentials import CredentialVault
 
-DATA_DIR = Path.home() / "colab-casa" / "poc_data"
+DATA_DIR = Path.home() / "gpu-boats" / "poc_data"
 ACCOUNT_ID = "acc-primary"
 
 

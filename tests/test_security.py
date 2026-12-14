@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from colab_casa.security import (
+from gpu_boats.security import (
     AuthCrypto,
     CredentialVault,
     LogSanitizer,

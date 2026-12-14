@@ -1,0 +1,317 @@
+"""Webhook SSRF protection, HMAC-SHA256 signing, and async event delivery."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import ipaddress
+import json
+import secrets
+import socket
+import time
+import uuid
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+
+from gpu_boats.config import Settings
+from gpu_boats.models import (
+    CreateWebhookResponse,
+    JobRecord,
+    WebhookDeliveryRecord,
+    WebhookRecord,
+    WebhookTestResponse,
+)
+from gpu_boats.security import CredentialVault
+from gpu_boats.storage import Storage, now_ms
+
+WEBHOOK_VAULT_NAMESPACE = "webhook"
+_LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+_LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+
+
+class WebhookValidationError(ValueError):
+    """Raised when a webhook URL fails SSRF or syntax validation."""
+
+
+def _check_ip_allowed(ip_str: str, *, allow_private: bool) -> None:
+    ip = ipaddress.ip_address(ip_str)
+    # Cloud metadata & link-local are ALWAYS blocked even when allow_private=True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _LINK_LOCAL_V4:
+        raise WebhookValidationError(
+            "Link-local / cloud metadata IP addresses are permanently blocked"
+        )
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _LINK_LOCAL_V6:
+        raise WebhookValidationError("IPv6 link-local addresses are permanently blocked")
+    if ip.is_multicast or ip.is_unspecified:
+        raise WebhookValidationError(f"Webhook target IP {ip} is not allowed")
+    if not allow_private and (
+        ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local
+    ):
+        raise WebhookValidationError(
+            f"Private/loopback webhook target ({ip}) blocked. "
+            "Set GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=1 to explicitly allow local/LAN callbacks."
+        )
+
+
+def validate_webhook_url(url: str, *, allow_private: bool = False) -> tuple[str, list[str]]:
+    """Validate webhook URL and return (normalized_url, resolved_ips)."""
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if allow_private:
+        if scheme not in {"http", "https"}:
+            raise WebhookValidationError("Webhook URL scheme must be http or https")
+    else:
+        if scheme != "https":
+            raise WebhookValidationError(
+                "Webhook URL must use https:// "
+                "(set GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=1 for local http)"
+            )
+    if parsed.username or parsed.password:
+        raise WebhookValidationError("Webhook URL must not contain userinfo credentials")
+    host = parsed.hostname
+    if not host:
+        raise WebhookValidationError("Webhook URL is missing a valid hostname")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    if not (1 <= port <= 65535):
+        raise WebhookValidationError("Webhook URL port out of range")
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise WebhookValidationError(f"Unable to resolve webhook host '{host}': {exc}") from exc
+
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        ip_str = str(sockaddr[0])
+        _check_ip_allowed(ip_str, allow_private=allow_private)
+        if ip_str not in ips:
+            ips.append(ip_str)
+    if not ips:
+        raise WebhookValidationError(f"No IP addresses resolved for webhook host '{host}'")
+
+    return url.strip(), ips
+
+
+def sign_webhook_payload(secret: str, timestamp: int, body: bytes) -> str:
+    """Compute HMAC-SHA256 signature header value."""
+    msg = f"{timestamp}.".encode() + body
+    digest = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def build_job_event_payload(job: JobRecord, event_type: str) -> dict[str, Any]:
+    """Strict whitelist payload for job lifecycle events (NEVER includes env_vars or scripts)."""
+    return {
+        "event_id": f"evt_{uuid.uuid4().hex[:16]}",
+        "event_type": event_type,
+        "timestamp": int(time.time()),
+        "job": {
+            "id": job.id,
+            "account_id": job.account_id,
+            "template_name": job.template_name,
+            "status": job.status.value,
+            "runtime_cleanup_state": job.runtime_cleanup_state.value,
+            "accelerator": str(job.payload.get("accelerator", "CPU")),
+            "estimated_cu": job.estimated_cu,
+            "error_code": job.error_code,
+            "created_at": job.created_at,
+            "finished_at": job.finished_at,
+        },
+    }
+
+
+def _build_pinned_request_url(original_url: str, pinned_ip: str) -> tuple[str, str, str]:
+    """Rewrite URL to connect directly to pinned_ip while preserving Host header & TLS SNI."""
+    parsed = urlsplit(original_url)
+    host = parsed.hostname or ""
+    scheme = parsed.scheme.lower()
+    default_port = 443 if scheme == "https" else 80
+    port = parsed.port or default_port
+    host_header = host if port == default_port else f"{host}:{port}"
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = f"{ip_host}:{port}"
+    pinned_url = urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, ""))
+    return pinned_url, host_header, host
+
+
+class WebhookDispatcher:
+    """Manages webhook secrets in CredentialVault and delivers signed events safely."""
+
+    def __init__(self, settings: Settings, storage: Storage, vault: CredentialVault) -> None:
+        self.settings = settings
+        self.storage = storage
+        self.vault = vault
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+
+    async def create_webhook(
+        self, *, name: str, url: str, events: list[str]
+    ) -> CreateWebhookResponse:
+        normalized_url, _ips = validate_webhook_url(
+            url, allow_private=self.settings.allow_private_webhooks
+        )
+        webhook_id = f"wh_{uuid.uuid4().hex[:12]}"
+        signing_secret = f"whsec_{secrets.token_urlsafe(24)}"
+        self.vault.save_account_secret_json(
+            webhook_id,
+            WEBHOOK_VAULT_NAMESPACE,
+            {"secret": signing_secret},
+            overwrite=True,
+        )
+        record = await self.storage.create_webhook(
+            webhook_id=webhook_id,
+            name=name,
+            url=normalized_url,
+            events=events,
+        )
+        return CreateWebhookResponse(webhook=record, signing_secret=signing_secret)
+
+    async def delete_webhook(self, webhook_id: str) -> bool:
+        deleted = await self.storage.delete_webhook(webhook_id)
+        if deleted:
+            self.vault.delete_account_secret_json(webhook_id, WEBHOOK_VAULT_NAMESPACE)
+        return deleted
+
+    async def list_webhooks(self) -> list[WebhookRecord]:
+        return await self.storage.list_webhooks()
+
+    async def list_deliveries(
+        self, webhook_id: str, *, limit: int = 50
+    ) -> list[WebhookDeliveryRecord]:
+        return await self.storage.list_webhook_deliveries(webhook_id, limit=limit)
+
+    def _load_secret(self, webhook_id: str) -> str:
+        data = self.vault.load_account_secret_json(webhook_id, WEBHOOK_VAULT_NAMESPACE)
+        return str(data.get("secret", ""))
+
+    async def _deliver_once(
+        self,
+        webhook: WebhookRecord,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        max_attempts: int = 3,
+    ) -> tuple[bool, int | None, str | None, int]:
+        body_str = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        body_bytes = body_str.encode("utf-8")
+        try:
+            secret = self._load_secret(webhook.id)
+        except Exception:
+            return False, None, "vault_secret_missing", 1
+
+        last_status: int | None = None
+        last_err_class: str | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                norm_url, ips = validate_webhook_url(
+                    webhook.url, allow_private=self.settings.allow_private_webhooks
+                )
+            except WebhookValidationError:
+                last_err_class = "ssrf_blocked"
+                return False, None, last_err_class, attempt
+
+            pinned_ip = ips[0]
+            pinned_url, host_header, sni_host = _build_pinned_request_url(norm_url, pinned_ip)
+            ts = int(time.time())
+            sig = sign_webhook_payload(secret, ts, body_bytes)
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "GPU.Boats-Webhook/0.3",
+                "Host": host_header,
+                "X-GpuBoats-Event": event_type,
+                "X-GpuBoats-Timestamp": str(ts),
+                "X-GpuBoats-Signature": sig,
+            }
+            extensions = {"sni_hostname": sni_host} if norm_url.startswith("https://") else None
+
+            try:
+                async with httpx.AsyncClient(
+                    follow_redirects=False,
+                    timeout=self.settings.webhook_timeout_seconds,
+                ) as client:
+                    req = client.build_request(
+                        "POST",
+                        pinned_url,
+                        content=body_bytes,
+                        headers=headers,
+                        extensions=extensions,
+                    )
+                    resp = await client.send(req)
+                    last_status = resp.status_code
+                    if 200 <= resp.status_code < 300:
+                        return True, resp.status_code, None, attempt
+                    if 300 <= resp.status_code < 400:
+                        last_err_class = "redirect_blocked"
+                        return False, resp.status_code, last_err_class, attempt
+                    last_err_class = f"http_{resp.status_code}"
+                    if 400 <= resp.status_code < 500:
+                        return False, resp.status_code, last_err_class, attempt
+            except httpx.TimeoutException:
+                last_err_class = "timeout"
+            except httpx.HTTPError:
+                last_err_class = "network_error"
+
+            if attempt < max_attempts:
+                await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
+
+        return False, last_status, last_err_class, max_attempts
+
+    async def test_webhook(self, webhook_id: str) -> WebhookTestResponse:
+        wh = await self.storage.get_webhook(webhook_id)
+        if wh is None:
+            raise LookupError(f"Webhook '{webhook_id}' not found")
+        payload = {
+            "event_id": f"evt_{uuid.uuid4().hex[:16]}",
+            "event_type": "webhook.test",
+            "timestamp": int(time.time()),
+            "message": "GPU.Boats webhook connectivity test",
+        }
+        ok, http_status, err_class, attempts = await self._deliver_once(
+            wh, "webhook.test", payload, max_attempts=1
+        )
+        await self.storage.record_webhook_delivery(
+            webhook_id=wh.id,
+            event_type="webhook.test",
+            payload_json=json.dumps(payload, ensure_ascii=False),
+            status="delivered" if ok else "failed",
+            attempts=attempts,
+            http_status=http_status,
+            error_message=err_class,
+            delivered_at=now_ms() if ok else None,
+        )
+        return WebhookTestResponse(
+            status="delivered" if ok else "failed",
+            http_status=http_status,
+            error_class=err_class,
+        )
+
+    def dispatch_job_event(self, job: JobRecord, event_type: str) -> None:
+        """Schedule non-blocking webhook fan-out for a terminal job event."""
+        payload = build_job_event_payload(job, event_type)
+        task = asyncio.create_task(self._fanout(event_type, payload))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _fanout(self, event_type: str, payload: dict[str, Any]) -> None:
+        webhooks = await self.storage.list_webhooks()
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        for wh in webhooks:
+            if not wh.enabled or event_type not in wh.events:
+                continue
+            ok, http_status, err_class, attempts = await self._deliver_once(
+                wh, event_type, payload, max_attempts=3
+            )
+            await self.storage.record_webhook_delivery(
+                webhook_id=wh.id,
+                event_type=event_type,
+                payload_json=payload_json,
+                status="delivered" if ok else "failed",
+                attempts=attempts,
+                http_status=http_status,
+                error_message=err_class,
+                delivered_at=now_ms() if ok else None,
+            )

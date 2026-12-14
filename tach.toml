@@ -3,69 +3,69 @@ exact = true
 forbid_circular_dependencies = true
 
 [[modules]]
-path = "colab_casa.config"
+path = "gpu_boats.config"
 depends_on = []
 
 [[modules]]
-path = "colab_casa.models"
+path = "gpu_boats.models"
 depends_on = []
 
 [[modules]]
-path = "colab_casa.security"
+path = "gpu_boats.security"
 depends_on = []
 
 [[modules]]
-path = "colab_casa.storage"
-depends_on = ["colab_casa.models"]
+path = "gpu_boats.storage"
+depends_on = ["gpu_boats.models"]
 
 [[modules]]
-path = "colab_casa.providers"
-depends_on = ["colab_casa.security"]
+path = "gpu_boats.providers"
+depends_on = ["gpu_boats.security"]
 
 [[modules]]
-path = "colab_casa.endpoints"
-depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.providers", "colab_casa.storage"]
+path = "gpu_boats.endpoints"
+depends_on = ["gpu_boats.config", "gpu_boats.models", "gpu_boats.providers", "gpu_boats.storage"]
 
 [[modules]]
-path = "colab_casa.webhooks"
-depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.security", "colab_casa.storage"]
+path = "gpu_boats.webhooks"
+depends_on = ["gpu_boats.config", "gpu_boats.models", "gpu_boats.security", "gpu_boats.storage"]
 
 [[modules]]
-path = "colab_casa.scheduler"
-depends_on = ["colab_casa.config", "colab_casa.endpoints", "colab_casa.models", "colab_casa.object_store", "colab_casa.providers", "colab_casa.security", "colab_casa.storage", "colab_casa.webhooks"]
+path = "gpu_boats.scheduler"
+depends_on = ["gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.models", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.security", "gpu_boats.storage", "gpu_boats.webhooks"]
 
 [[modules]]
-path = "colab_casa.object_store"
-depends_on = ["colab_casa.config", "colab_casa.security"]
+path = "gpu_boats.object_store"
+depends_on = ["gpu_boats.config", "gpu_boats.security"]
 
 [[modules]]
-path = "colab_casa.estimator"
-depends_on = ["colab_casa.models"]
+path = "gpu_boats.estimator"
+depends_on = ["gpu_boats.models"]
 
 [[modules]]
-path = "colab_casa.templates"
-depends_on = ["colab_casa.models"]
+path = "gpu_boats.templates"
+depends_on = ["gpu_boats.models"]
 
 [[modules]]
-path = "colab_casa.services"
-depends_on = ["colab_casa.config", "colab_casa.endpoints", "colab_casa.estimator", "colab_casa.models", "colab_casa.object_store", "colab_casa.providers", "colab_casa.scheduler", "colab_casa.security", "colab_casa.storage", "colab_casa.templates", "colab_casa.webhooks"]
+path = "gpu_boats.services"
+depends_on = ["gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.estimator", "gpu_boats.models", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.scheduler", "gpu_boats.security", "gpu_boats.storage", "gpu_boats.templates", "gpu_boats.webhooks"]
 
 [[modules]]
-path = "colab_casa.api"
-depends_on = ["colab_casa.models", "colab_casa.services"]
+path = "gpu_boats.api"
+depends_on = ["gpu_boats.models", "gpu_boats.services"]
 
 [[modules]]
-path = "colab_casa.app"
-depends_on = ["colab_casa.api", "colab_casa.config", "colab_casa.endpoints", "colab_casa.object_store", "colab_casa.providers", "colab_casa.scheduler", "colab_casa.security", "colab_casa.services", "colab_casa.storage", "colab_casa.templates", "colab_casa.webhooks"]
+path = "gpu_boats.app"
+depends_on = ["gpu_boats.api", "gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.scheduler", "gpu_boats.security", "gpu_boats.services", "gpu_boats.storage", "gpu_boats.templates", "gpu_boats.webhooks"]
 
 [[modules]]
-path = "colab_casa.recovery"
-depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.security", "colab_casa.storage"]
+path = "gpu_boats.recovery"
+depends_on = ["gpu_boats.config", "gpu_boats.models", "gpu_boats.security", "gpu_boats.storage"]
 
 [[modules]]
-path = "colab_casa.mcp_server"
+path = "gpu_boats.mcp_server"
 depends_on = []
 
 [[modules]]
-path = "colab_casa.cli"
-depends_on = ["colab_casa.config", "colab_casa.mcp_server", "colab_casa.recovery", "colab_casa.security"]
+path = "gpu_boats.cli"
+depends_on = ["gpu_boats.config", "gpu_boats.mcp_server", "gpu_boats.recovery", "gpu_boats.security"]

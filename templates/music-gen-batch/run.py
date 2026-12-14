@@ -16,16 +16,16 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "900"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "900"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "ACE-Music/Ace-Step1.5")
-duration_seconds = int(os.environ.get("CASA_DURATION_SECONDS", "30"))
-seed = int(os.environ.get("CASA_SEED", "42"))
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "ACE-Music/Ace-Step1.5")
+duration_seconds = int(os.environ.get("GPUBOATS_DURATION_SECONDS", "30"))
+seed = int(os.environ.get("GPUBOATS_SEED", "42"))
 
 t0 = time.time()
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_path = WORKDIR / "prompts.jsonl"
 
 records: list[dict[str, object]] = []

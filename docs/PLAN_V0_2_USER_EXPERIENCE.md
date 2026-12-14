@@ -1,4 +1,4 @@
-# Colab.casa v0.2.0（第一期）开发计划：小白友好体验与开箱即用模型配方
+# GPU.Boats v0.2.0（第一期）开发计划：小白友好体验与开箱即用模型配方
 
 > **状态**：规划与调研完成，待确认关键决策后启动实施  
 > **目标**：让购买了 Google AI Pro / Ultra 订阅的普通 AI 用户（小白），无需懂 Docker、CUDA 或显存换算，即可在 3 分钟内安全、合规、零浪费地利用 Colab CU 跑通 Embedding、Rerank、开源小/中参数大模型批量推理/评测、OCR 与语音转写。
@@ -19,14 +19,14 @@
    - *注：CU 费率为估算值，UI 必须明确标注“估算值，以 Google Colab 实际实时扣费为准”。*
 3. **离线大模型批量推理（`vLLM` Offline `LLM.generate`）**：
    - 使用 `vLLM` 离线批处理 API（`LLM.generate(prompts, SamplingParams)`），**严禁在 Colab 上启动常驻 OpenAI HTTP API 服务**，严格遵守 Google Colab TOS，跑完导出 JSONL 立即释放 GPU。
-4. **零 Docker 单命令启动（`uvx colab-casa up`）**：
+4. **零 Docker 单命令启动（`uvx gpu-boats up`）**：
    - 通过 `hatchling` 将 `web/dist` 与 `templates/` 打包进 wheel，经 `importlib.resources` 解析静态资源，单命令即可拉起本地单写 `Granian`（`--workers 1`）并自动打开浏览器进入引导页。
 
 ---
 
 ## 二、第一期（v0.2.0）四大核心模块设计
 
-### 模块 1：模型显存 & CU 体检器（`src/colab_casa/estimator.py`）
+### 模块 1：模型显存 & CU 体检器（`src/gpu_boats/estimator.py`）
 - **核心能力**：
   - 内置热门模型预置清单（`BAAI/bge-m3`、`Qwen/Qwen3-Embedding-0.6B`、`BAAI/bge-reranker-v2-m3`、`faster-whisper-large-v3-turbo`、`Qwen` 小/中参数开源模型及用户自定义 HF Model ID）。
   - 支持两种输入模式：① 选预置模型 / 输入 HF Model ID（仅允许 `https://huggingface.co` 白名单查询）；② 手动输入参数量（如 `35B`）+ 量化方式（`fp16` / `bf16` / `fp8` / `awq-4bit` / `q4`）+ 上下文长度 + 样本条数。
@@ -56,13 +56,13 @@
   - **Step 2 拖文件 & 设预算**：拖拽上传数据文件，滑块选择最大 CU 预算上限（自动拦截超预算与 OOM 卡型）。
   - **Step 3 一键启动 & 结果下载**：基于现有 **A2UI v1.0 Trusted Catalog** 弹出成本确认门控，执行中展示简洁进度与日志摘要，完成后直接提供一键下载成果包按钮。
 - **自然语言托管（AI Harness 零门槛入口）**：
-  - 更新 `skills/colab-casa-operator/SKILL.md` 与 `mcp_server.py`，加入 `estimate_model_fit` 强制前置流：用户在 Antigravity / Claude Code 里说一句自然语言，Harness 自动执行「显存体检 → 选最省钱 GPU → 预算校验 → 提交任务 → 轮询状态 → 拉取成果」。
+  - 更新 `skills/gpu-boats-operator/SKILL.md` 与 `mcp_server.py`，加入 `estimate_model_fit` 强制前置流：用户在 Antigravity / Claude Code 里说一句自然语言，Harness 自动执行「显存体检 → 选最省钱 GPU → 预算校验 → 提交任务 → 轮询状态 → 拉取成果」。
 
-### 模块 4：降低部署门槛（零 Docker 体验：`colab-casa up`）
+### 模块 4：降低部署门槛（零 Docker 体验：`gpu-boats up`）
 - **打包静态资源与模板进 Wheel**：
   - 更新 `pyproject.toml`（`hatchling` force-include `web/dist` 与 `templates`），`app.py` 与 `config.py` 支持优先读取本地目录、回退读取包内嵌入资源（`importlib.resources`）。
-- **新增 `colab-casa up` 单命令启动器**：
-  - 自动检测并初始化 `~/.local/share/colab-casa`（`0700` 权限）；
+- **新增 `gpu-boats up` 单命令启动器**：
+  - 自动检测并初始化 `~/.local/share/gpu-boats`（`0700` 权限）；
   - 首次启动自动生成高熵本地 Admin API Key 并写入本机 `0600` 凭证文件（终端仅提示一次），**仅监听 `127.0.0.1:8000`**（安全默认不暴露公网）；
   - 自动拉起单写 `Granian --workers 1` 并在可选 `--open` 时打开本地浏览器；
   - 检测本机是否已安装 `google-colab-cli`，若未安装给出 1 行 `uv tool install` 安装命令或可视化 OAuth 授权引导向导。
@@ -71,8 +71,8 @@
 
 ## 三、分阶段实施与质量验收计划
 
-1. **Step 1（核心引擎）**：实现 `src/colab_casa/estimator.py` + REST/MCP 接口 + 完整单测（含离线估算、T4 FP8 拦截、SSRF 白名单拦截）。
+1. **Step 1（核心引擎）**：实现 `src/gpu_boats/estimator.py` + REST/MCP 接口 + 完整单测（含离线估算、T4 FP8 拦截、SSRF 白名单拦截）。
 2. **Step 2（配方库）**：新增 `llm-batch-inference`、`llm-eval-arena`，升级 `embedding-batch` 切片支持与 `template.yaml` 元数据。
-3. **Step 3（零 Docker 启动）**：实现 `colab-casa up` + 包内资源回退解析 + `colab-casa doctor` 环境自检命令。
+3. **Step 3（零 Docker 启动）**：实现 `gpu-boats up` + 包内资源回退解析 + `gpu-boats doctor` 环境自检命令。
 4. **Step 4（A2UI 3 步向导前端）**：在 `web/` 实现 Simple Mode 3 步向导与实时显存/CU 体检卡片，走 Playwright 视觉与交互验收。
 5. **Step 5（门禁、Codex 审查与发版）**：在 `VM 290` 跑通 5 项质量门禁 + 前端构建 + Codex 只读 Review + `qa-verify` 验收，发布 `v0.2.0`。

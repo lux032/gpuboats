@@ -285,69 +285,6 @@ wheels = [
 ]
 
 [[package]]
-name = "colab-casa"
-version = "0.2.1"
-source = { editable = "." }
-dependencies = [
-    { name = "aiosqlite" },
-    { name = "argon2-cffi" },
-    { name = "boto3" },
-    { name = "cryptography" },
-    { name = "fastapi" },
-    { name = "fastmcp" },
-    { name = "granian" },
-    { name = "httpx" },
-    { name = "jsonschema" },
-    { name = "pydantic" },
-    { name = "pydantic-settings" },
-    { name = "python-multipart" },
-    { name = "pyyaml" },
-    { name = "sse-starlette" },
-    { name = "typer" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "deptry" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "schemathesis" },
-    { name = "tach" },
-    { name = "ty" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiosqlite", specifier = ">=0.22.1" },
-    { name = "argon2-cffi", specifier = ">=23.1.0" },
-    { name = "boto3", specifier = ">=1.37.0" },
-    { name = "cryptography", specifier = ">=51.0.0" },
-    { name = "fastapi", specifier = ">=0.168.0" },
-    { name = "fastmcp", specifier = ">=4.2.0" },
-    { name = "granian", specifier = ">=2.8.10" },
-    { name = "httpx", specifier = ">=0.29.0" },
-    { name = "jsonschema", specifier = ">=4.26.0" },
-    { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "pydantic-settings", specifier = ">=2.16.4" },
-    { name = "python-multipart", specifier = ">=0.0.34" },
-    { name = "pyyaml", specifier = ">=6.0.4" },
-    { name = "sse-starlette", specifier = ">=3.7.2" },
-    { name = "typer", specifier = ">=0.29.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "deptry", specifier = ">=0.23.0" },
-    { name = "pytest", specifier = ">=9.2.0" },
-    { name = "pytest-asyncio", specifier = ">=1.5.0" },
-    { name = "ruff", specifier = ">=0.17.7" },
-    { name = "schemathesis", specifier = ">=4.0.0" },
-    { name = "tach", specifier = ">=0.28.0" },
-    { name = "ty", specifier = ">=1.4.0" },
-]
-
-[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -592,6 +529,69 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/c0/ff/fee293f1ec3e1b64db6eb270e00964f29c086d769201474cedb8d1608930/gitpython-3.2.1.tar.gz", hash = "sha256:0f1229ec5c057bdabdeeda8bda4f17bda679ab33dbccc00f24e6a480553c8613", size = 241688, upload-time = "2026-10-14T12:20:20.589Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6b/50/2a923c4dc02522ff9567f07c67ed1deca6d5fa9474f4708168b8088dfa37/gitpython-3.2.1-py3-none-any.whl", hash = "sha256:d66b0832aa8755c1a84892937282df0befb16c97e5a64aeebd68be9c5e323f53", size = 231548, upload-time = "2026-10-14T12:20:18.844Z" },
+]
+
+[[package]]
+name = "gpu-boats"
+version = "0.2.1"
+source = { editable = "." }
+dependencies = [
+    { name = "aiosqlite" },
+    { name = "argon2-cffi" },
+    { name = "boto3" },
+    { name = "cryptography" },
+    { name = "fastapi" },
+    { name = "fastmcp" },
+    { name = "granian" },
+    { name = "httpx" },
+    { name = "jsonschema" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+    { name = "python-multipart" },
+    { name = "pyyaml" },
+    { name = "sse-starlette" },
+    { name = "typer" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "deptry" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+    { name = "schemathesis" },
+    { name = "tach" },
+    { name = "ty" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiosqlite", specifier = ">=0.22.1" },
+    { name = "argon2-cffi", specifier = ">=23.1.0" },
+    { name = "boto3", specifier = ">=1.37.0" },
+    { name = "cryptography", specifier = ">=51.0.0" },
+    { name = "fastapi", specifier = ">=0.168.0" },
+    { name = "fastmcp", specifier = ">=4.2.0" },
+    { name = "granian", specifier = ">=2.8.10" },
+    { name = "httpx", specifier = ">=0.29.0" },
+    { name = "jsonschema", specifier = ">=4.26.0" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "pydantic-settings", specifier = ">=2.16.4" },
+    { name = "python-multipart", specifier = ">=0.0.34" },
+    { name = "pyyaml", specifier = ">=6.0.4" },
+    { name = "sse-starlette", specifier = ">=3.7.2" },
+    { name = "typer", specifier = ">=0.29.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "deptry", specifier = ">=0.23.0" },
+    { name = "pytest", specifier = ">=9.2.0" },
+    { name = "pytest-asyncio", specifier = ">=1.5.0" },
+    { name = "ruff", specifier = ">=0.17.7" },
+    { name = "schemathesis", specifier = ">=4.0.0" },
+    { name = "tach", specifier = ">=0.28.0" },
+    { name = "ty", specifier = ">=1.4.0" },
 ]
 
 [[package]]

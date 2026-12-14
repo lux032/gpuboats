@@ -11,11 +11,11 @@ import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.object_store import LocalArtifactStore, S3ArtifactStore, build_artifact_store
-from colab_casa.providers.mock import MockProvider
-from colab_casa.templates import (
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.object_store import LocalArtifactStore, S3ArtifactStore, build_artifact_store
+from gpu_boats.providers.mock import MockProvider
+from gpu_boats.templates import (
     TemplateBudgetError,
     TemplateRegistry,
     TemplateValidationError,
@@ -103,14 +103,14 @@ async def test_local_and_s3_artifact_object_stores(tmp_path: Path) -> None:
 
     fake_s3 = _FakeS3Client()
     s3_store = S3ArtifactStore(
-        bucket="colab-casa-r2",
+        bucket="gpu-boats-r2",
         prefix="prod",
         client=fake_s3,
     )
     s3_size, s3_sha = await s3_store.put_bytes("job-2/outputs/result.jsonl", payload)
     assert s3_size == len(payload)
     assert s3_sha == sha
-    assert ("colab-casa-r2", "prod/job-2/outputs/result.jsonl") in fake_s3.objects
+    assert ("gpu-boats-r2", "prod/job-2/outputs/result.jsonl") in fake_s3.objects
     assert await s3_store.get_bytes("job-2/outputs/result.jsonl", max_bytes=1024) == payload
 
     with pytest.raises(ValueError):
@@ -119,13 +119,13 @@ async def test_local_and_s3_artifact_object_stores(tmp_path: Path) -> None:
         await s3_store.put_bytes("/absolute/bad.bin", b"bad")
 
     await s3_store.delete("job-2/outputs/result.jsonl")
-    assert ("colab-casa-r2", "prod/job-2/outputs/result.jsonl") not in fake_s3.objects
+    assert ("gpu-boats-r2", "prod/job-2/outputs/result.jsonl") not in fake_s3.objects
     with pytest.raises(FileNotFoundError):
         await s3_store.get_bytes("job-2/outputs/result.jsonl", max_bytes=1024)
 
     with pytest.raises(ValueError, match="https://"):
         S3ArtifactStore(
-            bucket="colab-casa-r2",
+            bucket="gpu-boats-r2",
             endpoint_url="http://insecure.example.com",
             client=fake_s3,
         )
@@ -141,12 +141,12 @@ def test_build_artifact_store_validates_s3_bucket(tmp_path: Path) -> None:
         artifact_backend="s3",
         s3_bucket=None,
     )
-    with pytest.raises(ValueError, match="COLAB_CASA_S3_BUCKET"):
+    with pytest.raises(ValueError, match="GPU_BOATS_S3_BUCKET"):
         build_artifact_store(cfg_bad_s3)
 
 
 def test_checkpoint_upload_and_list_api(tmp_path: Path) -> None:
-    admin_key = "cc_p5admin0_supersecretbootstrapkey555555"
+    admin_key = "gb_p5admin0_supersecretbootstrapkey555555"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",

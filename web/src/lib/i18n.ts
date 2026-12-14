@@ -136,7 +136,7 @@ export const copy = {
     auth: {
       title: '连接控制平面',
       desc: '输入 Bootstrap 或已签发的 Bearer API Key。所有算力与凭据操作均通过受保护的控制平面 API 执行。',
-      placeholder: 'cc_xxxxxxxx_...',
+      placeholder: 'gb_xxxxxxxx_...',
       remember: '在此设备记住 API Key（不勾选则仅保留在当前内存会话）',
       connect: '验证并连接',
       connecting: '连接验证中',
@@ -217,7 +217,7 @@ export const copy = {
     auth: {
       title: 'Connect Control Plane',
       desc: 'Authenticate with your Bootstrap or scoped Bearer API key. All operations execute through the Control Plane API.',
-      placeholder: 'cc_xxxxxxxx_...',
+      placeholder: 'gb_xxxxxxxx_...',
       remember: 'Remember API key on this device (unchecked = memory-only session)',
       connect: 'Verify & Connect',
       connecting: 'Connecting',

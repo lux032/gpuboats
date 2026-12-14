@@ -31,7 +31,7 @@ export interface A2UIComponentNode {
 export interface A2UISurfaceState {
   surfaceId: string;
   rootId: string;
-  catalogVersion: 'colab-casa/v1';
+  catalogVersion: 'gpu-boats/v1';
   components: Record<string, A2UIComponentNode>;
   dataModel: Record<string, unknown>;
 }
@@ -41,7 +41,7 @@ export type A2UIMessage =
       type: 'createSurface';
       surfaceId: string;
       rootId: string;
-      catalogVersion: 'colab-casa/v1';
+      catalogVersion: 'gpu-boats/v1';
       components: A2UIComponentNode[];
       dataModel?: Record<string, unknown>;
     }
@@ -132,7 +132,7 @@ export class A2UIMessageProcessor {
   processMessage(msg: A2UIMessage): void {
     switch (msg.type) {
       case 'createSurface': {
-        if (msg.catalogVersion !== 'colab-casa/v1') return;
+        if (msg.catalogVersion !== 'gpu-boats/v1') return;
         const map: Record<string, A2UIComponentNode> = Object.create(null);
         for (const node of msg.components.slice(0, MAX_COMPONENTS_PER_SURFACE)) {
           if (ALLOWED_TYPES.has(node.type) && isSafeKey(node.id)) {

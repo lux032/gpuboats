@@ -14,11 +14,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.endpoints import EndpointError, EndpointManager
-from colab_casa.models import AccountStatus, CreateAccountRequest
-from colab_casa.providers import (
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.endpoints import EndpointError, EndpointManager
+from gpu_boats.models import AccountStatus, CreateAccountRequest
+from gpu_boats.providers import (
     AutoDLProvider,
     CompShareProvider,
     ExecResult,
@@ -32,12 +32,12 @@ from colab_casa.providers import (
     WhoamiInfo,
     validate_autodl_credentials,
 )
-from colab_casa.providers._exec import run_sanitized_subprocess
-from colab_casa.scheduler import Scheduler
-from colab_casa.security import CredentialVault, LogSanitizer
-from colab_casa.services import ControlPlaneServices, ServiceError
-from colab_casa.storage import Storage
-from colab_casa.templates import TemplateRegistry
+from gpu_boats.providers._exec import run_sanitized_subprocess
+from gpu_boats.scheduler import Scheduler
+from gpu_boats.security import CredentialVault, LogSanitizer
+from gpu_boats.services import ControlPlaneServices, ServiceError
+from gpu_boats.storage import Storage
+from gpu_boats.templates import TemplateRegistry
 
 FAKE_PEM = (
     "-----BEGIN OPENSSH PRIVATE KEY-----\n"
@@ -409,7 +409,7 @@ async def test_autodl_balance_pagination_poweroff_and_ssrf_guards(tmp_path: Path
             items2 = [
                 {
                     "uuid": "inst-mine-1",
-                    "name": "cc-inst1111-sessA",
+                    "name": "gb-inst1111-sessA",
                     "status": inst_status,
                     "gpu_name": "RTX 4090",
                     "root_password": "LEAK_NEVER_ALLOW",
@@ -417,7 +417,7 @@ async def test_autodl_balance_pagination_poweroff_and_ssrf_guards(tmp_path: Path
                 },
                 {
                     "uuid": "inst-foreign-1",
-                    "name": "cc-other999-sessB",
+                    "name": "gb-other999-sessB",
                     "status": "running",
                     "gpu_name": "RTX 4090",
                 },
@@ -519,13 +519,13 @@ elif args[:2] == ["instance", "list"]:
     print(json.dumps({{"data": [
         {{
             "UHostId": "uhost-cs-01",
-            "Name": "cc-inst2222-sess1",
+            "Name": "gb-inst2222-sess1",
             "State": "Running",
             "GpuType": "RTX4090",
         }},
         {{
             "UHostId": "uhost-other",
-            "Name": "cc-other999-sessX",
+            "Name": "gb-other999-sessX",
             "State": "Running",
             "GpuType": "RTX4090",
         }},
@@ -566,7 +566,7 @@ else:
     assert "--no-us3" in create_call["argv"]
     assert "--no-cfs" in create_call["argv"]
     assert "--max-price" in create_call["argv"]
-    assert "cc-inst2222-sess1" in create_call["argv"]
+    assert "gb-inst2222-sess1" in create_call["argv"]
     # Private key printed to stderr MUST be redacted in log file
     log_text = (tmp_path / "logs" / "job-cs-1.log").read_text(encoding="utf-8")
     assert "CS_PRIV_SECRET_22222" not in log_text
@@ -626,7 +626,7 @@ elif args[:2] == ["kernels", "list"]:
     assert prov.capabilities().billing_unit == "FREE_QUOTA"
 
     kref = await prov.create_runtime("acc-kg", "sess_kg", "T4", job_id="job-kg-1")
-    assert kref.startswith("alice_ml/cc-inst3333-")
+    assert kref.startswith("alice_ml/gb-inst3333-")
     # Staging MUST live under data/staging/kaggle, NOT /dev/shm (run_root)
     assert (staging_dir / "kaggle" / "acc-kg" / "sess_kg").is_dir()
     assert not list((tmp_path / "shm").glob("*sess_kg*"))
@@ -790,7 +790,7 @@ sys.stdout.write(json.dumps({{"len": len(data), "echo": data}}))
 
 
 def test_api_providers_kaggle_endpoint_rejection_and_account_rollback(tmp_path: Path) -> None:
-    admin_key = "cc_admin_multitest_key_0001"
+    admin_key = "gb_admin_multitest_key_0001"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",
@@ -981,7 +981,7 @@ async def test_codex_p1_and_p2_regression_guards(tmp_path: Path) -> None:
         ep2_clean = await storage.get_endpoint("ep-p2-stranded")
         assert ep2_clean is not None and ep2_clean.state == "sleeping"
 
-        # P1 #5: Non-Colab endpoint bootstrap uploads to /content/... (mapped to $CASA_WORKDIR)
+        # P1 #5: Non-Colab endpoint bootstrap uploads to /content/... (mapped to $GPUBOATS_WORKDIR)
         uploaded_paths: list[str] = []
 
         class _PathCheckProvider(_FaultyNonMockProvider):
@@ -1009,7 +1009,8 @@ async def test_codex_p1_and_p2_regression_guards(tmp_path: Path) -> None:
                 cancel_event: asyncio.Event | None = None,
             ) -> ExecResult:
                 src = await asyncio.to_thread(local_script.read_text, "utf-8")
-                assert "CASA_WORKDIR" in src
+                assert "GPUBOATS_WORKDIR" in src
+                assert "/tmp/gpuboats_ep_" not in src  # noqa: S108
                 assert "/tmp/casa_ep_" not in src  # noqa: S108
                 return ExecResult(returncode=0, stdout="WORKER_READY\n", stderr="")
 
@@ -1017,8 +1018,8 @@ async def test_codex_p1_and_p2_regression_guards(tmp_path: Path) -> None:
         mgr5 = EndpointManager(cfg, storage, ProviderRegistry({"faulty": p5}))
         warm5 = await mgr5.wake("ep-p2-stranded")
         assert warm5.state == "warm"
-        assert "/content/.casa_ep_token" in uploaded_paths
-        assert "/content/casa_ep_worker.py" in uploaded_paths
+        assert "/content/.gpuboats_ep_token" in uploaded_paths
+        assert "/content/gpuboats_ep_worker.py" in uploaded_paths
         await mgr5.delete_endpoint("ep-p2-stranded")
         assert await storage.get_endpoint("ep-p2-stranded") is None
 

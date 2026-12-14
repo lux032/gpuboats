@@ -222,12 +222,12 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
       return JSON.stringify(
         {
           mcpServers: {
-            'colab-casa': {
-              command: 'colab-casa',
+            'gpu-boats': {
+              command: 'gpu-boats',
               args: ['mcp', 'serve'],
               env: {
-                COLAB_CASA_API_URL: origin,
-                COLAB_CASA_API_KEY: keyForSnippet,
+                GPU_BOATS_URL: origin,
+                GPU_BOATS_API_KEY: keyForSnippet,
               },
             },
           },
@@ -323,7 +323,7 @@ console.log(data);`;
           <h1 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-ink">
             {activeTab === 'guide'
               ? locale === 'zh'
-                ? '把 Colab.casa 接入你的项目或 AI 助手'
+                ? '把 GPU.Boats 接入你的项目或 AI 助手'
                 : 'Connect Your Apps & AI Agents'
               : activeTab === 'keys'
                 ? locale === 'zh'
@@ -523,7 +523,7 @@ console.log(data);`;
                     </h2>
                     <p className="mt-1.5 text-[13.5px] leading-relaxed text-secondary">
                       {locale === 'zh'
-                        ? '把 Colab.casa 接入 Antigravity、Claude Code、Codex 等 AI 工具，让 Agent 直接帮你查余额、跑 GPU 任务和拿结果。'
+                        ? '把 GPU.Boats 接入 Antigravity、Claude Code、Codex 等 AI 工具，让 Agent 直接帮你查余额、跑 GPU 任务和拿结果。'
                         : 'Connect Antigravity, Claude Code, or Codex via stdio MCP to run GPU tasks and inspect CU budgets.'}
                     </p>
                   </div>
@@ -943,7 +943,7 @@ console.log(data);`;
                     {snippetTab === 'mcp'
                       ? locale === 'zh'
                         ? '将以上 JSON 放入你的 AI 编程工具的 MCP 配置文件，重启工具后即可使用 list_accounts / submit_job / get_job_status 等全部原子工具。'
-                        : 'Paste this into your AI harness MCP config and restart to enable all Colab.casa tools.'
+                        : 'Paste this into your AI harness MCP config and restart to enable all GPU.Boats tools.'
                       : locale === 'zh'
                         ? '端点休眠时（0 CU）首次请求会自动唤醒 GPU，请确保客户端超时不少于 90 秒。'
                         : 'First request auto-wakes sleeping endpoints (0 CU); keep HTTP timeout >= 90s.'}
@@ -1118,8 +1118,8 @@ console.log(data);`;
               </div>
               <p className="text-muted leading-relaxed">
                 {locale === 'zh'
-                  ? '每次推送携带 X-ColabCasa-Signature（HMAC-SHA256），用创建时密钥校验。'
-                  : 'Every request includes X-ColabCasa-Signature (HMAC-SHA256).'}
+                  ? '每次推送携带 X-GpuBoats-Signature（HMAC-SHA256），用创建时密钥校验。'
+                  : 'Every request includes X-GpuBoats-Signature (HMAC-SHA256).'}
               </p>
             </div>
             <div className="rounded-xl border border-hairline bg-surface px-4 py-3 text-xs space-y-1">
@@ -1128,8 +1128,8 @@ console.log(data);`;
               </div>
               <p className="text-muted leading-relaxed">
                 {locale === 'zh'
-                  ? '默认仅放行公网 HTTPS；如需本机/内网回调，启动时设 COLAB_CASA_ALLOW_PRIVATE_WEBHOOKS=1。'
-                  : 'Public HTTPS only by default; set COLAB_CASA_ALLOW_PRIVATE_WEBHOOKS=1 for LAN.'}
+                  ? '默认仅放行公网 HTTPS；如需本机/内网回调，启动时设 GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=1。'
+                  : 'Public HTTPS only by default; set GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=1 for LAN.'}
               </p>
             </div>
           </div>

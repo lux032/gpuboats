@@ -1,4 +1,4 @@
-# Colab.casa v0.3.0 架构与实施计划（Pi Review 修正版 v1.1）
+# GPU.Boats v0.3.0 架构与实施计划（Pi Review 修正版 v1.1）
 
 > **编制日期**：2026-12-14  
 > **修订说明**：已完成独立 `pi-review`（`opencode-go/deepseek-v4.1-flash`，只读核对架构与后端源码），全量吸收 1 项 P0（Webhook SSRF/DNS Rebinding）与 10 项 P1（Runtime 租约对账、响应通道与 Token 注入、全局护栏与并发上限、Webhook 白名单脱敏、作用域闭合、`tach.toml` 边界）审查结论并修订方案。  
@@ -10,10 +10,10 @@
 
 1. **Webhook SSRF 与出站脱敏硬约束（修复 P0-1 & P1-7）**
    - **防 DNS Rebinding / 重定向**：校验阶段解析全部 A/AAAA 并逐条拒绝 loopback / RFC1918 私网 / link-local / ULA / multicast / 未指定地址；**投递阶段将已校验的 IP 钉死连接**（保留原 `Host` 与 TLS SNI），硬性 `follow_redirects=False`（遇 3xx 记失败），拒绝 `userinfo@host`。
-   - **云元数据永久硬拒**：即使开启 `COLAB_CASA_ALLOW_PRIVATE_WEBHOOKS=1`（放行本机 `127.0.0.1` 与私网回调），也**永久拒绝 `169.254.0.0/16` 与 `fe80::/10` 链路本地/云元数据段**。
+   - **云元数据永久硬拒**：即使开启 `GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=1`（放行本机 `127.0.0.1` 与私网回调），也**永久拒绝 `169.254.0.0/16` 与 `fe80::/10` 链路本地/云元数据段**。
    - **防盲 SSRF Oracle**：`POST /api/v1/webhooks/{id}/test` 仅返回 `{"status": "delivered"|"failed", "http_status": int|null, "error_class": str|null}`，不回显对端响应 body。
    - **严格白名单事件 Payload**：禁止序列化完整 `JobRecord.payload`（避免泄露 `env_vars`），仅发送白名单字段（`event_id`, `event_type`, `timestamp`, `job_id`, `template_name`, `status`, `runtime_cleanup_state`, `error_code`, `accelerator`, `estimated_cu`）。
-   - **HMAC-SHA256 签名**：Secret 加密存于本地 Vault，出站附带 `X-ColabCasa-Timestamp` 与 `X-ColabCasa-Signature: sha256=<hex>`，异步 3 次指数退避重试。
+   - **HMAC-SHA256 签名**：Secret 加密存于本地 Vault，出站附带 `X-GpuBoats-Timestamp` 与 `X-GpuBoats-Signature: sha256=<hex>`，异步 3 次指数退避重试。
 
 2. **Scale-to-Zero 租约纳入 Reconciler & 统一护栏（修复 P1-1, P1-5, P1-6, P1-10）**
    - **Runtime 所有权与重启恢复**：`model_endpoints` 增加 `lease_epoch`、`last_health_at`、`health_failures`；`runtimes` 记录 `kind`（`job` / `endpoint`）；控制平面启动及周期性 `reconcile_once()` 统一核对超时/孤儿端点 Runtime 并执行 `stop_runtime`，彻底杜绝重启后 GPU 泄漏。
@@ -32,14 +32,14 @@
    - 文档与 UI 明确提示：给外部业务项目签发 Key 时仅勾选 `endpoints:invoke`（如需查任务列表再加 `jobs:read`），**勿随意授予 `jobs:write`**（防任意脚本执行）。
 
 5. **`tach.toml` 精确模块依赖清单（修复 P1-9）**
-   - 保持 `api.py` 仅依赖 `["colab_casa.models", "colab_casa.services"]`（不直接 import `endpoints` / `webhooks`）；
+   - 保持 `api.py` 仅依赖 `["gpu_boats.models", "gpu_boats.services"]`（不直接 import `endpoints` / `webhooks`）；
    - 新增模块：
-     - `colab_casa.webhooks` → `depends_on = ["colab_casa.config", "colab_casa.models", "colab_casa.security", "colab_casa.storage"]`
-     - `colab_casa.endpoints` → `depends_on = ["colab_casa.config", "colab_casa.estimator", "colab_casa.models", "colab_casa.providers", "colab_casa.security", "colab_casa.storage"]`
+     - `gpu_boats.webhooks` → `depends_on = ["gpu_boats.config", "gpu_boats.models", "gpu_boats.security", "gpu_boats.storage"]`
+     - `gpu_boats.endpoints` → `depends_on = ["gpu_boats.config", "gpu_boats.estimator", "gpu_boats.models", "gpu_boats.providers", "gpu_boats.security", "gpu_boats.storage"]`
    - 扩展依赖：
-     - `colab_casa.scheduler` += `["colab_casa.webhooks"]`
-     - `colab_casa.services` += `["colab_casa.endpoints", "colab_casa.webhooks"]`
-     - `colab_casa.app` += `["colab_casa.endpoints", "colab_casa.webhooks"]`
+     - `gpu_boats.scheduler` += `["gpu_boats.webhooks"]`
+     - `gpu_boats.services` += `["gpu_boats.endpoints", "gpu_boats.webhooks"]`
+     - `gpu_boats.app` += `["gpu_boats.endpoints", "gpu_boats.webhooks"]`
 
 ---
 
@@ -75,4 +75,4 @@
 | **Phase 1** | Webhook 异步回调系统（SSRF 防护 + HMAC 签名） | `config.py` / `models.py` / `storage.py` / `webhooks.py` / `scheduler.py` / `services.py` / `api.py` / `tach.toml` + SSRF（含 169.254 硬拒与重定向拒绝）与 HMAC 签名全套单测 |
 | **Phase 2** | Scale-to-Zero 按需模型端点核心引擎 | `storage.py`（`model_endpoints` + `runtimes.kind`）/ `endpoints.py`（`EndpointManager`、单飞锁、文件注入 Token、download 响应通道、原子日预算、账号并发上限、Reconciler 回收、MockProvider 完整 OpenAI/Cohere 仿真）/ `api.py` + 全套单测 |
 | **Phase 3** | Web UI「模型端点（Endpoints）」与「接入集成（Integrations）」工作台 | 侧栏新增「模型端点」与「接入集成」：端点创建/预热/休眠/在线试跑；Scoped API Key 签发/吊销；Webhook 管理与测试；`curl` / OpenAI Python & TS SDK / Rerank / MCP JSON 一键代码生成 |
-| **Phase 4** | 客户端 SDK 样例 + 全链路 5 门禁与 Playwright 验收 | `examples/integrations/python/colab_casa_client.py` 与 `examples/integrations/typescript/colabCasaClient.ts`；`VM 290` 后端 5 门禁（`ruff`/`ty`/`tach`/`deptry`/`pytest`）+ `VM 291` Playwright 实机验证与本地预览更新 |
+| **Phase 4** | 客户端 SDK 样例 + 全链路 5 门禁与 Playwright 验收 | `examples/integrations/python/gpu_boats_client.py` 与 `examples/integrations/typescript/gpuBoatsClient.ts`；`VM 290` 后端 5 门禁（`ruff`/`ty`/`tach`/`deptry`/`pytest`）+ `VM 291` Playwright 实机验证与本地预览更新 |

@@ -16,17 +16,17 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "600"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "600"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice")
-voice = os.environ.get("CASA_VOICE", "default")
-language = os.environ.get("CASA_LANGUAGE", "auto")
-speed = float(os.environ.get("CASA_SPEED", "1.0"))
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice")
+voice = os.environ.get("GPUBOATS_VOICE", "default")
+language = os.environ.get("GPUBOATS_LANGUAGE", "auto")
+speed = float(os.environ.get("GPUBOATS_SPEED", "1.0"))
 
 t0 = time.time()
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_path = WORKDIR / "texts.jsonl"
 
 records: list[dict[str, object]] = []

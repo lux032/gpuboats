@@ -1,4 +1,4 @@
-# Colab.casa 安全架构与合规规范（SECURITY.md）
+# GPU.Boats 安全架构与合规规范（SECURITY.md）
 
 **文档版本：** v1.0（含 TLS 1.3 PQC 与 Phase 0 安全实测规范）  
 **制定日期：** 2026-12-13
@@ -13,7 +13,7 @@
 
 ### 1.2 核心资产清单
 1. Google OAuth2 Refresh Token 与 Access Token（高危：泄露可盗刷 CU 与滥用账号）。
-2. Colab.casa 管理员密码与 API Key（高危：可提交远端计算任务并消耗预算）。
+2. GPU.Boats 管理员密码与 API Key（高危：可提交远端计算任务并消耗预算）。
 3. 用户输入数据与模型计算产物（中危：可能含业务私有文本/文档）。
 4. 宿主机与控制平面运行环境（高危：严禁任意用户脚本在控制平面宿主机执行）。
 
@@ -26,7 +26,7 @@
 1. **禁止收集密码与浏览器 Cookie**：仅允许官方 `colab --auth oauth2`（及后续可选 `adc`）授权流。
 2. **双目录强隔离**：
    - `$HOME` 指向按账号持久化的 `0700` 目录（仅存 `sessions.json` 与非敏感设置），每次调用前强制删除可能存在的 legacy `~/.config/colab-cli/token.json`。
-   - `$XDG_DATA_HOME` 指向 `/dev/shm/colab-casa-run/<account_id>-<pid>-<rand>/data`（`0700` tmpfs），仅在单次子进程调用期间解密写入 `python_keyring/keyring_pass.cfg`。
+   - `$XDG_DATA_HOME` 指向 `/dev/shm/gpu-boats-run/<account_id>-<pid>-<rand>/data`（`0700` tmpfs），仅在单次子进程调用期间解密写入 `python_keyring/keyring_pass.cfg`。
 3. **强制锁定 Keyring 后端与 Fail-Closed 探针**：
    - 代码内写死 `PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring`（不接受外部环境变量覆盖）。
    - 首次执行前验证隔离 keyring 读写探针；若探针失败直接报错中止，**绝不静默回退到宿主机真实用户 HOME**。
@@ -36,7 +36,7 @@
    - 每次子进程退出后若 token 发生刷新，重新使用随机 96-bit Nonce 进行 AES-256-GCM 加密，通过 `tmp + fsync + os.replace` 原子覆盖密文，随后覆写清零并删除 tmpfs 目录。
 5. **`SIGKILL` 残留启动清扫与 tmpfs 边界**：
    - 启动时校验 `/dev/shm` 为 `tmpfs` 且目录权限 `0700`，检查系统 swap 策略（如 `VM 290` 实测 `Swap: 0B`；若宿主机开启 swap，文档需提示 tmpfs 存在换出风险且覆写删除不构成硬件级安全擦除）。
-   - 主进程启动清扫 `/dev/shm/colab-casa-run/` 时，**必须先解析目录名中的 `<pid>` 并确认进程已不存在**，避免误删仍在运行的子进程目录；同时明确承认 `SIGKILL` 到进程重启之间存在有限的明文残留风险窗口。
+   - 主进程启动清扫 `/dev/shm/gpu-boats-run/` 时，**必须先解析目录名中的 `<pid>` 并确认进程已不存在**，避免误删仍在运行的子进程目录；同时明确承认 `SIGKILL` 到进程重启之间存在有限的明文残留风险窗口。
 6. **禁止跨边界暴露**：OAuth Token 严禁进入数据库 `jobs.payload_json`、`job_events`、REST 响应、前端状态、MCP 返回值或远端用户脚本环境变量。
 
 ---
@@ -52,13 +52,13 @@
 
 ## 4. TLS 1.3 与抗量子密码（PQC）安全规范
 
-为抵御“先窃取、后解密（Harvest Now, Decrypt Later, HNDL）”风险，Colab.casa 在入站与出站传输层全面对齐 2026 年主流 PQC 标准（NIST FIPS 203 ML-KEM）：
+为抵御“先窃取、后解密（Harvest Now, Decrypt Later, HNDL）”风险，GPU.Boats 在入站与出站传输层全面对齐 2026 年主流 PQC 标准（NIST FIPS 203 ML-KEM）：
 
 ### 4.1 入站 HTTPS（Control Plane 对外暴露）
 - **模式区分**：默认采用 **TLS 1.3 + PQC 优先兼容模式**（优先 `X25519MLKEM768`，对方不支持时允许回退 `X25519` / `secp256r1`）；可选**严格模式**（仅保留 `x25519mlkem768`，不支持即拒绝握手）。
 - **标准 Caddyfile 模板（兼容模式）**：
   ```caddyfile
-  colab.casa {
+  gpu.boats {
       tls {
           protocols tls1.3
           curves x25519mlkem768 x25519 secp256r1
@@ -81,13 +81,13 @@
 ### 4.3 PQC 握手分段验收命令（纳入发布检查）
 ```bash
 # 1) 直连源站：验证证书链 + 主机名 + 默认客户端（不强指 -groups）优先协商 X25519MLKEM768
-openssl s_client -connect <origin_ip>:443 -servername colab.casa \
-  -verify_return_error -verify_hostname colab.casa </dev/null 2>&1 \
+openssl s_client -connect <origin_ip>:443 -servername gpu.boats \
+  -verify_return_error -verify_hostname gpu.boats </dev/null 2>&1 \
   | grep -E "Verify return code|Protocol|Cipher|Negotiated TLS1.3 group"
 
 # 2) 公网边缘（如 Cloudflare）：分别测试默认协商与显式 -groups X25519MLKEM768
-openssl s_client -connect colab.casa:443 -servername colab.casa \
-  -verify_return_error -verify_hostname colab.casa </dev/null 2>&1 \
+openssl s_client -connect gpu.boats:443 -servername gpu.boats \
+  -verify_return_error -verify_hostname gpu.boats </dev/null 2>&1 \
   | grep -E "Verify return code|Protocol|Cipher|Negotiated TLS1.3 group"
 ```
 
@@ -103,7 +103,7 @@ openssl s_client -connect colab.casa:443 -servername colab.casa \
 3. **CU 预算预检与尽力止损（Best-Effort Guardrail）**：
    - **明确边界**：因 Google Colab 费率动态调整、扣费统计延迟、断网或远端停止失败等外部因素，本平台预算控制属于**预检与尽力止损**，不承诺 Provider 服务端硬封顶。
    - 启动前按 `estimated_cu_per_hour × timeout_seconds` 预检，并检查 `usage_snapshots` 新鲜度（余额采样过期超阈值时拒绝自动启动新 GPU）与同账号并发预算预留；
-   - 超时双端生效：本地 watchdog 触发有界取消与 `colab stop`；远端脚本内置 `signal.alarm(CASA_TIMEOUT_SECONDS)` 终止计算进程（注意：`signal.alarm` 仅停脚本不销毁 Runtime，Runtime 释放仍由 Control Plane 负责）；
+   - 超时双端生效：本地 watchdog 触发有界取消与 `colab stop`；远端脚本内置 `signal.alarm(GPUBOATS_TIMEOUT_SECONDS)` 终止计算进程（注意：`signal.alarm` 仅停脚本不销毁 Runtime，Runtime 释放仍由 Control Plane 负责）；
    - 全局配置支持一键成本熔断开关（Kill Switch），立即阻止所有新 GPU 申请。
 4. **A2UI 前端与动作安全（Phase 3.5/4）**：
    - 采用版本化消息 Schema、受信任组件与属性白名单（Trusted Catalog）、URL 协议白名单（仅允许 `https:` / 相对路径，禁止 `javascript:`/`data:`）及消息大小/深度上限；

@@ -1,0 +1,643 @@
+"""gpu-boats CLI client (communicates strictly via Control Plane REST API)."""
+
+from __future__ import annotations
+
+import asyncio
+import getpass
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from pathlib import Path
+from typing import Annotated, Any
+
+import httpx
+import typer
+
+from gpu_boats.config import Settings
+from gpu_boats.mcp_server import build_mcp_server
+from gpu_boats.recovery import offline_create_admin, offline_reset_password
+from gpu_boats.security import CredentialVault, SingleInstanceError
+
+app = typer.Typer(name="gpu-boats", help="GPU.Boats AI Native GPU Compute CLI")
+_DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "gpu-boats"
+auth_app = typer.Typer(help="Offline single-writer emergency authentication recovery")
+users_app = typer.Typer(help="Online team user management via admin API")
+accounts_app = typer.Typer(help="Manage compute accounts")
+templates_app = typer.Typer(help="List and run declarative compute templates")
+jobs_app = typer.Typer(help="Submit and inspect compute jobs")
+runtimes_app = typer.Typer(help="Inspect and stop runtimes")
+mcp_app = typer.Typer(help="Run FastMCP 4 forwarding server for AI Harnesses")
+app.add_typer(auth_app, name="auth")
+app.add_typer(users_app, name="users")
+app.add_typer(accounts_app, name="accounts")
+app.add_typer(templates_app, name="templates")
+app.add_typer(jobs_app, name="jobs")
+app.add_typer(runtimes_app, name="runtimes")
+app.add_typer(mcp_app, name="mcp")
+
+
+def _client(base_url: str, api_key: str) -> httpx.Client:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    return httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=30.0)
+
+
+def _default_url() -> str:
+    return os.environ.get("GPU_BOATS_URL", "http://127.0.0.1:8000")
+
+
+def _default_key() -> str:
+    return os.environ.get("GPU_BOATS_API_KEY", "")
+
+
+def _emit(data: Any, as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        typer.echo(json.dumps(data, ensure_ascii=False))
+
+
+def _handle_response(resp: httpx.Response, as_json: bool) -> None:
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = {"status_code": resp.status_code, "text": resp.text}
+    if resp.is_error:
+        _emit(payload, as_json)
+        raise typer.Exit(code=1)
+    _emit(payload, as_json)
+
+
+@app.command("providers")
+def list_providers(
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get("/api/v1/providers"), as_json)
+
+
+@accounts_app.command("create")
+def create_account(
+    account_id: str,
+    label: str,
+    provider: str = "colab",
+    credentials_file: Annotated[Path | None, typer.Option("--credentials-file")] = None,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    payload: dict[str, Any] = {"id": account_id, "provider": provider, "label": label}
+    if credentials_file is not None:
+        try:
+            payload["credentials"] = json.loads(credentials_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _emit({"error": f"Failed to read credentials file: {exc}"}, as_json)
+            raise typer.Exit(code=2) from exc
+    with _client(base_url, api_key) as c:
+        resp = c.post("/api/v1/accounts", json=payload)
+        _handle_response(resp, as_json)
+
+
+@accounts_app.command("list")
+def list_accounts(
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get("/api/v1/accounts"), as_json)
+
+
+@accounts_app.command("auth")
+def auth_colab_account(
+    account_id: str,
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    colab_bin: Annotated[str, typer.Option("--colab-bin")] = "colab",
+) -> None:
+    """Run interactive Colab OAuth2 login inside the account's isolated AES-256-GCM vault."""
+    cfg = Settings(data_dir=data_dir, colab_bin=colab_bin)
+    vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
+
+    async def _run_auth() -> int:
+        async with vault.isolated_env(account_id) as (_run_dir, env):
+            proc = await asyncio.create_subprocess_exec(
+                colab_bin, "--auth", "oauth2", "whoami", env=env
+            )
+            return await proc.wait()
+
+    rc = asyncio.run(_run_auth())
+    if rc != 0:
+        typer.echo(f"Colab OAuth2 auth failed (exit={rc})", err=True)
+        raise typer.Exit(code=rc)
+    typer.echo(f"Encrypted OAuth2 credentials saved to vault for account '{account_id}'.")
+
+
+@templates_app.command("list")
+def list_templates(
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get("/api/v1/templates"), as_json)
+
+
+@templates_app.command("run")
+def run_template(
+    name: str,
+    account_id: Annotated[str, typer.Option("--account")] = "acc-primary",
+    gpu: Annotated[str, typer.Option("--gpu")] = "T4",
+    params_json: Annotated[str, typer.Option("--params")] = "{}",
+    max_cu: Annotated[float, typer.Option("--max-cu")] = 2.0,
+    idempotency_key: Annotated[str | None, typer.Option("--idempotency-key")] = None,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    try:
+        params = json.loads(params_json)
+    except json.JSONDecodeError as exc:
+        typer.echo(f"Invalid --params JSON: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    idem = idempotency_key or str(uuid.uuid4())
+    with _client(base_url, api_key) as c:
+        resp = c.post(
+            f"/api/v1/templates/{name}/run",
+            json={
+                "account_id": account_id,
+                "idempotency_key": idem,
+                "accelerator": gpu.upper(),
+                "params": params,
+                "max_cu_budget": max_cu,
+            },
+        )
+        _handle_response(resp, as_json)
+
+
+@jobs_app.command("submit")
+def submit_job(
+    script: Path,
+    account_id: Annotated[str, typer.Option("--account")] = "acc-primary",
+    gpu: Annotated[str, typer.Option("--gpu")] = "CPU",
+    timeout: Annotated[int, typer.Option("--timeout")] = 300,
+    max_cu: Annotated[float, typer.Option("--max-cu")] = 2.0,
+    idempotency_key: Annotated[str | None, typer.Option("--idempotency-key")] = None,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    if not script.exists():
+        typer.echo(f"Script not found: {script}", err=True)
+        raise typer.Exit(code=2)
+    idem = idempotency_key or str(uuid.uuid4())
+    with _client(base_url, api_key) as c:
+        resp = c.post(
+            "/api/v1/jobs",
+            json={
+                "account_id": account_id,
+                "idempotency_key": idem,
+                "accelerator": gpu.upper(),
+                "script_content": script.read_text(encoding="utf-8"),
+                "timeout_seconds": timeout,
+                "max_cu_budget": max_cu,
+            },
+        )
+        _handle_response(resp, as_json)
+
+
+@jobs_app.command("list")
+def list_jobs(
+    limit: int = 50,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get("/api/v1/jobs", params={"limit": limit}), as_json)
+
+
+@jobs_app.command("status")
+def job_status(
+    job_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get(f"/api/v1/jobs/{job_id}"), as_json)
+
+
+@jobs_app.command("cancel")
+def cancel_job(
+    job_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.post(f"/api/v1/jobs/{job_id}/cancel"), as_json)
+
+
+@jobs_app.command("logs")
+def job_logs(
+    job_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        resp = c.get(f"/api/v1/jobs/{job_id}/logs")
+        if as_json or resp.is_error:
+            _handle_response(resp, as_json)
+            return
+        sys.stdout.write(str(resp.json().get("content", "")))
+
+
+@runtimes_app.command("list")
+def list_runtimes(
+    active_only: bool = False,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(
+            c.get("/api/v1/runtimes", params={"active_only": active_only}), as_json
+        )
+
+
+@mcp_app.command("serve")
+def serve_mcp(
+    transport: Annotated[str, typer.Option("--transport")] = "stdio",
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+) -> None:
+    """Start the stateless FastMCP 4 forwarding server (stdio transport only)."""
+    if transport != "stdio":
+        typer.echo(
+            f"Transport '{transport}' is disabled without dedicated inbound MCP auth; "
+            "use --transport stdio.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    server = build_mcp_server(base_url=base_url, api_key=api_key)
+    server.run(transport="stdio")
+
+
+@app.command("estimate")
+def estimate_fit(
+    model_id: Annotated[str | None, typer.Option("--model")] = None,
+    params_b: Annotated[float | None, typer.Option("--params-b")] = None,
+    quantization: Annotated[str, typer.Option("--quant")] = "awq-4bit",
+    task_type: Annotated[str, typer.Option("--task")] = "llm",
+    context_length: Annotated[int, typer.Option("--context")] = 4096,
+    minutes: Annotated[int, typer.Option("--minutes")] = 30,
+    fetch_hf: Annotated[bool, typer.Option("--fetch-hf/--offline")] = True,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Estimate model VRAM requirements, compatible GPUs, and Colab CU cost."""
+    body: dict[str, Any] = {
+        "quantization": quantization,
+        "task_type": task_type,
+        "context_length": context_length,
+        "estimated_minutes": minutes,
+        "fetch_hf": fetch_hf,
+    }
+    if model_id is not None:
+        body["model_id"] = model_id
+    if params_b is not None:
+        body["params_b"] = params_b
+    with _client(base_url, api_key) as c:
+        _handle_response(c.post("/api/v1/estimator/check", json=body), as_json)
+
+
+def _collect_doctor_report(data_dir: Path) -> dict[str, Any]:
+    colab_path = shutil.which("colab")
+    colab_ver: str | None = None
+    if colab_path:
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [colab_path, "version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            colab_ver = (proc.stdout or proc.stderr).strip()[:120] or None
+        except OSError:
+            colab_ver = None
+    ssh_path = shutil.which("ssh")
+    scp_path = shutil.which("scp")
+    granian_path = shutil.which("granian")
+    shm_ok = Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)  # noqa: S108
+    recommendations: list[str] = []
+    if not colab_path:
+        recommendations.append(
+            "Install official Colab CLI: "
+            "uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 google-colab-cli==0.8.1"
+        )
+    if not ssh_path or not scp_path:
+        recommendations.append("Install openssh-client to enable SSH & RunPod Pod SSH execution.")
+    return {
+        "python_version": sys.version.split()[0],
+        "data_dir": str(data_dir),
+        "shm_writable": shm_ok,
+        "colab_cli": {"installed": bool(colab_path), "path": colab_path, "version": colab_ver},
+        "openssh": {"ssh": bool(ssh_path), "scp": bool(scp_path)},
+        "granian_installed": bool(granian_path),
+        "recommendations": recommendations,
+    }
+
+
+@app.command("doctor")
+def doctor(
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Check local runtime prerequisites (Python, google-colab-cli, OpenSSH, /dev/shm)."""
+    report = _collect_doctor_report(data_dir)
+    _emit(report, as_json)
+
+
+def _ensure_local_bootstrap_key(data_dir: Path) -> tuple[str, bool]:
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(data_dir, 0o700)
+    key_file = data_dir / ".bootstrap_api_key"
+    if key_file.is_symlink():
+        raise RuntimeError(f"Refusing symlink for bootstrap key file: {key_file}")
+
+    new_key = f"gb_local000_{secrets.token_urlsafe(32)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(key_file, flags, 0o600)
+    except FileExistsError:
+        read_flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+        rfd = os.open(key_file, read_flags)
+        try:
+            st = os.fstat(rfd)
+            if (st.st_mode & 0o170000) != 0o100000:
+                msg = f"Bootstrap key path is not a regular file: {key_file}"
+                raise RuntimeError(msg) from None
+            with os.fdopen(rfd, "r", encoding="utf-8") as fp:
+                existing = fp.read().strip()
+        except Exception:
+            raise
+        if not existing:
+            raise RuntimeError(f"Bootstrap key file is empty: {key_file}") from None
+        return existing, False
+    try:
+        os.write(fd, (new_key + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return new_key, True
+
+
+@app.command("up")
+def launch_local(
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1024, max=65535)] = 8000,
+    provider_mode: Annotated[str, typer.Option("--provider-mode")] = "colab",
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    open_browser: Annotated[bool, typer.Option("--open/--no-open")] = True,
+) -> None:
+    """Zero-Docker single-command launcher for local GPU.Boats Control Plane + Web UI."""
+    if provider_mode not in {"colab", "mock"}:
+        typer.echo("Invalid --provider-mode; expected 'colab' or 'mock'.", err=True)
+        raise typer.Exit(code=2)
+
+    key, created = _ensure_local_bootstrap_key(data_dir)
+    report = _collect_doctor_report(data_dir)
+    url = f"http://{host}:{port}"
+
+    typer.echo(f"GPU.Boats Control Plane starting at {url} (provider_mode={provider_mode})")
+    key_path = data_dir / ".bootstrap_api_key"
+    if created:
+        typer.echo(f"Generated local Admin API Key for CLI/MCP (saved 0600 at {key_path}):")
+        typer.echo(f"  {key}")
+    else:
+        typer.echo(f"Using saved Admin API Key for CLI/MCP from {key_path}")
+    typer.echo(
+        f"Web UI login uses username + password. On first run, read the one-time Setup Token "
+        f"printed below or at {data_dir / '.setup_token'}."
+    )
+
+    if provider_mode == "colab" and not report["colab_cli"]["installed"]:
+        typer.echo(
+            "Note: google-colab-cli is not detected on PATH. To run real Colab GPUs:\n"
+            "  1) uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 "
+            "google-colab-cli==0.8.1\n"
+            "  2) Run isolated vault login: gpu-boats accounts auth <account_id> "
+            "or use --provider-mode mock to try UI."
+        )
+
+    env = dict(os.environ)
+    env["GPU_BOATS_DATA_DIR"] = str(data_dir)
+    env["GPU_BOATS_HOST"] = host
+    env["GPU_BOATS_PORT"] = str(port)
+    env["GPU_BOATS_PROVIDER_MODE"] = provider_mode
+    env["GPU_BOATS_BOOTSTRAP_API_KEY"] = key
+
+    proc = subprocess.Popen(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "granian",
+            "--interface",
+            "asgi",
+            "--workers",
+            "1",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "gpu_boats.app:app",
+        ],
+        env=env,
+    )
+
+    if open_browser:
+        def _open_when_ready() -> None:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    return
+                try:
+                    resp = httpx.get(f"{url}/healthz", timeout=1.0)
+                    if resp.status_code == 200:
+                        webbrowser.open(url)
+                        return
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.3)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
+
+    raise typer.Exit(code=proc.wait())
+
+
+def _read_password_input(*, password_stdin: bool, prompt: str, confirm: bool) -> str:
+    if password_stdin:
+        raw = sys.stdin.readline().rstrip("\r\n")
+        if not raw:
+            typer.echo("Password read from stdin was empty.", err=True)
+            raise typer.Exit(code=2)
+        return raw
+    pw = getpass.getpass(prompt)
+    if confirm:
+        pw2 = getpass.getpass("Confirm password: ")
+        if pw != pw2:
+            typer.echo("Passwords do not match.", err=True)
+            raise typer.Exit(code=2)
+    return pw
+
+
+@auth_app.command("create-admin")
+def auth_create_admin(
+    username: Annotated[str, typer.Option("--username")],
+    display_name: Annotated[str | None, typer.Option("--display-name")] = None,
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    offline: Annotated[bool, typer.Option("--offline")] = False,
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+) -> None:
+    """Create an admin account offline under Control Plane's SingleInstanceLock."""
+    if not offline:
+        typer.echo(
+            "Refusing direct SQLite write without --offline. Stop the Control Plane and pass "
+            "--offline, or use 'gpu-boats users create' against the running admin API.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    password = _read_password_input(
+        password_stdin=password_stdin, prompt="New admin password: ", confirm=True
+    )
+    try:
+        user = asyncio.run(
+            offline_create_admin(
+                data_dir=data_dir,
+                username=username,
+                display_name=display_name or username,
+                password=password,
+            )
+        )
+    except SingleInstanceError as exc:
+        typer.echo(
+            f"Control Plane is currently running ({exc}). Stop the service before running "
+            "offline recovery, or use 'gpu-boats users create' online.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"Failed to create admin user: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Created admin user '{user.username}' (id={user.id}).")
+
+
+@auth_app.command("reset-password")
+def auth_reset_password(
+    username: Annotated[str, typer.Option("--username")],
+    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    offline: Annotated[bool, typer.Option("--offline")] = False,
+    enable_user: Annotated[bool, typer.Option("--enable")] = False,
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+) -> None:
+    """Reset a user password offline (revokes all sessions) under SingleInstanceLock."""
+    if not offline:
+        typer.echo(
+            "Refusing direct SQLite write without --offline. Stop the Control Plane and pass "
+            "--offline, or use 'gpu-boats users reset-password' against the running admin API.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    new_password = _read_password_input(
+        password_stdin=password_stdin, prompt="New password: ", confirm=True
+    )
+    try:
+        user = asyncio.run(
+            offline_reset_password(
+                data_dir=data_dir,
+                username=username,
+                new_password=new_password,
+                enable_user=enable_user,
+            )
+        )
+    except SingleInstanceError as exc:
+        typer.echo(
+            f"Control Plane is currently running ({exc}). Stop the service before running "
+            "offline recovery, or use 'gpu-boats users reset-password' online.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        typer.echo(f"Failed to reset password: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(
+        f"Password reset for '{user.username}' (id={user.id}); all active sessions revoked."
+    )
+
+
+@users_app.command("list")
+def users_list(
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get("/api/v1/users"), as_json)
+
+
+@users_app.command("create")
+def users_create(
+    username: Annotated[str, typer.Option("--username")],
+    display_name: Annotated[str | None, typer.Option("--display-name")] = None,
+    role: Annotated[str, typer.Option("--role")] = "member",
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    password = _read_password_input(
+        password_stdin=password_stdin, prompt="User password: ", confirm=True
+    )
+    with _client(base_url, api_key) as c:
+        resp = c.post(
+            "/api/v1/users",
+            json={
+                "username": username,
+                "display_name": display_name or username,
+                "password": password,
+                "role": role,
+            },
+        )
+        _handle_response(resp, as_json)
+
+
+@users_app.command("reset-password")
+def users_reset_password(
+    user_id: str,
+    password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    new_password = _read_password_input(
+        password_stdin=password_stdin, prompt="New password: ", confirm=True
+    )
+    with _client(base_url, api_key) as c:
+        resp = c.post(
+            f"/api/v1/users/{user_id}/reset-password",
+            json={"new_password": new_password},
+        )
+        _handle_response(resp, as_json)

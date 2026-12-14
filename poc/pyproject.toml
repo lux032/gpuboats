@@ -1,7 +1,7 @@
 [project]
-name = "colab-casa-poc"
+name = "gpu-boats-poc"
 version = "0.1.0"
-description = "Colab.casa Phase 0 POC (Python 3.15.3 + pyturso/aiosqlite + Managed Runtime)"
+description = "GPU.Boats Phase 0 POC (Python 3.15.3 + pyturso/aiosqlite + Managed Runtime)"
 requires-python = ">=3.15.3,<3.16"
 dependencies = [
     "fastapi>=0.115.0",

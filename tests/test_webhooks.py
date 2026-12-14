@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.models import CleanupState, JobRecord, JobStatus
-from colab_casa.providers import MockProvider
-from colab_casa.webhooks import (
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.models import CleanupState, JobRecord, JobStatus
+from gpu_boats.providers import MockProvider
+from gpu_boats.webhooks import (
     WebhookValidationError,
     build_job_event_payload,
     sign_webhook_payload,
@@ -79,7 +79,7 @@ def test_hmac_signing_and_whitelist_payload_excludes_secrets() -> None:
 
 @pytest.mark.asyncio
 async def test_webhook_api_crud_and_scope_enforcement(tmp_path: Path) -> None:
-    admin_key = "cc_admin_webhook_test_key_0001"
+    admin_key = "gb_admin_webhook_test_key_0001"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "run",

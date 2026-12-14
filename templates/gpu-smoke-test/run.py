@@ -17,7 +17,7 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "180"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "180"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
@@ -51,7 +51,7 @@ result = {
     "cuda_available": cuda_available,
     "elapsed_seconds": round(time.time() - t0, 3),
 }
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 (WORKDIR / "smoke_result.json").write_text(
     json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
 )

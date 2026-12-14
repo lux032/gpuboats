@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.providers.mock import MockProvider
-from colab_casa.templates import (
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.providers.mock import MockProvider
+from gpu_boats.templates import (
     TemplateBudgetError,
     TemplateRegistry,
     TemplateValidationError,
@@ -91,7 +91,7 @@ def test_template_registry_and_security_guards() -> None:
 
 
 def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) -> None:
-    admin_key = "cc_p2admin0_supersecretbootstrapkey999999"
+    admin_key = "gb_p2admin0_supersecretbootstrapkey999999"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",

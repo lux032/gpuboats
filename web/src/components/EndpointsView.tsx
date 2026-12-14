@@ -245,7 +245,7 @@ function buildIntegrationCode(
 # ${locale === 'zh' ? `闲置 0 CU，请求到达自动唤醒 (${ep.accelerator})` : `0 CU idle, auto-wakes on request (${ep.accelerator})`}
 client = OpenAI(
   base_url="${baseUrl}",
-  api_key="cc_live_YOUR_SCOPED_KEY",
+  api_key="gb_live_YOUR_SCOPED_KEY",
 )
 
 res = client.embeddings.create(
@@ -256,7 +256,7 @@ print(len(res.data[0].embedding))`;
     }
     if (lang === 'curl') {
       return `curl -X POST "${fullUrl}" \\
-  -H "Authorization: Bearer cc_live_YOUR_SCOPED_KEY" \\
+  -H "Authorization: Bearer gb_live_YOUR_SCOPED_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
     "input": ["Linux kernel epoll event loop optimization"],
@@ -268,7 +268,7 @@ print(len(res.data[0].embedding))`;
 
 const client = new OpenAI({
   baseURL: "${baseUrl}",
-  apiKey: process.env.COLAB_CASA_KEY,
+  apiKey: process.env.GPU_BOATS_API_KEY,
 });
 
 const res = await client.embeddings.create({
@@ -285,7 +285,7 @@ console.log(res.data[0].embedding.slice(0, 6));`;
 # ${locale === 'zh' ? `Cohere /rerank 协议兼容 · 空闲 ${idleMin} 分钟自动休眠` : `Cohere /rerank compatible · sleeps after ${idleMin}m idle`}
 resp = httpx.post(
     "${fullUrl}",
-    headers={"Authorization": "Bearer cc_live_YOUR_SCOPED_KEY"},
+    headers={"Authorization": "Bearer gb_live_YOUR_SCOPED_KEY"},
     json={
         "query": "Linux epoll tuning",
         "documents": ["Pasta recipe", "Linux epoll guide", "Nginx workers"],
@@ -298,7 +298,7 @@ print(resp.json()["results"])`;
     }
     if (lang === 'curl') {
       return `curl -X POST "${fullUrl}" \\
-  -H "Authorization: Bearer cc_live_YOUR_SCOPED_KEY" \\
+  -H "Authorization: Bearer gb_live_YOUR_SCOPED_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
     "query": "Linux epoll tuning",
@@ -310,7 +310,7 @@ print(resp.json()["results"])`;
     return `const res = await fetch("${fullUrl}", {
   method: "POST",
   headers: {
-    Authorization: \`Bearer \${process.env.COLAB_CASA_KEY}\`,
+    Authorization: \`Bearer \${process.env.GPU_BOATS_API_KEY}\`,
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -329,7 +329,7 @@ console.log(await res.json());`;
 # ${locale === 'zh' ? `OpenAI Chat 兼容 · 空闲 ${idleMin} 分钟自动归零 (${ep.accelerator})` : `OpenAI Chat compatible · auto-sleeps after ${idleMin}m (${ep.accelerator})`}
 client = OpenAI(
   base_url="${baseUrl}",
-  api_key="cc_live_YOUR_SCOPED_KEY",
+  api_key="gb_live_YOUR_SCOPED_KEY",
 )
 
 res = client.chat.completions.create(
@@ -341,7 +341,7 @@ print(res.choices[0].message.content)`;
   }
   if (lang === 'curl') {
     return `curl -X POST "${fullUrl}" \\
-  -H "Authorization: Bearer cc_live_YOUR_SCOPED_KEY" \\
+  -H "Authorization: Bearer gb_live_YOUR_SCOPED_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
     "model": "${ep.model_name}",
@@ -353,7 +353,7 @@ print(res.choices[0].message.content)`;
 
 const client = new OpenAI({
   baseURL: "${baseUrl}",
-  apiKey: process.env.COLAB_CASA_KEY,
+  apiKey: process.env.GPU_BOATS_API_KEY,
 });
 
 const res = await client.chat.completions.create({

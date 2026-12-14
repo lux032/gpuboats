@@ -1,0 +1,663 @@
+"""Single-table async scheduler, fenced heartbeat, bounded cancel, and orphan reconciler."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import secrets
+import time
+from pathlib import Path
+
+from gpu_boats.config import Settings
+from gpu_boats.endpoints import EndpointManager
+from gpu_boats.models import (
+    AccountStatus,
+    CleanupState,
+    JobRecord,
+    JobStatus,
+    RuntimeState,
+)
+from gpu_boats.object_store import ArtifactObjectStore, LocalArtifactStore
+from gpu_boats.providers.base import ComputeProvider
+from gpu_boats.providers.registry import ProviderRegistry
+from gpu_boats.security import safe_resolve_under
+from gpu_boats.storage import LeaseLostError, Storage
+from gpu_boats.webhooks import WebhookDispatcher
+
+logger = logging.getLogger(__name__)
+
+
+class Scheduler:
+    """Single-writer async scheduler and reconciler."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        storage: Storage,
+        provider: ComputeProvider | ProviderRegistry,
+        *,
+        artifact_store: ArtifactObjectStore | None = None,
+        webhooks: WebhookDispatcher | None = None,
+        endpoints: EndpointManager | None = None,
+    ) -> None:
+        self.settings = settings
+        self.storage = storage
+        self.webhooks = webhooks
+        self.endpoints = endpoints
+        if isinstance(provider, ProviderRegistry):
+            self.providers = provider
+        else:
+            reg = ProviderRegistry({provider.capabilities().name: provider})
+            if not reg.has("colab"):
+                reg.register("colab", provider)
+            self.providers = reg
+        self.artifact_store: ArtifactObjectStore = (
+            artifact_store or LocalArtifactStore(settings.artifact_dir)
+        )
+        self._stop_event = asyncio.Event()
+        self._cancel_events: dict[str, asyncio.Event] = {}
+        self._worker_task: asyncio.Task[None] | None = None
+        self._reconcile_task: asyncio.Task[None] | None = None
+        self._usage_task: asyncio.Task[None] | None = None
+        self._last_auth_prune_monotonic: float = 0.0
+
+    async def _provider_for_account(self, account_id: str) -> ComputeProvider:
+        acc = await self.storage.get_account(account_id)
+        if acc is None:
+            raise RuntimeError(f"Account '{account_id}' not found during provider resolution")
+        if not self.providers.has(acc.provider):
+            raise RuntimeError(
+                f"Compute provider '{acc.provider}' for account '{account_id}' is not registered"
+            )
+        return self.providers.get(acc.provider)
+
+    def notify_cancel(self, job_id: str) -> None:
+        ev = self._cancel_events.get(job_id)
+        if ev is not None:
+            ev.set()
+
+    async def start(self) -> None:
+        await self.reconcile_once(startup=True)
+        self._stop_event.clear()
+        self._worker_task = asyncio.create_task(self._worker_loop(), name="boats-worker")
+        self._reconcile_task = asyncio.create_task(
+            self._reconcile_loop(), name="boats-reconciler"
+        )
+        self._usage_task = asyncio.create_task(
+            self._usage_sync_loop(), name="boats-usage-syncer"
+        )
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        for task in (self._worker_task, self._reconcile_task, self._usage_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    async def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                ran = await self.process_one_job()
+                if not ran:
+                    await asyncio.sleep(self.settings.poll_interval_seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(self.settings.poll_interval_seconds)
+
+    async def _reconcile_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.sleep(self.settings.reconcile_interval_seconds)
+                await self.reconcile_once()
+                now_mono = time.monotonic()
+                if now_mono - self._last_auth_prune_monotonic >= 300.0:
+                    await self.storage.prune_auth_tables()
+                    self._last_auth_prune_monotonic = now_mono
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Reconciler iteration failed")
+
+    async def _usage_sync_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.sleep(self.settings.usage_sync_interval_seconds)
+                for acc in await self.storage.list_accounts():
+                    if acc.status != AccountStatus.ACTIVE:
+                        continue
+                    try:
+                        prov = await self._provider_for_account(acc.id)
+                        if not prov.capabilities().supports_usage_query:
+                            continue
+                        usage = await prov.get_usage(acc.id)
+                        await self.storage.record_usage_snapshot(
+                            account_id=acc.id,
+                            cu_balance=usage.cu_balance,
+                            usage_rate_per_hr=usage.usage_rate_per_hr,
+                            active_assignments=usage.active_assignments,
+                            billing_unit=usage.billing_unit,
+                            voucher_balance=usage.voucher_balance,
+                        )
+                    except Exception:
+                        logger.warning("Usage sync failed for account %s", acc.id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Usage sync loop failed")
+
+    async def process_one_job(self) -> bool:
+        """Claim and execute at most one queued job. Returns True if a job was claimed."""
+        job = await self.storage.claim_next_job(
+            self.settings.worker_id, lease_ttl_ms=self.settings.lease_ttl_ms
+        )
+        if job is None:
+            return False
+        await self._execute_claimed_job(job)
+        return True
+
+    async def _execute_claimed_job(self, job: JobRecord) -> None:
+        cancel_ev = asyncio.Event()
+        self._cancel_events[job.id] = cancel_ev
+        lease_lost = asyncio.Event()
+        hb_stop = asyncio.Event()
+
+        async def _heartbeat_loop() -> None:
+            # Keep renewing lease even after user cancel until cleanup & finalization complete
+            while not hb_stop.is_set() and not lease_lost.is_set():
+                await asyncio.sleep(self.settings.heartbeat_interval_seconds)
+                if hb_stop.is_set():
+                    return
+                ok = await self.storage.heartbeat(
+                    job.id,
+                    self.settings.worker_id,
+                    job.lease_epoch,
+                    self.settings.lease_ttl_ms,
+                )
+                if not ok:
+                    lease_lost.set()
+                    cancel_ev.set()
+                    return
+                cur = await self.storage.get_job(job.id)
+                if cur is not None and cur.status == JobStatus.CANCEL_REQUESTED:
+                    cancel_ev.set()
+
+        hb_task = asyncio.create_task(_heartbeat_loop())
+        attempt_token = f"boats-{secrets.token_hex(8)}"
+        accelerator = str(job.payload.get("accelerator", "CPU"))
+        script_content = str(job.payload.get("script_content", ""))
+        env_vars = {str(k): str(v) for k, v in dict(job.payload.get("env_vars", {})).items()}
+
+        rt_id: str | None = None
+        endpoint_id: str | None = None
+        final_status = JobStatus.FAILED
+        error_code: str | None = None
+        error_message: str | None = None
+
+        try:
+            prov = await self._provider_for_account(job.account_id)
+            rt = await self.storage.write_ahead_runtime(
+                account_id=job.account_id,
+                job_id=job.id,
+                attempt_token=attempt_token,
+                worker_id=self.settings.worker_id,
+                lease_epoch=job.lease_epoch,
+                accelerator=accelerator,
+            )
+            rt_id = rt.id
+            await self.storage.append_event(
+                job.id, "runtime_creating", {"attempt_token": attempt_token}
+            )
+
+            endpoint_id = await prov.create_runtime(
+                job.account_id,
+                attempt_token,
+                accelerator,
+                job_id=job.id,
+                cancel_event=cancel_ev,
+            )
+            await self.storage.bind_provider_runtime_id(
+                rt_id,
+                endpoint_id,
+                worker_id=self.settings.worker_id,
+                lease_epoch=job.lease_epoch,
+            )
+            await self.storage.append_event(
+                job.id, "runtime_ready", {"endpoint_id": endpoint_id}
+            )
+
+            if cancel_ev.is_set():
+                final_status = JobStatus.CANCELLED
+                return
+
+            input_artifacts = list(job.payload.get("input_artifacts", []))
+            expected_outputs = list(job.payload.get("expected_outputs", []))
+
+            current_stage = JobStatus.PROVISIONING
+            if input_artifacts:
+                moved_up = await self.storage.fenced_transition(
+                    job.id,
+                    worker_id=self.settings.worker_id,
+                    lease_epoch=job.lease_epoch,
+                    expected_statuses=(JobStatus.PROVISIONING,),
+                    new_status=JobStatus.UPLOADING,
+                )
+                if not moved_up:
+                    cur_job = await self.storage.get_job(job.id)
+                    if cur_job is not None and cur_job.status == JobStatus.CANCEL_REQUESTED:
+                        cancel_ev.set()
+                        final_status = JobStatus.CANCELLED
+                        return
+                    lease_lost.set()
+                    return
+                current_stage = JobStatus.UPLOADING
+                for item in input_artifacts:
+                    rel_path = str(item["rel_path"])
+                    staged_tmp: Path | None = None
+                    if self.settings.artifact_backend == "local":
+                        local_file = safe_resolve_under(self.settings.artifact_dir, rel_path)
+                    else:
+                        raw_bytes = await self.artifact_store.get_bytes(
+                            rel_path, max_bytes=self.settings.max_artifact_bytes
+                        )
+                        stage_dir = safe_resolve_under(
+                            self.settings.artifact_dir, f"{job.id}/_staging"
+                        )
+                        stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        stage_name = f"{secrets.token_hex(8)}_{item.get('filename', 'in')}"
+                        staged_tmp = stage_dir / stage_name
+                        await asyncio.to_thread(staged_tmp.write_bytes, raw_bytes)
+                        local_file = staged_tmp
+                    try:
+                        expected_sha = item.get("sha256")
+                        if expected_sha is not None:
+                            actual_sha, _ = await asyncio.to_thread(
+                                self._stream_sha256_and_size, local_file
+                            )
+                            if actual_sha != expected_sha:
+                                final_status = JobStatus.FAILED
+                                error_code = "ARTIFACT_INTEGRITY_ERROR"
+                                error_message = f"SHA256 mismatch for input {item.get('filename')}"
+                                return
+                        up_res = await prov.upload(
+                            job.account_id,
+                            attempt_token,
+                            local_file,
+                            str(item["remote_path"]),
+                            job_id=job.id,
+                        )
+                        if up_res.returncode != 0:
+                            final_status = JobStatus.FAILED
+                            error_code = "UPLOAD_FAILED"
+                            error_message = (up_res.stderr or "Input upload failed")[:500]
+                            return
+                    finally:
+                        if staged_tmp is not None:
+                            staged_tmp.unlink(missing_ok=True)
+
+            moved = await self.storage.fenced_transition(
+                job.id,
+                worker_id=self.settings.worker_id,
+                lease_epoch=job.lease_epoch,
+                expected_statuses=(current_stage,),
+                new_status=JobStatus.RUNNING,
+            )
+            if not moved:
+                cur_job = await self.storage.get_job(job.id)
+                if cur_job is not None and cur_job.status == JobStatus.CANCEL_REQUESTED:
+                    cancel_ev.set()
+                    final_status = JobStatus.CANCELLED
+                    return
+                lease_lost.set()
+                return
+
+            job_work_dir = safe_resolve_under(self.settings.artifact_dir, job.id)
+            job_work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            script_path = job_work_dir / "job_script.py"
+            script_path.write_text(script_content, encoding="utf-8")
+
+            res = await prov.execute_script(
+                job.account_id,
+                attempt_token,
+                script_path,
+                job_id=job.id,
+                env_vars=env_vars,
+                timeout_seconds=job.timeout_seconds,
+                cancel_event=cancel_ev,
+            )
+            if res.cancelled or cancel_ev.is_set():
+                final_status = JobStatus.CANCELLED
+            elif res.timed_out:
+                final_status = JobStatus.FAILED
+                error_code = "JOB_TIMEOUT"
+                error_message = f"Job exceeded timeout of {job.timeout_seconds}s"
+            elif res.returncode != 0:
+                final_status = JobStatus.FAILED
+                error_code = "REMOTE_EXEC_FAILED"
+                error_message = (res.stderr or f"exit_code={res.returncode}")[:500]
+            else:
+                if expected_outputs:
+                    moved_dl = await self.storage.fenced_transition(
+                        job.id,
+                        worker_id=self.settings.worker_id,
+                        lease_epoch=job.lease_epoch,
+                        expected_statuses=(JobStatus.RUNNING,),
+                        new_status=JobStatus.DOWNLOADING,
+                    )
+                    if not moved_dl:
+                        cur_job = await self.storage.get_job(job.id)
+                        if cur_job is not None and cur_job.status == JobStatus.CANCEL_REQUESTED:
+                            cancel_ev.set()
+                            final_status = JobStatus.CANCELLED
+                            return
+                        lease_lost.set()
+                        return
+                    for out_item in expected_outputs:
+                        fname = str(out_item["filename"])
+                        rpath = str(out_item["remote_path"])
+                        rel = f"{job.id}/outputs/{fname}"
+                        local_out = safe_resolve_under(self.settings.artifact_dir, rel)
+                        dl_res = await prov.download(
+                            job.account_id, attempt_token, rpath, local_out, job_id=job.id
+                        )
+                        if dl_res.returncode != 0 or not local_out.exists():
+                            final_status = JobStatus.FAILED
+                            error_code = "DOWNLOAD_FAILED"
+                            error_message = (dl_res.stderr or f"Failed to download {rpath}")[:500]
+                            return
+                        size_bytes = await asyncio.to_thread(lambda p=local_out: p.stat().st_size)
+                        if size_bytes > self.settings.max_artifact_bytes:
+                            local_out.unlink(missing_ok=True)
+                            final_status = JobStatus.FAILED
+                            error_code = "ARTIFACT_TOO_LARGE"
+                            error_message = f"Output artifact {fname} exceeds max size limit"
+                            return
+                        digest, size_bytes = await asyncio.to_thread(
+                            self._stream_sha256_and_size, local_out
+                        )
+                        if self.settings.artifact_backend == "s3":
+                            out_bytes = await asyncio.to_thread(local_out.read_bytes)
+                            size_bytes, digest = await self.artifact_store.put_bytes(rel, out_bytes)
+                            local_out.unlink(missing_ok=True)
+                        await self.storage.create_artifact(
+                            job_id=job.id,
+                            direction="output",
+                            filename=fname,
+                            rel_path=rel,
+                            size_bytes=size_bytes,
+                            sha256=digest,
+                            owner_user_id=job.owner_user_id,
+                        )
+                final_status = JobStatus.SUCCEEDED
+        except LeaseLostError:
+            lease_lost.set()
+        except Exception as exc:
+            if cancel_ev.is_set():
+                final_status = JobStatus.CANCELLED
+            else:
+                final_status = JobStatus.FAILED
+                error_code = "EXECUTION_ERROR"
+                error_message = str(exc)[:500]
+        finally:
+            try:
+                if not lease_lost.is_set():
+                    # Keep heartbeat alive during cleanup so reconciler does not race us
+                    cleanup_state = await self._bounded_cleanup(
+                        account_id=job.account_id,
+                        job_id=job.id,
+                        rt_id=rt_id,
+                        attempt_token=attempt_token,
+                        endpoint_id=endpoint_id,
+                    )
+                    cur_after = await self.storage.get_job(job.id)
+                    if cur_after is not None and cur_after.status == JobStatus.CANCEL_REQUESTED:
+                        final_status = JobStatus.CANCELLED
+
+                    if cleanup_state != CleanupState.RELEASED:
+                        await self.storage.update_account_status(
+                            job.account_id, status=AccountStatus.FROZEN
+                        )
+                        await self.storage.append_event(
+                            job.id,
+                            "account_frozen_cleanup_unknown",
+                            {"attempt_token": attempt_token, "endpoint_id": endpoint_id},
+                        )
+                        final_status = (
+                            JobStatus.INTERRUPTED
+                            if final_status == JobStatus.CANCELLED
+                            else JobStatus.FAILED
+                        )
+                        error_code = error_code or "CLEANUP_UNCONFIRMED"
+                        error_message = (
+                            error_message or "Remote runtime release unconfirmed; account frozen"
+                        )
+
+                    await self.storage.fenced_transition(
+                        job.id,
+                        worker_id=self.settings.worker_id,
+                        lease_epoch=job.lease_epoch,
+                        expected_statuses=(
+                            JobStatus.PROVISIONING,
+                            JobStatus.UPLOADING,
+                            JobStatus.RUNNING,
+                            JobStatus.DOWNLOADING,
+                            JobStatus.STOPPING,
+                            JobStatus.CANCEL_REQUESTED,
+                        ),
+                        new_status=final_status,
+                        runtime_cleanup_state=cleanup_state,
+                        error_code=error_code,
+                        error_message=error_message,
+                    )
+                    if self.webhooks is not None and final_status in {
+                        JobStatus.SUCCEEDED,
+                        JobStatus.FAILED,
+                        JobStatus.CANCELLED,
+                    }:
+                        updated = await self.storage.get_job(job.id)
+                        if updated is not None:
+                            self.webhooks.dispatch_job_event(
+                                updated, f"job.{final_status.value}"
+                            )
+            finally:
+                hb_stop.set()
+                hb_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await hb_task
+                self._cancel_events.pop(job.id, None)
+
+    @staticmethod
+    def _stream_sha256_and_size(path: object) -> tuple[str, int]:
+        from pathlib import Path
+
+        h = hashlib.sha256()
+        total = 0
+        with Path(str(path)).open("rb") as f:
+            while True:
+                chunk = f.read(65_536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                total += len(chunk)
+        return h.hexdigest(), total
+
+    async def _bounded_cleanup(
+        self,
+        *,
+        account_id: str,
+        job_id: str,
+        rt_id: str | None,
+        attempt_token: str,
+        endpoint_id: str | None,
+    ) -> CleanupState:
+        """Stop confirmed remote session (up to 3 retries) and verify absence."""
+        target = endpoint_id or attempt_token
+        try:
+            prov = await self._provider_for_account(account_id)
+            remote_sessions = await prov.list_sessions(account_id)
+        except Exception:
+            return CleanupState.CLEANUP_UNKNOWN
+
+        matched = [
+            s
+            for s in remote_sessions
+            if s.endpoint_id == endpoint_id or s.local_name == attempt_token
+        ]
+        if not matched:
+            untracked = [s for s in remote_sessions if s.local_name is None]
+            if endpoint_id is None and untracked:
+                # Creation outcome unknown + untracked remote session -> cannot claim released
+                if rt_id is not None:
+                    await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
+                return CleanupState.CLEANUP_UNKNOWN
+            if rt_id is not None:
+                await self.storage.update_runtime_state(rt_id, RuntimeState.STOPPED, stopped=True)
+            return CleanupState.RELEASED
+
+        target = matched[0].endpoint_id
+        for _ in range(3):
+            try:
+                res = await prov.stop_runtime(account_id, target, job_id=job_id)
+            except Exception:
+                res = None
+            if res is not None and res.returncode == 0:
+                try:
+                    after = await prov.list_sessions(account_id)
+                except Exception:
+                    return CleanupState.CLEANUP_UNKNOWN
+                still_there = any(s.endpoint_id == target for s in after)
+                if not still_there:
+                    if rt_id is not None:
+                        await self.storage.update_runtime_state(
+                            rt_id, RuntimeState.STOPPED, stopped=True
+                        )
+                    return CleanupState.RELEASED
+            await asyncio.sleep(0.05)
+
+        if rt_id is not None:
+            await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
+        return CleanupState.CLEANUP_UNKNOWN
+
+    async def reconcile_once(self, *, startup: bool = False) -> list[str]:
+        """Atomically CAS expired leases before inspecting/stopping proven-ownership runtimes."""
+        reconciled_ids: list[str] = []
+        if self.endpoints is not None:
+            await self.endpoints.reap_stale_endpoints(include_warming=startup)
+        reconciler_id = f"reconciler-{self.settings.worker_id}"
+        expired = await self.storage.find_expired_in_flight_jobs()
+        for job in expired:
+            new_epoch = await self.storage.claim_expired_job_for_reconcile(
+                job.id,
+                expected_epoch=job.lease_epoch,
+                reconciler_id=reconciler_id,
+                lease_ttl_ms=self.settings.lease_ttl_ms,
+            )
+            if new_epoch is None:
+                continue
+
+            rt = await self.storage.get_runtime(job.runtime_id) if job.runtime_id else None
+            if rt is None:
+                await self.storage.mark_job_reconciled(
+                    job.id,
+                    reconciler_id=reconciler_id,
+                    expected_epoch=new_epoch,
+                    status=JobStatus.INTERRUPTED,
+                    cleanup_state=CleanupState.RELEASED,
+                    error_code="LEASE_EXPIRED_NO_RUNTIME",
+                    error_message="Worker lease expired before runtime creation",
+                )
+                reconciled_ids.append(job.id)
+                continue
+
+            try:
+                prov = await self._provider_for_account(job.account_id)
+                remote_sessions = await prov.list_sessions(job.account_id)
+            except Exception:
+                await self.storage.update_account_status(
+                    job.account_id, status=AccountStatus.FROZEN
+                )
+                await self.storage.mark_job_reconciled(
+                    job.id,
+                    reconciler_id=reconciler_id,
+                    expected_epoch=new_epoch,
+                    status=JobStatus.INTERRUPTED,
+                    cleanup_state=CleanupState.CLEANUP_UNKNOWN,
+                    error_code="RECONCILE_PROVIDER_ERROR",
+                    error_message="Unable to inspect remote sessions; account frozen",
+                )
+                reconciled_ids.append(job.id)
+                continue
+
+            proven = [
+                s
+                for s in remote_sessions
+                if (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
+                or s.local_name == rt.attempt_token
+            ]
+            untracked = [s for s in remote_sessions if s.local_name is None]
+
+            if proven:
+                cleanup_state = await self._bounded_cleanup(
+                    account_id=job.account_id,
+                    job_id=job.id,
+                    rt_id=rt.id,
+                    attempt_token=rt.attempt_token,
+                    endpoint_id=proven[0].endpoint_id,
+                )
+                if cleanup_state != CleanupState.RELEASED:
+                    await self.storage.update_account_status(
+                        job.account_id, status=AccountStatus.FROZEN
+                    )
+                await self.storage.mark_job_reconciled(
+                    job.id,
+                    reconciler_id=reconciler_id,
+                    expected_epoch=new_epoch,
+                    status=JobStatus.INTERRUPTED,
+                    cleanup_state=cleanup_state,
+                    error_code="LEASE_EXPIRED_RECONCILED",
+                    error_message="Worker crashed; proven runtime reconciled",
+                )
+            elif rt.provider_runtime_id is None:
+                # In-flight creation could still materialize remotely after lease expiry;
+                # fail closed and freeze account until verified.
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                await self.storage.update_account_status(
+                    job.account_id, status=AccountStatus.FROZEN
+                )
+                err_code = (
+                    "AMBIGUOUS_REMOTE_OWNERSHIP"
+                    if untracked
+                    else "CREATING_LEASE_EXPIRED_UNCONFIRMED"
+                )
+                err_msg = (
+                    "Untracked remote session detected during creating-crash; "
+                    "account frozen for manual verification"
+                    if untracked
+                    else "Worker lease expired during runtime creation; in-flight provisioning "
+                    "outcome unconfirmed; account frozen for safety"
+                )
+                await self.storage.mark_job_reconciled(
+                    job.id,
+                    reconciler_id=reconciler_id,
+                    expected_epoch=new_epoch,
+                    status=JobStatus.INTERRUPTED,
+                    cleanup_state=CleanupState.CLEANUP_UNKNOWN,
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
+            else:
+                await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPED, stopped=True)
+                await self.storage.mark_job_reconciled(
+                    job.id,
+                    reconciler_id=reconciler_id,
+                    expected_epoch=new_epoch,
+                    status=JobStatus.INTERRUPTED,
+                    cleanup_state=CleanupState.RELEASED,
+                    error_code="LEASE_EXPIRED_GONE",
+                    error_message="Worker crashed; remote runtime already absent",
+                )
+            reconciled_ids.append(job.id)
+        return reconciled_ids

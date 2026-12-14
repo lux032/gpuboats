@@ -17,16 +17,16 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "1200"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "1200"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_a = os.environ.get("CASA_MODEL_A", "Qwen/Qwen3-8B-AWQ")
-model_b = os.environ.get("CASA_MODEL_B", "Qwen/Qwen2.5-7B-Instruct-AWQ")
-quantization = os.environ.get("CASA_QUANTIZATION", "auto").strip().lower()
-max_model_len = int(os.environ.get("CASA_MAX_MODEL_LEN", "4096"))
-max_tokens = int(os.environ.get("CASA_MAX_TOKENS", "512"))
-temperature = float(os.environ.get("CASA_TEMPERATURE", "0.2"))
+model_a = os.environ.get("GPUBOATS_MODEL_A", "Qwen/Qwen3-8B-AWQ")
+model_b = os.environ.get("GPUBOATS_MODEL_B", "Qwen/Qwen2.5-7B-Instruct-AWQ")
+quantization = os.environ.get("GPUBOATS_QUANTIZATION", "auto").strip().lower()
+max_model_len = int(os.environ.get("GPUBOATS_MAX_MODEL_LEN", "4096"))
+max_tokens = int(os.environ.get("GPUBOATS_MAX_TOKENS", "512"))
+temperature = float(os.environ.get("GPUBOATS_TEMPERATURE", "0.2"))
 
 t0 = time.time()
 pip_timeout = min(240, max(60, timeout_s // 2))
@@ -45,7 +45,7 @@ from vllm import LLM, SamplingParams
 if not torch.cuda.is_available():
     raise RuntimeError("CUDA GPU is required for llm-eval-arena")
 
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 rows = [
     json.loads(line)
     for line in (WORKDIR / "eval_prompts.jsonl").read_text(encoding="utf-8").splitlines()

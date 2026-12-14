@@ -16,16 +16,16 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "900"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "900"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "tencent/Hy-MT3-7B")
-model_revision = os.environ.get("CASA_MODEL_REVISION") or None
-source_lang = os.environ.get("CASA_SOURCE_LANG", "en")
-target_lang = os.environ.get("CASA_TARGET_LANG", "zh")
-quantization = os.environ.get("CASA_QUANTIZATION", "auto")
-max_tokens = int(os.environ.get("CASA_MAX_TOKENS", "1024"))
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "tencent/Hy-MT3-7B")
+model_revision = os.environ.get("GPUBOATS_MODEL_REVISION") or None
+source_lang = os.environ.get("GPUBOATS_SOURCE_LANG", "en")
+target_lang = os.environ.get("GPUBOATS_TARGET_LANG", "zh")
+quantization = os.environ.get("GPUBOATS_QUANTIZATION", "auto")
+max_tokens = int(os.environ.get("GPUBOATS_MAX_TOKENS", "1024"))
 
 t0 = time.time()
 try:
@@ -36,7 +36,7 @@ except ImportError:
 
 from vllm import LLM, SamplingParams
 
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_path = WORKDIR / "texts.jsonl"
 records: list[dict[str, object]] = []
 for idx, line in enumerate(input_path.read_text(encoding="utf-8").splitlines(), start=1):

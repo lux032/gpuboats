@@ -16,14 +16,14 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "600"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "600"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "BAAI/bge-reranker-v2-m3")
-model_revision = os.environ.get("CASA_MODEL_REVISION") or None
-batch_size = int(os.environ.get("CASA_BATCH_SIZE", "16"))
-top_k = int(os.environ.get("CASA_TOP_K", "10"))
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "BAAI/bge-reranker-v2-m3")
+model_revision = os.environ.get("GPUBOATS_MODEL_REVISION") or None
+batch_size = int(os.environ.get("GPUBOATS_BATCH_SIZE", "16"))
+top_k = int(os.environ.get("GPUBOATS_TOP_K", "10"))
 
 t0 = time.time()
 try:
@@ -37,7 +37,7 @@ except ImportError:
 import torch
 from sentence_transformers import CrossEncoder
 
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_path = WORKDIR / "input.jsonl"
 queries = [
     json.loads(line)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from colab_casa.providers.parsers import (
+from gpu_boats.providers.parsers import (
     ParseError,
     lookup_endpoint_in_sessions_json,
     parse_sessions,

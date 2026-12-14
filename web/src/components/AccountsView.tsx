@@ -386,7 +386,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   // Modal
   const [modalTokenId, setModalTokenId] = useState('');
   const [modalTokenSecret, setModalTokenSecret] = useState('');
-  const [modalAppName, setModalAppName] = useState('colab-casa');
+  const [modalAppName, setModalAppName] = useState('gpu-boats');
   const [modalIdleSec, setModalIdleSec] = useState('300');
   const [modalMaxSec, setModalMaxSec] = useState('7500');
 
@@ -395,7 +395,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [sshPort, setSshPort] = useState('22');
   const [sshUser, setSshUser] = useState('ubuntu');
   const [sshKeyPath, setSshKeyPath] = useState('~/.ssh/id_ed25519');
-  const sshWorkDir = '/tmp/colab-casa-jobs';
+  const sshWorkDir = '/tmp/gpu-boats-jobs';
 
   // Step 3 & ledger states
   const [createdAccount, setCreatedAccount] = useState<AccountRecord | null>(null);
@@ -549,7 +549,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       return {
         token_id: modalTokenId.trim(),
         token_secret: modalTokenSecret.trim(),
-        app_name: modalAppName.trim() || 'colab-casa',
+        app_name: modalAppName.trim() || 'gpu-boats',
         idle_timeout_seconds: Number(modalIdleSec) || 300,
         max_timeout_seconds: Number(modalMaxSec) || 7500,
       };
@@ -680,7 +680,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           port: Number(sshPort) || 22,
           username: sshUser.trim() || 'ubuntu',
           private_key_path: sshKeyPath.trim() || '~/.ssh/id_ed25519',
-          remote_work_dir: sshWorkDir.trim() || '/tmp/colab-casa-jobs',
+          remote_work_dir: sshWorkDir.trim() || '/tmp/gpu-boats-jobs',
         },
         null,
         2
@@ -688,7 +688,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     [sshHost, sshPort, sshUser, sshKeyPath, sshWorkDir]
   );
 
-  const sshCliCmd = `colab-casa accounts create ${cleanId || 'my-gpu-box'} "${accLabel.trim() || 'Local GPU'}" --provider ssh --credentials-file ssh.json`;
+  const sshCliCmd = `gpu-boats accounts create ${cleanId || 'my-gpu-box'} "${accLabel.trim() || 'Local GPU'}" --provider ssh --credentials-file ssh.json`;
 
   const groupedBalances = useMemo(
     () => summarizeBalancesByUnit(accounts, providers, locale, 2),
@@ -839,7 +839,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       : 0;
                     const snapStale = Boolean(snap && snapAgeSec > 900);
                     const authExpanded = expandedAuthAccId === acc.id;
-                    const authCmd = `colab-casa accounts auth ${acc.id}`;
+                    const authCmd = `gpu-boats accounts auth ${acc.id}`;
                     const provInfo = providers.find((p) => p.name === acc.provider);
                     const supportsEndpoints = providerSupportsEndpoints(acc.provider, providers);
                     const unit = resolveBillingUnit(acc, providers);
@@ -964,8 +964,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                           <div className="rounded-xl border border-hairline bg-canvas p-3.5 space-y-2 animate-panel">
                             <div className="text-xs text-secondary">
                               {locale === 'zh'
-                                ? '在运行 colab-casa 的本机/服务器终端执行下方命令完成或刷新 Google OAuth2 授权（Token 加密存于本地 Vault）：'
-                                : 'Run this command on your Colab.casa host to complete or refresh Google OAuth2 authorization:'}
+                                ? '在运行 gpu-boats 的本机/服务器终端执行下方命令完成或刷新 Google OAuth2 授权（Token 加密存于本地 Vault）：'
+                                : 'Run this command on your GPU.Boats host to complete or refresh Google OAuth2 authorization:'}
                             </div>
                             <div className="flex items-center gap-2">
                               <code className="flex-1 truncate rounded-lg border border-hairline bg-surface px-3 py-1.5 font-mono text-xs text-ink">
@@ -2037,8 +2037,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       </span>
                       <span>
                         {locale === 'zh'
-                          ? '宿主机需在隔离 Python 环境安装 modal>=1.7.0（可通过 COLAB_CASA_MODAL_PYTHON_BIN 指定）。'
-                          : 'Host requires modal>=1.7.0 in an isolated Python env (COLAB_CASA_MODAL_PYTHON_BIN).'}
+                          ? '宿主机需在隔离 Python 环境安装 modal>=1.7.0（可通过 GPU_BOATS_MODAL_PYTHON_BIN 指定）。'
+                          : 'Host requires modal>=1.7.0 in an isolated Python env (GPU_BOATS_MODAL_PYTHON_BIN).'}
                       </span>
                     </li>
                   </ol>
@@ -2083,8 +2083,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   <div className="space-y-2.5 text-[13.5px] leading-relaxed text-secondary">
                     <p>
                       {locale === 'zh'
-                        ? '为避免服务器 SSH 私钥经过浏览器内存，Colab.casa 故意不提供网页上传私钥表单。'
-                        : 'To keep SSH private keys out of the browser, Colab.casa imports SSH nodes directly on the host CLI.'}
+                        ? '为避免服务器 SSH 私钥经过浏览器内存，GPU.Boats 故意不提供网页上传私钥表单。'
+                        : 'To keep SSH private keys out of the browser, GPU.Boats imports SSH nodes directly on the host CLI.'}
                     </p>
                     <p>
                       {locale === 'zh'
@@ -2145,18 +2145,18 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 <div className="rounded-xl border border-brand-border bg-brand-soft/50 p-4 space-y-3">
                   <div className="text-sm font-semibold text-ink">
                     {locale === 'zh'
-                      ? '在运行 Colab.casa 的终端粘贴执行此命令，完成 Google 官方 OAuth2 授权：'
-                      : 'Run this command in your Colab.casa host terminal to complete Google OAuth2:'}
+                      ? '在运行 GPU.Boats 的终端粘贴执行此命令，完成 Google 官方 OAuth2 授权：'
+                      : 'Run this command in your GPU.Boats host terminal to complete Google OAuth2:'}
                   </div>
                   <div className="flex items-center gap-2">
                     <code className="flex-1 truncate rounded-xl border border-hairline bg-surface px-3.5 py-2.5 font-mono text-sm text-ink">
-                      {`colab-casa accounts auth ${liveCreatedAccount.id}`}
+                      {`gpu-boats accounts auth ${liveCreatedAccount.id}`}
                     </code>
                     <Button
                       variant="primary"
                       onClick={() =>
                         copyText(
-                          `colab-casa accounts auth ${liveCreatedAccount.id}`,
+                          `gpu-boats accounts auth ${liveCreatedAccount.id}`,
                           'step3-colab'
                         )
                       }

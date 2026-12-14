@@ -7,13 +7,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.providers.mock import MockProvider
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.providers.mock import MockProvider
 
 
 def test_rest_api_end_to_end(tmp_path: Path) -> None:
-    admin_key = "cc_test0000_supersecretbootstrapkey123456"
+    admin_key = "gb_test0000_supersecretbootstrapkey123456"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",
@@ -83,7 +83,7 @@ def test_rest_api_end_to_end(tmp_path: Path) -> None:
             "account_id": "acc-1",
             "idempotency_key": "idem-api-1",
             "accelerator": "T4",
-            "script_content": "print('hello colab.casa')",
+            "script_content": "print('hello gpu.boats')",
             "timeout_seconds": 120,
             "max_cu_budget": 1.0,
         }
@@ -118,7 +118,7 @@ def test_rest_api_end_to_end(tmp_path: Path) -> None:
 
 
 def test_list_jobs_pagination_and_filters(tmp_path: Path) -> None:
-    admin_key = "cc_test0001_paginationsecretkey1234567890"
+    admin_key = "gb_test0001_paginationsecretkey1234567890"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",

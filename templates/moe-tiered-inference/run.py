@@ -20,22 +20,22 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "1200"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "1200"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "strata-engine/Qwen4-35B-A3B-Strata")
-engine = os.environ.get("CASA_ENGINE", "strata").strip().lower()
-pack = os.environ.get("CASA_PACK", "balanced").strip().lower()
-max_tokens = int(os.environ.get("CASA_MAX_TOKENS", "512"))
-temperature = float(os.environ.get("CASA_TEMPERATURE", "0.3"))
-system_prompt = os.environ.get("CASA_SYSTEM_PROMPT", "").strip()
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "strata-engine/Qwen4-35B-A3B-Strata")
+engine = os.environ.get("GPUBOATS_ENGINE", "strata").strip().lower()
+pack = os.environ.get("GPUBOATS_PACK", "balanced").strip().lower()
+max_tokens = int(os.environ.get("GPUBOATS_MAX_TOKENS", "512"))
+temperature = float(os.environ.get("GPUBOATS_TEMPERATURE", "0.3"))
+system_prompt = os.environ.get("GPUBOATS_SYSTEM_PROMPT", "").strip()
 
 if engine not in {"strata", "magnitude"}:
     raise ValueError(f"Unsupported tiered engine: {engine!r}")
 
 t0 = time.time()
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_path = WORKDIR / "prompts.jsonl"
 
 records: list[dict[str, object]] = []
@@ -66,7 +66,7 @@ def _ensure_engine_binary(name: str) -> str:
     with tempfile.NamedTemporaryFile(suffix=".sh", delete=False) as tf:
         installer_path = tf.name
     try:
-        req = urllib.request.Request(installer_url, headers={"User-Agent": "colab-casa/1.0"})
+        req = urllib.request.Request(installer_url, headers={"User-Agent": "gpu-boats/1.0"})
         with urllib.request.urlopen(req, timeout=60) as resp:
             Path(installer_path).write_bytes(resp.read())
         subprocess.run(["sh", installer_path], check=True)

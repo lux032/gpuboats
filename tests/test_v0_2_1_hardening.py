@@ -7,13 +7,13 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.models import AccountStatus, CleanupState
-from colab_casa.providers.mock import MockProvider
-from colab_casa.scheduler import Scheduler
-from colab_casa.security import LogSanitizer
-from colab_casa.storage import LeaseLostError, Storage
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.models import AccountStatus, CleanupState
+from gpu_boats.providers.mock import MockProvider
+from gpu_boats.scheduler import Scheduler
+from gpu_boats.security import LogSanitizer
+from gpu_boats.storage import LeaseLostError, Storage
 
 REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 
@@ -36,15 +36,15 @@ def test_stateful_multiline_pem_log_sanitizer() -> None:
     assert "fakekeymaterial" not in joined
 
 
-def test_all_templates_use_casa_workdir_contract() -> None:
+def test_all_templates_use_gpuboats_workdir_contract() -> None:
     for run_py in sorted(REPO_TEMPLATES.glob("*/run.py")):
         src = run_py.read_text(encoding="utf-8")
-        assert 'os.environ.get("CASA_WORKDIR"' in src, f"{run_py} must use CASA_WORKDIR"
+        assert 'os.environ.get("GPUBOATS_WORKDIR"' in src, f"{run_py} must use GPUBOATS_WORKDIR"
         assert 'Path("/content/' not in src, f"{run_py} must not hardcode Path('/content/...')"
 
 
 def test_env_redaction_api_key_revoke_monthly_budget_and_staged_upload(tmp_path: Path) -> None:
-    admin_key = "cc_h021adm_supersecretbootstrapkey021021"
+    admin_key = "gb_h021adm_supersecretbootstrapkey021021"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",

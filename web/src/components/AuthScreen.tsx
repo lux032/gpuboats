@@ -18,6 +18,7 @@ import {
 } from '../lib/api';
 import type { Locale } from '../lib/i18n';
 import { AltchaWidget } from './AltchaWidget';
+import { BrandMark, BrandWordmark } from './BrandMark';
 import { Button, Card, ErrorNotice } from './ui/primitives';
 
 interface AuthScreenProps {
@@ -157,21 +158,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       <header className="w-full max-w-5xl mx-auto flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-hairline bg-surface shadow-xs">
-            <svg viewBox="0 0 20 20" className="h-4 w-4" aria-hidden="true">
-              <path
-                d="M14.2 6.4A5.5 5.5 0 1 0 14.2 13.6"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                className="text-ink"
-              />
-              <circle cx="10" cy="10" r="2.1" className="fill-brand" />
-            </svg>
+            <BrandMark className="h-[18px] w-[18px]" beaconClassName="fill-brand" />
           </span>
-          <span className="text-[16px] font-semibold tracking-[-0.02em] text-ink">
-            Colab<span className="text-muted font-normal">.casa</span>
-          </span>
+          <BrandWordmark size="md" />
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -213,8 +202,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   ? '创建首位管理员账号'
                   : 'Create Primary Administrator'
                 : zh
-                  ? '登录 Colab.casa'
-                  : 'Sign in to Colab.casa'}
+                  ? '登录 GPU.Boats'
+                  : 'Sign in to GPU.Boats'}
             </h1>
             <p className="text-sm text-muted leading-relaxed">
               {isSetup
@@ -233,8 +222,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               title={zh ? '需要 HTTPS 安全连接' : 'HTTPS Required'}
               message={
                 zh
-                  ? '出于凭证安全策略，非本机回环地址禁止通过明文 HTTP 登录。请通过 Caddy HTTPS（TLS 1.3）或 SSH 本地隧道（127.0.0.1）访问；内网测试如需临时放行，请显式配置 COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH=true。'
-                  : 'Non-loopback plain HTTP password authentication is disabled by default. Access via Caddy HTTPS (TLS 1.3) or localhost SSH tunnel, or set COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH=true for private LAN testing.'
+                  ? '出于凭证安全策略，非本机回环地址禁止通过明文 HTTP 登录。请通过 Caddy HTTPS（TLS 1.3）或 SSH 本地隧道（127.0.0.1）访问；内网测试如需临时放行，请显式配置 GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH=true。'
+                  : 'Non-loopback plain HTTP password authentication is disabled by default. Access via Caddy HTTPS (TLS 1.3) or localhost SSH tunnel, or set GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH=true for private LAN testing.'
               }
             />
           )}
@@ -291,7 +280,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     disabled={blockedByHttp || submitting}
                     value={setupToken}
                     onChange={(e) => setSetupToken(e.target.value)}
-                    placeholder="cc_setup_..."
+                    placeholder="gb_setup_..."
                     autoComplete="off"
                     className="w-full rounded-xl border border-hairline bg-canvas pl-9 pr-3 py-2 font-mono text-sm text-ink placeholder:text-muted/70 focus:border-brand focus:outline-none"
                   />
@@ -469,7 +458,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       </main>
 
       <footer className="w-full max-w-5xl mx-auto text-center text-xs text-muted">
-        Colab.casa · Self-Hosted AI Native GPU Control Plane
+        GPU.Boats · Self-Hosted AI Native GPU Control Plane
       </footer>
     </div>
   );

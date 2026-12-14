@@ -16,14 +16,14 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "600"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "600"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "BAAI/bge-small-zh-v1.5")
-model_revision = os.environ.get("CASA_MODEL_REVISION") or None
-sample_count = int(os.environ.get("CASA_SAMPLE_COUNT", "128"))
-batch_size = int(os.environ.get("CASA_BATCH_SIZE", "32"))
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "BAAI/bge-small-zh-v1.5")
+model_revision = os.environ.get("GPUBOATS_MODEL_REVISION") or None
+sample_count = int(os.environ.get("GPUBOATS_SAMPLE_COUNT", "128"))
+batch_size = int(os.environ.get("GPUBOATS_BATCH_SIZE", "32"))
 
 t_start = time.time()
 pip_timeout = min(180, max(30, timeout_s // 2))
@@ -49,7 +49,7 @@ model = SentenceTransformer(
 load_s = round(time.time() - t_load, 3)
 
 corpus = [
-    f"Colab.casa multilingual semantic benchmark sample #{i} for GPU throughput evaluation."
+    f"GPU.Boats multilingual semantic benchmark sample #{i} for GPU throughput evaluation."
     for i in range(sample_count)
 ]
 # Warmup
@@ -80,7 +80,7 @@ result = {
     "peak_vram_mb": peak_vram_mb,
     "total_elapsed_seconds": round(time.time() - t_start, 3),
 }
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 (WORKDIR / "benchmark.json").write_text(
     json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8"
 )

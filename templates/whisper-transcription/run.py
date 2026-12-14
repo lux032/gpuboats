@@ -16,14 +16,14 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "900"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "900"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_size = os.environ.get("CASA_MODEL_SIZE", "large-v3-turbo")
-language = os.environ.get("CASA_LANGUAGE") or None
-beam_size = int(os.environ.get("CASA_BEAM_SIZE", "5"))
-vad_filter = os.environ.get("CASA_VAD_FILTER", "true").lower() == "true"
+model_size = os.environ.get("GPUBOATS_MODEL_SIZE", "large-v3-turbo")
+language = os.environ.get("GPUBOATS_LANGUAGE") or None
+beam_size = int(os.environ.get("GPUBOATS_BEAM_SIZE", "5"))
+vad_filter = os.environ.get("GPUBOATS_VAD_FILTER", "true").lower() == "true"
 
 t0 = time.time()
 pip_timeout = min(180, max(30, timeout_s // 2))
@@ -44,7 +44,7 @@ compute_type = "float16" if device == "cuda" else "int8"
 print(f"Loading faster-whisper {model_size} on {device} ({compute_type})...", flush=True)
 
 model = WhisperModel(model_size, device=device, compute_type=compute_type)
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_file = WORKDIR / "input.mp3"
 segments_iter, info = model.transcribe(
     str(input_file),

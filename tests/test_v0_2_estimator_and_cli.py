@@ -10,13 +10,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from colab_casa.app import create_app
-from colab_casa.cli import _collect_doctor_report, _ensure_local_bootstrap_key
-from colab_casa.config import Settings
-from colab_casa.estimator import estimate_model_fit, fetch_hf_model_metadata, list_model_presets
-from colab_casa.models import EstimateFitRequest
-from colab_casa.providers.mock import MockProvider
-from colab_casa.templates import TemplateRegistry, TemplateValidationError
+from gpu_boats.app import create_app
+from gpu_boats.cli import _collect_doctor_report, _ensure_local_bootstrap_key
+from gpu_boats.config import Settings
+from gpu_boats.estimator import estimate_model_fit, fetch_hf_model_metadata, list_model_presets
+from gpu_boats.models import EstimateFitRequest
+from gpu_boats.providers.mock import MockProvider
+from gpu_boats.templates import TemplateRegistry, TemplateValidationError
 
 REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 
@@ -223,7 +223,7 @@ def test_v0_2_llm_recipes_and_rest_estimator_endpoints(tmp_path: Path) -> None:
         {"model_a": "Qwen/Qwen3-8B-AWQ", "model_b": "Qwen/Qwen2.5-7B-Instruct-AWQ"}
     )
 
-    admin_key = "cc_v02admin_supersecretbootstrapkey020202"
+    admin_key = "gb_v02admin_supersecretbootstrapkey020202"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",
@@ -260,7 +260,7 @@ def test_zero_docker_doctor_and_bootstrap_key(tmp_path: Path) -> None:
     data_dir = tmp_path / "local-casa"
     k1, created1 = _ensure_local_bootstrap_key(data_dir)
     assert created1 is True
-    assert k1.startswith("cc_local000_")
+    assert k1.startswith("gb_local000_")
     key_file = data_dir / ".bootstrap_api_key"
     assert (os.stat(key_file).st_mode & 0o777) == 0o600
 

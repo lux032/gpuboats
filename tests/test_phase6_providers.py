@@ -11,9 +11,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.providers import (
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.providers import (
     MockProvider,
     ProviderRegistry,
     RunPodProvider,
@@ -21,7 +21,7 @@ from colab_casa.providers import (
     validate_runpod_credentials,
     validate_ssh_credentials,
 )
-from colab_casa.security import CredentialVault, LogSanitizer
+from gpu_boats.security import CredentialVault, LogSanitizer
 
 FAKE_PEM = (
     "-----BEGIN OPENSSH PRIVATE KEY-----\n"
@@ -204,7 +204,7 @@ async def test_ssh_provider_strict_flags_and_tmpfs_cleanup(tmp_path: Path) -> No
     script = tmp_path / "run.py"
     script.write_text("print('hello ssh')\n", encoding="utf-8")
     res = await ssh_prov.execute_script(
-        "acc-ssh-1", "casa-ssh-01", script, job_id="job-ssh-1", env_vars={"CASA_MODE": "fast"}
+        "acc-ssh-1", "casa-ssh-01", script, job_id="job-ssh-1", env_vars={"GPUBOATS_MODE": "fast"}
     )
     assert res.returncode == 0
 
@@ -225,7 +225,7 @@ async def test_ssh_provider_strict_flags_and_tmpfs_cleanup(tmp_path: Path) -> No
 
 
 def test_multi_provider_rest_routing_and_vault_encryption(tmp_path: Path) -> None:
-    admin_key = "cc_p6admin0_supersecretbootstrapkey666666"
+    admin_key = "gb_p6admin0_supersecretbootstrapkey666666"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "shm",
@@ -398,7 +398,7 @@ async def test_runpod_pod_ssh_execution_tofu_and_cleanup(tmp_path: Path) -> None
         "casa-rp-run1",
         script,
         job_id="job-rp-ssh",
-        env_vars={"CASA_BATCH_SIZE": "32"},
+        env_vars={"GPUBOATS_BATCH_SIZE": "32"},
     )
     assert ex_res.returncode == 0
 

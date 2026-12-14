@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.providers import MockProvider
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.providers import MockProvider
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -19,17 +19,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def test_dockerfile_includes_openssh_and_nonroot_single_writer() -> None:
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "openssh-client" in dockerfile, "BUG-001: SSH/RunPod providers require openssh-client"
-    assert "USER casa" in dockerfile
+    assert "USER boats" in dockerfile
     assert '"--workers", "1"' in dockerfile
 
 
 def test_compose_forwards_all_app_env_vars_from_env_example() -> None:
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
-    documented_vars = set(re.findall(r"(?:^|\n)#?\s*(COLAB_CASA_[A-Z0-9_]+)=", env_example))
-    assert documented_vars, "Expected COLAB_CASA_* variables in .env.example"
+    documented_vars = set(re.findall(r"(?:^|\n)#?\s*(GPU_BOATS_[A-Z0-9_]+)=", env_example))
+    assert documented_vars, "Expected GPU_BOATS_* variables in .env.example"
 
     compose = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
-    app_env = set((compose["services"]["colab-casa"].get("environment") or {}).keys())
+    app_env = set((compose["services"]["gpu-boats"].get("environment") or {}).keys())
     caddy_env = set((compose["services"]["caddy"].get("environment") or {}).keys())
     forwarded = app_env | caddy_env
 
@@ -41,11 +41,11 @@ def test_compose_forwards_all_app_env_vars_from_env_example() -> None:
 
 def test_compose_and_caddy_enforce_narrow_proxy_and_tls_defaults() -> None:
     compose = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
-    app_svc = compose["services"]["colab-casa"]
+    app_svc = compose["services"]["gpu-boats"]
     caddy_svc = compose["services"]["caddy"]
     app_env = app_svc["environment"]
 
-    # colab-casa must not directly publish host ports
+    # gpu-boats must not directly publish host ports
     assert "ports" not in app_svc
     assert "8000" in [str(p) for p in app_svc.get("expose", [])]
 
@@ -53,18 +53,18 @@ def test_compose_and_caddy_enforce_narrow_proxy_and_tls_defaults() -> None:
     caddy_ip = caddy_svc["networks"]["edge_proxy"]["ipv4_address"]
     assert caddy_ip == "172.30.99.2"
     assert (
-        app_env["COLAB_CASA_TRUSTED_PROXY_CIDRS"]
-        == "${COLAB_CASA_TRUSTED_PROXY_CIDRS:-172.30.99.2/32}"
+        app_env["GPU_BOATS_TRUSTED_PROXY_CIDRS"]
+        == "${GPU_BOATS_TRUSTED_PROXY_CIDRS:-172.30.99.2/32}"
     )
-    assert app_env["COLAB_CASA_TRUST_PROXY_HEADERS"] == "${COLAB_CASA_TRUST_PROXY_HEADERS:-true}"
-    assert app_env["COLAB_CASA_COOKIE_SECURE"] == "${COLAB_CASA_COOKIE_SECURE:-always}"
+    assert app_env["GPU_BOATS_TRUST_PROXY_HEADERS"] == "${GPU_BOATS_TRUST_PROXY_HEADERS:-true}"
+    assert app_env["GPU_BOATS_COOKIE_SECURE"] == "${GPU_BOATS_COOKIE_SECURE:-always}"
     assert (
-        app_env["COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH"]
-        == "${COLAB_CASA_ALLOW_INSECURE_HTTP_AUTH:-false}"
+        app_env["GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH"]
+        == "${GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH:-false}"
     )
     assert (
-        app_env["COLAB_CASA_ALLOWED_ORIGINS"]
-        == "${COLAB_CASA_ALLOWED_ORIGINS:-https://${COLAB_CASA_DOMAIN:-localhost}}"
+        app_env["GPU_BOATS_ALLOWED_ORIGINS"]
+        == "${GPU_BOATS_ALLOWED_ORIGINS:-https://${GPU_BOATS_DOMAIN:-localhost}}"
     )
 
     caddyfile = (REPO_ROOT / "deploy" / "Caddyfile").read_text(encoding="utf-8")
@@ -137,7 +137,7 @@ async def test_env_admin_bootstrap_is_one_time_and_never_overwrites_on_restart(
             found = await services2.storage.get_user_auth_by_username("opsadmin")
             assert found is not None
             _u, pw_hash, _cred_ver = found
-            from colab_casa.security import AuthCrypto
+            from gpu_boats.security import AuthCrypto
 
             assert AuthCrypto.verify_password(initial_pw, pw_hash)
             assert not AuthCrypto.verify_password(restart_pw, pw_hash)

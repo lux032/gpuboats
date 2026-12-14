@@ -16,16 +16,16 @@ def _on_timeout(_signum: int, _frame: object) -> None:
     sys.exit(124)
 
 
-timeout_s = int(os.environ.get("CASA_TIMEOUT_SECONDS", "600"))
+timeout_s = int(os.environ.get("GPUBOATS_TIMEOUT_SECONDS", "600"))
 signal.signal(signal.SIGALRM, _on_timeout)
 signal.alarm(timeout_s)
 
-model_name = os.environ.get("CASA_MODEL_NAME", "BAAI/bge-small-zh-v1.5")
-model_revision = os.environ.get("CASA_MODEL_REVISION") or None
-batch_size = int(os.environ.get("CASA_BATCH_SIZE", "16"))
-normalize = os.environ.get("CASA_NORMALIZE", "true").lower() == "true"
-chunk_size = int(os.environ.get("CASA_CHUNK_SIZE", "0"))
-chunk_overlap = int(os.environ.get("CASA_CHUNK_OVERLAP", "64"))
+model_name = os.environ.get("GPUBOATS_MODEL_NAME", "BAAI/bge-small-zh-v1.5")
+model_revision = os.environ.get("GPUBOATS_MODEL_REVISION") or None
+batch_size = int(os.environ.get("GPUBOATS_BATCH_SIZE", "16"))
+normalize = os.environ.get("GPUBOATS_NORMALIZE", "true").lower() == "true"
+chunk_size = int(os.environ.get("GPUBOATS_CHUNK_SIZE", "0"))
+chunk_overlap = int(os.environ.get("GPUBOATS_CHUNK_OVERLAP", "64"))
 
 t0 = time.time()
 try:
@@ -39,7 +39,7 @@ except ImportError:
 import torch
 from sentence_transformers import SentenceTransformer
 
-WORKDIR = Path(os.environ.get("CASA_WORKDIR", "/content"))
+WORKDIR = Path(os.environ.get("GPUBOATS_WORKDIR", "/content"))
 input_path = WORKDIR / "input.jsonl"
 raw_text = input_path.read_text(encoding="utf-8")
 raw_records: list[dict[str, object]] = []

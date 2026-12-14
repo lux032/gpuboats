@@ -7,15 +7,15 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from colab_casa.app import create_app
-from colab_casa.config import Settings
-from colab_casa.providers import MockProvider
-from colab_casa.storage import now_ms
+from gpu_boats.app import create_app
+from gpu_boats.config import Settings
+from gpu_boats.providers import MockProvider
+from gpu_boats.storage import now_ms
 
 
 @pytest.mark.asyncio
 async def test_endpoints_scale_to_zero_lifecycle_and_scopes(tmp_path: Path) -> None:
-    admin_key = "cc_admin_ep_test_key_0001"
+    admin_key = "gb_admin_ep_test_key_0001"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "run",
@@ -150,7 +150,7 @@ async def test_endpoints_scale_to_zero_lifecycle_and_scopes(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_endpoint_respects_gpu_kill_switch(tmp_path: Path) -> None:
-    admin_key = "cc_admin_ep_kill_0001"
+    admin_key = "gb_admin_ep_kill_0001"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "run",
@@ -191,9 +191,9 @@ async def test_endpoint_respects_gpu_kill_switch(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_strata_and_magnitude_tiered_endpoint_support(tmp_path: Path) -> None:
-    from colab_casa.endpoints import _build_remote_worker_script
+    from gpu_boats.endpoints import _build_remote_worker_script
 
-    admin_key = "cc_admin_ep_strata_0001"
+    admin_key = "gb_admin_ep_strata_0001"
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "run",
