@@ -183,6 +183,7 @@ class ControlPlaneServices:
             endpoint_id=req.id,
             name=req.name,
             capability=req.capability,
+            engine=req.engine,
             account_id=req.account_id,
             model_name=req.model_name,
             model_revision=req.model_revision,

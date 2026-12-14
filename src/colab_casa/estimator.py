@@ -67,6 +67,7 @@ class _PresetSpec:
     head_dim: int
     recommended_template: str
     notes: str
+    tiered_vram_gb: tuple[tuple[str, float], ...] = ()
 
 
 MODEL_PRESETS: tuple[_PresetSpec, ...] = (
@@ -82,6 +83,18 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         head_dim=128,
         recommended_template="embedding-batch",
         notes="2026-10 Google DeepMind 740M multimodal unified embedding (768d); T4 #1.",
+    ),
+    _PresetSpec(
+        id="mistralai/Mistral-Multimodal-Embed-1B",
+        display_name="Mistral Multimodal Embed 1B (Apache 2.0)",
+        category="rag",
+        params_b=1.24,
+        default_quant="fp16",
+        num_layers=24,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="embedding-batch",
+        notes="2026-11 Mistral 1.24B Apache-2.0 multimodal embedding; HF trending #2 on T4.",
     ),
     _PresetSpec(
         id="perplexity-ai/pplx-embed-v2-late-0.6b",
@@ -312,6 +325,65 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         recommended_template="llm-batch-inference",
         notes="2026-08 Alibaba Qwen 27B; ~17 GB Q4, flagship single-L4 reasoning & coding.",
     ),
+    _PresetSpec(
+        id="strata-engine/Qwen4-35B-A3B-Strata",
+        display_name="Qwen4-35B-A3B (Strata / Magnitude Tiered MoE)",
+        category="llm",
+        params_b=35.0,
+        default_quant="awq-4bit",
+        num_layers=48,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="moe-tiered-inference",
+        notes=(
+            "2026-12 Qwen4 35B-A3B tiered MoE (3B active + 11.52GB Engram RAM table, 0 VRAM). "
+            "Compact ~11.5GB fits T4 (--high-mem); Balanced ~22.6GB fits L4 (96.8% match)."
+        ),
+        tiered_vram_gb=(
+            ("awq-4bit", 11.49),
+            ("q4", 11.49),
+            ("fp8", 22.64),
+            ("bf16", 22.64),
+            ("fp16", 22.64),
+            ("fp32", 28.08),
+        ),
+    ),
+    _PresetSpec(
+        id="Nanbeige/Nanbeige4.3-3B",
+        display_name="Nanbeige4.3-3B (4.17B Apache 2.0 Reasoning)",
+        category="llm",
+        params_b=4.17,
+        default_quant="fp16",
+        num_layers=36,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="llm-batch-inference",
+        notes="2026-12 HF text-gen trending #1; 4.17B Apache-2.0 compact reasoning on T4.",
+    ),
+    _PresetSpec(
+        id="openbmb/MiniCPM5-15B-A2.5B",
+        display_name="MiniCPM5-15B-A2.5B (Sparse MoE 2.5B Active)",
+        category="llm",
+        params_b=15.0,
+        default_quant="awq-4bit",
+        num_layers=36,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="llm-batch-inference",
+        notes="2026-11 OpenBMB 15B MoE (2.5B active); Apache-2.0, ~8.5 GB Q4 on T4/L4.",
+    ),
+    _PresetSpec(
+        id="thinkingmachines/Inkling-2-Mini",
+        display_name="Inkling-2-Mini (26.4B Apache 2.0 Multimodal)",
+        category="llm",
+        params_b=26.39,
+        default_quant="awq-4bit",
+        num_layers=48,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="llm-batch-inference",
+        notes="2026-11 Thinking Machines 26.4B Apache-2.0 vision-reasoning flagship on L4.",
+    ),
     # --- 3. Specialized Translation (2 models) ---
     _PresetSpec(
         id="tencent/Hy-MT3-7B",
@@ -351,6 +423,30 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         notes="2026-09 Jina MoE OCR; up to 185 tok/s on L4 with CUDA Graph + FastMTP.",
     ),
     _PresetSpec(
+        id="zai-org/GLM-OCR",
+        display_name="GLM-OCR (1.33B MIT Ultra-Fast OCR)",
+        category="document",
+        params_b=1.33,
+        default_quant="fp16",
+        num_layers=24,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="ocr-pdf-parsing",
+        notes="2026-01 Zhipu 1.33B MIT OCR; ultra-compact and fast document parsing on T4.",
+    ),
+    _PresetSpec(
+        id="deepseek-ai/DeepSeek-OCR-2",
+        display_name="DeepSeek-OCR-2 (3.39B Apache 2.0 Docs/Tables)",
+        category="document",
+        params_b=3.39,
+        default_quant="fp16",
+        num_layers=28,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="ocr-pdf-parsing",
+        notes="2026-01 DeepSeek 3.39B Apache-2.0 OCR for tables, formulas & dense layouts.",
+    ),
+    _PresetSpec(
         id="LiquidAI/LFM3-VL-2B",
         display_name="LFM3-VL-2B (Compact Vision Understanding)",
         category="document",
@@ -387,8 +483,92 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         notes="2026-12 AI2 Molmo 3 8B; high-accuracy visual grounding & OCR on L4.",
     ),
     _PresetSpec(
+        id="Qwen/Qwen-Image-2.1",
+        display_name="Qwen-Image-2.1 (7.12B Text/Edit/RGBA)",
+        category="document",
+        params_b=7.12,
+        default_quant="bf16",
+        num_layers=32,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-09 Qwen 7.12B unified T2I + multi-image edit + native RGBA (Qwen Research).",
+    ),
+    _PresetSpec(
+        id="Qwen/Qwen-Image-2.1-Turbo",
+        display_name="Qwen-Image-2.1-Turbo (7.12B 8-Step Fast)",
+        category="document",
+        params_b=7.12,
+        default_quant="fp16",
+        num_layers=32,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-10 Qwen 8-step distilled T2I + editing; fast batch output (Qwen Research).",
+    ),
+    _PresetSpec(
+        id="Tongyi-MAI/Z-Image-Turbo",
+        display_name="Z-Image-Turbo (6.15B Apache 2.0 8-Step)",
+        category="document",
+        params_b=6.15,
+        default_quant="fp16",
+        num_layers=30,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="Tongyi-MAI 6.15B Apache-2.0 8-step S3-DiT; commercial-safe under 16GB on T4/L4.",
+    ),
+    _PresetSpec(
+        id="black-forest-labs/FLUX.2-klein-4B",
+        display_name="FLUX.2-klein-4B (3.88B Apache 2.0 4-Step)",
+        category="document",
+        params_b=3.88,
+        default_quant="fp16",
+        num_layers=24,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-01 Black Forest Labs 3.88B Apache-2.0 ungated 4-step FLUX on T4.",
+    ),
+    _PresetSpec(
+        id="black-forest-labs/flux-3-image-klein",
+        display_name="FLUX.3 Image Klein (5.55B Multi-Ref/Layout)",
+        category="document",
+        params_b=5.55,
+        default_quant="bf16",
+        num_layers=28,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-10 FLUX.3 5.55B Klein with multi-ref & bbox layout (FLUX Kommunity, gated).",
+    ),
+    _PresetSpec(
+        id="HiDream-ai/HiDream-O1-Image",
+        display_name="HiDream-O1-Image (8.8B MIT Unified Edit)",
+        category="document",
+        params_b=8.80,
+        default_quant="bf16",
+        num_layers=32,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-05 HiDream 8.8B MIT unified T2I, instruction editing & subject consistency.",
+    ),
+    _PresetSpec(
+        id="zai-org/GLM-Image",
+        display_name="GLM-Image (6.93B MIT Chinese-Strong T2I)",
+        category="document",
+        params_b=6.93,
+        default_quant="bf16",
+        num_layers=32,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-01 Zhipu 6.93B MIT image generator with strong bilingual semantics on L4.",
+    ),
+    _PresetSpec(
         id="inclusionAI/Ming-Image-0.2-Design",
-        display_name="Ming-Image-0.2-Design (6B Poster/PPT)",
+        display_name="Ming-Image-0.2-Design (6B MIT Poster/PPT)",
         category="document",
         params_b=6.0,
         default_quant="bf16",
@@ -396,7 +576,31 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         num_kv_heads=8,
         head_dim=128,
         recommended_template="image-design-gen",
-        notes="2026-11 Ant inclusionAI 6B design generator for posters, UI & PPT graphics (L4).",
+        notes="2026-11 Ant inclusionAI 6B MIT design generator for posters, UI & PPT graphics.",
+    ),
+    _PresetSpec(
+        id="inclusionAI/Ming-Image-0.2-Design-Layer",
+        display_name="Ming-Image-0.2-Design-Layer (6B MIT RGBA Layers)",
+        category="document",
+        params_b=6.0,
+        default_quant="bf16",
+        num_layers=32,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-11 Ant inclusionAI 6B MIT editable RGBA layer & 2D character decomposition.",
+    ),
+    _PresetSpec(
+        id="baidu/Unlimited-SVG",
+        display_name="Unlimited-SVG (3.34B MIT Vector Graphics)",
+        category="document",
+        params_b=3.34,
+        default_quant="fp16",
+        num_layers=28,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="image-design-gen",
+        notes="2026-11 Baidu 3.34B MIT native editable SVG generator for icons, UI & slides.",
     ),
     _PresetSpec(
         id="Systran/faster-whisper-large-v3",
@@ -409,6 +613,54 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         head_dim=64,
         recommended_template="whisper-transcription",
         notes="Industrial-grade CTranslate2 Whisper large-v3; ~3.5 GB FP16 on T4 for SRT/JSONL.",
+    ),
+    _PresetSpec(
+        id="CohereLabs/cohere-transcribe-2.0",
+        display_name="Cohere Transcribe 2.0 (2.15B Apache 2.0 ASR)",
+        category="audio",
+        params_b=2.15,
+        default_quant="fp16",
+        num_layers=28,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="whisper-transcription",
+        notes="2026-12 Cohere 2.15B Apache-2.0 ASR with 10ms word timestamps & vLLM speed.",
+    ),
+    _PresetSpec(
+        id="Qwen/Qwen3-ASR-1.7B",
+        display_name="Qwen3-ASR-1.7B (2.35B Apache 2.0 Multilingual)",
+        category="audio",
+        params_b=2.35,
+        default_quant="fp16",
+        num_layers=28,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="whisper-transcription",
+        notes="2026-01 Qwen 2.35B Apache-2.0 leaderboard-top multilingual & dialect ASR on T4.",
+    ),
+    _PresetSpec(
+        id="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        display_name="Qwen3-TTS 1.7B (Apache 2.0 Voice Cloning)",
+        category="audio",
+        params_b=1.92,
+        default_quant="fp16",
+        num_layers=28,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="tts-batch",
+        notes="2026-01 Qwen 1.92B Apache-2.0 3-sec voice cloning & 10-language TTS on T4.",
+    ),
+    _PresetSpec(
+        id="hexgrad/Kokoro-82M",
+        display_name="Kokoro-82M (Apache 2.0 Ultra-Light TTS)",
+        category="audio",
+        params_b=0.082,
+        default_quant="fp16",
+        num_layers=12,
+        num_kv_heads=4,
+        head_dim=64,
+        recommended_template="tts-batch",
+        notes="82M Apache-2.0 ultra-fast natural TTS; runs in milliseconds on T4 or CPU.",
     ),
     # --- Legacy Offline Fallback (compatibility) ---
     _PresetSpec(
@@ -426,6 +678,8 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
 )
 
 _PRESETS_BY_ID: dict[str, _PresetSpec] = {p.id.lower(): p for p in MODEL_PRESETS}
+if "strata-engine/qwen4-35b-a3b-strata" in _PRESETS_BY_ID:
+    _PRESETS_BY_ID["qwen/qwen4-35b-a3b"] = _PRESETS_BY_ID["strata-engine/qwen4-35b-a3b-strata"]
 
 
 def list_model_presets() -> list[ModelPresetInfo]:
@@ -597,26 +851,37 @@ async def estimate_model_fit(
 
     quant = req.quantization
     bytes_per_param = BYTES_PER_PARAM[quant]
-    weights_gb = round(params_b * bytes_per_param, 2)
-
-    # KV cache calculation (2 for K+V, FP16/BF16 KV cache = 2 bytes per element)
-    if req.task_type in {"embedding", "rerank", "audio", "ocr"}:
-        kv_cache_gb = round(0.15 * req.batch_size * (req.context_length / 2048.0), 2)
-    else:
-        kv_bytes = (
-            2
-            * num_layers
-            * num_kv_heads
-            * head_dim
-            * req.context_length
-            * 2
-            * req.batch_size
+    tiered_map = dict(preset.tiered_vram_gb) if preset and preset.tiered_vram_gb else {}
+    if tiered_map and quant in tiered_map:
+        # Tiered MoE engine (Strata / Magnitude) keeps Engram lookup table & cold experts in RAM
+        total_vram_gb = tiered_map[quant]
+        weights_gb = round(max(0.5, total_vram_gb - 1.2), 2)
+        kv_cache_gb = 0.6
+        notes.append(
+            "Tiered VRAM+RAM offload active (Strata/Magnitude): Engram lookup table uses "
+            "system RAM (0 VRAM); enable Colab High-RAM for best speed."
         )
-        kv_cache_gb = round(kv_bytes / (1024**3), 2)
+    else:
+        weights_gb = round(params_b * bytes_per_param, 2)
 
-    cuda_overhead_gb = 1.2
-    raw_total = weights_gb + kv_cache_gb + cuda_overhead_gb
-    total_vram_gb = round(raw_total * 1.20, 2)  # 20% runtime activation/fragmentation buffer
+        # KV cache calculation (2 for K+V, FP16/BF16 KV cache = 2 bytes per element)
+        if req.task_type in {"embedding", "rerank", "audio", "ocr"}:
+            kv_cache_gb = round(0.15 * req.batch_size * (req.context_length / 2048.0), 2)
+        else:
+            kv_bytes = (
+                2
+                * num_layers
+                * num_kv_heads
+                * head_dim
+                * req.context_length
+                * 2
+                * req.batch_size
+            )
+            kv_cache_gb = round(kv_bytes / (1024**3), 2)
+
+        cuda_overhead_gb = 1.2
+        raw_total = weights_gb + kv_cache_gb + cuda_overhead_gb
+        total_vram_gb = round(raw_total * 1.20, 2)  # 20% runtime activation/fragmentation buffer
 
     duration_hours = req.estimated_minutes / 60.0
     fits: list[AcceleratorFit] = []

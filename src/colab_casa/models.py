@@ -363,6 +363,7 @@ class WebhookTestResponse(BaseModel):
 # --- On-Demand Scale-to-Zero Model Endpoints ---
 
 EndpointCapability = Literal["embedding", "rerank", "llm"]
+EndpointEngine = Literal["auto", "vllm", "strata", "magnitude"]
 EndpointState = Literal["sleeping", "warming", "warm", "stopping", "error"]
 
 
@@ -370,6 +371,7 @@ class ModelEndpointRecord(BaseModel):
     id: str
     name: str
     capability: EndpointCapability
+    engine: EndpointEngine = "auto"
     account_id: str
     model_name: str
     model_revision: str | None = None
@@ -398,6 +400,7 @@ class CreateEndpointRequest(BaseModel):
     id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
     name: str = Field(min_length=1, max_length=80)
     capability: EndpointCapability
+    engine: EndpointEngine = "auto"
     account_id: str = Field(min_length=2, max_length=64)
     model_name: str = Field(min_length=2, max_length=256)
     model_revision: str | None = Field(default=None, max_length=128)

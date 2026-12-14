@@ -20,6 +20,7 @@ from colab_casa.models import (
     CheckpointRecord,
     CleanupState,
     EndpointCapability,
+    EndpointEngine,
     EndpointState,
     JobRecord,
     JobStatus,
@@ -191,6 +192,7 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm')),
+    engine TEXT NOT NULL DEFAULT 'auto' CHECK(engine IN ('auto','vllm','strata','magnitude')),
     account_id TEXT NOT NULL REFERENCES accounts(id),
     model_name TEXT NOT NULL,
     model_revision TEXT,
@@ -263,6 +265,14 @@ class Storage:
         await conn.execute("PRAGMA busy_timeout=5000;")
         await conn.execute("PRAGMA foreign_keys=ON;")
         await conn.executescript(SCHEMA_SQL)
+        # Idempotent schema upgrade for existing DBs predating model_endpoints.engine
+        cur = await conn.execute("PRAGMA table_info(model_endpoints)")
+        ep_cols = {str(r[1]) for r in await cur.fetchall()}
+        await cur.close()
+        if "engine" not in ep_cols:
+            await conn.execute(
+                "ALTER TABLE model_endpoints ADD COLUMN engine TEXT NOT NULL DEFAULT 'auto'"
+            )
         await conn.commit()
         self._conn = conn
 
@@ -1508,6 +1518,7 @@ class Storage:
         endpoint_id: str,
         name: str,
         capability: EndpointCapability,
+        engine: EndpointEngine = "auto",
         account_id: str,
         model_name: str,
         model_revision: str | None,
@@ -1524,17 +1535,18 @@ class Storage:
             cur = await conn.execute(
                 """
                 INSERT INTO model_endpoints (
-                    id, name, capability, account_id, model_name, model_revision,
+                    id, name, capability, engine, account_id, model_name, model_revision,
                     quantization, accelerator, idle_ttl_seconds, max_session_seconds,
                     max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?)
                 """,
                 (
                     endpoint_id,
                     name,
                     capability,
+                    engine,
                     account_id,
                     model_name,
                     model_revision,
@@ -1559,7 +1571,7 @@ class Storage:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT id, name, capability, account_id, model_name, model_revision,
+            SELECT id, name, capability, engine, account_id, model_name, model_revision,
                    quantization, accelerator, idle_ttl_seconds, max_session_seconds,
                    max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
                    provider_runtime_id, session_name, worker_port, warmed_at,
@@ -1577,7 +1589,7 @@ class Storage:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT id, name, capability, account_id, model_name, model_revision,
+            SELECT id, name, capability, engine, account_id, model_name, model_revision,
                    quantization, accelerator, idle_ttl_seconds, max_session_seconds,
                    max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
                    provider_runtime_id, session_name, worker_port, warmed_at,
@@ -1717,7 +1729,7 @@ class Storage:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT id, name, capability, account_id, model_name, model_revision,
+            SELECT id, name, capability, engine, account_id, model_name, model_revision,
                    quantization, accelerator, idle_ttl_seconds, max_session_seconds,
                    max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
                    provider_runtime_id, session_name, worker_port, warmed_at,
@@ -1743,28 +1755,29 @@ class Storage:
             id=str(row[0]),
             name=str(row[1]),
             capability=cast(EndpointCapability, str(row[2])),
-            account_id=str(row[3]),
-            model_name=str(row[4]),
-            model_revision=str(row[5]) if row[5] is not None else None,
-            quantization=str(row[6]),
-            accelerator=str(row[7]),
-            idle_ttl_seconds=int(row[8]),
-            max_session_seconds=int(row[9]),
-            max_daily_cu=float(row[10]),
-            daily_estimated_cu=float(row[11]),
-            daily_cu_date=str(row[12]),
-            state=cast(EndpointState, str(row[13])),
-            lease_epoch=int(row[14]),
-            provider_runtime_id=str(row[15]) if row[15] is not None else None,
-            session_name=str(row[16]) if row[16] is not None else None,
-            worker_port=int(row[17]),
-            warmed_at=int(row[18]) if row[18] is not None else None,
-            last_invoked_at=int(row[19]) if row[19] is not None else None,
-            last_health_at=int(row[20]) if row[20] is not None else None,
-            health_failures=int(row[21]),
-            last_error=str(row[22]) if row[22] is not None else None,
-            created_at=int(row[23]),
-            updated_at=int(row[24]),
+            engine=cast(EndpointEngine, str(row[3])),
+            account_id=str(row[4]),
+            model_name=str(row[5]),
+            model_revision=str(row[6]) if row[6] is not None else None,
+            quantization=str(row[7]),
+            accelerator=str(row[8]),
+            idle_ttl_seconds=int(row[9]),
+            max_session_seconds=int(row[10]),
+            max_daily_cu=float(row[11]),
+            daily_estimated_cu=float(row[12]),
+            daily_cu_date=str(row[13]),
+            state=cast(EndpointState, str(row[14])),
+            lease_epoch=int(row[15]),
+            provider_runtime_id=str(row[16]) if row[16] is not None else None,
+            session_name=str(row[17]) if row[17] is not None else None,
+            worker_port=int(row[18]),
+            warmed_at=int(row[19]) if row[19] is not None else None,
+            last_invoked_at=int(row[20]) if row[20] is not None else None,
+            last_health_at=int(row[21]) if row[21] is not None else None,
+            health_failures=int(row[22]),
+            last_error=str(row[23]) if row[23] is not None else None,
+            created_at=int(row[24]),
+            updated_at=int(row[25]),
         )
 
     # --- Row Mappers ---

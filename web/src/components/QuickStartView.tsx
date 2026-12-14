@@ -90,6 +90,7 @@ export interface EndpointPrefill {
   id: string;
   name: string;
   capability: 'embedding' | 'rerank' | 'llm';
+  engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
   model_name: string;
   quantization: string;
   accelerator: string;
@@ -115,6 +116,7 @@ interface CatalogModelCard {
   licenseWarn?: boolean;
   template: string;
   endpointCap?: 'embedding' | 'rerank' | 'llm';
+  endpointEngine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
   endpointSlug?: string;
   descZh: string;
   descEn: string;
@@ -414,13 +416,110 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     preferredGpu: 'L4',
     t4Fit: false,
     gpuRating: 'L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
     template: 'llm-batch-inference',
     endpointCap: 'llm',
     endpointSlug: 'ep-qwen38-27b',
     descZh: '单张 L4 24GB 可尝试的高能力推理、代码分析与工具调用旗舰模型。',
     descEn: 'Flagship single-L4 27B model for complex reasoning & code analysis.',
   },
+  {
+    id: 'strata-engine/Qwen4-35B-A3B-Strata',
+    shortName: 'Qwen4-35B-A3B (Strata)',
+    vendor: 'Alibaba Qwen · Strata/Magnitude',
+    released: '2026-12',
+    logoKey: 'qwen',
+    category: 'llm',
+    paramsLabel: '35B-A3B · 11.5–22.6GB 分级',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    t4Fit: true,
+    gpuRating: 'T4 High-RAM · L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'moe-tiered-inference',
+    endpointCap: 'llm',
+    endpointEngine: 'strata',
+    endpointSlug: 'ep-qwen4-35b-strata',
+    descZh: 'Strata / Magnitude 三级卸载（Engram 表放内存 0 显存）：Balanced 22.6GB 畅跑 L4（96.8% 一致），Compact 11.5GB 兼容 T4。',
+    descEn: 'Tiered VRAM+RAM offload via Strata/Magnitude (0-VRAM Engram table): Balanced 22.6GB on L4, Compact 11.5GB on T4.',
+  },
+  {
+    id: 'Nanbeige/Nanbeige4.3-3B',
+    shortName: 'Nanbeige4.3-3B',
+    vendor: 'Nanbeige',
+    released: '2026-12',
+    logoKey: 'nanbeige',
+    category: 'llm',
+    paramsLabel: '4.17B · FP16 ~7.8GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-nanbeige43-3b',
+    descZh: '2026-12 Hugging Face 文本榜登顶黑马，4.17B 轻量推理与中英指令强项。',
+    descEn: 'Dec 2026 HF text-gen trending #1 compact 4.17B Apache 2.0 reasoning model.',
+  },
+  {
+    id: 'openbmb/MiniCPM5-15B-A2.5B',
+    shortName: 'MiniCPM5-15B-A2.5B',
+    vendor: 'OpenBMB',
+    released: '2026-11',
+    logoKey: 'openbmb',
+    category: 'llm',
+    paramsLabel: '15B-A2.5B MoE · Q4 ~8.5GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'L4',
+    t4Fit: true,
+    gpuRating: 'T4/L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-minicpm5-15b',
+    descZh: '稀疏 MoE 架构仅激活 2.5B 参数，兼顾 15B 知识容量与极速吞吐。',
+    descEn: 'Sparse 15B MoE activating only 2.5B per token; high throughput on T4/L4.',
+  },
+  {
+    id: 'thinkingmachines/Inkling-2-Mini',
+    shortName: 'Inkling-2-Mini',
+    vendor: 'Thinking Machines',
+    released: '2026-11',
+    logoKey: 'thinkingmachines',
+    category: 'llm',
+    paramsLabel: '26.4B · Q4 ~15GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-inkling2-mini',
+    descZh: 'Thinking Machines Labs 爆款多模态推理小旗舰（4,300+ Likes），L4 单卡畅跑。',
+    descEn: 'Thinking Machines 26.4B Apache 2.0 vision-reasoning flagship for single L4.',
+  },
   // --- Remaining RAG: Embedding & Rerank ---
+  {
+    id: 'mistralai/Mistral-Multimodal-Embed-1B',
+    shortName: 'Mistral Multimodal Embed',
+    vendor: 'Mistral AI',
+    released: '2026-11',
+    logoKey: 'mistral',
+    category: 'rag',
+    paramsLabel: '1.24B · FP16 ~2.5GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'embedding-batch',
+    endpointCap: 'embedding',
+    endpointSlug: 'ep-mistral-mm-embed',
+    descZh: '2026-11 HF 向量榜热门第 2，图文多模态检索与文档理解极省显存。',
+    descEn: 'Nov 2026 1.24B Apache 2.0 multimodal embedding (#2 HF trending) on T4.',
+  },
   {
     id: 'perplexity-ai/pplx-embed-v2-late-0.6b',
     shortName: 'pplx-embed-v2-late',
@@ -553,6 +652,40 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     descEn: 'High-speed MoE PDF & Markdown parser (up to 185 tok/s on L4).',
   },
   {
+    id: 'zai-org/GLM-OCR',
+    shortName: 'GLM-OCR',
+    vendor: 'Zhipu AI (GLM)',
+    released: '2026-01',
+    logoKey: 'zhipu',
+    category: 'ocr_vision',
+    paramsLabel: '1.33B · FP16 ~2.7GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'MIT',
+    template: 'ocr-pdf-parsing',
+    descZh: '智谱 1.33B 超轻量高精度文档 OCR 爆款（2,200+ Likes），T4 极速低 CU。',
+    descEn: 'Ultra-compact 1.33B MIT document OCR favorite running super fast on T4.',
+  },
+  {
+    id: 'deepseek-ai/DeepSeek-OCR-2',
+    shortName: 'DeepSeek-OCR-2',
+    vendor: 'DeepSeek',
+    released: '2026-01',
+    logoKey: 'deepseek',
+    category: 'ocr_vision',
+    paramsLabel: '3.39B · FP16 ~6.8GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4/L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'ocr-pdf-parsing',
+    descZh: 'DeepSeek 新一代文档/表格/公式/多栏复杂版面解析模型，Apache 2.0 商用无忧。',
+    descEn: 'DeepSeek 3.39B Apache 2.0 OCR excelling at tables, math formulas & layouts.',
+  },
+  {
     id: 'LiquidAI/LFM3-VL-2B',
     shortName: 'LFM3-VL-2B',
     vendor: 'Liquid AI',
@@ -608,6 +741,129 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     descZh: '高精度视觉理解、图表问答与界面元素定位，L4 单卡视觉旗舰选择。',
     descEn: 'High-accuracy 8B multimodal grounding & chart understanding on L4.',
   },
+  // --- Image Generation, Editing & Vector Design (10 models) ---
+  {
+    id: 'Qwen/Qwen-Image-2.1',
+    shortName: 'Qwen-Image-2.1',
+    vendor: 'Alibaba Qwen',
+    released: '2026-09',
+    logoKey: 'qwen',
+    category: 'image',
+    paramsLabel: '7.12B DiT · BF16 + Offload',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4 ★★★★',
+    licenseNote: 'Qwen Research',
+    licenseWarn: true,
+    template: 'image-design-gen',
+    descZh: '文生图 + 多图编辑合一，中英文海报精准文字渲染与原生透明 RGBA 通道。',
+    descEn: '7.12B unified T2I + multi-image editing with top bilingual text & native RGBA.',
+  },
+  {
+    id: 'Qwen/Qwen-Image-2.1-Turbo',
+    shortName: 'Qwen-Image-2.1-Turbo',
+    vendor: 'Alibaba Qwen',
+    released: '2026-10',
+    logoKey: 'qwen',
+    category: 'image',
+    paramsLabel: '7.12B · 8-Step Fast',
+    defaultQuant: 'fp16',
+    preferredGpu: 'L4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★ · L4 ★★★★★',
+    licenseNote: 'Qwen Research',
+    licenseWarn: true,
+    template: 'image-design-gen',
+    descZh: '8 步极速蒸馏版，保留 Qwen-Image 2.1 文字与多图编辑质量，批量出图提速 5×。',
+    descEn: '8-step distilled Qwen-Image 2.1 checkpoint delivering ~5x faster batch output.',
+  },
+  {
+    id: 'Tongyi-MAI/Z-Image-Turbo',
+    shortName: 'Z-Image-Turbo',
+    vendor: 'Tongyi-MAI',
+    released: '2025-11',
+    logoKey: 'qwen',
+    category: 'image',
+    paramsLabel: '6.15B · 8-Step · <16GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4/L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'image-design-gen',
+    descZh: '8 步高美感单流 DiT（5,400+ Likes），<16GB 显存流畅运行，Apache 2.0 商用首选。',
+    descEn: '6.15B 8-step S3-DiT fitting under 16GB VRAM with clean Apache 2.0 licensing.',
+  },
+  {
+    id: 'black-forest-labs/FLUX.2-klein-4B',
+    shortName: 'FLUX.2-klein-4B',
+    vendor: 'Black Forest Labs',
+    released: '2026-01',
+    logoKey: 'flux',
+    category: 'image',
+    paramsLabel: '3.88B · 4-Step · ~13GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'image-design-gen',
+    descZh: '免 Gated 直接下载的 4 步极速轻量 FLUX，Apache 2.0 许可商用零顾虑。',
+    descEn: 'Ungated 3.88B 4-step FLUX.2 Klein model under permissive Apache 2.0 on T4.',
+  },
+  {
+    id: 'black-forest-labs/flux-3-image-klein',
+    shortName: 'FLUX.3 Image Klein',
+    vendor: 'Black Forest Labs',
+    released: '2026-10',
+    logoKey: 'flux',
+    category: 'image',
+    paramsLabel: '5.55B · Multi-Ref/Layout',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★ · L4 ★★★★★',
+    licenseNote: 'Kommunity · Gated',
+    licenseWarn: true,
+    template: 'image-design-gen',
+    descZh: '2026-10 最新 FLUX.3 轻量旗舰，支持多图参考编辑与边界框版面精确控制。',
+    descEn: 'Oct 2026 5.55B FLUX.3 Klein supporting multi-reference editing & bbox layout.',
+  },
+  {
+    id: 'HiDream-ai/HiDream-O1-Image',
+    shortName: 'HiDream-O1-Image',
+    vendor: 'HiDream-ai',
+    released: '2026-05',
+    logoKey: 'hidream',
+    category: 'image',
+    paramsLabel: '8.8B UiT · BF16 ~18GB',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4 ★★★★★',
+    licenseNote: 'MIT',
+    template: 'image-design-gen',
+    descZh: 'MIT 商用无忧的原生统一像素 Transformer，单模型搞定文生图、指令修图与主体一致。',
+    descEn: '8.8B MIT unified T2I, instruction editing & subject consistency model on L4.',
+  },
+  {
+    id: 'zai-org/GLM-Image',
+    shortName: 'GLM-Image',
+    vendor: 'Zhipu AI (GLM)',
+    released: '2026-01',
+    logoKey: 'zhipu',
+    category: 'image',
+    paramsLabel: '6.93B · BF16 + Offload',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4 ★★★★',
+    licenseNote: 'MIT',
+    template: 'image-design-gen',
+    descZh: '智谱 MIT 开源生图主力（1,099 Likes），中文提示词语义理解与画面质感俱佳。',
+    descEn: 'Zhipu 6.93B MIT image generator with strong Chinese & English prompt fidelity.',
+  },
   {
     id: 'inclusionAI/Ming-Image-0.2-Design',
     shortName: 'Ming-Image-0.2-Design',
@@ -620,9 +876,79 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     preferredGpu: 'L4',
     t4Fit: false,
     gpuRating: 'L4 ★★★★',
+    licenseNote: 'MIT',
     template: 'image-design-gen',
-    descZh: '专注海报、UI 设计、PPT 视觉与图层拆解的开源设计生成模型。',
-    descEn: '6B design generator for posters, UI graphics, and slide visuals.',
+    descZh: '专注海报、UI 设计、PPT 视觉生成的开源设计模型，MIT 许可商用友好。',
+    descEn: '6B MIT design generator tailored for posters, UI graphics, and slide visuals.',
+  },
+  {
+    id: 'inclusionAI/Ming-Image-0.2-Design-Layer',
+    shortName: 'Ming-Image-0.2-Layer',
+    vendor: 'Ant inclusionAI',
+    released: '2026-11',
+    logoKey: 'ling',
+    category: 'image',
+    paramsLabel: '6B · RGBA Layer Split',
+    defaultQuant: 'bf16',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4 ★★★★',
+    licenseNote: 'MIT',
+    template: 'image-design-gen',
+    descZh: '将复杂海报、UI 稿与 2D 角色按遮挡顺序拆解为可独立编辑的透明 PNG 图层。',
+    descEn: '6B MIT editable RGBA layer & 2D character decomposition for posters & UI.',
+  },
+  {
+    id: 'baidu/Unlimited-SVG',
+    shortName: 'Unlimited-SVG',
+    vendor: 'Baidu',
+    released: '2026-11',
+    logoKey: 'baidu',
+    category: 'image',
+    paramsLabel: '3.34B · FP16 ~6.2GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'MIT',
+    template: 'image-design-gen',
+    descZh: '2026-11 爆火 3,250+ Likes！直接输出可无限缩放编辑的矢量 SVG 图标、配图与海报。',
+    descEn: '3.34B MIT native vector SVG generator (3,250+ likes) for icons, UI & slides.',
+  },
+  // --- Audio ASR & TTS (5 models) ---
+  {
+    id: 'CohereLabs/cohere-transcribe-2.0',
+    shortName: 'Cohere Transcribe 2.0',
+    vendor: 'Cohere Labs',
+    released: '2026-12',
+    logoKey: 'cohere',
+    category: 'audio',
+    paramsLabel: '2.15B · FP16 ~4GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'whisper-transcription',
+    descZh: '2026-12 最新开源 ASR，内置 10ms 词级时间戳对齐与 vLLM 高吞吐批量转写。',
+    descEn: 'Dec 2026 2.15B Apache 2.0 ASR with 10ms word timestamps & high throughput.',
+  },
+  {
+    id: 'Qwen/Qwen3-ASR-1.7B',
+    shortName: 'Qwen3-ASR-1.7B',
+    vendor: 'Alibaba Qwen',
+    released: '2026-01',
+    logoKey: 'qwen',
+    category: 'audio',
+    paramsLabel: '2.35B · FP16 ~4.4GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'whisper-transcription',
+    descZh: '开源 ASR 榜首级中英/多语种及方言高精度识别，抗噪能力极强。',
+    descEn: 'Leaderboard-top 1.7B Apache 2.0 multilingual & dialect speech recognition.',
   },
   {
     id: 'Systran/faster-whisper-large-v3',
@@ -640,6 +966,40 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     template: 'whisper-transcription',
     descZh: '工业级 CTranslate2 高速语音识别，一键批量产出精确时间戳 SRT 字幕。',
     descEn: 'Industrial-grade CTranslate2 Whisper outputting timestamped SRT & JSONL.',
+  },
+  {
+    id: 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice',
+    shortName: 'Qwen3-TTS 1.7B',
+    vendor: 'Alibaba Qwen',
+    released: '2026-01',
+    logoKey: 'qwen',
+    category: 'audio',
+    paramsLabel: '1.92B · FP16 ~4.2GB',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'tts-batch',
+    descZh: '3 秒音色克隆与 10 语种自然语音合成（2,320+ Likes），T4 单卡批量配音。',
+    descEn: '1.7B Apache 2.0 neural TTS with 3-sec voice cloning across 10+ languages.',
+  },
+  {
+    id: 'hexgrad/Kokoro-82M',
+    shortName: 'Kokoro-82M',
+    vendor: 'hexgrad · Kokoro',
+    released: 'Baseline',
+    logoKey: 'kokoro',
+    category: 'audio',
+    paramsLabel: '82M · ~0.5GB · CPU/T4',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4/CPU ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'tts-batch',
+    descZh: '7,500+ Likes 超轻量高自然度 TTS，CPU 或 T4 上毫秒级批量产出 WAV 旁白。',
+    descEn: 'Ultra-light 82M Apache 2.0 TTS (7,500+ likes) running in ms on T4 or CPU.',
   },
 ];
 
@@ -727,6 +1087,23 @@ export const RECIPES: RecipeCard[] = [
     descEn: 'Render scanned PDFs and extract structured text into clean Markdown.',
   },
   {
+    template: 'moe-tiered-inference',
+    taskType: 'llm',
+    requiresInput: true,
+    expectedInputName: 'prompts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段，通过 Strata / Magnitude 三级卸载跑大参数 MoE',
+    formatHintEn: 'UTF-8 JSONL with prompt field; runs tiered VRAM+RAM MoE via Strata/Magnitude',
+    defaultModel: 'strata-engine/Qwen4-35B-A3B-Strata',
+    defaultQuant: 'bf16',
+    icon: Lightning,
+    tags: ['Strata / Magnitude', 'Qwen4-35B-A3B', 'L4 / T4'],
+    titleZh: '大模型分级卸载推理 (Strata / Magnitude)',
+    titleEn: 'Tiered MoE Inference (Strata / Magnitude)',
+    descZh: '利用 GPU 显存 + 内存 + SSD 三级卸载，在单张 L4/T4 上运行 Qwen4-35B-A3B（Engram 查表 0 显存）。',
+    descEn: 'Run Qwen4-35B-A3B on single L4/T4 using Strata or Magnitude VRAM+RAM offloading.',
+  },
+  {
     template: 'image-design-gen',
     taskType: 'ocr',
     requiresInput: true,
@@ -734,14 +1111,31 @@ export const RECIPES: RecipeCard[] = [
     acceptedExtensions: ['.jsonl'],
     formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段，如 {"id":"poster-1","prompt":"Minimalist dark tech poster..."}',
     formatHintEn: 'UTF-8 JSONL with prompt field for batch design image generation',
-    defaultModel: 'inclusionAI/Ming-Image-0.2-Design',
-    defaultQuant: 'bf16',
+    defaultModel: 'Tongyi-MAI/Z-Image-Turbo',
+    defaultQuant: 'fp16',
     icon: ImageIcon,
-    tags: ['Ming-Image-0.2', '海报/PPT', 'L4'],
-    titleZh: 'AI 设计与海报批量生图',
-    titleEn: 'AI Design Image Generation',
-    descZh: '基于 Ming-Image-0.2-Design 批量生成海报、UI 设计与 PPT 视觉配图。',
-    descEn: 'Batch generate posters, UI assets, and PPT visuals with Ming-Image-0.2.',
+    tags: ['Qwen-Image / Z-Image / FLUX / SVG', '海报/UI', 'T4 / L4'],
+    titleZh: 'AI 设计、海报与 SVG 批量生图',
+    titleEn: 'AI Design, Poster & SVG Generation',
+    descZh: '支持 Qwen-Image-2.1、Z-Image-Turbo、FLUX Klein、HiDream、Ming-Image 与 Unlimited-SVG，Turbo 自动 8 步加速。',
+    descEn: 'Batch generate posters, UI visuals, RGBA layers & SVGs with auto 8-step Turbo.',
+  },
+  {
+    template: 'tts-batch',
+    taskType: 'audio',
+    requiresInput: true,
+    expectedInputName: 'texts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 id 与 text 字段，如 {"id":"clip-1","text":"欢迎使用 Colab.casa"}',
+    formatHintEn: 'UTF-8 JSONL with id and text fields for batch neural WAV synthesis',
+    defaultModel: 'Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice',
+    defaultQuant: 'fp16',
+    icon: Waveform,
+    tags: ['Qwen3-TTS / Kokoro-82M', 'WAV', 'T4 / CPU'],
+    titleZh: '神经网络批量语音合成 (TTS)',
+    titleEn: 'Batch Neural Voice Synthesis (TTS)',
+    descZh: '使用 Qwen3-TTS（3 秒克隆 / 多语种）或 Kokoro-82M 批量合成自然配音 WAV 音频。',
+    descEn: 'Synthesize batch WAV narrations via Qwen3-TTS or ultra-light Kokoro-82M.',
   },
   {
     template: 'rerank-batch',
@@ -868,6 +1262,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const [modelFilter, setModelFilter] = useState<string>('all');
   const [gpuFilter, setGpuFilter] = useState<'all' | 't4' | 'l4_only'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [moeEngine, setMoeEngine] = useState<'strata' | 'magnitude'>('strata');
+  const [moePack, setMoePack] = useState<'balanced' | 'compact'>('balanced');
   const step = draft.step;
   const setStep = (s: 1 | 2 | 3) => onDraftChange({ step: s });
   const selectedRecipe = useMemo(
@@ -1012,7 +1408,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 fetch_hf: false,
               }
         );
-      } else if (selectedRecipe.template === 'whisper-transcription') {
+      } else if (
+        selectedRecipe.template === 'whisper-transcription' &&
+        modelId.toLowerCase().includes('whisper')
+      ) {
         const wb = WHISPER_PARAMS_B[whisperSize] ?? 0.8;
         res = await client.estimateModelFit({
           params_b: wb,
@@ -1343,6 +1742,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       let params: Record<string, unknown>;
       if (snapTemplate === 'llm-batch-inference') {
         params = { model_name: snapModelA, quantization: llmQuant };
+      } else if (snapTemplate === 'moe-tiered-inference') {
+        params = { model_name: snapModelA, engine: moeEngine, pack: moePack };
+      } else if (snapTemplate === 'tts-batch') {
+        params = { model_name: snapModelA, voice: 'default', language: locale === 'zh' ? 'zh' : 'auto' };
       } else if (snapTemplate === 'llm-eval-arena') {
         params = { model_a: snapModelA, model_b: snapModelB, quantization: llmQuant };
       } else if (snapTemplate === 'whisper-transcription') {
@@ -1675,6 +2078,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                             ? { whisperSize: 'large-v3' }
                             : {}),
                         });
+                        if (m.template === 'moe-tiered-inference') {
+                          setMoeEngine(m.endpointEngine === 'magnitude' ? 'magnitude' : 'strata');
+                          setMoePack(m.defaultQuant === 'awq-4bit' ? 'compact' : 'balanced');
+                        }
                         setEstimate(null);
                         setEstimateNote(null);
                         setEstimateStale(false);
@@ -1827,7 +2234,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             </div>
 
             <div className="space-y-3">
-              {selectedRecipe.template === 'whisper-transcription' ? (
+              {selectedRecipe.template === 'whisper-transcription' &&
+              modelId.toLowerCase().includes('whisper') ? (
                 <label className="block space-y-1">
                   <span className="block text-xs font-medium text-secondary">
                     {locale === 'zh' ? 'Whisper 模型尺寸' : 'Whisper Model Size'}
@@ -1848,23 +2256,6 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     </select>
                     <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                   </div>
-                </label>
-              ) : selectedRecipe.template === 'ocr-pdf-parsing' ? (
-                <label className="block space-y-1">
-                  <span className="block text-xs font-medium text-secondary">
-                    {locale === 'zh' ? 'PDF 渲染 DPI' : 'PDF Render DPI'}
-                  </span>
-                  <input
-                    type="number"
-                    min={72}
-                    max={300}
-                    value={ocrDpi}
-                    onChange={(e) => {
-                      setOcrDpi(Number(e.target.value) || 150);
-                      invalidateEstimate();
-                    }}
-                    className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                  />
                 </label>
               ) : (
                 <>
@@ -1895,6 +2286,73 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       ))}
                     </datalist>
                   </label>
+
+                  {selectedRecipe.template === 'ocr-pdf-parsing' && (
+                    <label className="block space-y-1">
+                      <span className="block text-xs font-medium text-secondary">
+                        {locale === 'zh' ? 'PDF 渲染 DPI' : 'PDF Render DPI'}
+                      </span>
+                      <input
+                        type="number"
+                        min={72}
+                        max={300}
+                        value={ocrDpi}
+                        onChange={(e) => {
+                          setOcrDpi(Number(e.target.value) || 150);
+                          invalidateEstimate();
+                        }}
+                        className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                      />
+                    </label>
+                  )}
+
+                  {selectedRecipe.template === 'moe-tiered-inference' && (
+                    <div className="grid grid-cols-2 gap-2.5 rounded-md border border-brand-border bg-brand-soft/40 p-2.5">
+                      <label className="block space-y-1">
+                        <span className="block text-[11px] font-medium text-secondary">
+                          {locale === 'zh' ? '分级卸载引擎' : 'Tiered Engine'}
+                        </span>
+                        <div className="relative">
+                          <select
+                            value={moeEngine}
+                            onChange={(e) =>
+                              setMoeEngine(e.target.value as 'strata' | 'magnitude')
+                            }
+                            className="h-8 w-full appearance-none rounded-md border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          >
+                            <option value="strata">Strata (C++/Py)</option>
+                            <option value="magnitude">Magnitude (Rust)</option>
+                          </select>
+                          <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        </div>
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="block text-[11px] font-medium text-secondary">
+                          {locale === 'zh' ? '显存分级包' : 'VRAM Pack'}
+                        </span>
+                        <div className="relative">
+                          <select
+                            value={moePack}
+                            onChange={(e) => {
+                              const nextPack = e.target.value as 'balanced' | 'compact';
+                              setMoePack(nextPack);
+                              onDraftChange({
+                                quant: nextPack === 'compact' ? 'awq-4bit' : 'bf16',
+                                accelerator: nextPack === 'compact' ? 'T4' : 'L4',
+                                acceleratorTouched: false,
+                              });
+                              invalidateEstimate();
+                            }}
+                            className="h-8 w-full appearance-none rounded-md border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          >
+                            <option value="balanced">Balanced (22.6GB · L4)</option>
+                            <option value="compact">Compact (11.5GB · T4)</option>
+                          </select>
+                          <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        </div>
+                      </label>
+                    </div>
+                  )}
 
                   {selectedRecipe.template === 'llm-eval-arena' && (
                     <label className="block space-y-1">
@@ -2021,6 +2479,9 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         id: slug,
                         name: featured?.shortName ?? modelId.split('/').pop() ?? 'Model Endpoint',
                         capability: cap,
+                        engine:
+                          featured?.endpointEngine ??
+                          (selectedRecipe.template === 'moe-tiered-inference' ? moeEngine : 'auto'),
                         model_name: modelId,
                         quantization: quant === 'awq-4bit' ? 'awq' : quant,
                         accelerator,

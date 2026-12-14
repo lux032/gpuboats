@@ -24,7 +24,7 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 def test_template_registry_and_security_guards() -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
     count = reg.reload()
-    assert count == 10
+    assert count == 12
     names = {t.name for t in reg.list_templates()}
     assert names == {
         "gpu-smoke-test",
@@ -37,6 +37,8 @@ def test_template_registry_and_security_guards() -> None:
         "llm-eval-arena",
         "translation-batch",
         "image-design-gen",
+        "moe-tiered-inference",
+        "tts-batch",
     }
 
     emb = reg.get("embedding-batch")
@@ -64,6 +66,20 @@ def test_template_registry_and_security_guards() -> None:
     assert rerank is not None
     rerank.validate_params({"model_name": "BAAI/bge-reranker-v2-m3", "top_k": 5})
 
+    # Tiered MoE (Strata / Magnitude) & TTS templates validation
+    moe = reg.get("moe-tiered-inference")
+    assert moe is not None
+    moe.validate_params(
+        {
+            "model_name": "strata-engine/Qwen4-35B-A3B-Strata",
+            "engine": "strata",
+            "pack": "balanced",
+        }
+    )
+    tts = reg.get("tts-batch")
+    assert tts is not None
+    tts.validate_params({"model_name": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "voice": "default"})
+
 
 def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) -> None:
     admin_key = "cc_p2admin0_supersecretbootstrapkey999999"
@@ -85,7 +101,7 @@ def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) ->
         # 1. List templates via REST
         r_tpls = client.get("/api/v1/templates", headers=hdr)
         assert r_tpls.status_code == 200
-        assert len(r_tpls.json()) == 10
+        assert len(r_tpls.json()) == 12
 
         # 2. Create account
         assert (

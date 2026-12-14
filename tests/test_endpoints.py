@@ -187,3 +187,56 @@ async def test_endpoint_respects_gpu_kill_switch(tmp_path: Path) -> None:
             )
             assert resp.status_code == 503
             assert resp.json()["error_code"] == "GPU_KILL_SWITCH_ACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_strata_and_magnitude_tiered_endpoint_support(tmp_path: Path) -> None:
+    from colab_casa.endpoints import _build_remote_worker_script
+
+    admin_key = "cc_admin_ep_strata_0001"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            admin_h = {"Authorization": f"Bearer {admin_key}"}
+            await client.post(
+                "/api/v1/accounts",
+                headers=admin_h,
+                json={"id": "acc-s", "label": "Mock", "provider": "colab"},
+            )
+            created = await client.post(
+                "/api/v1/endpoints",
+                headers=admin_h,
+                json={
+                    "id": "ep-qwen4-strata",
+                    "name": "Qwen4-35B-A3B (Strata L4)",
+                    "capability": "llm",
+                    "engine": "strata",
+                    "account_id": "acc-s",
+                    "model_name": "strata-engine/Qwen4-35B-A3B-Strata",
+                    "quantization": "bf16",
+                    "accelerator": "L4",
+                },
+            )
+            assert created.status_code == 201
+            assert created.json()["engine"] == "strata"
+
+            ep_rec = await app.state.services.storage.get_endpoint("ep-qwen4-strata")
+            assert ep_rec is not None
+            script = _build_remote_worker_script(ep_rec)
+            assert 'ENGINE = "strata"' in script
+            assert "127.0.0.1:8080/v1" in script
+
+            chat = await client.post(
+                "/api/v1/endpoints/ep-qwen4-strata/chat/completions",
+                headers=admin_h,
+                json={"messages": [{"role": "user", "content": "hello tiered moe"}]},
+            )
+            assert chat.status_code == 200
+            assert chat.json()["choices"][0]["message"]["role"] == "assistant"

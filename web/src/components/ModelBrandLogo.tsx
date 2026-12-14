@@ -1,21 +1,30 @@
 import React from 'react';
 import ai2Logo from '../assets/logos/ai2-color.svg';
 import baaiLogo from '../assets/logos/baai.svg';
+import baiduLogo from '../assets/logos/baidu-color.svg';
+import cohereLogo from '../assets/logos/cohere-color.svg';
+import deepseekLogo from '../assets/logos/deepseek-color.svg';
+import fluxLogo from '../assets/logos/flux.svg';
 import gemmaLogo from '../assets/logos/gemma-color.svg';
+import hidreamLogo from '../assets/logos/hidream.webp';
 import huggingfaceLogo from '../assets/logos/huggingface-color.svg';
 import hunyuanLogo from '../assets/logos/hunyuan-color.svg';
 import ibmLogo from '../assets/logos/ibm.svg';
 import jinaLogo from '../assets/logos/jina-color.svg';
+import kokoroLogo from '../assets/logos/kokoro.webp';
 import lingLogo from '../assets/logos/ling-color.svg';
 import liquidLogo from '../assets/logos/liquid.svg';
 import microsoftLogo from '../assets/logos/microsoft-color.svg';
 import mistralLogo from '../assets/logos/mistral-color.svg';
+import nanbeigeLogo from '../assets/logos/nanbeige.webp';
 import openaiLogo from '../assets/logos/openai.svg';
 import openbmbLogo from '../assets/logos/openbmb-color.svg';
 import perplexityLogo from '../assets/logos/perplexity-color.svg';
 import qwenLogo from '../assets/logos/qwen-color.svg';
 import sensenovaLogo from '../assets/logos/sensenova-color.svg';
 import smollmLogo from '../assets/logos/smollm.webp';
+import thinkingMachinesLogo from '../assets/logos/thinkingmachines.webp';
+import zhipuLogo from '../assets/logos/zhipu-color.svg';
 
 export type ModelLogoKey =
   | 'gemma'
@@ -34,6 +43,15 @@ export type ModelLogoKey =
   | 'ai2'
   | 'ling'
   | 'openai'
+  | 'flux'
+  | 'zhipu'
+  | 'deepseek'
+  | 'cohere'
+  | 'baidu'
+  | 'hidream'
+  | 'nanbeige'
+  | 'thinkingmachines'
+  | 'kokoro'
   | 'huggingface';
 
 interface LogoSpec {
@@ -61,13 +79,29 @@ const LOGO_MAP: Record<ModelLogoKey, LogoSpec> = {
   ai2: { src: ai2Logo, alt: 'AllenAI Molmo' },
   ling: { src: lingLogo, alt: 'Ant inclusionAI Ming', blueLift: true },
   openai: { src: openaiLogo, alt: 'OpenAI Whisper', mono: true },
+  flux: { src: fluxLogo, alt: 'Black Forest Labs FLUX', mono: true },
+  zhipu: { src: zhipuLogo, alt: 'Zhipu AI GLM', blueLift: true },
+  deepseek: { src: deepseekLogo, alt: 'DeepSeek' },
+  cohere: { src: cohereLogo, alt: 'Cohere' },
+  baidu: { src: baiduLogo, alt: 'Baidu', blueLift: true },
+  hidream: { src: hidreamLogo, alt: 'HiDream-ai', fullBleed: true },
+  nanbeige: { src: nanbeigeLogo, alt: 'Nanbeige', fullBleed: true },
+  thinkingmachines: {
+    src: thinkingMachinesLogo,
+    alt: 'Thinking Machines',
+    fullBleed: true,
+    mono: true,
+  },
+  kokoro: { src: kokoroLogo, alt: 'hexgrad Kokoro', fullBleed: true },
   huggingface: { src: huggingfaceLogo, alt: 'Hugging Face' },
 };
 
 export function resolveLogoKeyForModelId(modelId: string): ModelLogoKey {
   const lower = modelId.trim().toLowerCase();
   if (lower.includes('gemma')) return 'gemma';
-  if (lower.includes('qwen')) return 'qwen';
+  if (lower.includes('qwen') || lower.startsWith('tongyi-mai/') || lower.includes('z-image')) {
+    return 'qwen';
+  }
   if (lower.includes('hy-mt') || lower.includes('hunyuan') || lower.startsWith('tencent/')) {
     return 'hunyuan';
   }
@@ -84,6 +118,15 @@ export function resolveLogoKeyForModelId(modelId: string): ModelLogoKey {
   if (lower.includes('molmo') || lower.startsWith('allenai/')) return 'ai2';
   if (lower.includes('ming-') || lower.startsWith('inclusionai/')) return 'ling';
   if (lower.includes('whisper')) return 'openai';
+  if (lower.includes('flux') || lower.startsWith('black-forest-labs/')) return 'flux';
+  if (lower.startsWith('zai-org/') || lower.includes('glm-')) return 'zhipu';
+  if (lower.includes('deepseek')) return 'deepseek';
+  if (lower.includes('cohere')) return 'cohere';
+  if (lower.startsWith('baidu/') || lower.includes('unlimited-svg')) return 'baidu';
+  if (lower.includes('hidream')) return 'hidream';
+  if (lower.includes('nanbeige')) return 'nanbeige';
+  if (lower.startsWith('thinkingmachines/') || lower.includes('inkling')) return 'thinkingmachines';
+  if (lower.includes('kokoro') || lower.startsWith('hexgrad/')) return 'kokoro';
   return 'huggingface';
 }
 
@@ -134,7 +177,7 @@ export const ModelBrandLogo: React.FC<ModelBrandLogoProps> = ({
         decoding="async"
         className={
           spec.fullBleed
-            ? 'h-full w-full object-cover'
+            ? `h-full w-full object-cover ${filterClass}`
             : `${IMG_SIZE[size]} object-contain ${filterClass}`
         }
       />

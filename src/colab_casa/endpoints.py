@@ -61,16 +61,28 @@ class EndpointError(Exception):
         self.retry_after = retry_after
 
 
+def _resolve_endpoint_engine(ep: ModelEndpointRecord) -> str:
+    if ep.engine != "auto":
+        return ep.engine
+    low = ep.model_name.lower()
+    if "strata" in low or "qwen4-35b-a3b" in low:
+        return "strata"
+    if "magnitude" in low:
+        return "magnitude"
+    return "vllm"
+
+
 def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
     """Generate a loopback-only (127.0.0.1) model worker script for Managed Runtime."""
     model_json = json.dumps(ep.model_name)
     rev_json = json.dumps(ep.model_revision)
     quant_json = json.dumps(ep.quantization)
     cap_json = json.dumps(ep.capability)
+    engine_json = json.dumps(_resolve_endpoint_engine(ep))
     port = ep.worker_port
     lines = [
         '"""Colab.casa ephemeral loopback-only model worker (never binds 0.0.0.0)."""',
-        "import json, subprocess, sys, time",
+        "import json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.request",
         "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
         "from pathlib import Path",
         "",
@@ -81,15 +93,41 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "TOKEN_FILE.unlink(missing_ok=True)",
         "",
         f"CAPABILITY = {cap_json}",
+        f"ENGINE = {engine_json}",
         f"MODEL_NAME = {model_json}",
         f"MODEL_REV = {rev_json}",
         f"QUANT = {quant_json}",
         f"PORT = {port}",
         "_model = None",
+        "_engine_proc = None",
+        "_engine_base_url = None",
+        "",
+        "def _ensure_tiered_binary(name):",
+        "    existing = shutil.which(name)",
+        "    if existing:",
+        "        return existing",
+        "    installer_url = (",
+        "        'https://github.com/Niko1221/Strata/releases/latest/download/install.sh'",
+        "        if name == 'strata' else 'https://magnitude.dev/install.sh'",
+        "    )",
+        "    with tempfile.NamedTemporaryFile(suffix='.sh', delete=False) as tf:",
+        "        ipath = tf.name",
+        "    try:",
+        "        req = urllib.request.Request(installer_url, headers={'User-Agent': 'colab-casa'})",
+        "        with urllib.request.urlopen(req, timeout=60) as resp:",
+        "            Path(ipath).write_bytes(resp.read())",
+        "        subprocess.run(['sh', ipath], check=True)",
+        "    finally:",
+        "        Path(ipath).unlink(missing_ok=True)",
+        "    for cand in (shutil.which(name), str(Path.home() / '.local/bin' / name),",
+        "                 str(Path.home() / '.cargo/bin' / name), f'/usr/local/bin/{name}'):",
+        "        if cand and Path(cand).exists():",
+        "            return cand",
+        "    raise RuntimeError(f'Missing {name} binary after install')",
         "",
         "def _load_model():",
-        "    global _model",
-        "    if _model is not None:",
+        "    global _model, _engine_proc, _engine_base_url",
+        "    if _model is not None or _engine_base_url is not None:",
         "        return _model",
         "    if CAPABILITY in ('embedding', 'rerank'):",
         "        try:",
@@ -111,6 +149,29 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "            _model = CrossEncoder(",
         "                MODEL_NAME, revision=MODEL_REV, device=dev, trust_remote_code=False",
         "            )",
+        "    elif ENGINE in ('strata', 'magnitude'):",
+        "        binary = _ensure_tiered_binary(ENGINE)",
+        "        if ENGINE == 'strata':",
+        "            pack = 'compact' if QUANT == 'awq' else 'balanced'",
+        "            cmd = [binary, 'serve', '--host', '127.0.0.1', '--port', '8080',",
+        "                   '--model', MODEL_NAME, '--pack', pack]",
+        "            health_url = 'http://127.0.0.1:8080/health'",
+        "            _engine_base_url = 'http://127.0.0.1:8080/v1'",
+        "        else:",
+        "            cmd = [binary, 'serve', '--model', MODEL_NAME]",
+        "            health_url = 'http://127.0.0.1:10100/inference/v1/models'",
+        "            _engine_base_url = 'http://127.0.0.1:10100/inference/v1'",
+        "        _engine_proc = subprocess.Popen(cmd, start_new_session=True)",
+        "        deadline = time.time() + 420",
+        "        while time.time() < deadline:",
+        "            try:",
+        "                with urllib.request.urlopen(health_url, timeout=3) as r:",
+        "                    if r.status == 200:",
+        "                        break",
+        "            except Exception:",
+        "                time.sleep(1.5)",
+        "        else:",
+        "            raise TimeoutError(f'{ENGINE} loopback server did not become ready')",
         "    else:",
         "        try:",
         "            import vllm",
@@ -140,7 +201,7 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "            self._send(403, {'error': 'forbidden'})",
         "            return",
         "        if self.path == '/healthz':",
-        "            self._send(200, {'status': 'ok', 'model': MODEL_NAME})",
+        "            self._send(200, {'status': 'ok', 'model': MODEL_NAME, 'engine': ENGINE})",
         "            return",
         "        self._send(404, {'error': 'not_found'})",
         "    def do_POST(self):",
@@ -177,6 +238,22 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "            self._send(200, {'model': MODEL_NAME, 'results': results})",
         "            return",
         "        if self.path == '/chat/completions':",
+        "            if _engine_base_url is not None:",
+        "                payload = json.dumps({",
+        "                    'model': MODEL_NAME,",
+        "                    'messages': body['messages'],",
+        "                    'max_tokens': int(body.get('max_tokens', 512)),",
+        "                    'temperature': float(body.get('temperature', 0.7)),",
+        "                }).encode('utf-8')",
+        "                req = urllib.request.Request(",
+        "                    f'{_engine_base_url}/chat/completions',",
+        "                    data=payload,",
+        "                    headers={'Content-Type': 'application/json'},",
+        "                    method='POST',",
+        "                )",
+        "                with urllib.request.urlopen(req, timeout=300) as resp:",
+        "                    self._send(200, json.loads(resp.read().decode('utf-8')))",
+        "                return",
         "            from vllm import SamplingParams",
         "            msgs = body['messages']",
         "            prompt = '\\n'.join(f\"{x['role']}: {x['content']}\" for x in msgs)",
@@ -205,7 +282,14 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "",
         "_load_model()",
         "srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)",
-        "srv.serve_forever()",
+        "try:",
+        "    srv.serve_forever()",
+        "finally:",
+        "    if _engine_proc is not None:",
+        "        try:",
+        "            os.killpg(os.getpgid(_engine_proc.pid), signal.SIGTERM)",
+        "        except Exception:",
+        "            _engine_proc.terminate()",
     ]
     return "\n".join(lines) + "\n"
 

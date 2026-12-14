@@ -24,20 +24,65 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 @pytest.mark.asyncio
 async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
     presets = list_model_presets()
-    assert len(presets) >= 28
+    assert len(presets) >= 48
     preset_ids = {p.id for p in presets}
     for required_id in (
         "BAAI/bge-m3",
         "google/embeddinggemma-2",
+        "mistralai/Mistral-Multimodal-Embed-1B",
         "LiquidAI/LFM3-1.7B",
         "microsoft/Phi-4-mini-instruct",
         "HuggingFaceTB/SmolLM3-3B",
         "mistralai/Ministral-3-8B-Instruct-2512",
+        "strata-engine/Qwen4-35B-A3B-Strata",
+        "Nanbeige/Nanbeige4.3-3B",
+        "openbmb/MiniCPM5-15B-A2.5B",
+        "thinkingmachines/Inkling-2-Mini",
         "tencent/Hy-MT3-7B",
+        "Qwen/Qwen-Image-2.1",
+        "Qwen/Qwen-Image-2.1-Turbo",
+        "Tongyi-MAI/Z-Image-Turbo",
+        "black-forest-labs/FLUX.2-klein-4B",
+        "black-forest-labs/flux-3-image-klein",
+        "HiDream-ai/HiDream-O1-Image",
+        "zai-org/GLM-Image",
         "inclusionAI/Ming-Image-0.2-Design",
+        "inclusionAI/Ming-Image-0.2-Design-Layer",
+        "baidu/Unlimited-SVG",
+        "zai-org/GLM-OCR",
+        "deepseek-ai/DeepSeek-OCR-2",
+        "CohereLabs/cohere-transcribe-2.0",
+        "Qwen/Qwen3-ASR-1.7B",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "hexgrad/Kokoro-82M",
         "Systran/faster-whisper-large-v3",
     ):
         assert required_id in preset_ids
+
+    # Strata/Magnitude tiered offload check: Qwen4-35B-A3B fits T4 (Compact) and L4 (Balanced)
+    res_q4_compact = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="strata-engine/Qwen4-35B-A3B-Strata",
+            quantization="awq-4bit",
+            task_type="llm",
+            estimated_minutes=30,
+            fetch_hf=False,
+        )
+    )
+    assert res_q4_compact.total_vram_gb == 11.49
+    assert res_q4_compact.recommended_accelerator == "T4"
+
+    res_q4_balanced = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="Qwen/Qwen4-35B-A3B",
+            quantization="bf16",
+            task_type="llm",
+            estimated_minutes=30,
+            fetch_hf=False,
+        )
+    )
+    assert res_q4_balanced.total_vram_gb == 22.64
+    assert res_q4_balanced.recommended_accelerator == "L4"
 
     # 1. Preset embedding model fits T4 easily
     res_emb = await estimate_model_fit(
@@ -127,7 +172,7 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
 
 def test_v0_2_llm_recipes_and_rest_estimator_endpoints(tmp_path: Path) -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
-    assert reg.reload() == 10
+    assert reg.reload() == 12
     assert reg.get("translation-batch") is not None
     assert reg.get("image-design-gen") is not None
 

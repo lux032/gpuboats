@@ -69,9 +69,21 @@ const ENDPOINT_PRESETS = [
     max_daily_cu: 8.0,
   },
   {
+    id: 'ep-qwen4-35b-strata',
+    name: 'Qwen4-35B-A3B Strata (L4)',
+    capability: 'llm' as const,
+    engine: 'strata' as const,
+    model_name: 'strata-engine/Qwen4-35B-A3B-Strata',
+    quantization: 'bf16',
+    accelerator: 'L4',
+    idle_ttl_seconds: 600,
+    max_daily_cu: 10.0,
+  },
+  {
     id: 'ep-qwen38-27b',
     name: 'Qwen3.8-27B (L4)',
     capability: 'llm' as const,
+    engine: 'auto' as const,
     model_name: 'Qwen/Qwen3.8-27B',
     quantization: 'awq',
     accelerator: 'L4',
@@ -115,6 +127,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [epId, setEpId] = useState('ep-embeddinggemma-2');
   const [epName, setEpName] = useState('EmbeddingGemma 2 (T4)');
   const [capability, setCapability] = useState<'embedding' | 'rerank' | 'llm'>('embedding');
+  const [engine, setEngine] = useState<'auto' | 'vllm' | 'strata' | 'magnitude'>('auto');
   const [accountId, setAccountId] = useState(accounts[0]?.id ?? '');
   const [modelName, setModelName] = useState('google/embeddinggemma-2');
   const [quantization, setQuantization] = useState('fp16');
@@ -127,6 +140,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setEpId(prefill.id);
     setEpName(prefill.name);
     setCapability(prefill.capability);
+    setEngine(prefill.engine ?? 'auto');
     setModelName(prefill.model_name);
     setQuantization(prefill.quantization);
     setAccelerator(prefill.accelerator);
@@ -162,6 +176,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         id: epId.trim(),
         name: epName.trim(),
         capability,
+        engine,
         account_id: activeAcc,
         model_name: modelName.trim(),
         quantization,
@@ -239,6 +254,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   setEpId(p.id);
                   setEpName(p.name);
                   setCapability(p.capability);
+                  setEngine('engine' in p && p.engine ? p.engine : 'auto');
                   setModelName(p.model_name);
                   setQuantization(p.quantization);
                   setAccelerator(p.accelerator);
@@ -340,12 +356,12 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-xs font-medium text-secondary">GPU / Quant</span>
-                <div className="grid grid-cols-2 gap-1.5">
+                <span className="text-xs font-medium text-secondary">GPU / Quant / Engine</span>
+                <div className="grid grid-cols-3 gap-1.5">
                   <select
                     value={accelerator}
                     onChange={(e) => setAccelerator(e.target.value)}
-                    className="h-8 rounded-md border border-hairline bg-canvas px-2 font-mono text-xs text-ink"
+                    className="h-8 rounded-md border border-hairline bg-canvas px-1.5 font-mono text-xs text-ink"
                   >
                     {['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'].map((g) => (
                       <option key={g} value={g}>
@@ -356,13 +372,25 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   <select
                     value={quantization}
                     onChange={(e) => setQuantization(e.target.value)}
-                    className="h-8 rounded-md border border-hairline bg-canvas px-2 font-mono text-xs text-ink"
+                    className="h-8 rounded-md border border-hairline bg-canvas px-1.5 font-mono text-xs text-ink"
                   >
                     {['auto', 'fp16', 'bf16', 'awq', 'fp8'].map((q) => (
                       <option key={q} value={q}>
                         {q}
                       </option>
                     ))}
+                  </select>
+                  <select
+                    value={engine}
+                    onChange={(e) =>
+                      setEngine(e.target.value as 'auto' | 'vllm' | 'strata' | 'magnitude')
+                    }
+                    className="h-8 rounded-md border border-hairline bg-canvas px-1.5 font-mono text-xs text-ink"
+                  >
+                    <option value="auto">auto</option>
+                    <option value="vllm">vllm</option>
+                    <option value="strata">strata</option>
+                    <option value="magnitude">magnitude</option>
                   </select>
                 </div>
               </label>
@@ -444,6 +472,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           {ep.id}
                         </span>
                         <Badge tone="brand">{ep.capability}</Badge>
+                        {ep.engine && ep.engine !== 'auto' && (
+                          <Badge tone="neutral">{ep.engine}</Badge>
+                        )}
                         <Badge tone={endpointTone(ep.state)} mono={false}>
                           {formatEndpointState(ep.state, locale)}
                         </Badge>

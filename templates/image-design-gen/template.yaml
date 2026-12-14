@@ -1,6 +1,6 @@
 name: image-design-gen
 version: "1.0.0"
-description: Batch design & poster image generation via Ming-Image-0.2-Design / Qwen-Image on L4/A100.
+description: Batch design, poster, SVG & image generation via Qwen-Image-2.1, Z-Image-Turbo, FLUX Klein, HiDream, GLM-Image & Ming-Image.
 entrypoint: run.py
 recommended_accelerators:
   - L4

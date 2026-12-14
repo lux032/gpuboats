@@ -1,0 +1,58 @@
+name: moe-tiered-inference
+version: "1.0.0"
+description: Tiered VRAM + RAM + SSD MoE batch inference via Strata or Magnitude (e.g. Qwen4-35B-A3B on L4 / T4 High-RAM).
+entrypoint: run.py
+recommended_accelerators:
+  - L4
+  - T4
+  - A100
+  - G4
+default_timeout_seconds: 1200
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+  G4: 10.50
+  H100: 22.00
+inputs:
+  - filename: prompts.jsonl
+    remote_path: /content/prompts.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: responses.jsonl
+    remote_path: /content/responses.jsonl
+parameters:
+  type: object
+  required:
+    - model_name
+  properties:
+    model_name:
+      type: string
+      minLength: 3
+      maxLength: 200
+      default: "strata-engine/Qwen4-35B-A3B-Strata"
+    engine:
+      type: string
+      enum: ["strata", "magnitude"]
+      default: "strata"
+    pack:
+      type: string
+      enum: ["balanced", "compact", "ultra"]
+      default: "balanced"
+    max_tokens:
+      type: integer
+      minimum: 16
+      maximum: 8192
+      default: 512
+    temperature:
+      type: number
+      minimum: 0.0
+      maximum: 2.0
+      default: 0.3
+    system_prompt:
+      type: string
+      maxLength: 2000
+      default: ""
+  additionalProperties: false

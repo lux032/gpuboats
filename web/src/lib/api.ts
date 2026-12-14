@@ -182,6 +182,7 @@ export interface ModelEndpointRecord {
   id: string;
   name: string;
   capability: 'embedding' | 'rerank' | 'llm';
+  engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
   account_id: string;
   model_name: string;
   model_revision: string | null;
@@ -573,6 +574,7 @@ export class ApiClient {
     id: string;
     name: string;
     capability: 'embedding' | 'rerank' | 'llm';
+    engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
     account_id: string;
     model_name: string;
     quantization: string;
