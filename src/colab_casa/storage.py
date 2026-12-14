@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -221,6 +222,11 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     updated_at INTEGER NOT NULL,
     UNIQUE(account_id, name)
 );
+
+CREATE TABLE IF NOT EXISTS control_plane_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -243,6 +249,10 @@ class IdempotencyConflictError(Exception):
 
 class LeaseLostError(Exception):
     """Raised when a worker loses lease ownership or its lease expired."""
+
+
+class MonthlyBudgetExceededError(Exception):
+    """Raised when a new job would exceed the account's monthly CU cap."""
 
 
 class Storage:
@@ -273,8 +283,52 @@ class Storage:
             await conn.execute(
                 "ALTER TABLE model_endpoints ADD COLUMN engine TEXT NOT NULL DEFAULT 'auto'"
             )
+        cur2 = await conn.execute("PRAGMA table_info(usage_snapshots)")
+        us_cols = {str(r[1]) for r in await cur2.fetchall()}
+        await cur2.close()
+        if "billing_unit" not in us_cols:
+            await conn.execute(
+                "ALTER TABLE usage_snapshots ADD COLUMN billing_unit TEXT NOT NULL DEFAULT 'CU'"
+            )
+        if "voucher_balance" not in us_cols:
+            await conn.execute(
+                "ALTER TABLE usage_snapshots ADD COLUMN voucher_balance REAL"
+            )
+        cur3 = await conn.execute("PRAGMA table_info(accounts)")
+        acc_cols = {str(r[1]) for r in await cur3.fetchall()}
+        await cur3.close()
+        if "billing_unit" not in acc_cols:
+            await conn.execute("ALTER TABLE accounts ADD COLUMN billing_unit TEXT")
+        if "voucher_balance" not in acc_cols:
+            await conn.execute("ALTER TABLE accounts ADD COLUMN voucher_balance REAL")
         await conn.commit()
         self._conn = conn
+
+    async def get_or_create_installation_id(self) -> str:
+        """Return a stable 8-hex installation identifier persisted in SQLite."""
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT value FROM control_plane_meta WHERE key = 'installation_id'"
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is not None and str(row[0]).strip():
+            return str(row[0]).strip()
+        async with self._write_lock:
+            cur2 = await conn.execute(
+                "SELECT value FROM control_plane_meta WHERE key = 'installation_id'"
+            )
+            row2 = await cur2.fetchone()
+            await cur2.close()
+            if row2 is not None and str(row2[0]).strip():
+                return str(row2[0]).strip()
+            inst_id = secrets.token_hex(4)
+            await conn.execute(
+                "INSERT INTO control_plane_meta (key, value) VALUES ('installation_id', ?)",
+                (inst_id,),
+            )
+            await conn.commit()
+            return inst_id
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -306,11 +360,22 @@ class Storage:
         assert acc is not None
         return acc
 
+    async def delete_account(self, account_id: str) -> bool:
+        """Delete an account row (used to roll back failed credential vault writes)."""
+        conn = self._require_conn()
+        async with self._write_lock:
+            cur = await conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            deleted = cur.rowcount > 0
+            await cur.close()
+            await conn.commit()
+        return deleted
+
     async def get_account(self, account_id: str) -> AccountRecord | None:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at
+            SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at,
+                   billing_unit, voucher_balance
             FROM accounts WHERE id = ?
             """,
             (account_id,),
@@ -323,7 +388,8 @@ class Storage:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at
+            SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at,
+                   billing_unit, voucher_balance
             FROM accounts ORDER BY created_at ASC
             """
         )
@@ -338,6 +404,7 @@ class Storage:
         status: AccountStatus | None = None,
         email: str | None = None,
         cu_balance: float | None = None,
+        billing_unit: str | None = None,
     ) -> bool:
         conn = self._require_conn()
         async with self._write_lock:
@@ -346,11 +413,18 @@ class Storage:
                 UPDATE accounts
                 SET status = COALESCE(?, status),
                     email = COALESCE(?, email),
-                    cu_balance = COALESCE(?, cu_balance)
+                    cu_balance = COALESCE(?, cu_balance),
+                    billing_unit = COALESCE(?, billing_unit)
                 WHERE id = ?
                 RETURNING id
                 """,
-                (status.value if status is not None else None, email, cu_balance, account_id),
+                (
+                    status.value if status is not None else None,
+                    email,
+                    cu_balance,
+                    billing_unit,
+                    account_id,
+                ),
             )
             row = await cur.fetchone()
             await cur.close()
@@ -366,6 +440,8 @@ class Storage:
         cu_balance: float,
         usage_rate_per_hr: float,
         active_assignments: int,
+        billing_unit: str = "CU",
+        voucher_balance: float | None = None,
     ) -> UsageSnapshot:
         conn = self._require_conn()
         ts = now_ms()
@@ -373,18 +449,31 @@ class Storage:
             cur = await conn.execute(
                 """
                 INSERT INTO usage_snapshots (
-                    account_id, cu_balance, usage_rate_per_hr, active_assignments, sampled_at
+                    account_id, cu_balance, usage_rate_per_hr, active_assignments,
+                    sampled_at, billing_unit, voucher_balance
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """,
-                (account_id, cu_balance, usage_rate_per_hr, active_assignments, ts),
+                (
+                    account_id,
+                    cu_balance,
+                    usage_rate_per_hr,
+                    active_assignments,
+                    ts,
+                    billing_unit,
+                    voucher_balance,
+                ),
             )
             row = await cur.fetchone()
             await cur.close()
             await conn.execute(
-                "UPDATE accounts SET cu_balance = ? WHERE id = ?",
-                (cu_balance, account_id),
+                """
+                UPDATE accounts
+                SET cu_balance = ?, billing_unit = ?, voucher_balance = ?
+                WHERE id = ?
+                """,
+                (cu_balance, billing_unit, voucher_balance, account_id),
             )
             await conn.commit()
         return UsageSnapshot(
@@ -394,13 +483,16 @@ class Storage:
             usage_rate_per_hr=usage_rate_per_hr,
             active_assignments=active_assignments,
             sampled_at=ts,
+            billing_unit=billing_unit,
+            voucher_balance=voucher_balance,
         )
 
     async def latest_usage_snapshot(self, account_id: str) -> UsageSnapshot | None:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT id, account_id, cu_balance, usage_rate_per_hr, active_assignments, sampled_at
+            SELECT id, account_id, cu_balance, usage_rate_per_hr, active_assignments,
+                   sampled_at, billing_unit, voucher_balance
             FROM usage_snapshots
             WHERE account_id = ?
             ORDER BY sampled_at DESC
@@ -419,6 +511,8 @@ class Storage:
             usage_rate_per_hr=float(row[3]),
             active_assignments=int(row[4]),
             sampled_at=int(row[5]),
+            billing_unit=str(row[6]) if row[6] is not None else "CU",
+            voucher_balance=float(row[7]) if row[7] is not None else None,
         )
 
     # --- Jobs ---
@@ -448,6 +542,51 @@ class Storage:
         p_json = json.dumps(payload, sort_keys=True)
 
         async with self._write_lock:
+            existing_cur = await conn.execute(
+                """
+                SELECT id, payload_hash FROM jobs
+                WHERE account_id = ? AND idempotency_key = ?
+                """,
+                (account_id, idempotency_key),
+            )
+            existing = await existing_cur.fetchone()
+            await existing_cur.close()
+            if existing is not None:
+                existing_id, existing_hash = str(existing[0]), str(existing[1])
+                if existing_hash != p_hash:
+                    raise IdempotencyConflictError(
+                        f"idempotency_key={idempotency_key!r} reused with different payload"
+                    )
+                existing_job = await self.get_job(existing_id)
+                assert existing_job is not None
+                return existing_job, False
+
+            acc_cur = await conn.execute(
+                "SELECT max_monthly_cu FROM accounts WHERE id = ?",
+                (account_id,),
+            )
+            acc_row = await acc_cur.fetchone()
+            await acc_cur.close()
+            if acc_row is not None and acc_row[0] is not None:
+                cap = float(acc_row[0])
+                since_ms = ts - 30 * 86_400 * 1000
+                sum_cur = await conn.execute(
+                    """
+                    SELECT COALESCE(SUM(estimated_cu), 0.0)
+                    FROM jobs
+                    WHERE account_id = ? AND created_at >= ? AND status != 'cancelled'
+                    """,
+                    (account_id, since_ms),
+                )
+                sum_row = await sum_cur.fetchone()
+                await sum_cur.close()
+                used = float(sum_row[0]) if sum_row is not None else 0.0
+                if used + estimated_cu > cap:
+                    raise MonthlyBudgetExceededError(
+                        f"Account '{account_id}' monthly estimated CU "
+                        f"({used:.2f} + {estimated_cu:.2f}) exceeds max_monthly_cu ({cap:.2f})"
+                    )
+
             cur = await conn.execute(
                 """
                 INSERT INTO jobs (
@@ -488,12 +627,12 @@ class Storage:
                 """,
                 (account_id, idempotency_key),
             )
-            existing = await cur2.fetchone()
+            existing2 = await cur2.fetchone()
             await cur2.close()
             await conn.commit()
-            if existing is None:
+            if existing2 is None:
                 raise RuntimeError("Idempotent lookup failed after ON CONFLICT")
-            existing_id, existing_hash = str(existing[0]), str(existing[1])
+            existing_id, existing_hash = str(existing2[0]), str(existing2[1])
             if existing_hash != p_hash:
                 raise IdempotencyConflictError(
                     f"idempotency_key={idempotency_key!r} reused with different payload"
@@ -1689,10 +1828,20 @@ class Storage:
         await cur.close()
         return self._row_to_endpoint(row) if row is not None else None
 
-    async def delete_endpoint(self, endpoint_id: str) -> bool:
+    async def delete_endpoint_if_clean(self, endpoint_id: str) -> bool:
+        """Delete an endpoint row only if it has no active or lingering runtime."""
         async with self._write_lock:
             conn = self._require_conn()
-            cur = await conn.execute("DELETE FROM model_endpoints WHERE id = ?", (endpoint_id,))
+            cur = await conn.execute(
+                """
+                DELETE FROM model_endpoints
+                WHERE id = ?
+                  AND state IN ('sleeping', 'error')
+                  AND provider_runtime_id IS NULL
+                  AND session_name IS NULL
+                """,
+                (endpoint_id,),
+            )
             deleted = cur.rowcount > 0
             await cur.close()
             await conn.commit()
@@ -1809,6 +1958,145 @@ class Storage:
             await conn.commit()
         return float(row[0]) if row is not None else 0.0
 
+    async def atomic_try_start_endpoint_wake(
+        self,
+        endpoint_id: str,
+        *,
+        session_name: str,
+        max_per_account: int,
+        max_total: int,
+    ) -> tuple[str, ModelEndpointRecord | None]:
+        """Atomically verify account/global capacity & reserve a warming slot in SQLite.
+
+        Returns one of:
+        - ("warm", ep): already warm with active runtime
+        - ("reserved", ep): atomically transitioned to warming with bumped lease_epoch
+        - ("not_found", None)
+        - ("account_not_active", ep)
+        - ("cleanup_pending", ep): endpoint still has an unconfirmed provider_runtime_id
+        - ("account_capacity", ep)
+        - ("global_capacity", ep)
+        """
+        now = now_ms()
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                SELECT id, name, capability, engine, account_id, model_name, model_revision,
+                       quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                       max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                       provider_runtime_id, session_name, worker_port, warmed_at,
+                       last_invoked_at, last_health_at, health_failures, last_error,
+                       created_at, updated_at
+                FROM model_endpoints
+                WHERE id = ?
+                """,
+                (endpoint_id,),
+            )
+            ep_row = await cur.fetchone()
+            await cur.close()
+            if ep_row is None:
+                return ("not_found", None)
+            ep = self._row_to_endpoint(ep_row)
+            if ep.state == "warm" and ep.provider_runtime_id:
+                return ("warm", ep)
+            if ep.state in ("warming", "stopping", "error") and (
+                ep.provider_runtime_id or ep.session_name
+            ):
+                return ("cleanup_pending", ep)
+            today = time.strftime("%Y-%m-%d", time.gmtime())
+            used_today = ep.daily_estimated_cu if ep.daily_cu_date == today else 0.0
+            if used_today >= ep.max_daily_cu:
+                return ("daily_budget", ep)
+
+            acc_cur = await conn.execute(
+                "SELECT status FROM accounts WHERE id = ?",
+                (ep.account_id,),
+            )
+            acc_row = await acc_cur.fetchone()
+            await acc_cur.close()
+            if acc_row is None or str(acc_row[0]) != AccountStatus.ACTIVE.value:
+                return ("account_not_active", ep)
+
+            cnt_acc_cur = await conn.execute(
+                """
+                SELECT COUNT(*) FROM model_endpoints
+                WHERE account_id = ? AND id <> ? AND state IN ('warming', 'warm')
+                """,
+                (ep.account_id, endpoint_id),
+            )
+            acc_active = int((await cnt_acc_cur.fetchone() or (0,))[0])
+            await cnt_acc_cur.close()
+            if acc_active >= max_per_account:
+                return ("account_capacity", ep)
+
+            cnt_tot_cur = await conn.execute(
+                """
+                SELECT COUNT(*) FROM model_endpoints
+                WHERE id <> ? AND state IN ('warming', 'warm')
+                """,
+                (endpoint_id,),
+            )
+            total_active = int((await cnt_tot_cur.fetchone() or (0,))[0])
+            await cnt_tot_cur.close()
+            if total_active >= max_total:
+                return ("global_capacity", ep)
+
+            upd = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET state = 'warming',
+                    lease_epoch = lease_epoch + 1,
+                    session_name = ?,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (session_name, now, endpoint_id),
+            )
+            await upd.close()
+            await conn.commit()
+
+        refreshed = await self.get_endpoint(endpoint_id)
+        return ("reserved", refreshed)
+
+    async def find_endpoints_needing_cleanup(
+        self, *, include_warming: bool = False
+    ) -> list[ModelEndpointRecord]:
+        """Return endpoints with unconfirmed runtime/session IDs requiring reconciliation."""
+        conn = self._require_conn()
+        if include_warming:
+            cur = await conn.execute(
+                """
+                SELECT id, name, capability, engine, account_id, model_name, model_revision,
+                       quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                       max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                       provider_runtime_id, session_name, worker_port, warmed_at,
+                       last_invoked_at, last_health_at, health_failures, last_error,
+                       created_at, updated_at
+                FROM model_endpoints
+                WHERE state IN ('warming', 'stopping', 'error')
+                  AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)
+                """
+            )
+        else:
+            cur = await conn.execute(
+                """
+                SELECT id, name, capability, engine, account_id, model_name, model_revision,
+                       quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                       max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                       provider_runtime_id, session_name, worker_port, warmed_at,
+                       last_invoked_at, last_health_at, health_failures, last_error,
+                       created_at, updated_at
+                FROM model_endpoints
+                WHERE state IN ('stopping', 'error')
+                  AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)
+                """
+            )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
+
     async def find_stale_endpoints(self, *, now: int | None = None) -> list[ModelEndpointRecord]:
         ts = now if now is not None else now_ms()
         conn = self._require_conn()
@@ -1878,6 +2166,8 @@ class Storage:
             cu_balance=float(row[5]) if row[5] is not None else None,
             max_monthly_cu=float(row[6]) if row[6] is not None else None,
             created_at=int(row[7]),
+            billing_unit=str(row[8]) if len(row) > 8 and row[8] is not None else None,
+            voucher_balance=float(row[9]) if len(row) > 9 and row[9] is not None else None,
         )
 
     @staticmethod

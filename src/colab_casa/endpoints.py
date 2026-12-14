@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import secrets
@@ -17,6 +17,7 @@ from typing import Any
 
 from colab_casa.config import Settings
 from colab_casa.models import (
+    AccountStatus,
     ChatMessage,
     EndpointChatChoice,
     EndpointChatRequest,
@@ -33,8 +34,10 @@ from colab_casa.providers.base import ComputeProvider
 from colab_casa.providers.registry import ProviderRegistry
 from colab_casa.storage import Storage, now_ms
 
+logger = logging.getLogger(__name__)
+
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MB hard cap on downloaded inference JSON
-_REMOTE_TMP = "/tmp"  # noqa: S108 - remote Colab container ephemeral path
+_REMOTE_CONTENT_DIR = "/content"  # Maps to /content on Colab or $CASA_WORKDIR elsewhere
 _CU_RATE_PER_HR: dict[str, float] = {
     "CPU": 0.10,
     "T4": 1.96,
@@ -86,7 +89,8 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
         "from pathlib import Path",
         "",
-        f"TOKEN_FILE = Path('{_REMOTE_TMP}/.casa_ep_token')",
+        f"BASE_DIR = Path(os.environ.get('CASA_WORKDIR') or {_REMOTE_CONTENT_DIR!r})",
+        "TOKEN_FILE = BASE_DIR / '.casa_ep_token'",
         "if not TOKEN_FILE.exists():",
         "    raise RuntimeError('Missing worker token file')",
         "WORKER_TOKEN = TOKEN_FILE.read_text(encoding='utf-8').strip()",
@@ -338,8 +342,39 @@ class EndpointManager:
             )
         return self.providers.get(acc.provider)
 
+    async def _stop_and_verify_runtime(
+        self,
+        provider: ComputeProvider,
+        ep: ModelEndpointRecord,
+        target: str,
+        session_name: str | None,
+        *,
+        job_id: str,
+    ) -> tuple[bool, str | None]:
+        """Stop remote runtime and verify absence before claiming release."""
+        try:
+            res = await provider.stop_runtime(ep.account_id, target, job_id=job_id)
+        except Exception as exc:
+            return False, f"stop_runtime raised: {exc}"
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+            return False, f"stop_runtime failed ({res.returncode}): {detail}"
+        if provider.capabilities().supports_session_list:
+            try:
+                sessions = await provider.list_sessions(ep.account_id)
+            except Exception as exc:
+                return False, f"list_sessions verification failed: {exc}"
+            still_present = any(
+                s.endpoint_id == target
+                or (session_name is not None and s.local_name == session_name)
+                for s in sessions
+            )
+            if still_present:
+                return False, f"runtime '{target}' still present after stop_runtime"
+        return True, None
+
     async def wake(self, endpoint_id: str) -> ModelEndpointRecord:
-        """Ensure endpoint runtime is warm (single-flight cold start)."""
+        """Ensure endpoint runtime is warm (single-flight + atomic capacity reservation)."""
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -349,8 +384,49 @@ class EndpointManager:
             if ep.state == "warm" and ep.provider_runtime_id:
                 return ep
 
-            acc_active = await self.storage.count_active_endpoints(account_id=ep.account_id)
-            if acc_active >= self.settings.max_warm_endpoints_per_account:
+            provider = await self._provider_for_endpoint(ep)
+            caps = provider.capabilities()
+            if not (caps.supports_endpoints and caps.supports_persistent_background_process):
+                raise EndpointError(
+                    "PROVIDER_ENDPOINTS_UNSUPPORTED",
+                    f"Provider '{caps.name}' does not support persistent Scale-to-Zero endpoints",
+                    status_code=400,
+                )
+
+            session_name = f"ep-{ep.id}-{secrets.token_hex(4)}"
+            req_job_id = f"ep-{ep.id}-boot-{uuid.uuid4().hex[:8]}"
+            status, reserved_ep = await self.storage.atomic_try_start_endpoint_wake(
+                ep.id,
+                session_name=session_name,
+                max_per_account=self.settings.max_warm_endpoints_per_account,
+                max_total=self.settings.max_total_warm_endpoints,
+            )
+            if status == "warm" and reserved_ep is not None:
+                return reserved_ep
+            if status == "not_found" or reserved_ep is None:
+                raise EndpointError(
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+            if status == "cleanup_pending":
+                raise EndpointError(
+                    "ENDPOINT_CLEANUP_PENDING",
+                    f"Endpoint '{ep.id}' still has an unconfirmed remote runtime "
+                    f"('{reserved_ep.provider_runtime_id}'); sleep/cleanup it before waking again",
+                    status_code=409,
+                )
+            if status == "account_not_active":
+                raise EndpointError(
+                    "ACCOUNT_NOT_ACTIVE",
+                    f"Account '{ep.account_id}' is not active",
+                    status_code=409,
+                )
+            if status == "daily_budget":
+                raise EndpointError(
+                    "BUDGET_EXCEEDED",
+                    f"Endpoint '{ep.id}' reached daily CU cap ({ep.max_daily_cu:.2f})",
+                    status_code=422,
+                )
+            if status == "account_capacity":
                 raise EndpointError(
                     "ENDPOINT_CAPACITY_EXCEEDED",
                     f"Account '{ep.account_id}' reached max warm endpoints "
@@ -359,8 +435,7 @@ class EndpointManager:
                     status_code=503,
                     retry_after=30,
                 )
-            total_active = await self.storage.count_active_endpoints()
-            if total_active >= self.settings.max_total_warm_endpoints:
+            if status == "global_capacity":
                 raise EndpointError(
                     "GLOBAL_ENDPOINT_CAPACITY_EXCEEDED",
                     f"Control Plane reached max total warm endpoints "
@@ -369,17 +444,7 @@ class EndpointManager:
                     retry_after=30,
                 )
 
-            provider = await self._provider_for_endpoint(ep)
-            session_name = f"ep-{ep.id}-{secrets.token_hex(4)}"
-            req_job_id = f"ep-{ep.id}-boot-{uuid.uuid4().hex[:8]}"
-            await self.storage.update_endpoint_state(
-                ep.id,
-                state="warming",
-                session_name=session_name,
-                clear_error=True,
-                bump_epoch=True,
-            )
-
+            provider_rt_id: str | None = None
             try:
                 provider_rt_id = await provider.create_runtime(
                     ep.account_id,
@@ -387,10 +452,18 @@ class EndpointManager:
                     ep.accelerator,
                     job_id=req_job_id,
                 )
+                # Persist provider_runtime_id IMMEDIATELY before bootstrap so crashes/failures
+                # can never lose track of a billed remote runtime.
+                await self.storage.update_endpoint_state(
+                    ep.id,
+                    state="warming",
+                    provider_runtime_id=provider_rt_id,
+                    session_name=session_name,
+                )
                 worker_token = secrets.token_urlsafe(32)
                 self._worker_tokens[ep.id] = worker_token
 
-                if provider.capabilities().name != "mock":
+                if caps.name != "mock":
                     await self._bootstrap_remote_worker(
                         provider, ep, session_name, worker_token, req_job_id
                     )
@@ -413,12 +486,94 @@ class EndpointManager:
                     raise RuntimeError("Endpoint disappeared during wake")
                 return updated
             except Exception as exc:
-                await self.storage.update_endpoint_state(
-                    ep.id,
-                    state="error",
-                    clear_runtime=True,
-                    last_error=str(exc)[:500],
-                )
+                self._worker_tokens.pop(ep.id, None)
+                if provider_rt_id is not None:
+                    stopped, stop_err = await self._stop_and_verify_runtime(
+                        provider,
+                        ep,
+                        provider_rt_id,
+                        session_name,
+                        job_id=f"ep-{ep.id}-rollback",
+                    )
+                    if stopped:
+                        await self.storage.update_endpoint_state(
+                            ep.id,
+                            state="error",
+                            clear_runtime=True,
+                            last_error=f"bootstrap_failed_rolled_back: {exc}"[:500],
+                        )
+                    else:
+                        # Fail closed: preserve provider_runtime_id & freeze account until confirmed
+                        await self.storage.update_endpoint_state(
+                            ep.id,
+                            state="error",
+                            provider_runtime_id=provider_rt_id,
+                            session_name=session_name,
+                            last_error=(
+                                f"CLEANUP_UNKNOWN: wake failed ({exc}); "
+                                f"rollback failed ({stop_err})"
+                            )[:500],
+                        )
+                        await self.storage.update_account_status(
+                            ep.account_id, status=AccountStatus.FROZEN
+                        )
+                else:
+                    # create_runtime itself failed/timed out; fail closed if we cannot
+                    # positively confirm no remote runtime materialized.
+                    confirmed_absent = False
+                    stop_err: str | None = None
+                    matched_rt_id: str | None = None
+                    if caps.supports_session_list:
+                        try:
+                            sessions = await provider.list_sessions(ep.account_id)
+                            matched = next(
+                                (s for s in sessions if s.local_name == session_name),
+                                None,
+                            )
+                            if matched is None:
+                                confirmed_absent = True
+                            else:
+                                matched_rt_id = matched.endpoint_id
+                                ok, stop_err = await self._stop_and_verify_runtime(
+                                    provider,
+                                    ep,
+                                    matched.endpoint_id,
+                                    session_name,
+                                    job_id=f"ep-{ep.id}-rollback",
+                                )
+                                confirmed_absent = ok
+                        except Exception as list_exc:
+                            stop_err = f"list_sessions verification failed: {list_exc}"
+                            logger.warning(
+                                "Could not verify remote sessions after create_runtime "
+                                "error for %s: %s",
+                                ep.id,
+                                list_exc,
+                            )
+                    else:
+                        stop_err = "provider does not support session listing"
+
+                    if confirmed_absent:
+                        await self.storage.update_endpoint_state(
+                            ep.id,
+                            state="error",
+                            clear_runtime=True,
+                            last_error=str(exc)[:500],
+                        )
+                    else:
+                        await self.storage.update_endpoint_state(
+                            ep.id,
+                            state="error",
+                            provider_runtime_id=matched_rt_id,
+                            session_name=session_name,
+                            last_error=(
+                                f"CLEANUP_UNKNOWN: create failed ({exc}); "
+                                f"verification/rollback failed ({stop_err})"
+                            )[:500],
+                        )
+                        await self.storage.update_account_status(
+                            ep.account_id, status=AccountStatus.FROZEN
+                        )
                 raise EndpointError(
                     "ENDPOINT_WAKE_FAILED",
                     f"Failed to warm endpoint '{ep.id}': {exc}",
@@ -438,28 +593,34 @@ class EndpointManager:
             tok_file = tmp_dir / "token"
             tok_file.write_text(worker_token, encoding="utf-8")
             os.chmod(tok_file, 0o600)
-            await provider.upload(
+            up_tok = await provider.upload(
                 ep.account_id,
                 session_name,
                 tok_file,
-                f"{_REMOTE_TMP}/.casa_ep_token",
+                f"{_REMOTE_CONTENT_DIR}/.casa_ep_token",
                 job_id=job_id,
             )
+            if up_tok.returncode != 0:
+                raise RuntimeError(f"Failed to upload worker token (rc={up_tok.returncode})")
             worker_file = tmp_dir / "worker.py"
             worker_file.write_text(_build_remote_worker_script(ep), encoding="utf-8")
-            await provider.upload(
+            up_worker = await provider.upload(
                 ep.account_id,
                 session_name,
                 worker_file,
-                f"{_REMOTE_TMP}/casa_ep_worker.py",
+                f"{_REMOTE_CONTENT_DIR}/casa_ep_worker.py",
                 job_id=job_id,
             )
+            if up_worker.returncode != 0:
+                raise RuntimeError(f"Failed to upload worker script (rc={up_worker.returncode})")
             launcher = tmp_dir / "start.py"
             launcher.write_text(
-                "import subprocess, time, urllib.request\n"
-                f"logf = open('{_REMOTE_TMP}/casa_ep_worker.log', 'ab')\n"
-                f"subprocess.Popen(['setsid', 'python3', '{_REMOTE_TMP}/casa_ep_worker.py'], "
-                "stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)\n"
+                "import os, pathlib, subprocess, sys, time, urllib.request\n"
+                f"base = pathlib.Path(os.environ.get('CASA_WORKDIR') or {_REMOTE_CONTENT_DIR!r})\n"
+                "logf = open(str(base / 'casa_ep_worker.log'), 'ab')\n"
+                "worker_py = str(base / 'casa_ep_worker.py')\n"
+                "subprocess.Popen([sys.executable, '-u', worker_py], "
+                "stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, cwd=str(base))\n"
                 "for _ in range(180):\n"
                 "    try:\n"
                 f"        req = urllib.request.Request('http://127.0.0.1:{ep.worker_port}/healthz',"
@@ -479,32 +640,123 @@ class EndpointManager:
             if res.returncode != 0:
                 raise RuntimeError(f"Remote worker bootstrap exited {res.returncode}")
 
+    async def _sleep_unlocked(self, ep: ModelEndpointRecord) -> ModelEndpointRecord:
+        """Internal fail-closed stop executed while caller holds `_lock_for(ep.id)`."""
+        target = ep.provider_runtime_id or ep.session_name
+        if target:
+            await self.storage.update_endpoint_state(ep.id, state="stopping")
+            try:
+                provider = await self._provider_for_endpoint(ep)
+            except EndpointError as exc:
+                await self.storage.update_endpoint_state(
+                    ep.id,
+                    state="error",
+                    last_error=f"CLEANUP_UNKNOWN: {exc.message}"[:500],
+                )
+                raise EndpointError(
+                    "ENDPOINT_CLEANUP_UNKNOWN",
+                    f"Cannot confirm release of endpoint '{ep.id}': {exc.message}",
+                    status_code=502,
+                ) from exc
+
+            # When provider_runtime_id is missing (failed create_runtime), check list_sessions
+            # first so an already-absent session doesn't get rejected by stop_runtime(session_name).
+            already_absent = False
+            resolved_target = target
+            if ep.provider_runtime_id is None and provider.capabilities().supports_session_list:
+                try:
+                    sessions = await provider.list_sessions(ep.account_id)
+                except Exception as exc:
+                    await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="error",
+                        last_error=f"CLEANUP_UNKNOWN: list_sessions failed ({exc})"[:500],
+                    )
+                    await self.storage.update_account_status(
+                        ep.account_id, status=AccountStatus.FROZEN
+                    )
+                    raise EndpointError(
+                        "ENDPOINT_CLEANUP_UNKNOWN",
+                        f"Cannot verify absence of session '{target}': {exc}",
+                        status_code=502,
+                    ) from exc
+                matched = next(
+                    (s for s in sessions if s.local_name == ep.session_name),
+                    None,
+                )
+                if matched is None:
+                    already_absent = True
+                else:
+                    resolved_target = matched.endpoint_id
+
+            if not already_absent:
+                stopped, stop_err = await self._stop_and_verify_runtime(
+                    provider,
+                    ep,
+                    resolved_target,
+                    ep.session_name,
+                    job_id=f"ep-{ep.id}-sleep",
+                )
+                if not stopped:
+                    await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="error",
+                        provider_runtime_id=ep.provider_runtime_id or resolved_target,
+                        session_name=ep.session_name,
+                        last_error=f"CLEANUP_UNKNOWN: {stop_err}"[:500],
+                    )
+                    await self.storage.update_account_status(
+                        ep.account_id, status=AccountStatus.FROZEN
+                    )
+                    raise EndpointError(
+                        "ENDPOINT_CLEANUP_UNKNOWN",
+                        f"Remote runtime '{resolved_target}' release unconfirmed ({stop_err}); "
+                        "runtime ID preserved and account frozen for safety",
+                        status_code=502,
+                    )
+
+        self._worker_tokens.pop(ep.id, None)
+        updated = await self.storage.update_endpoint_state(
+            ep.id,
+            state="sleeping",
+            clear_runtime=True,
+            clear_error=True,
+        )
+        if updated is None:
+            raise RuntimeError("Endpoint disappeared during sleep")
+        return updated
+
     async def sleep(self, endpoint_id: str) -> ModelEndpointRecord:
-        """Stop remote runtime and return endpoint to sleeping (0 CU)."""
+        """Fail-closed stop of remote runtime; only marks sleeping once release is confirmed."""
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
                 raise EndpointError(
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
-            target = ep.provider_runtime_id or ep.session_name
-            if target:
-                await self.storage.update_endpoint_state(ep.id, state="stopping")
-                with contextlib.suppress(Exception):
-                    provider = await self._provider_for_endpoint(ep)
-                    await provider.stop_runtime(
-                        ep.account_id, target, job_id=f"ep-{ep.id}-sleep"
-                    )
-            self._worker_tokens.pop(ep.id, None)
-            updated = await self.storage.update_endpoint_state(
-                ep.id,
-                state="sleeping",
-                clear_runtime=True,
-                clear_error=True,
+            return await self._sleep_unlocked(ep)
+
+    async def delete_endpoint(self, endpoint_id: str) -> None:
+        """Atomically stop any active/unverified runtime and delete endpoint under one lock."""
+        async with self._lock_for(endpoint_id):
+            ep = await self.storage.get_endpoint(endpoint_id)
+            if ep is None:
+                raise EndpointError(
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+            needs_stop = ep.state in ("warm", "warming", "stopping") or bool(
+                ep.provider_runtime_id or ep.session_name
             )
-            if updated is None:
-                raise RuntimeError("Endpoint disappeared during sleep")
-            return updated
+            if needs_stop:
+                await self._sleep_unlocked(ep)
+            deleted = await self.storage.delete_endpoint_if_clean(endpoint_id)
+            if not deleted:
+                raise EndpointError(
+                    "ENDPOINT_BUSY",
+                    f"Endpoint '{endpoint_id}' could not be deleted safely because it is not idle",
+                    status_code=409,
+                )
+            self._worker_tokens.pop(endpoint_id, None)
 
     async def _invoke_remote_json(
         self,
@@ -517,26 +769,39 @@ class EndpointManager:
         req_id = uuid.uuid4().hex[:10]
         job_id = f"ep-{ep.id}-{req_id}"
         token = self._worker_tokens.get(ep.id, "")
-        remote_req = f"{_REMOTE_TMP}/casa_ep_req_{req_id}.json"
-        remote_resp = f"{_REMOTE_TMP}/casa_ep_resp_{req_id}.json"
+        req_name = f"casa_ep_req_{req_id}.json"
+        resp_name = f"casa_ep_resp_{req_id}.json"
+        remote_req = f"{_REMOTE_CONTENT_DIR}/{req_name}"
+        remote_resp = f"{_REMOTE_CONTENT_DIR}/{resp_name}"
         session = ep.session_name or ep.id
 
         with tempfile.TemporaryDirectory(prefix="casa-ep-call-") as tmp:
             tmp_dir = Path(tmp)
             req_file = tmp_dir / "req.json"
             req_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            await provider.upload(ep.account_id, session, req_file, remote_req, job_id=job_id)
+            up_req = await provider.upload(
+                ep.account_id, session, req_file, remote_req, job_id=job_id
+            )
+            if up_req.returncode != 0:
+                raise EndpointError(
+                    "ENDPOINT_UPLOAD_FAILED",
+                    f"Failed to upload inference payload (rc={up_req.returncode})",
+                    status_code=502,
+                )
 
             caller = tmp_dir / "call.py"
             caller.write_text(
-                "import urllib.request, pathlib\n"
-                f"data = pathlib.Path({remote_req!r}).read_bytes()\n"
+                "import os, pathlib, urllib.request\n"
+                f"base = pathlib.Path(os.environ.get('CASA_WORKDIR') or {_REMOTE_CONTENT_DIR!r})\n"
+                f"req_p = base / {req_name!r}\n"
+                f"resp_p = base / {resp_name!r}\n"
+                "data = req_p.read_bytes()\n"
                 f"hdrs = {{'Content-Type': 'application/json', 'X-Worker-Token': {token!r}}}\n"
                 f"url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
                 "req = urllib.request.Request(url, data=data, headers=hdrs, method='POST')\n"
                 "with urllib.request.urlopen(req, timeout=120) as r:\n"
-                f"    pathlib.Path({remote_resp!r}).write_bytes(r.read())\n"
-                f"pathlib.Path({remote_req!r}).unlink(missing_ok=True)\n",
+                "    resp_p.write_bytes(r.read())\n"
+                "req_p.unlink(missing_ok=True)\n",
                 encoding="utf-8",
             )
             res = await provider.execute_script(
@@ -701,11 +966,23 @@ class EndpointManager:
         )
         return EndpointChatResponse.model_validate(raw)
 
-    async def reap_stale_endpoints(self, *, now: int | None = None) -> int:
-        """Stop all warm/warming endpoints past idle_ttl or max_session_seconds."""
+    async def reap_stale_endpoints(
+        self, *, now: int | None = None, include_warming: bool = False
+    ) -> int:
+        """Stop stale endpoints and retry cleanup on error/stopping (and startup warming) ones."""
         stale = await self.storage.find_stale_endpoints(now=now)
+        needing_cleanup = await self.storage.find_endpoints_needing_cleanup(
+            include_warming=include_warming
+        )
+        seen: set[str] = set()
         reaped = 0
-        for ep in stale:
-            await self.sleep(ep.id)
-            reaped += 1
+        for ep in [*stale, *needing_cleanup]:
+            if ep.id in seen:
+                continue
+            seen.add(ep.id)
+            try:
+                await self.sleep(ep.id)
+                reaped += 1
+            except EndpointError as exc:
+                logger.warning("Reap/cleanup deferred for endpoint %s: %s", ep.id, exc.message)
         return reaped

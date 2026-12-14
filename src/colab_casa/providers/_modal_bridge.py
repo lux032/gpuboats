@@ -1,0 +1,231 @@
+"""Standalone Modal 1.7.0 SDK bridge executed in an isolated subprocess with JSON stdin/stdout.
+
+This script intentionally has ZERO imports from `colab_casa` so it can be executed by an
+isolated Python environment (e.g. `uv tool` / venv where `modal>=1.7.0` is installed) using:
+    <modal_python_bin> /path/to/_modal_bridge.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import itertools
+import json
+import os
+import signal
+import sys
+from typing import Any, NoReturn
+
+
+def _emit(payload: dict[str, Any], code: int = 0) -> NoReturn:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+    sys.stdout.flush()
+    raise SystemExit(code)
+
+
+def _handle_whoami(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
+    """Strictly read-only auth check: lists at most 1 tagged sandbox without creating an App."""
+    inst_id = str(req.get("installation_id") or "default")
+    tags = {"managed_by": "colab-casa", "installation_id": inst_id}
+    env_name = req.get("environment") or None
+    kwargs: dict[str, Any] = {"tags": tags}
+    if env_name:
+        kwargs["environment_name"] = env_name
+    _ = list(itertools.islice(modal.Sandbox.list(**kwargs), 1))
+    return {"ok": True, "read_only": True}
+
+
+def _handle_list_sessions(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
+    inst_id = str(req.get("installation_id") or "default")
+    account_id = str(req.get("account_id") or "")
+    env_name = req.get("environment") or None
+    tags = {"managed_by": "colab-casa", "installation_id": inst_id}
+    if account_id:
+        tags["account_id"] = account_id
+    kwargs: dict[str, Any] = {"tags": tags}
+    if env_name:
+        kwargs["environment_name"] = env_name
+
+    sessions: list[dict[str, Any]] = []
+    for sb in modal.Sandbox.list(**kwargs):
+        sb_id = str(getattr(sb, "object_id", "") or "")
+        if not sb_id:
+            continue
+        poll = None
+        if hasattr(sb, "poll"):
+            try:
+                poll = sb.poll()
+            except Exception:
+                poll = None
+        if poll is not None:
+            continue
+        sb_tags: dict[str, Any] = {}
+        if hasattr(sb, "get_tags"):
+            try:
+                sb_tags = dict(sb.get_tags() or {})
+            except Exception:
+                sb_tags = {}
+        sessions.append(
+            {
+                "endpoint_id": sb_id,
+                "local_name": sb_tags.get("session_name"),
+                "hardware": sb_tags.get("accelerator") or "MODAL",
+                "shape": "running",
+            }
+        )
+    return {"ok": True, "sessions": sessions}
+
+
+def _handle_create_runtime(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
+    app_name = str(req.get("app_name") or "colab-casa")
+    env_name = req.get("environment") or None
+    lookup_kwargs: dict[str, Any] = {"create_if_missing": True}
+    if env_name:
+        lookup_kwargs["environment_name"] = env_name
+    app = modal.App.lookup(app_name, **lookup_kwargs)
+
+    default_image = str(req.get("default_image") or "debian_slim")
+    if default_image == "debian_slim":
+        image = modal.Image.debian_slim(python_version="3.12")
+    else:
+        image = modal.Image.from_registry(default_image, add_python="3.12")
+
+    gpu = req.get("gpu") or None
+    timeout = int(req.get("timeout") or 3600)
+    idle_timeout = int(req.get("idle_timeout") or 300)
+    tags = {
+        "managed_by": "colab-casa",
+        "installation_id": str(req.get("installation_id") or "default"),
+        "account_id": str(req.get("account_id") or ""),
+        "session_name": str(req.get("session_name") or ""),
+        "accelerator": str(req.get("accelerator") or "CPU"),
+    }
+    sb_kwargs: dict[str, Any] = {
+        "app": app,
+        "image": image,
+        "timeout": timeout,
+        "idle_timeout": idle_timeout,
+        "tags": tags,
+    }
+    if gpu is not None:
+        sb_kwargs["gpu"] = gpu
+    sb = modal.Sandbox.create(**sb_kwargs)
+    return {"ok": True, "sandbox_id": str(sb.object_id)}
+
+
+def _handle_upload(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
+    sb = modal.Sandbox.from_id(str(req["sandbox_id"]))
+    local_path = str(req["local_path"])
+    remote_path = str(req["remote_path"])
+    parent = os.path.dirname(remote_path)
+    if parent:
+        sb.filesystem.make_directory(parent, create_parents=True)
+    sb.filesystem.copy_from_local(local_path, remote_path)
+    return {"ok": True, "remote_path": remote_path}
+
+
+def _handle_download(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
+    sb = modal.Sandbox.from_id(str(req["sandbox_id"]))
+    remote_path = str(req["remote_path"])
+    local_path = str(req["local_path"])
+    max_bytes = int(req.get("max_bytes") or (256 * 1024 * 1024))
+    st = sb.filesystem.stat(remote_path)
+    size = int(getattr(st, "size", 0) or 0)
+    if size > max_bytes:
+        raise ValueError(f"Remote file '{remote_path}' ({size}B) exceeds max_bytes ({max_bytes}B)")
+    sb.filesystem.copy_to_local(remote_path, local_path)
+    return {"ok": True, "size_bytes": size}
+
+
+def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
+    sb = modal.Sandbox.from_id(str(req["sandbox_id"]))
+    session_dir = str(req["session_dir"])
+    local_script = str(req["local_script"])
+    remote_script = f"{session_dir}/_casa_script.py"
+    python_bin = str(req.get("python_bin") or "python3")
+    timeout = int(req.get("timeout") or 300)
+    env_vars = dict(req.get("env_vars") or {})
+    env_vars["CASA_WORKDIR"] = session_dir
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        with contextlib.suppress(Exception):
+            sb.terminate(wait=True)
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    sb.filesystem.make_directory(session_dir, create_parents=True)
+    sb.filesystem.copy_from_local(local_script, remote_script)
+    proc = sb.exec(
+        python_bin,
+        "-u",
+        remote_script,
+        env=env_vars,
+        workdir=session_dir,
+        timeout=timeout,
+    )
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    for line in proc.stdout:
+        out_chunks.append(line)
+    for line in proc.stderr:
+        err_chunks.append(line)
+    rc = int(proc.wait())
+    return {
+        "ok": True,
+        "returncode": rc,
+        "stdout": "".join(out_chunks),
+        "stderr": "".join(err_chunks),
+    }
+
+
+def _handle_terminate(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
+    sb_id = str(req["sandbox_id"])
+    sb = modal.Sandbox.from_id(sb_id)
+    sb.terminate(wait=True)
+    return {"ok": True, "terminated": sb_id}
+
+
+def main() -> None:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        _emit({"ok": False, "error": "Empty bridge request on stdin"}, code=2)
+    try:
+        req = json.loads(raw)
+    except Exception as exc:
+        _emit({"ok": False, "error": f"Invalid bridge JSON request: {exc}"}, code=2)
+
+    try:
+        modal = importlib.import_module("modal")
+    except Exception as exc:
+        _emit(
+            {
+                "ok": False,
+                "error": f"Modal SDK unavailable in configured Python environment: {exc}",
+            },
+            code=3,
+        )
+
+    action = str(req.get("action") or "")
+    handlers = {
+        "whoami": _handle_whoami,
+        "list_sessions": _handle_list_sessions,
+        "create_runtime": _handle_create_runtime,
+        "upload": _handle_upload,
+        "download": _handle_download,
+        "exec": _handle_exec,
+        "terminate": _handle_terminate,
+    }
+    handler = handlers.get(action)
+    if handler is None:
+        _emit({"ok": False, "error": f"Unsupported modal bridge action: {action!r}"}, code=2)
+
+    try:
+        result = handler(modal, req)
+    except Exception as exc:
+        _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, code=1)
+    _emit(result, code=0)
+
+
+if __name__ == "__main__":
+    main()

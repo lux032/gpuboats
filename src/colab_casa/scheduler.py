@@ -77,7 +77,7 @@ class Scheduler:
             ev.set()
 
     async def start(self) -> None:
-        await self.reconcile_once()
+        await self.reconcile_once(startup=True)
         self._stop_event.clear()
         self._worker_task = asyncio.create_task(self._worker_loop(), name="casa-worker")
         self._reconcile_task = asyncio.create_task(
@@ -133,6 +133,8 @@ class Scheduler:
                             cu_balance=usage.cu_balance,
                             usage_rate_per_hr=usage.usage_rate_per_hr,
                             active_assignments=usage.active_assignments,
+                            billing_unit=usage.billing_unit,
+                            voucher_balance=usage.voucher_balance,
                         )
                     except Exception:
                         logger.warning("Usage sync failed for account %s", acc.id)
@@ -532,11 +534,11 @@ class Scheduler:
             await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
         return CleanupState.CLEANUP_UNKNOWN
 
-    async def reconcile_once(self) -> list[str]:
+    async def reconcile_once(self, *, startup: bool = False) -> list[str]:
         """Atomically CAS expired leases before inspecting/stopping proven-ownership runtimes."""
         reconciled_ids: list[str] = []
         if self.endpoints is not None:
-            await self.endpoints.reap_stale_endpoints()
+            await self.endpoints.reap_stale_endpoints(include_warming=startup)
         reconciler_id = f"reconciler-{self.settings.worker_id}"
         expired = await self.storage.find_expired_in_flight_jobs()
         for job in expired:

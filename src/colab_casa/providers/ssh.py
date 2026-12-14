@@ -119,6 +119,10 @@ class SSHProvider:
             supports_named_sessions=True,
             supports_gpu_selection=False,
             supports_file_transfer=True,
+            supports_endpoints=True,
+            supports_persistent_background_process=True,
+            billing_unit="SELF_HOSTED",
+            execution_model="runtime",
             accelerators=("CPU", "T4", "L4", "A100", "H100", "RTX3090", "RTX4090", "MPS"),
         )
 

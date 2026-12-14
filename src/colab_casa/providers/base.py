@@ -16,6 +16,10 @@ class ProviderCapabilities:
     supports_named_sessions: bool = True
     supports_gpu_selection: bool = True
     supports_file_transfer: bool = True
+    supports_endpoints: bool = False
+    supports_persistent_background_process: bool = False
+    billing_unit: str = "CU"  # CU | CNY | USD | FREE_QUOTA | SELF_HOSTED
+    execution_model: str = "runtime"  # runtime | batch_kernel
     accelerators: tuple[str, ...] = ("CPU", "T4", "L4", "G4", "A100", "H100")
 
 
@@ -33,6 +37,8 @@ class UsageInfo:
     usage_rate_per_hr: float
     active_assignments: int
     raw: str
+    billing_unit: str = "CU"
+    voucher_balance: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

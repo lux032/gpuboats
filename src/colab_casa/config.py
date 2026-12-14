@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     port: int = 8000
     provider_mode: str = "colab"  # "colab" | "mock"
     colab_bin: str = "colab"
+    compshare_bin: str = "compshare"
+    kaggle_bin: str = "kaggle"
+    modal_python_bin: str = "python3"
     worker_id: str = "worker-main"
     poll_interval_seconds: float = 1.0
     heartbeat_interval_seconds: float = 10.0
@@ -71,3 +74,7 @@ class Settings(BaseSettings):
     @property
     def lock_file_path(self) -> Path:
         return self.data_dir / "control_plane.lock"
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.data_dir / "staging"

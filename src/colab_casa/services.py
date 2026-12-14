@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from colab_casa.config import Settings
 from colab_casa.endpoints import EndpointError, EndpointManager
@@ -48,6 +50,10 @@ from colab_casa.providers import (
     ComputeProvider,
     ProviderCapabilities,
     ProviderRegistry,
+    validate_autodl_credentials,
+    validate_compshare_credentials,
+    validate_kaggle_credentials,
+    validate_modal_credentials,
     validate_runpod_credentials,
     validate_ssh_credentials,
 )
@@ -58,13 +64,31 @@ from colab_casa.security import (
     LogSanitizer,
     safe_resolve_under,
 )
-from colab_casa.storage import IdempotencyConflictError, Storage
+from colab_casa.storage import (
+    IdempotencyConflictError,
+    MonthlyBudgetExceededError,
+    Storage,
+    now_ms,
+)
 from colab_casa.templates import (
     TemplateBudgetError,
     TemplateRegistry,
     TemplateValidationError,
 )
 from colab_casa.webhooks import WebhookDispatcher, WebhookValidationError
+
+_CREDENTIAL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
+    {"ssh", "runpod", "autodl", "compshare", "kaggle", "modal"}
+)
+
+_CREDENTIAL_VALIDATORS: dict[str, Callable[[dict[str, Any]], Any]] = {
+    "ssh": validate_ssh_credentials,
+    "runpod": validate_runpod_credentials,
+    "autodl": validate_autodl_credentials,
+    "compshare": validate_compshare_credentials,
+    "kaggle": validate_kaggle_credentials,
+    "modal": validate_modal_credentials,
+}
 
 ESTIMATED_CU_PER_HOUR: dict[str, float] = {
     "CPU": 0.10,
@@ -155,6 +179,14 @@ class ControlPlaneServices:
                 f"Account '{acc.id}' is in status '{acc.status.value}'",
                 status_code=409,
             )
+        prov = self._resolve_provider(acc.provider)
+        caps = prov.capabilities()
+        if not (caps.supports_endpoints and caps.supports_persistent_background_process):
+            raise ServiceError(
+                "PROVIDER_ENDPOINTS_UNSUPPORTED",
+                f"Provider '{acc.provider}' does not support Scale-to-Zero model endpoints",
+                status_code=400,
+            )
         import time as _time
 
         today = _time.strftime("%Y-%m-%d", _time.gmtime())
@@ -176,6 +208,21 @@ class ControlPlaneServices:
             raise ServiceError(
                 "NOT_FOUND", f"Account '{req.account_id}' not found", status_code=404
             )
+        prov = self._resolve_provider(acc.provider)
+        caps = prov.capabilities()
+        if not (caps.supports_endpoints and caps.supports_persistent_background_process):
+            raise ServiceError(
+                "PROVIDER_ENDPOINTS_UNSUPPORTED",
+                f"Provider '{acc.provider}' does not support Scale-to-Zero model endpoints "
+                "(requires persistent background process support)",
+                status_code=400,
+            )
+        if req.accelerator not in caps.accelerators:
+            raise ServiceError(
+                "UNSUPPORTED_ACCELERATOR",
+                f"Accelerator '{req.accelerator}' is not supported by provider '{acc.provider}'",
+                status_code=422,
+            )
         existing = await self.storage.get_endpoint(req.id)
         if existing is not None:
             raise ServiceError("CONFLICT", f"Endpoint '{req.id}' already exists", status_code=409)
@@ -195,12 +242,13 @@ class ControlPlaneServices:
         )
 
     async def delete_endpoint(self, endpoint_id: str) -> None:
-        ep = await self.storage.get_endpoint(endpoint_id)
-        if ep is None:
-            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
-        if ep.state in ("warm", "warming") and self.endpoints is not None:
-            await self.endpoints.sleep(endpoint_id)
-        await self.storage.delete_endpoint(endpoint_id)
+        mgr = self._require_endpoints()
+        try:
+            await mgr.delete_endpoint(endpoint_id)
+        except EndpointError as exc:
+            raise ServiceError(
+                exc.error_code, exc.message, status_code=exc.status_code, retryable=True
+            ) from exc
 
     async def wake_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
         ep = await self.storage.get_endpoint(endpoint_id)
@@ -394,15 +442,17 @@ class ControlPlaneServices:
                 f"Compute provider '{req.provider}' is not enabled",
                 status_code=400,
             )
+        if req.provider in _CREDENTIAL_REQUIRED_PROVIDERS and req.credentials is None:
+            raise ServiceError(
+                "INVALID_CREDENTIALS",
+                f"Provider '{req.provider}' requires credentials on account creation",
+                status_code=422,
+            )
         if req.credentials is not None:
-            if req.provider == "ssh":
+            validator = _CREDENTIAL_VALIDATORS.get(req.provider)
+            if validator is not None:
                 try:
-                    validate_ssh_credentials(req.credentials)
-                except (TypeError, ValueError) as exc:
-                    raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
-            elif req.provider == "runpod":
-                try:
-                    validate_runpod_credentials(req.credentials)
+                    validator(req.credentials)
                 except (TypeError, ValueError) as exc:
                     raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
             if self.vault is None:
@@ -430,7 +480,7 @@ class ControlPlaneServices:
                     req.id, req.provider, req.credentials, overwrite=False
                 )
             except Exception:
-                await self.storage.update_account_status(req.id, status=AccountStatus.DISABLED)
+                await self.storage.delete_account(req.id)
                 raise
         return account
 
@@ -444,6 +494,35 @@ class ControlPlaneServices:
                 "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
             )
         prov = self._resolve_provider(acc.provider)
+        caps = prov.capabilities()
+        if not caps.supports_usage_query:
+            # Verify connectivity & active sessions WITHOUT persisting a bogus 0.0 balance
+            try:
+                await prov.whoami(account_id)
+                active = (
+                    len(await prov.list_sessions(account_id))
+                    if caps.supports_session_list
+                    else 0
+                )
+            except Exception as exc:
+                clean_msg = LogSanitizer().sanitize_line(str(exc))[:300]
+                raise ServiceError(
+                    "PROVIDER_USAGE_ERROR",
+                    f"Failed to verify status for '{account_id}': {clean_msg}",
+                    status_code=502,
+                    retryable=True,
+                ) from exc
+            await self.storage.update_account_status(account_id, billing_unit=caps.billing_unit)
+            return UsageSnapshot(
+                account_id=account_id,
+                cu_balance=0.0,
+                usage_rate_per_hr=0.0,
+                active_assignments=active,
+                sampled_at=now_ms(),
+                billing_unit=caps.billing_unit,
+                voucher_balance=None,
+            )
+
         try:
             usage = await prov.get_usage(account_id)
         except Exception as exc:
@@ -459,6 +538,8 @@ class ControlPlaneServices:
             cu_balance=usage.cu_balance,
             usage_rate_per_hr=usage.usage_rate_per_hr,
             active_assignments=usage.active_assignments,
+            billing_unit=usage.billing_unit,
+            voucher_balance=usage.voucher_balance,
         )
 
     async def unfreeze_account(self, account_id: str) -> AccountRecord:
@@ -612,6 +693,8 @@ class ControlPlaneServices:
             )
         except IdempotencyConflictError as exc:
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
+        except MonthlyBudgetExceededError as exc:
+            raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
 
         if created:
             await self.storage.append_event(
@@ -891,6 +974,8 @@ class ControlPlaneServices:
             )
         except IdempotencyConflictError as exc:
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
+        except MonthlyBudgetExceededError as exc:
+            raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
 
         if created:
             await self.storage.append_event(

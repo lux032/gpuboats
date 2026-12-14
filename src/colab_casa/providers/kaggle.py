@@ -1,0 +1,761 @@
+"""Kaggle Kernels Batch ComputeProvider via official `kaggle` CLI (batch_kernel only)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import csv
+import gzip
+import io
+import json
+import os
+import re
+import shutil
+import tarfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from colab_casa.providers._exec import build_isolated_env, run_sanitized_subprocess
+from colab_casa.providers._ssh_transport import validate_session_name
+from colab_casa.providers.base import (
+    ExecResult,
+    ProviderCapabilities,
+    RemoteSession,
+    UsageInfo,
+    WhoamiInfo,
+)
+from colab_casa.security import CredentialVault, LogSanitizer, safe_resolve_under
+
+MAX_KAGGLE_INPUT_BYTES = 8 * 1024 * 1024  # 8 MB hard cap for bundled script inputs
+MAX_KAGGLE_INPUT_FILES = 64
+MAX_KAGGLE_OUTPUT_FILES = 128
+MAX_KAGGLE_OUTPUT_BYTES = 512 * 1024 * 1024  # 512 MB output safety cap
+
+_SAFE_USER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SLUG_STRIP_RE = re.compile(r"[^a-z0-9-]+")
+
+KAGGLE_ACCELERATOR_MAP: dict[str, tuple[str | None, bool, bool]] = {
+    # canonical -> (kaggle --accelerator flag, enable_gpu, enable_tpu)
+    "CPU": (None, False, False),
+    "T4": ("NvidiaTeslaT4", True, False),
+    "L4": ("NvidiaL4", True, False),
+    "RTXPRO6000": ("NvidiaRtxPro6000", True, False),
+    "TPU_V5E8": ("TpuV5E8", False, True),
+    "TPU_V6E8": ("TpuV6E8", False, True),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class KaggleConfig:
+    username: str
+    api_key: str
+    enable_internet: bool = True
+
+
+def validate_kaggle_credentials(raw: dict[str, Any]) -> KaggleConfig:
+    """Validate Kaggle username + API key (stored encrypted; unsealed to tmpfs kaggle.json)."""
+    username = str(raw.get("username", "")).strip()
+    api_key = str(raw.get("api_key") or raw.get("key") or "").strip()
+    if not _SAFE_USER_RE.match(username):
+        raise ValueError(f"Invalid Kaggle username: {username!r}")
+    if len(api_key) < 8:
+        raise ValueError("Kaggle api_key is required (min 8 characters)")
+    enable_internet = bool(raw.get("enable_internet", True))
+    return KaggleConfig(
+        username=username,
+        api_key=api_key,
+        enable_internet=enable_internet,
+    )
+
+
+def _normalize_rel_input(remote_path: str) -> str:
+    rel = remote_path.strip()
+    if rel.startswith("/content/"):
+        rel = rel[len("/content/") :]
+    elif rel.startswith("/kaggle/working/"):
+        rel = rel[len("/kaggle/working/") :]
+    rel = rel.lstrip("/")
+    if not rel or ".." in rel or "\\" in rel or "\x00" in rel:
+        raise ValueError(f"Invalid Kaggle remote path: {remote_path!r}")
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise ValueError(f"Invalid Kaggle relative path: {remote_path!r}")
+    return "/".join(parts)
+
+
+def _build_runner_script(
+    user_script: str,
+    input_bundle_b64: str,
+    env_vars: dict[str, str],
+) -> str:
+    """Build a self-contained Kaggle batch runner with safe bounded archive extraction."""
+    safe_env: dict[str, str] = {}
+    for k, v in env_vars.items():
+        if not _SAFE_ENV_KEY_RE.match(k):
+            raise ValueError(f"Unsafe environment variable key for Kaggle: {k!r}")
+        safe_env[k] = v
+
+    lines = [
+        '"""Colab.casa Kaggle Kernels controlled batch runner."""',
+        "import base64, io, json, os, pathlib, shutil, subprocess, sys, tarfile",
+        "",
+        "WORKDIR = pathlib.Path('/kaggle/working')",
+        "WORKDIR.mkdir(parents=True, exist_ok=True)",
+        "CONTENT_DIR = pathlib.Path('/content')",
+        "try:",
+        "    CONTENT_DIR.mkdir(parents=True, exist_ok=True)",
+        "except OSError:",
+        "    CONTENT_DIR = WORKDIR / 'content'",
+        "    CONTENT_DIR.mkdir(parents=True, exist_ok=True)",
+        "",
+        f"BUNDLE_B64 = {json.dumps(input_bundle_b64)}",
+        "MAX_FILES = 64",
+        "MAX_TOTAL_BYTES = 32 * 1024 * 1024",
+        "",
+        "def _safe_extract(b64_data: str, dest: pathlib.Path) -> None:",
+        "    if not b64_data:",
+        "        return",
+        "    raw = base64.b64decode(b64_data)",
+        "    dest_resolved = dest.resolve()",
+        "    file_count = 0",
+        "    total_bytes = 0",
+        "    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tf:",
+        "        for member in tf.getmembers():",
+        "            if member.issym() or member.islnk() or member.isdev():",
+        "                raise RuntimeError(f'Blocked unsafe archive member: {member.name}')",
+        "            if not member.isfile():",
+        "                continue",
+        "            file_count += 1",
+        "            if file_count > MAX_FILES:",
+        "                raise RuntimeError('Input bundle exceeds max file count')",
+        "            total_bytes += int(member.size)",
+        "            if total_bytes > MAX_TOTAL_BYTES:",
+        "                raise RuntimeError('Input bundle exceeds max unpacked byte cap')",
+        "            target = (dest_resolved / member.name).resolve()",
+        "            if not str(target).startswith(str(dest_resolved) + os.sep):",
+        "                raise RuntimeError(f'Blocked path traversal in bundle: {member.name}')",
+        "            target.parent.mkdir(parents=True, exist_ok=True)",
+        "            src = tf.extractfile(member)",
+        "            if src is not None:",
+        "                target.write_bytes(src.read())",
+        "",
+        "_safe_extract(BUNDLE_B64, CONTENT_DIR)",
+        f"USER_SCRIPT = {json.dumps(user_script)}",
+        "script_file = WORKDIR / '_casa_user_script.py'",
+        "script_file.write_text(USER_SCRIPT, encoding='utf-8')",
+        "run_env = os.environ.copy()",
+        "run_env['CASA_WORKDIR'] = str(WORKDIR)",
+        f"run_env.update({json.dumps(safe_env)})",
+        "proc = subprocess.run(",
+        "    [sys.executable, '-u', str(script_file)], env=run_env, cwd=str(WORKDIR)",
+        ")",
+        "if CONTENT_DIR != WORKDIR:",
+        "    for item in CONTENT_DIR.rglob('*'):",
+        "        if item.is_file() and not item.is_symlink():",
+        "            rel = item.relative_to(CONTENT_DIR)",
+        "            dst = WORKDIR / rel",
+        "            if not dst.exists():",
+        "                dst.parent.mkdir(parents=True, exist_ok=True)",
+        "                shutil.copy2(item, dst)",
+        "raise SystemExit(proc.returncode)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _parse_kaggle_status(output: str) -> str:
+    low = output.lower()
+    if "has status" in low:
+        m = re.search(r'has status\s+"([^"]+)"', output, flags=re.IGNORECASE)
+        if m is not None:
+            return m.group(1).strip().lower()
+    for token in (
+        "complete",
+        "error",
+        "cancelacknowledged",
+        "cancelrequested",
+        "running",
+        "queued",
+    ):
+        if token in low:
+            return token
+    return "unknown"
+
+
+class KaggleProvider:
+    """ComputeProvider executing private batch scripts on Kaggle Kernels (free GPU/TPU quota)."""
+
+    def __init__(
+        self,
+        vault: CredentialVault,
+        log_dir: Path,
+        staging_dir: Path,
+        *,
+        kaggle_bin: str = "kaggle",
+        installation_id: str = "default",
+        poll_interval_seconds: float = 5.0,
+    ) -> None:
+        self.vault = vault
+        self.log_dir = log_dir
+        # Persist staging OUTSIDE vault.run_root (/dev/shm) so startup PID cleanup never deletes it
+        self.staging_root = staging_dir / "kaggle"
+        self.kaggle_bin = kaggle_bin
+        self.installation_id = (
+            _SLUG_STRIP_RE.sub("-", installation_id.lower()).strip("-")[:10] or "default"
+        )
+        self.poll_interval_seconds = poll_interval_seconds
+        self._session_meta: dict[tuple[str, str], dict[str, Any]] = {}
+        self._ref_to_session: dict[tuple[str, str], str] = {}
+
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            name="kaggle",
+            supports_usage_query=False,
+            supports_session_list=True,
+            supports_named_sessions=True,
+            supports_gpu_selection=True,
+            supports_file_transfer=True,
+            supports_endpoints=False,
+            supports_persistent_background_process=False,
+            billing_unit="FREE_QUOTA",
+            execution_model="batch_kernel",
+            accelerators=tuple(KAGGLE_ACCELERATOR_MAP.keys()),
+        )
+
+    def _slug_prefix(self) -> str:
+        return f"cc-{self.installation_id}-"
+
+    def _make_slug(self, session_name: str) -> str:
+        clean = _SLUG_STRIP_RE.sub("-", validate_session_name(session_name).lower()).strip("-")
+        prefix = self._slug_prefix()
+        max_body = max(6, 50 - len(prefix))
+        return f"{prefix}{clean[:max_body]}".rstrip("-")
+
+    def _extract_owned_session(self, slug: str) -> str | None:
+        prefix = self._slug_prefix()
+        if slug.startswith(prefix):
+            return slug[len(prefix) :] or None
+        return None
+
+    def _load_config(self, account_id: str) -> KaggleConfig:
+        raw = self.vault.load_account_secret_json(account_id, "kaggle")
+        return validate_kaggle_credentials(raw)
+
+    def _session_stage_dir(self, account_id: str, session_name: str) -> Path:
+        safe_acc = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
+        safe_sess = validate_session_name(session_name)
+        return safe_resolve_under(self.staging_root, f"{safe_acc}/{safe_sess}")
+
+    async def _run_cli(
+        self,
+        account_id: str,
+        args: list[str],
+        *,
+        job_id: str | None = None,
+        timeout_seconds: int = 120,
+        cancel_event: asyncio.Event | None = None,
+        capture_raw_stdout: bool = True,
+    ) -> ExecResult:
+        cfg = self._load_config(account_id)
+        kaggle_json = json.dumps({"username": cfg.username, "key": cfg.api_key}).encode("utf-8")
+        sanitizer = LogSanitizer([cfg.api_key])
+        async with self.vault.unseal_secret_files(
+            account_id, {"kaggle.json": kaggle_json}
+        ) as paths:
+            cfg_dir = paths["kaggle.json"].parent
+            env = build_isolated_env(
+                {"KAGGLE_CONFIG_DIR": str(cfg_dir)},
+                home=cfg_dir,
+                xdg_config=cfg_dir,
+                xdg_cache=cfg_dir,
+            )
+            return await run_sanitized_subprocess(
+                [self.kaggle_bin, *args],
+                sanitizer=sanitizer,
+                log_dir=self.log_dir,
+                job_id=job_id,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+                env=env,
+                extra_secrets=[cfg.api_key],
+                capture_raw_stdout=capture_raw_stdout,
+            )
+
+    async def whoami(self, account_id: str) -> WhoamiInfo:
+        cfg = self._load_config(account_id)
+        res = await self._run_cli(
+            account_id,
+            ["kernels", "list", "--mine", "--page", "1", "--page-size", "1", "--csv"],
+            timeout_seconds=30,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Kaggle credential check failed (rc={res.returncode}): {res.stderr[:300]}"
+            )
+        return WhoamiInfo(
+            provider="kaggle",
+            email=cfg.username,
+            expires_in=None,
+            raw=f"kaggle_user={cfg.username}",
+        )
+
+    async def get_usage(self, account_id: str) -> UsageInfo:
+        sessions = await self.list_sessions(account_id)
+        return UsageInfo(
+            cu_balance=0.0,
+            usage_rate_per_hr=0.0,
+            active_assignments=len(sessions),
+            raw=f"kaggle_free_quota active_kernels={len(sessions)}",
+            billing_unit="FREE_QUOTA",
+        )
+
+    async def list_sessions(self, account_id: str) -> list[RemoteSession]:
+        """Paginate `kaggle kernels list --mine --csv` and inspect active kernels."""
+        page_size = 50
+        max_pages = 20
+        rows: list[dict[str, str]] = []
+        for page in range(1, max_pages + 1):
+            res = await self._run_cli(
+                account_id,
+                [
+                    "kernels",
+                    "list",
+                    "--mine",
+                    "--page",
+                    str(page),
+                    "--page-size",
+                    str(page_size),
+                    "--csv",
+                ],
+                timeout_seconds=45,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Kaggle kernels list failed (rc={res.returncode}): {res.stderr[:300]}"
+                )
+            reader = list(csv.DictReader(io.StringIO(res.stdout)))
+            if not reader:
+                break
+            rows.extend(reader)
+            if len(reader) < page_size:
+                break
+
+        sessions: list[RemoteSession] = []
+        seen_refs: set[str] = set()
+        for row in rows:
+            ref = str(row.get("ref") or "").strip()
+            if not ref or ref in seen_refs:
+                continue
+            slug = ref.split("/", 1)[-1].lower()
+            owned = self._extract_owned_session(slug)
+            if owned is None:
+                continue
+            # Check status only for kernels owned by this installation_id
+            st_res = await self._run_cli(
+                account_id, ["kernels", "status", ref], timeout_seconds=20
+            )
+            if st_res.returncode != 0:
+                raise RuntimeError(
+                    f"Kaggle kernel status check failed for '{ref}': {st_res.stderr[:200]}"
+                )
+            st = _parse_kaggle_status(st_res.stdout + "\n" + st_res.stderr)
+            if st in {"running", "queued", "cancelrequested"}:
+                seen_refs.add(ref)
+                local_name = self._ref_to_session.get((account_id, ref), owned)
+                sessions.append(
+                    RemoteSession(
+                        local_name=local_name,
+                        endpoint_id=ref,
+                        hardware="KAGGLE",
+                        shape=st,
+                    )
+                )
+        return sessions
+
+    async def create_runtime(
+        self,
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Cancelled before Kaggle kernel staging")
+        acc_upper = accelerator.upper()
+        if acc_upper not in KAGGLE_ACCELERATOR_MAP:
+            raise ValueError(f"Unsupported Kaggle accelerator: {accelerator}")
+
+        cfg = self._load_config(account_id)
+        safe_session = validate_session_name(session_name)
+        slug = self._make_slug(safe_session)
+        kernel_ref = f"{cfg.username}/{slug}"
+
+        stage_dir = self._session_stage_dir(account_id, safe_session)
+        inputs_dir = stage_dir / "inputs"
+        outputs_dir = stage_dir / "outputs"
+        for d in (stage_dir, inputs_dir, outputs_dir):
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        self._session_meta[(account_id, safe_session)] = {
+            "kernel_ref": kernel_ref,
+            "slug": slug,
+            "accelerator": acc_upper,
+            "stage_dir": stage_dir,
+            "pushed": False,
+            "input_bytes": 0,
+            "input_files": 0,
+        }
+        self._ref_to_session[(account_id, kernel_ref)] = safe_session
+        return kernel_ref
+
+    async def upload(
+        self,
+        account_id: str,
+        session_name: str,
+        local_path: Path,
+        remote_path: str,
+        *,
+        job_id: str,
+    ) -> ExecResult:
+        safe_session = validate_session_name(session_name)
+        meta = self._session_meta.get((account_id, safe_session))
+        if meta is None:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=f"Kaggle session '{safe_session}' not initialized",
+            )
+        def _inspect_source(path: Path) -> tuple[bool, int]:
+            if not path.exists() or path.is_symlink():
+                return False, 0
+            return True, path.stat().st_size
+
+        valid_src, file_size = await asyncio.to_thread(_inspect_source, local_path)
+        if not valid_src:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr="Upload source missing or symlink not permitted",
+            )
+        new_total = int(meta["input_bytes"]) + file_size
+        new_count = int(meta["input_files"]) + 1
+        if new_total > MAX_KAGGLE_INPUT_BYTES:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=(
+                    f"KAGGLE_INPUT_LIMIT_EXCEEDED: staged inputs ({new_total} bytes) "
+                    f"exceed {MAX_KAGGLE_INPUT_BYTES} byte cap (8 MB)"
+                ),
+            )
+        if new_count > MAX_KAGGLE_INPUT_FILES:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=f"KAGGLE_INPUT_LIMIT_EXCEEDED: exceeds {MAX_KAGGLE_INPUT_FILES} files",
+            )
+
+        rel = _normalize_rel_input(remote_path)
+        inputs_dir = Path(meta["stage_dir"]) / "inputs"
+        dest = safe_resolve_under(inputs_dir, rel)
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        await asyncio.to_thread(shutil.copy2, local_path, dest)
+        meta["input_bytes"] = new_total
+        meta["input_files"] = new_count
+        return ExecResult(returncode=0, stdout=f"staged:{rel}", stderr="")
+
+    @staticmethod
+    def _pack_inputs_b64(inputs_dir: Path) -> str:
+        files = [p for p in sorted(inputs_dir.rglob("*")) if p.is_file() and not p.is_symlink()]
+        if not files:
+            return ""
+        buf = io.BytesIO()
+        total = 0
+        with (
+            gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+            tarfile.open(fileobj=gz, mode="w") as tf,
+        ):
+                for p in files:
+                    total += p.stat().st_size
+                    if total > MAX_KAGGLE_INPUT_BYTES:
+                        raise ValueError("Kaggle input bundle exceeds 8 MB limit")
+                    rel = p.relative_to(inputs_dir).as_posix()
+                    tf.add(p, arcname=rel, recursive=False)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    async def execute_script(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult:
+        cfg = self._load_config(account_id)
+        safe_session = validate_session_name(session_name)
+        meta = self._session_meta.get((account_id, safe_session))
+        if meta is None:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=f"Kaggle session '{safe_session}' not initialized",
+            )
+        stage_dir = Path(meta["stage_dir"])
+        kernel_ref = str(meta["kernel_ref"])
+        slug = str(meta["slug"])
+        acc_upper = str(meta["accelerator"])
+        accel_flag, enable_gpu, enable_tpu = KAGGLE_ACCELERATOR_MAP[acc_upper]
+
+        user_script = await asyncio.to_thread(local_script.read_text, "utf-8")
+        inputs_b64 = await asyncio.to_thread(self._pack_inputs_b64, stage_dir / "inputs")
+        runner_code = _build_runner_script(user_script, inputs_b64, dict(env_vars or {}))
+
+        main_py = stage_dir / "main.py"
+        await asyncio.to_thread(main_py.write_text, runner_code, "utf-8")
+
+        # HARDCODED is_private=True: never publish user scripts or data publicly on Kaggle
+        metadata = {
+            "id": kernel_ref,
+            "title": slug,
+            "code_file": "main.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": True,
+            "enable_gpu": enable_gpu,
+            "enable_tpu": enable_tpu,
+            "enable_internet": cfg.enable_internet,
+            "dataset_sources": [],
+            "competition_sources": [],
+            "kernel_sources": [],
+            "model_sources": [],
+        }
+        meta_path = stage_dir / "kernel-metadata.json"
+        await asyncio.to_thread(
+            meta_path.write_text, json.dumps(metadata, indent=2), "utf-8"
+        )
+
+        push_args = ["kernels", "push", "-p", str(stage_dir), "-t", str(max(60, timeout_seconds))]
+        if accel_flag is not None:
+            push_args.extend(["--accelerator", accel_flag])
+
+        push_res = await self._run_cli(
+            account_id,
+            push_args,
+            job_id=job_id,
+            timeout_seconds=120,
+            cancel_event=cancel_event,
+            capture_raw_stdout=False,
+        )
+        if push_res.cancelled:
+            return ExecResult(
+                returncode=137,
+                stdout="",
+                stderr="CANCEL_REQUESTED_BEFORE_PUSH_COMPLETE",
+                cancelled=True,
+            )
+        if push_res.returncode != 0:
+            return ExecResult(
+                returncode=push_res.returncode,
+                stdout=push_res.stdout,
+                stderr=f"KAGGLE_PUSH_FAILED: {push_res.stderr[:400]}",
+            )
+        meta["pushed"] = True
+
+        # Poll remote batch execution until terminal state or timeout/cancel
+        deadline = time.monotonic() + max(60, timeout_seconds) + 60
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return ExecResult(
+                    returncode=137,
+                    stdout="",
+                    stderr=(
+                        f"KAGGLE_CANCEL_REQUESTED: remote kernel '{kernel_ref}' cannot be "
+                        f"synchronously aborted via CLI; bounded by -t {max(60, timeout_seconds)}s"
+                    ),
+                    cancelled=True,
+                )
+            st_res = await self._run_cli(
+                account_id,
+                ["kernels", "status", kernel_ref],
+                job_id=job_id,
+                timeout_seconds=30,
+                capture_raw_stdout=True,
+            )
+            if st_res.returncode != 0:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"KAGGLE_STATUS_ERROR: {st_res.stderr[:300]}",
+                )
+            status = _parse_kaggle_status(st_res.stdout + "\n" + st_res.stderr)
+            if status == "complete":
+                break
+            if status in {"error", "cancelacknowledged"}:
+                # Best-effort fetch output logs for diagnostics
+                await self._fetch_outputs(account_id, kernel_ref, stage_dir / "outputs", job_id)
+                return ExecResult(
+                    returncode=1,
+                    stdout=st_res.stdout,
+                    stderr=f"KAGGLE_KERNEL_TERMINAL_{status.upper()}: {st_res.stdout[:300]}",
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ExecResult(
+                    returncode=124,
+                    stdout="",
+                    stderr=f"KAGGLE_POLL_TIMEOUT: kernel '{kernel_ref}' still '{status}'",
+                    timed_out=True,
+                )
+            sleep_for = min(self.poll_interval_seconds, remaining)
+            if cancel_event is not None:
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=sleep_for)
+                    return ExecResult(
+                        returncode=137,
+                        stdout="",
+                        stderr=(
+                            f"KAGGLE_CANCEL_REQUESTED: remote kernel '{kernel_ref}' "
+                            f"bounded by -t {max(60, timeout_seconds)}s"
+                        ),
+                        cancelled=True,
+                    )
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(sleep_for)
+
+        out_res = await self._fetch_outputs(account_id, kernel_ref, stage_dir / "outputs", job_id)
+        if out_res.returncode != 0:
+            return out_res
+        return ExecResult(returncode=0, stdout=f"kaggle_complete:{kernel_ref}\n", stderr="")
+
+    @staticmethod
+    def _validate_outputs_dir(outputs_dir: Path) -> str | None:
+        resolved_root = outputs_dir.resolve()
+        file_count = 0
+        total_bytes = 0
+        for item in outputs_dir.rglob("*"):
+            if item.is_symlink():
+                item.unlink(missing_ok=True)
+                return f"KAGGLE_UNSAFE_OUTPUT: symlink rejected ({item.name})"
+            if item.is_file():
+                resolved_item = item.resolve()
+                if not str(resolved_item).startswith(str(resolved_root) + os.sep):
+                    return "KAGGLE_UNSAFE_OUTPUT: output path escaped staging root"
+                file_count += 1
+                total_bytes += item.stat().st_size
+                if file_count > MAX_KAGGLE_OUTPUT_FILES or total_bytes > MAX_KAGGLE_OUTPUT_BYTES:
+                    return "KAGGLE_OUTPUT_LIMIT_EXCEEDED: downloaded output exceeds bounds"
+        return None
+
+    async def _fetch_outputs(
+        self, account_id: str, kernel_ref: str, outputs_dir: Path, job_id: str
+    ) -> ExecResult:
+        await asyncio.to_thread(outputs_dir.mkdir, 0o700, True, True)
+        res = await self._run_cli(
+            account_id,
+            ["kernels", "output", kernel_ref, "-p", str(outputs_dir), "-o", "-q"],
+            job_id=job_id,
+            timeout_seconds=180,
+            capture_raw_stdout=False,
+        )
+        if res.returncode != 0:
+            return res
+        err = await asyncio.to_thread(self._validate_outputs_dir, outputs_dir)
+        if err is not None:
+            return ExecResult(returncode=1, stdout="", stderr=err)
+        return ExecResult(returncode=0, stdout="outputs_fetched", stderr="")
+
+    async def download(
+        self,
+        account_id: str,
+        session_name: str,
+        remote_path: str,
+        local_path: Path,
+        *,
+        job_id: str,
+    ) -> ExecResult:
+        safe_session = validate_session_name(session_name)
+        meta = self._session_meta.get((account_id, safe_session))
+        if meta is None:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=f"Kaggle session '{safe_session}' not found for download",
+            )
+        outputs_dir = Path(meta["stage_dir"]) / "outputs"
+        rel = _normalize_rel_input(remote_path)
+        candidate = safe_resolve_under(outputs_dir, rel)
+        if not candidate.exists():
+            # Also match by basename when script saved directly in /kaggle/working
+            base_cand = safe_resolve_under(outputs_dir, Path(rel).name)
+            if base_cand.exists():
+                candidate = base_cand
+        if not candidate.exists() or not candidate.is_file() or candidate.is_symlink():
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=f"Kaggle output file not found: {remote_path}",
+            )
+        local_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        await asyncio.to_thread(shutil.copy2, candidate, local_path)
+        return ExecResult(returncode=0, stdout=f"downloaded:{rel}", stderr="")
+
+    async def stop_runtime(
+        self,
+        account_id: str,
+        session_or_endpoint: str,
+        *,
+        job_id: str | None = None,
+    ) -> ExecResult:
+        """Fail-closed cleanup: verify remote kernel is terminal before removing staging dir."""
+        session_name = self._ref_to_session.get(
+            (account_id, session_or_endpoint), session_or_endpoint
+        )
+        meta = self._session_meta.get((account_id, session_name))
+        kernel_ref = (
+            str(meta["kernel_ref"])
+            if meta is not None
+            else (session_or_endpoint if "/" in session_or_endpoint else "")
+        )
+        pushed = bool(meta["pushed"]) if meta is not None else bool(kernel_ref)
+
+        if pushed and kernel_ref:
+            st_res = await self._run_cli(
+                account_id,
+                ["kernels", "status", kernel_ref],
+                job_id=job_id,
+                timeout_seconds=30,
+                capture_raw_stdout=True,
+            )
+            if st_res.returncode != 0:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"KAGGLE_STATUS_VERIFY_FAILED: {st_res.stderr[:300]}",
+                )
+            st = _parse_kaggle_status(st_res.stdout + "\n" + st_res.stderr)
+            if st in {"running", "queued", "cancelrequested"}:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"KAGGLE_KERNEL_STILL_ACTIVE: remote kernel '{kernel_ref}' is '{st}'; "
+                        "awaiting -t timeout convergence before claiming release"
+                    ),
+                )
+
+        if meta is not None:
+            stage_dir = Path(meta["stage_dir"])
+            await asyncio.to_thread(shutil.rmtree, stage_dir, True)
+            self._session_meta.pop((account_id, session_name), None)
+        if kernel_ref:
+            self._ref_to_session.pop((account_id, kernel_ref), None)
+        return ExecResult(returncode=0, stdout=f"cleaned:{kernel_ref or session_name}", stderr="")

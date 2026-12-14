@@ -14,9 +14,13 @@ from colab_casa.config import Settings
 from colab_casa.endpoints import EndpointManager
 from colab_casa.object_store import build_artifact_store
 from colab_casa.providers import (
+    AutoDLProvider,
     ColabProvider,
+    CompShareProvider,
     ComputeProvider,
+    KaggleProvider,
     MockProvider,
+    ModalProvider,
     ProviderRegistry,
     RunPodProvider,
     SSHProvider,
@@ -48,6 +52,7 @@ def create_app(
 
         storage = Storage(cfg.db_path)
         await storage.open()
+        installation_id = await storage.get_or_create_installation_id()
 
         if cfg.bootstrap_api_key:
             key_hash = AuthCrypto.hash_api_key(cfg.bootstrap_api_key)
@@ -61,6 +66,48 @@ def create_app(
                     scopes=["admin"],
                 )
 
+        def _register_builtin_cloud_providers(reg: ProviderRegistry) -> None:
+            if not reg.has("ssh"):
+                reg.register("ssh", SSHProvider(vault, cfg.log_dir))
+            if not reg.has("runpod"):
+                reg.register("runpod", RunPodProvider(vault, cfg.log_dir))
+            if not reg.has("autodl"):
+                reg.register(
+                    "autodl",
+                    AutoDLProvider(vault, cfg.log_dir, installation_id=installation_id),
+                )
+            if not reg.has("compshare"):
+                reg.register(
+                    "compshare",
+                    CompShareProvider(
+                        vault,
+                        cfg.log_dir,
+                        compshare_bin=cfg.compshare_bin,
+                        installation_id=installation_id,
+                    ),
+                )
+            if not reg.has("kaggle"):
+                reg.register(
+                    "kaggle",
+                    KaggleProvider(
+                        vault,
+                        cfg.log_dir,
+                        cfg.staging_dir,
+                        kaggle_bin=cfg.kaggle_bin,
+                        installation_id=installation_id,
+                    ),
+                )
+            if not reg.has("modal"):
+                reg.register(
+                    "modal",
+                    ModalProvider(
+                        vault,
+                        cfg.log_dir,
+                        modal_python_bin=cfg.modal_python_bin,
+                        installation_id=installation_id,
+                    ),
+                )
+
         registry: ProviderRegistry
         if providers is not None:
             registry = providers
@@ -69,10 +116,7 @@ def create_app(
             registry.register(provider.capabilities().name, provider)
             if cfg.provider_mode == "mock" and not registry.has("colab"):
                 registry.register("colab", provider)
-            if not registry.has("ssh"):
-                registry.register("ssh", SSHProvider(vault, cfg.log_dir))
-            if not registry.has("runpod"):
-                registry.register("runpod", RunPodProvider(vault, cfg.log_dir))
+            _register_builtin_cloud_providers(registry)
         else:
             registry = ProviderRegistry()
             if cfg.provider_mode == "mock":
@@ -83,8 +127,7 @@ def create_app(
                 registry.register(
                     "colab", ColabProvider(vault, cfg.log_dir, colab_bin=cfg.colab_bin)
                 )
-            registry.register("ssh", SSHProvider(vault, cfg.log_dir))
-            registry.register("runpod", RunPodProvider(vault, cfg.log_dir))
+            _register_builtin_cloud_providers(registry)
 
         templates = TemplateRegistry(cfg.templates_dir)
         templates.reload()

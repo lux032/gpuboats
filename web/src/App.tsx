@@ -58,6 +58,7 @@ import {
   type JobRecord,
   type TemplateInfo,
 } from './lib/api';
+import { formatAccountBalance, summarizeBalancesByUnit } from './lib/billing';
 import {
   copy,
   formatCleanupState,
@@ -777,8 +778,10 @@ export const App: React.FC = () => {
     { key: 'overview', label: t.nav.overview },
   ];
 
-  const knownBalanceAccounts = accounts.filter((a) => a.cu_balance !== null);
-  const totalCuBalance = knownBalanceAccounts.reduce((sum, a) => sum + (a.cu_balance ?? 0), 0);
+  const groupedBalances = useMemo(
+    () => summarizeBalancesByUnit(accounts, providers, locale, 0),
+    [accounts, providers, locale]
+  );
   const activeRuntimeCount = runtimes.filter(
     (r) => r.state === 'active' || r.state === 'creating'
   ).length;
@@ -899,7 +902,7 @@ export const App: React.FC = () => {
                       {acc.id}
                     </span>
                     <span className="shrink-0 font-mono text-secondary tabular">
-                      {acc.cu_balance !== null ? `${acc.cu_balance.toFixed(1)} CU` : '—'}
+                      {formatAccountBalance(acc, providers, locale, 1)}
                     </span>
                   </div>
                 ))}
@@ -968,8 +971,8 @@ export const App: React.FC = () => {
                 ? t.auth.authError
                 : networkError
                   ? t.auth.networkError
-                  : knownBalanceAccounts.length > 0
-                    ? `${totalCuBalance.toFixed(0)} CU · ${
+                  : groupedBalances.summaryText
+                    ? `${groupedBalances.summaryText} · ${
                         activeWorkloadCount > 0
                           ? locale === 'zh'
                             ? `${activeWorkloadCount} 运行中`
@@ -1365,6 +1368,7 @@ export const App: React.FC = () => {
                   locale={locale}
                   hasAdminScope={hasAdminScope}
                   accounts={accounts}
+                  providers={providers}
                   endpoints={endpoints}
                   prefill={endpointPrefill}
                   onConsumePrefill={() => setEndpointPrefill(null)}

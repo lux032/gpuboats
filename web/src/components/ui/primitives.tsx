@@ -1,6 +1,7 @@
 import { Check, Copy, Plugs, WarningCircle, X } from '@phosphor-icons/react';
 import React, { useState } from 'react';
 import type { AccountRecord, JobRecord, ProviderInfo, RuntimeRecord } from '../../lib/api';
+import { summarizeBalancesByUnit } from '../../lib/billing';
 import { copy, type Locale } from '../../lib/i18n';
 
 export type Tone = 'neutral' | 'brand' | 'ok' | 'warn' | 'danger';
@@ -89,11 +90,16 @@ export const Button: React.FC<
   );
 };
 
-export const Card: React.FC<{
-  className?: string;
-  children: React.ReactNode;
-}> = ({ className = '', children }) => (
-  <div className={`rounded-2xl border border-hairline bg-surface shadow-stage ${className}`}>
+export const Card: React.FC<
+  React.HTMLAttributes<HTMLDivElement> & {
+    className?: string;
+    children: React.ReactNode;
+  }
+> = ({ className = '', children, ...rest }) => (
+  <div
+    className={`rounded-2xl border border-hairline bg-surface shadow-stage ${className}`}
+    {...rest}
+  >
     {children}
   </div>
 );
@@ -248,8 +254,7 @@ export const ResourceStrip: React.FC<{
 }> = ({ locale, connected, isLoading, isError, accounts, runtimes, jobs, providers }) => {
   const t = copy[locale];
 
-  const knownBalances = accounts.filter((a) => a.cu_balance !== null);
-  const totalBalance = knownBalances.reduce((sum, a) => sum + (a.cu_balance ?? 0), 0);
+  const groupedBalances = summarizeBalancesByUnit(accounts, providers, locale, 1);
 
   const activeRuntimes = runtimes.filter(
     (r) => r.state === 'active' || r.state === 'creating'
@@ -284,13 +289,10 @@ export const ResourceStrip: React.FC<{
             <Badge tone="danger">{frozenCount} Frozen</Badge>
           )}
         </div>
-        <div className="mt-2 font-mono text-2xl font-semibold tracking-tight text-ink tabular">
+        <div className="mt-2 font-mono text-lg font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
-            knownBalances.length > 0 ? (
-              <>
-                {totalBalance.toFixed(1)}
-                <span className="ml-1 text-[13px] font-normal text-muted">CU</span>
-              </>
+            groupedBalances.summaryText ? (
+              <span className="break-words">{groupedBalances.summaryText}</span>
             ) : (
               <span className="text-sm font-medium text-muted">{t.metrics.unavailable}</span>
             )

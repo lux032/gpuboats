@@ -192,6 +192,10 @@ class RunPodProvider:
             supports_named_sessions=True,
             supports_gpu_selection=True,
             supports_file_transfer=True,
+            supports_endpoints=True,
+            supports_persistent_background_process=True,
+            billing_unit="USD",
+            execution_model="runtime",
             accelerators=tuple(RUNPOD_GPU_TYPE_IDS.keys()),
         )
 
@@ -421,6 +425,7 @@ class RunPodProvider:
             usage_rate_per_hr=float(me.get("currentSpendPerHr") or 0.0),
             active_assignments=active,
             raw=f"runpod_balance_usd={me.get('clientBalance', 0.0)}",
+            billing_unit="USD",
         )
 
     async def list_sessions(self, account_id: str) -> list[RemoteSession]:

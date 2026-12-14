@@ -43,7 +43,13 @@ class ColabProvider:
         self.colab_bin = colab_bin
 
     def capabilities(self) -> ProviderCapabilities:
-        return ProviderCapabilities(name="colab")
+        return ProviderCapabilities(
+            name="colab",
+            supports_endpoints=True,
+            supports_persistent_background_process=True,
+            billing_unit="CU",
+            execution_model="runtime",
+        )
 
     async def _run_cli(
         self,

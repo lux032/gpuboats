@@ -41,6 +41,10 @@ export interface ProviderInfo {
   supports_named_sessions: boolean;
   supports_gpu_selection: boolean;
   supports_file_transfer: boolean;
+  supports_endpoints?: boolean;
+  supports_persistent_background_process?: boolean;
+  billing_unit?: string;
+  execution_model?: string;
   accelerators: string[];
 }
 
@@ -51,6 +55,8 @@ export interface AccountRecord {
   email: string | null;
   status: 'active' | 'frozen' | 'auth_expired' | 'disabled';
   cu_balance: number | null;
+  billing_unit?: string | null;
+  voucher_balance?: number | null;
   max_monthly_cu: number | null;
   created_at: number;
 }
@@ -61,6 +67,8 @@ export interface UsageSnapshot {
   usage_rate_per_hr: number | null;
   active_assignments: number;
   sampled_at: number;
+  billing_unit?: string;
+  voucher_balance?: number | null;
 }
 
 export interface JobRecord {

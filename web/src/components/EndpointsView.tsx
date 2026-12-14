@@ -23,7 +23,9 @@ import type {
   AccountRecord,
   ApiClient,
   ModelEndpointRecord,
+  ProviderInfo,
 } from '../lib/api';
+import { providerSupportsEndpoints } from '../lib/billing';
 import { formatEndpointState, type Locale } from '../lib/i18n';
 import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
 import {
@@ -367,6 +369,7 @@ interface EndpointsViewProps {
   locale: Locale;
   hasAdminScope: boolean;
   accounts: AccountRecord[];
+  providers: ProviderInfo[];
   endpoints: ModelEndpointRecord[];
   prefill?: EndpointPrefill | null;
   onConsumePrefill?: () => void;
@@ -380,6 +383,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   locale,
   hasAdminScope,
   accounts,
+  providers,
   endpoints,
   prefill,
   onConsumePrefill,
@@ -437,7 +441,35 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const slugInputRef = useRef<HTMLInputElement | null>(null);
   const modalSearchRef = useRef<HTMLInputElement | null>(null);
 
-  const activeAcc = accountId || accounts[0]?.id || '';
+  const eligibleAccounts = useMemo(
+    () => accounts.filter((a) => providerSupportsEndpoints(a.provider, providers)),
+    [accounts, providers]
+  );
+
+  const activeAcc = useMemo(() => {
+    if (accountId && eligibleAccounts.some((a) => a.id === accountId)) {
+      return accountId;
+    }
+    return eligibleAccounts[0]?.id ?? '';
+  }, [accountId, eligibleAccounts]);
+
+  const activeAccRecord = useMemo(
+    () => eligibleAccounts.find((a) => a.id === activeAcc) ?? null,
+    [eligibleAccounts, activeAcc]
+  );
+
+  const providerAccelerators = useMemo(() => {
+    if (!activeAccRecord) return ['T4', 'L4', 'G4', 'A100', 'H100', 'CPU'];
+    const prov = providers.find((p) => p.name === activeAccRecord.provider);
+    if (prov?.accelerators?.length) return prov.accelerators;
+    return ['T4', 'L4', 'G4', 'A100', 'H100', 'CPU'];
+  }, [activeAccRecord, providers]);
+
+  useEffect(() => {
+    if (providerAccelerators.length > 0 && !providerAccelerators.includes(accelerator)) {
+      setAccelerator(providerAccelerators[0]);
+    }
+  }, [providerAccelerators, accelerator]);
   const origin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
@@ -1398,9 +1430,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       {!activeAcc && (
                         <span className="inline-flex items-center gap-1 text-xs font-medium text-warn">
                           <WarningCircle className="h-3.5 w-3.5" />
-                          {locale === 'zh'
-                            ? '尚未接入算力平台（请先在左侧「算力平台」页添加）'
-                            : 'No compute platform connected yet'}
+                          {accounts.length > 0
+                            ? locale === 'zh'
+                              ? '当前已接入平台仅支持批处理（如 Kaggle），请再接入 Colab / 优云智算 / AutoDL / Modal / RunPod'
+                              : 'Connected platforms are batch-only (e.g. Kaggle); add Colab, CompShare, AutoDL, Modal, or RunPod'
+                            : locale === 'zh'
+                              ? '尚未接入算力平台（请先在左侧「算力平台」页添加）'
+                              : 'No compute platform connected yet'}
                         </span>
                       )}
                       {!hasAdminScope && (
@@ -1469,14 +1505,23 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           >
                             {accounts.length === 0 ? (
                               <option value="">
-                                {locale === 'zh' ? '请先登记账号' : 'No accounts'}
+                                {locale === 'zh' ? '请先接入算力平台' : 'No platforms'}
                               </option>
                             ) : (
-                              accounts.map((a) => (
-                                <option key={a.id} value={a.id}>
-                                  {a.id} ({a.provider})
-                                </option>
-                              ))
+                              accounts.map((a) => {
+                                const supported = providerSupportsEndpoints(a.provider, providers);
+                                return (
+                                  <option key={a.id} value={a.id} disabled={!supported}>
+                                    {a.id} ({a.provider}
+                                    {!supported
+                                      ? locale === 'zh'
+                                        ? ' · 仅批处理，不支持端点'
+                                        : ' · batch only'
+                                      : ''}
+                                    )
+                                  </option>
+                                );
+                              })
                             )}
                           </select>
                           <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
@@ -1507,7 +1552,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                             onChange={(e) => setAccelerator(e.target.value)}
                             className="h-9 w-full appearance-none rounded-xl border border-hairline bg-surface pl-3 pr-7 font-mono text-[13px] text-ink focus:border-brand focus:outline-none cursor-pointer"
                           >
-                            {['T4', 'L4', 'G4', 'A100', 'H100', 'CPU'].map((g) => (
+                            {providerAccelerators.map((g) => (
                               <option key={g} value={g}>
                                 {g}
                               </option>

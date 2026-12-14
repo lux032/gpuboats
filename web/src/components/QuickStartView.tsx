@@ -37,6 +37,7 @@ import type {
   RuntimeRecord,
   TemplateInfo,
 } from '../lib/api';
+import { formatAccountBalance, resolveBillingUnit } from '../lib/billing';
 import {
   copy,
   formatCleanupState,
@@ -1605,6 +1606,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   onDraftChange,
   onResetDraft,
   accounts,
+  providers,
   templates,
   presets,
   recentJobs,
@@ -1784,12 +1786,31 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     return Math.max(2, Math.min(120, tplMaxMin));
   }, [activeTemplateInfo]);
 
+  const activeAccountObj = useMemo(
+    () => accounts.find((a) => a.id === activeAccount) ?? null,
+    [accounts, activeAccount]
+  );
+
+  const activeProviderInfo = useMemo(
+    () =>
+      activeAccountObj
+        ? providers.find((p) => p.name === activeAccountObj.provider) ?? null
+        : null,
+    [activeAccountObj, providers]
+  );
+
   const allowedAccelerators = useMemo(() => {
-    if (activeTemplateInfo && Object.keys(activeTemplateInfo.estimated_cu_per_hour).length > 0) {
-      return Object.keys(activeTemplateInfo.estimated_cu_per_hour);
+    const tplAccs =
+      activeTemplateInfo && Object.keys(activeTemplateInfo.estimated_cu_per_hour).length > 0
+        ? Object.keys(activeTemplateInfo.estimated_cu_per_hour)
+        : ['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'];
+    const provAccs = activeProviderInfo?.accelerators;
+    if (provAccs && provAccs.length > 0) {
+      const intersection = tplAccs.filter((a) => provAccs.includes(a));
+      return intersection.length > 0 ? intersection : provAccs;
     }
-    return ['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'];
-  }, [activeTemplateInfo]);
+    return tplAccs;
+  }, [activeTemplateInfo, activeProviderInfo]);
 
   useEffect(() => {
     if (!allowedAccelerators.includes(accelerator)) {
@@ -2271,11 +2292,6 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const activeCatalogModel = useMemo(
     () => FULL_MODEL_CATALOG.find((m) => m.id === modelId) ?? null,
     [modelId]
-  );
-
-  const activeAccountObj = useMemo(
-    () => accounts.find((a) => a.id === activeAccount) ?? null,
-    [accounts, activeAccount]
   );
 
   const selectRecipe = (rec: RecipeCard, advanceToStep2 = false) => {
@@ -3385,14 +3401,29 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </div>
                 <div className="text-[13px] text-muted space-y-0.5 leading-relaxed">
                   <div>
-                    {activeAccountObj?.cu_balance !== null && activeAccountObj?.cu_balance !== undefined
-                      ? locale === 'zh'
-                        ? `当前账号余 ${activeAccountObj.cu_balance.toFixed(1)} CU`
-                        : `Account balance: ${activeAccountObj.cu_balance.toFixed(1)} CU`
+                    {activeAccountObj
+                      ? (() => {
+                          const unit = resolveBillingUnit(activeAccountObj, providers);
+                          const bal = formatAccountBalance(activeAccountObj, providers, locale, 2);
+                          if (unit === 'CU') {
+                            return activeAccountObj.cu_balance !== null
+                              ? locale === 'zh'
+                                ? `当前账号余 ${bal}`
+                                : `Account balance: ${bal}`
+                              : locale === 'zh'
+                                ? '实际扣费以 Google Colab 实时计费为准'
+                                : 'Actual billing is metered live by Colab';
+                          }
+                          return locale === 'zh'
+                            ? `当前平台（${activeAccountObj.provider}）：${bal} · 实际费用以该平台官网实时计费为准`
+                            : `Platform (${activeAccountObj.provider}): ${bal} · metered live by provider`;
+                        })()
                       : locale === 'zh'
-                        ? '实际扣费以 Google Colab 实时计费为准'
-                        : 'Actual billing is metered live by Colab'}
+                        ? '实际扣费以所选算力平台实时计费为准'
+                        : 'Actual billing is metered live by your selected provider'}
                     {backendRatePerHr !== null &&
+                      (!activeAccountObj ||
+                        resolveBillingUnit(activeAccountObj, providers) === 'CU') &&
                       ` · ${backendRatePerHr.toFixed(2)} CU/${locale === 'zh' ? '小时' : 'hr'}`}
                   </div>
                   <div>

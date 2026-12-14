@@ -65,6 +65,8 @@ class AccountRecord(BaseModel):
     email: str | None = None
     status: AccountStatus = AccountStatus.ACTIVE
     cu_balance: float | None = None
+    billing_unit: str | None = None
+    voucher_balance: float | None = None
     max_monthly_cu: float | None = None
     created_at: int
 
@@ -116,6 +118,8 @@ class UsageSnapshot(BaseModel):
     usage_rate_per_hr: float
     active_assignments: int
     sampled_at: int
+    billing_unit: str = "CU"
+    voucher_balance: float | None = None
 
 
 class ApiKeyRecord(BaseModel):
@@ -135,13 +139,25 @@ class ErrorResponse(BaseModel):
 
 class CreateAccountRequest(BaseModel):
     id: str = Field(min_length=2, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
-    provider: Literal["colab", "mock", "ssh", "runpod"] = "colab"
+    provider: Literal[
+        "colab",
+        "mock",
+        "ssh",
+        "runpod",
+        "autodl",
+        "compshare",
+        "kaggle",
+        "modal",
+    ] = "colab"
     label: str = Field(min_length=1, max_length=128)
     max_monthly_cu: float | None = Field(default=None, gt=0)
     credentials: dict[str, Any] | None = Field(default=None)
 
 
-_ACCELERATOR_PATTERN = r"^(CPU|T4|L4|G4|A40|L40S|A100|H100|H200|V5E1|V6E1|RTX3090|RTX4090|MPS)$"
+_ACCELERATOR_PATTERN = (
+    r"^(CPU|T4|L4|G4|A10G|A40|L40S|A100|H100|H200|V5E1|V6E1|"
+    r"TPU_V5E8|TPU_V6E8|RTX3090|RTX4090|PRO6000|RTXPRO6000|MPS)$"
+)
 
 
 class SubmitJobRequest(BaseModel):

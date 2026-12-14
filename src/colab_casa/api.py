@@ -94,6 +94,10 @@ async def list_providers(
             "supports_named_sessions": cap.supports_named_sessions,
             "supports_gpu_selection": cap.supports_gpu_selection,
             "supports_file_transfer": cap.supports_file_transfer,
+            "supports_endpoints": cap.supports_endpoints,
+            "supports_persistent_background_process": cap.supports_persistent_background_process,
+            "billing_unit": cap.billing_unit,
+            "execution_model": cap.execution_model,
             "accelerators": list(cap.accelerators),
         }
         for cap in services.list_providers()

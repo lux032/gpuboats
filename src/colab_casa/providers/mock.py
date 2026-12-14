@@ -40,7 +40,13 @@ class MockProvider:
         self._sessions: dict[str, dict[str, RemoteSession]] = {}
 
     def capabilities(self) -> ProviderCapabilities:
-        return ProviderCapabilities(name="mock")
+        return ProviderCapabilities(
+            name="mock",
+            supports_endpoints=True,
+            supports_persistent_background_process=True,
+            billing_unit="CU",
+            execution_model="runtime",
+        )
 
     def inject_external_session(
         self, account_id: str, endpoint_id: str, *, local_name: str | None = None
