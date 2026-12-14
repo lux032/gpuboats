@@ -154,21 +154,23 @@ export function resolveLogoKeyForModelId(modelId: string): ModelLogoKey {
 
 interface ModelBrandLogoProps {
   logoKey: ModelLogoKey;
-  size?: 'xs' | 'sm' | 'md';
+  size?: 'xs' | 'sm' | 'md' | 'lg';
   active?: boolean;
   className?: string;
 }
 
 const BOX_SIZE = {
   xs: 'h-5 w-5 rounded',
-  sm: 'h-7 w-7 rounded-md',
-  md: 'h-8 w-8 rounded-md',
+  sm: 'h-7 w-7 rounded-lg',
+  md: 'h-8 w-8 rounded-lg',
+  lg: 'h-11 w-11 rounded-xl',
 };
 
 const IMG_SIZE = {
   xs: 'h-3.5 w-3.5',
   sm: 'h-4 w-4',
   md: 'h-5 w-5',
+  lg: 'h-6 w-6',
 };
 
 export const ModelBrandLogo: React.FC<ModelBrandLogoProps> = ({

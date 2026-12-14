@@ -2,6 +2,7 @@ import { CaretDown, CaretLeft, CaretRight } from '@phosphor-icons/react';
 import React, { useEffect, useMemo, useState } from 'react';
 import type { Locale } from '../../lib/i18n';
 
+export const LEDGER_PAGE_SIZES = [6, 12, 24] as const;
 export const GRID_PAGE_SIZES = [12, 24, 48] as const;
 export const TABLE_PAGE_SIZES = [10, 20, 50] as const;
 
@@ -13,7 +14,7 @@ export interface PaginationProps {
   onPageSizeChange?: (nextSize: number) => void;
   pageSizeOptions?: readonly number[];
   locale: Locale;
-  variant?: 'standalone' | 'footer';
+  variant?: 'standalone' | 'footer' | 'inline';
   compact?: boolean;
   testId?: string;
   scrollTargetRef?: React.RefObject<HTMLElement | null>;
@@ -68,9 +69,11 @@ export const Pagination: React.FC<PaginationProps> = ({
   };
 
   const containerCls =
-    variant === 'standalone'
-      ? `rounded-lg border border-hairline bg-surface ${compact ? 'px-3 py-2' : 'px-3.5 py-2.5'}`
-      : `border-t border-hairline bg-canvas/50 ${compact ? 'px-3.5 py-2' : 'px-4 py-2.5'}`;
+    variant === 'inline'
+      ? ''
+      : variant === 'standalone'
+        ? `rounded-2xl border border-hairline bg-surface shadow-stage ${compact ? 'px-3.5 py-2.5' : 'px-4 py-3'}`
+        : `border-t border-hairline bg-canvas/40 ${compact ? 'px-4 py-2.5' : 'px-5 py-3'}`;
 
   return (
     <nav
@@ -103,7 +106,7 @@ export const Pagination: React.FC<PaginationProps> = ({
                 }
               }}
               aria-label={locale === 'zh' ? '每页显示条数' : 'Items per page'}
-              className="h-7 appearance-none rounded-md border border-hairline bg-canvas pl-2 pr-6 font-mono text-[11px] text-ink focus:border-brand focus:outline-none cursor-pointer"
+              className="h-7 appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-6 font-mono text-[11px] text-secondary focus:border-brand focus:outline-none cursor-pointer"
             >
               {pageSizeOptions.map((opt) => (
                 <option key={opt} value={opt}>
@@ -121,7 +124,7 @@ export const Pagination: React.FC<PaginationProps> = ({
             disabled={safePage <= 1}
             onClick={() => goTo(safePage - 1)}
             aria-label={locale === 'zh' ? '上一页' : 'Previous page'}
-            className="inline-flex h-7 min-w-7 items-center justify-center rounded-md border border-hairline bg-surface px-1.5 text-ink transition-colors hover:bg-subtle disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+            className="inline-flex h-7 min-w-7 items-center justify-center rounded-lg border border-transparent bg-transparent px-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
           >
             <CaretLeft className="h-3.5 w-3.5" />
           </button>
@@ -140,10 +143,10 @@ export const Pagination: React.FC<PaginationProps> = ({
                 type="button"
                 onClick={() => goTo(tok)}
                 aria-current={tok === safePage ? 'page' : undefined}
-                className={`inline-flex h-7 min-w-7 items-center justify-center rounded-md border px-2 font-mono text-[11px] tabular transition-colors cursor-pointer ${
+                className={`inline-flex h-7 min-w-7 items-center justify-center rounded-lg border px-2 font-mono text-[11px] tabular transition-colors cursor-pointer ${
                   tok === safePage
-                    ? 'border-brand bg-brand text-white font-semibold'
-                    : 'border-hairline bg-surface text-secondary hover:bg-subtle hover:text-ink'
+                    ? 'border-brand-border bg-brand-soft text-brand font-semibold'
+                    : 'border-transparent bg-transparent text-muted hover:bg-subtle hover:text-ink'
                 }`}
               >
                 {tok}
@@ -156,7 +159,7 @@ export const Pagination: React.FC<PaginationProps> = ({
             disabled={safePage >= totalPages}
             onClick={() => goTo(safePage + 1)}
             aria-label={locale === 'zh' ? '下一页' : 'Next page'}
-            className="inline-flex h-7 min-w-7 items-center justify-center rounded-md border border-hairline bg-surface px-1.5 text-ink transition-colors hover:bg-subtle disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+            className="inline-flex h-7 min-w-7 items-center justify-center rounded-lg border border-transparent bg-transparent px-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
           >
             <CaretRight className="h-3.5 w-3.5" />
           </button>

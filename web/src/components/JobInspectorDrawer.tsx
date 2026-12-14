@@ -193,14 +193,14 @@ export const JobInspectorDrawer: React.FC<JobInspectorDrawerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="job-inspector-title"
-      className="fixed inset-0 z-50 flex justify-end bg-black/45"
+      className="fixed inset-0 z-50 flex justify-end bg-black/35 backdrop-blur-[2px]"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
         ref={drawerRef}
-        className="w-full max-w-2xl bg-surface border-l border-hairline h-full flex flex-col animate-panel"
+        className="w-full max-w-2xl bg-surface border-l border-hairline shadow-popover h-full flex flex-col animate-drawer-in"
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-hairline flex items-center justify-between gap-3">

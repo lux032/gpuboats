@@ -1,5 +1,7 @@
 import {
   Bell,
+  CaretDown,
+  Check,
   Code,
   Copy,
   Key,
@@ -232,7 +234,7 @@ console.log(data);`;
                   value={keyName}
                   onChange={(e) => setKeyName(e.target.value)}
                   placeholder="Key name (e.g. linuxband-prod)"
-                  className="h-8 flex-1 rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                  className="h-9 flex-1 rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
                 <Button type="submit" variant="primary" disabled={creatingKey}>
                   <Plus className="h-3.5 w-3.5" />
@@ -412,13 +414,13 @@ console.log(data);`;
                   value={whName}
                   onChange={(e) => setWhName(e.target.value)}
                   placeholder="Name"
-                  className="h-8 sm:col-span-3 rounded-md border border-hairline bg-canvas px-2.5 text-xs text-ink"
+                  className="h-9 sm:col-span-3 rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
                 <input
                   value={whUrl}
                   onChange={(e) => setWhUrl(e.target.value)}
                   placeholder="https://your-site.com/api/webhook"
-                  className="h-8 sm:col-span-7 rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink"
+                  className="h-9 sm:col-span-7 rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
                 <Button
                   type="submit"
@@ -590,25 +592,28 @@ console.log(data);`;
 
           <div className="flex flex-wrap items-center gap-2">
             {endpoints.length > 0 && snippetTab !== 'mcp' && (
-              <select
-                value={activeEp?.id ?? ''}
-                onChange={(e) => setSnippetEpId(e.target.value)}
-                className="h-7 rounded-md border border-hairline bg-canvas px-2 font-mono text-[11px] text-ink"
-              >
-                {endpoints.map((ep) => (
-                  <option key={ep.id} value={ep.id}>
-                    {ep.id} ({ep.capability})
-                  </option>
-                ))}
-              </select>
+              <div className="relative">
+                <select
+                  value={activeEp?.id ?? ''}
+                  onChange={(e) => setSnippetEpId(e.target.value)}
+                  className="h-8 appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-[11px] text-ink focus:border-brand focus:bg-surface focus:outline-none cursor-pointer"
+                >
+                  {endpoints.map((ep) => (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.id} ({ep.capability})
+                    </option>
+                  ))}
+                </select>
+                <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+              </div>
             )}
-            <div className="inline-flex rounded-md border border-hairline bg-canvas p-0.5 text-xs">
+            <div className="inline-flex rounded-xl border border-hairline bg-canvas p-0.5 text-xs">
               {(['python', 'ts', 'curl', 'mcp'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => setSnippetTab(tab)}
-                  className={`rounded px-2.5 py-1 font-mono text-[11px] cursor-pointer ${
+                  className={`rounded-lg px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
                     snippetTab === tab
                       ? 'bg-brand text-white'
                       : 'text-muted hover:text-ink'
@@ -627,7 +632,11 @@ console.log(data);`;
                 window.setTimeout(() => setCopiedSnippet(false), 1800);
               }}
             >
-              <Copy className="h-3.5 w-3.5" />
+              {copiedSnippet ? (
+                <Check className="h-3.5 w-3.5 text-ok" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
               {copiedSnippet
                 ? locale === 'zh'
                   ? '已复制'

@@ -130,12 +130,12 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
           tone === 'danger' ? Warning : tone === 'ok' ? CheckCircle : Info;
         const borderCls =
           tone === 'danger'
-            ? 'border-danger/30 bg-danger-soft text-danger'
+            ? 'border-danger/25 bg-danger-soft text-danger'
             : tone === 'ok'
-              ? 'border-ok/30 bg-ok-soft text-ok'
+              ? 'border-ok/25 bg-ok-soft text-ok'
               : 'border-hairline bg-subtle text-ink';
         return (
-          <div className={`flex items-start gap-2.5 rounded-md border p-3 ${borderCls}`}>
+          <div className={`flex items-start gap-2.5 rounded-xl border p-3.5 ${borderCls}`}>
             <Icon className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
             <div className="min-w-0 space-y-0.5">
               <div className="text-xs font-semibold">{title}</div>
@@ -149,7 +149,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
           ? (props.items as Array<{ label: string; value: string; unit?: string }>)
           : [];
         return (
-          <div className="grid grid-cols-2 divide-x divide-hairline rounded-md border border-hairline bg-canvas">
+          <div className="grid grid-cols-2 divide-x divide-hairline overflow-hidden rounded-xl border border-hairline bg-canvas">
             {items.map((it, idx) => (
               <div key={idx} className="px-3 py-2.5">
                 <div className="text-[11px] font-medium text-muted">{it.label}</div>
@@ -211,7 +211,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                 <select
                   value={String(current ?? options[0] ?? '')}
                   onChange={(e) => onDataChange(bindKey, e.target.value)}
-                  className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink transition-colors hover:border-border-strong focus:border-brand focus:outline-none"
+                  className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-xs text-ink transition-colors hover:border-border-strong focus:border-brand focus:bg-surface focus:outline-none"
                 >
                   {options.map((opt) => (
                     <option key={opt} value={opt}>
@@ -240,7 +240,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                   onDataChange(bindKey, e.target.value);
                 }
               }}
-              className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink placeholder:text-muted/60 transition-colors hover:border-border-strong focus:border-brand focus:outline-none"
+              className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink placeholder:text-muted/60 transition-colors hover:border-border-strong focus:border-brand focus:bg-surface focus:outline-none"
             />
           </label>
         );
@@ -299,7 +299,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                       dataModel: frozen,
                     });
                   }}
-                  className="h-8 rounded-md bg-brand px-3 text-xs font-medium text-white transition-colors hover:bg-brand-hover disabled:opacity-50 cursor-pointer"
+                  className="h-9 rounded-xl bg-brand px-3.5 text-xs font-medium text-white shadow-cta transition-all active:scale-[0.985] hover:bg-brand-hover disabled:opacity-50 cursor-pointer"
                 >
                   {isBusy
                     ? locale === 'zh'
@@ -352,7 +352,9 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
                   });
                 }
               }}
-              className={`inline-flex h-8 w-full items-center justify-center rounded-md px-3.5 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer ${baseCls}`}
+              className={`inline-flex h-9 w-full items-center justify-center rounded-xl px-4 text-xs font-medium transition-all active:scale-[0.985] disabled:opacity-50 cursor-pointer ${
+                variant === 'primary' ? 'shadow-cta ' : ''
+              }${baseCls}`}
             >
               {isBusy
                 ? locale === 'zh'
@@ -375,7 +377,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
       className={
         borderless
           ? 'animate-panel'
-          : 'animate-panel rounded-lg border border-hairline bg-surface p-5'
+          : 'animate-panel rounded-2xl border border-hairline bg-surface p-6 shadow-stage'
       }
     >
       {renderNode(surface.rootId, 0)}

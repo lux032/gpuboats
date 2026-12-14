@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Geist", "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Geist", "Inter", "PingFang SC", "SF Pro Display", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Microsoft YaHei", sans-serif;
+  --font-mono: "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --color-canvas: var(--bg-canvas);
   --color-surface: var(--bg-surface);
@@ -31,62 +31,97 @@
 
 :root {
   color-scheme: light;
-  /* Zinc neutral foundation */
-  --bg-canvas: #fafafa;         /* zinc-50 */
-  --bg-surface: #ffffff;        /* white */
-  --bg-subtle: #f4f4f5;         /* zinc-100 */
+  /* V03×V04 Calm Zen Ledger — Editorial Studio Paper & Calm Cobalt */
+  --bg-canvas: #fafafb;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f5f9;
   --bg-elevated: #ffffff;
 
-  --fg-ink: #09090b;            /* zinc-950 */
-  --fg-secondary: #3f3f46;      /* zinc-700 */
-  --fg-muted: #71717a;          /* zinc-500 */
+  --fg-ink: #14151a;
+  --fg-secondary: #3f424e;
+  --fg-muted: #717584;
 
-  --border-hairline: #e4e4e7;   /* zinc-200 */
-  --border-strong: #d4d4d8;     /* zinc-300 */
+  --border-hairline: #e9ecf1;
+  --border-strong: #d4d9e3;
 
-  /* Brand orange accent — restrained */
-  --accent-brand: #ea580c;      /* orange-600 */
-  --accent-brand-hover: #c2410c;/* orange-700 */
-  --accent-brand-soft: #fff7ed; /* orange-50 */
-  --accent-brand-border: #fed7aa;/* orange-200 */
+  /* Calm Cobalt primary accent */
+  --accent-brand: #3b67f6;
+  --accent-brand-hover: #2851e0;
+  --accent-brand-soft: #f3f7ff;
+  --accent-brand-border: #c4d5fe;
 
-  /* Semantic status */
-  --status-ok: #15803d;         /* green-700 */
-  --status-ok-soft: #f0fdf4;
-  --status-warn: #b45309;       /* amber-700 */
+  /* Semantic status — composed emerald / warm amber / crisp crimson */
+  --status-ok: #0ea572;
+  --status-ok-soft: #ecfdf5;
+  --status-warn: #b45309;
   --status-warn-soft: #fffbeb;
-  --status-danger: #dc2626;     /* red-600 */
+  --status-danger: #dc2626;
   --status-danger-soft: #fef2f2;
+
+  /* Precision multi-layer optical shadows & subtle studio specular top edge */
+  --shadow-stage:
+    0 1px 1px rgba(20, 21, 26, 0.02),
+    0 4px 12px -4px rgba(20, 21, 26, 0.035),
+    0 18px 42px -18px rgba(20, 21, 26, 0.065),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-popover:
+    0 1px 2px rgba(20, 21, 26, 0.04),
+    0 12px 32px -8px rgba(20, 21, 26, 0.12),
+    0 2px 6px -1px rgba(20, 21, 26, 0.05);
+  --shadow-cta:
+    0 1px 2px rgba(40, 81, 224, 0.28),
+    0 6px 14px -6px rgba(59, 103, 246, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+
+  /* Atmospheric optical paper wash (whisper-quiet 3.2% cobalt light) */
+  --canvas-glow: radial-gradient(760px 300px at 50% -40px, rgba(59, 103, 246, 0.038), transparent 72%);
+
+  --ease-zen: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .dark {
   color-scheme: dark;
-  /* Zinc dark infrastructure palette */
-  --bg-canvas: #09090b;         /* zinc-950 */
-  --bg-surface: #111113;        /* custom zinc-925 */
-  --bg-subtle: #18181b;         /* zinc-900 */
-  --bg-elevated: #1c1c20;
+  /* Calm Midnight companion — crisp deep slate layers, zero glare, zero neon */
+  --bg-canvas: #0b0d13;
+  --bg-surface: #12151e;
+  --bg-subtle: #191d29;
+  --bg-elevated: #1e2331;
 
-  --fg-ink: #fafafa;            /* zinc-50 */
-  --fg-secondary: #d4d4d8;      /* zinc-300 */
-  --fg-muted: #a1a1aa;          /* zinc-400 */
+  --fg-ink: #f1f3f8;
+  --fg-secondary: #c7cedd;
+  --fg-muted: #848ea3;
 
-  --border-hairline: #27272a;   /* zinc-800 */
-  --border-strong: #3f3f46;     /* zinc-700 */
+  --border-hairline: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.145);
 
-  /* Brand orange accent */
-  --accent-brand: #f97316;      /* orange-500 */
-  --accent-brand-hover: #fb923c;/* orange-400 */
-  --accent-brand-soft: rgba(249, 115, 22, 0.12);
-  --accent-brand-border: rgba(249, 115, 22, 0.3);
+  /* Soft calm cobalt dark accent */
+  --accent-brand: #5b84ff;
+  --accent-brand-hover: #7397ff;
+  --accent-brand-soft: rgba(91, 132, 255, 0.12);
+  --accent-brand-border: rgba(91, 132, 255, 0.32);
 
   /* Semantic status */
-  --status-ok: #4ade80;
-  --status-ok-soft: rgba(34, 197, 94, 0.12);
+  --status-ok: #34d399;
+  --status-ok-soft: rgba(52, 211, 153, 0.11);
   --status-warn: #fbbf24;
-  --status-warn-soft: rgba(245, 158, 11, 0.12);
+  --status-warn-soft: rgba(251, 191, 36, 0.11);
   --status-danger: #f87171;
-  --status-danger-soft: rgba(239, 68, 68, 0.12);
+  --status-danger-soft: rgba(248, 113, 113, 0.11);
+
+  --shadow-stage:
+    0 1px 2px rgba(0, 0, 0, 0.34),
+    0 18px 46px -18px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-popover:
+    0 16px 40px -8px rgba(0, 0, 0, 0.66),
+    0 1px 3px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-cta:
+    0 1px 2px rgba(0, 0, 0, 0.38),
+    0 8px 18px -8px rgba(91, 132, 255, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+
+  --canvas-glow: radial-gradient(760px 300px at 50% -40px, rgba(91, 132, 255, 0.055), transparent 72%);
 }
 
 html,
@@ -95,11 +130,19 @@ body {
   color: var(--fg-ink);
   font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.5;
+  line-height: 1.55;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   caret-color: var(--accent-brand);
+}
+
+.bg-zen-canvas {
+  background-color: var(--bg-canvas);
+  background-image: var(--canvas-glow);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
 }
 
 ::selection {
@@ -135,6 +178,18 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.shadow-stage {
+  box-shadow: var(--shadow-stage);
+}
+
+.shadow-popover {
+  box-shadow: var(--shadow-popover);
+}
+
+.shadow-cta {
+  box-shadow: var(--shadow-cta);
+}
+
 .dark .logo-mono-invert {
   filter: invert(1);
 }
@@ -143,7 +198,41 @@ body {
   filter: brightness(1.45) saturate(0.95);
 }
 
+/* ============================================================
+   Zen Physics Motion Grammar — GPU-only transform & opacity
+   ============================================================ */
+
 @keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-panel {
+  animation: panel-in 220ms var(--ease-zen) both;
+}
+
+@keyframes stage-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.995);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-stage-enter {
+  animation: stage-enter 280ms var(--ease-zen) both;
+}
+
+@keyframes ledger-row-in {
   from {
     opacity: 0;
     transform: translateY(4px);
@@ -154,13 +243,94 @@ body {
   }
 }
 
-.animate-panel {
-  animation: panel-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+.animate-ledger-row {
+  animation: ledger-row-in 240ms var(--ease-zen) both;
+  animation-delay: calc(var(--row-idx, 0) * 26ms);
+}
+
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-drawer-in {
+  animation: drawer-in 260ms var(--ease-zen) both;
+}
+
+@keyframes popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-popover-in {
+  animation: popover-in 200ms var(--ease-zen) both;
+}
+
+@keyframes zen-ripple {
+  0% {
+    transform: scale(0.86);
+    opacity: 0.72;
+  }
+  65% {
+    transform: scale(1.12);
+    opacity: 0.14;
+  }
+  100% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+}
+
+.animate-zen-ripple {
+  animation: zen-ripple 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-zen-ripple-delayed {
+  animation: zen-ripple 2.8s cubic-bezier(0.22, 1, 0.36, 1) 0.9s infinite;
+}
+
+.animate-zen-ripple-late {
+  animation: zen-ripple 2.8s cubic-bezier(0.22, 1, 0.36, 1) 1.8s infinite;
+}
+
+@keyframes status-halo {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.animate-status-halo {
+  animation: status-halo 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-panel,
-  .animate-pulse {
+  .animate-stage-enter,
+  .animate-ledger-row,
+  .animate-drawer-in,
+  .animate-popover-in,
+  .animate-pulse,
+  .animate-zen-ripple,
+  .animate-zen-ripple-delayed,
+  .animate-zen-ripple-late,
+  .animate-status-halo {
     animation: none !important;
   }
   * {

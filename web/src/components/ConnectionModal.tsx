@@ -149,14 +149,14 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="connection-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px] p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !verifying) onClose();
       }}
     >
       <div
         ref={dialogRef}
-        className="w-full max-w-md rounded-lg border border-hairline bg-surface animate-panel"
+        className="w-full max-w-md rounded-2xl border border-hairline bg-surface shadow-popover animate-popover-in"
       >
         <div className="flex items-center justify-between border-b border-hairline px-5 py-4">
           <div className="flex items-center gap-2">
@@ -255,7 +255,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 if (verifyError) setVerifyError(null);
               }}
               placeholder={t.auth.placeholder}
-              className="h-9 w-full rounded-md border border-hairline bg-canvas px-3 font-mono text-xs text-ink placeholder:text-muted/60 focus:border-brand focus:outline-none disabled:opacity-60"
+              className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink placeholder:text-muted/60 focus:border-brand focus:bg-surface focus:outline-none disabled:opacity-60 transition-colors"
             />
           </label>
 

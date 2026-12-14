@@ -1,13 +1,13 @@
 import {
   ArrowsClockwise,
   CaretDown,
+  CaretRight,
   CheckCircle,
   Copy,
   Cpu,
   Cube,
   Key,
   Keyboard,
-  Lightning,
   List,
   ListBullets,
   MagnifyingGlass,
@@ -15,15 +15,12 @@ import {
   Plugs,
   PlugsConnected,
   Plus,
-  RocketLaunch,
   ShieldCheck,
-  SquaresFour,
   Sun,
   WarningCircle,
-  WebhooksLogo,
   X,
 } from '@phosphor-icons/react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { A2UISurface } from './components/A2UISurface';
 import { ConnectionModal, type ConnectionState } from './components/ConnectionModal';
@@ -428,8 +425,11 @@ function buildTemplateA2UISurface(
 
 export const App: React.FC = () => {
   const qc = useQueryClient();
+  const isFetchingAny = useIsFetching() > 0;
   const [nav, setNav] = useState<NavKey>('quickstart');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [moreNavOpen, setMoreNavOpen] = useState(false);
+  const [anchorPopoverOpen, setAnchorPopoverOpen] = useState(false);
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [locale, setLocale] = useState<Locale>(() =>
     localStorage.getItem('colab_casa_locale') === 'en' ? 'en' : 'zh'
@@ -924,153 +924,318 @@ export const App: React.FC = () => {
     [activeTemplate, locale, templateFormData]
   );
 
-  const navGroups: Array<{
-    label: string;
-    items: Array<{ key: NavKey; label: string; icon: React.ElementType; count?: number }>;
-  }> = [
+  const primaryNavItems: Array<{ key: NavKey; label: string; count?: number }> = [
+    { key: 'quickstart', label: t.nav.quickstart },
     {
-      label: t.workspace.groupWorkbench,
-      items: [
-        { key: 'quickstart', label: t.nav.quickstart, icon: RocketLaunch },
-        { key: 'overview', label: t.nav.overview, icon: SquaresFour },
-        {
-          key: 'endpoints',
-          label: t.nav.endpoints,
-          icon: Lightning,
-          count: enabled && !authError ? endpoints.length : undefined,
-        },
-        {
-          key: 'jobs',
-          label: t.nav.jobs,
-          icon: ListBullets,
-          count: enabled && !authError ? totalJobsCount : undefined,
-        },
-        {
-          key: 'templates',
-          label: t.nav.templates,
-          icon: Cube,
-          count: enabled && !authError ? templates.length : undefined,
-        },
-      ],
+      key: 'endpoints',
+      label: t.nav.endpoints,
+      count: enabled && !authError ? endpoints.length : undefined,
     },
     {
-      label: t.workspace.groupInfra,
-      items: [
-        {
-          key: 'runtimes',
-          label: t.nav.runtimes,
-          icon: Cpu,
-          count:
-            enabled && !authError
-              ? runtimes.filter((r) => r.state === 'active' || r.state === 'creating').length
-              : undefined,
-        },
-        {
-          key: 'accounts',
-          label: t.nav.accounts,
-          icon: Key,
-          count: enabled && !authError ? accounts.length : undefined,
-        },
-        {
-          key: 'integrations',
-          label: t.nav.integrations,
-          icon: WebhooksLogo,
-        },
-      ],
+      key: 'jobs',
+      label: t.nav.jobs,
+      count: enabled && !authError ? totalJobsCount : undefined,
+    },
+    {
+      key: 'accounts',
+      label: locale === 'zh' ? '账号' : 'Accounts',
+      count: enabled && !authError ? accounts.length : undefined,
     },
   ];
 
+  const secondaryNavItems: Array<{ key: NavKey; label: string; count?: number }> = [
+    { key: 'overview', label: t.nav.overview },
+    {
+      key: 'templates',
+      label: t.nav.templates,
+      count: enabled && !authError ? templates.length : undefined,
+    },
+    {
+      key: 'runtimes',
+      label: t.nav.runtimes,
+      count:
+        enabled && !authError
+          ? runtimes.filter((r) => r.state === 'active' || r.state === 'creating').length
+          : undefined,
+    },
+    { key: 'integrations', label: t.nav.integrations },
+  ];
+
+  const isSecondaryNavActive = secondaryNavItems.some((item) => item.key === nav);
+  const showMoreNav = moreNavOpen || isSecondaryNavActive;
+
+  const knownBalanceAccounts = accounts.filter((a) => a.cu_balance !== null);
+  const totalCuBalance = knownBalanceAccounts.reduce((sum, a) => sum + (a.cu_balance ?? 0), 0);
+  const activeRuntimeCount = runtimes.filter(
+    (r) => r.state === 'active' || r.state === 'creating'
+  ).length;
+  const mergedJobsById = new Map(jobs.map((j) => [j.id, j]));
+  for (const pj of pagedJobs) {
+    mergedJobsById.set(pj.id, pj);
+  }
+  const activeJobCount = Array.from(mergedJobsById.values()).filter((j) =>
+    ['queued', 'provisioning', 'uploading', 'running', 'downloading'].includes(j.status)
+  ).length;
+  const activeWorkloadCount = Math.max(activeRuntimeCount, activeJobCount);
+
   const renderSidebarContent = (onSelect?: () => void) => (
-    <div className="flex h-full flex-col justify-between">
+    <div className="flex h-full flex-col justify-between px-3 py-5">
       <div>
-        {/* Brand Header */}
-        <div className="flex h-14 items-center justify-between border-b border-hairline px-4">
-          <div className="flex items-center gap-2">
-            <span className="flex h-6 w-6 items-center justify-center rounded-md bg-brand text-white font-mono text-xs font-bold">
-              C
-            </span>
-            <span className="text-sm font-semibold tracking-tight text-ink">
-              Colab<span className="text-brand">.casa</span>
-            </span>
-          </div>
-          <Badge tone="neutral">v0.2</Badge>
-        </div>
-
-        {/* Workspace Info */}
-        <div className="border-b border-hairline px-3 py-3">
-          <div className="rounded-md border border-hairline bg-canvas px-3 py-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-xs font-semibold text-ink">
-                {t.workspace.name}
-              </span>
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full ${
-                  !enabled ? 'bg-muted/50' : authError ? 'bg-danger' : 'bg-ok'
-                }`}
+        {/* Bespoke Scale-to-Zero Aperture Brand Mark */}
+        <button
+          type="button"
+          onClick={() => {
+            setNav('quickstart');
+            onSelect?.();
+          }}
+          className="mb-8 flex items-center gap-2.5 px-2.5 text-left cursor-pointer group"
+        >
+          <span className="relative flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] border border-hairline bg-surface shadow-xs transition-all duration-200 group-hover:border-brand/50 group-hover:scale-[1.03]">
+            <svg viewBox="0 0 20 20" className="h-3.5 w-3.5" aria-hidden="true">
+              <path
+                d="M14.2 6.4A5.5 5.5 0 1 0 14.2 13.6"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                className="text-ink"
               />
-            </div>
-            <div className="mt-0.5 truncate font-mono text-[10px] text-muted">
-              {enabled && !authError
-                ? `${providers.length} providers · ${accounts.length} accounts`
-                : t.workspace.subtitle}
-            </div>
-          </div>
-        </div>
+              <circle
+                cx="10"
+                cy="10"
+                r="2.1"
+                className={
+                  activeWorkloadCount > 0
+                    ? 'fill-brand'
+                    : enabled && !authError && !networkError
+                      ? 'fill-ok'
+                      : 'fill-brand'
+                }
+              />
+            </svg>
+          </span>
+          <span className="text-[14px] font-semibold tracking-[-0.02em] text-ink">
+            Colab<span className="text-muted font-normal">.casa</span>
+          </span>
+        </button>
 
-        {/* Grouped Navigation */}
-        <nav className="p-3 space-y-5" aria-label="Main Navigation">
-          {navGroups.map((group) => (
-            <div key={group.label} className="space-y-1">
-              <div className="px-2.5 pb-1 text-[11px] font-medium text-muted">
-                {group.label}
-              </div>
-              {group.items.map((item) => {
-                const Icon = item.icon;
-                const active = nav === item.key;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    onClick={() => {
-                      setNav(item.key);
-                      onSelect?.();
-                    }}
-                    className={`group flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-subtle text-ink'
-                        : 'text-muted hover:bg-subtle/60 hover:text-ink'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <Icon
-                        className={`h-4 w-4 shrink-0 ${
-                          active ? 'text-brand' : 'text-muted group-hover:text-secondary'
-                        }`}
-                        weight={active ? 'duotone' : 'regular'}
-                      />
+        {/* Primary 4 Quiet Text Navigation Items + Collapsible More */}
+        <nav className="space-y-0.5" aria-label="Main Navigation">
+          {primaryNavItems.map((item) => {
+            const active = nav === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => {
+                  setNav(item.key);
+                  setAnchorPopoverOpen(false);
+                  onSelect?.();
+                }}
+                className={`relative flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13px] transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-brand-soft font-medium text-ink'
+                    : 'text-muted hover:bg-subtle/70 hover:text-ink'
+                }`}
+              >
+                {active && (
+                  <span className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-r bg-brand" />
+                )}
+                <span className="truncate">{item.label}</span>
+                {item.count !== undefined && (
+                  <span className="ml-2 font-mono text-[11px] text-muted tabular">
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => setMoreNavOpen((v) => !v)}
+              aria-expanded={showMoreNav}
+              className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13px] text-muted hover:bg-subtle/70 hover:text-ink transition-colors cursor-pointer"
+            >
+              <span>{locale === 'zh' ? '更多' : 'More'}</span>
+              <CaretDown
+                className={`h-3.5 w-3.5 transition-transform ${showMoreNav ? 'rotate-180' : ''}`}
+              />
+            </button>
+
+            {showMoreNav && (
+              <div className="mt-0.5 space-y-0.5 pl-2">
+                {secondaryNavItems.map((item) => {
+                  const active = nav === item.key;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => {
+                        setNav(item.key);
+                        setAnchorPopoverOpen(false);
+                        onSelect?.();
+                      }}
+                      className={`relative flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-[12.5px] transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-brand-soft font-medium text-ink'
+                          : 'text-muted hover:bg-subtle/70 hover:text-ink'
+                      }`}
+                    >
+                      {active && (
+                        <span className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-r bg-brand" />
+                      )}
                       <span className="truncate">{item.label}</span>
-                    </span>
-                    {item.count !== undefined && (
-                      <span className="font-mono text-[10px] text-muted tabular">
-                        {item.count}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
+                      {item.count !== undefined && (
+                        <span className="ml-2 font-mono text-[11px] text-muted tabular">
+                          {item.count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </nav>
       </div>
 
-      {/* Sidebar Footer */}
-      <div className="border-t border-hairline px-4 py-3 text-[11px] text-muted">
-        <div className="flex items-center justify-between font-mono">
-          <span>TLS 1.3 · WAL</span>
+      {/* Bottom Calm CU & Idle Anchor (V03) */}
+      <div className="relative pt-4">
+        {anchorPopoverOpen && enabled && !authError && (
+          <div className="absolute bottom-full left-0 right-0 mb-2 rounded-2xl border border-hairline bg-surface p-3.5 shadow-popover space-y-2.5 z-30 animate-popover-in">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-ink">
+                {locale === 'zh' ? '已登记算力账号' : 'Compute Accounts'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAnchorPopoverOpen(false)}
+                className="text-muted hover:text-ink cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {accounts.length === 0 ? (
+              <p className="text-[11px] text-muted">
+                {locale === 'zh' ? '暂未登记账号' : 'No accounts registered'}
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {accounts.map((acc) => (
+                  <div
+                    key={acc.id}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-subtle/60 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <span className="truncate font-medium text-ink" title={acc.label}>
+                      {acc.id}
+                    </span>
+                    <span className="shrink-0 font-mono text-secondary tabular">
+                      {acc.cu_balance !== null ? `${acc.cu_balance.toFixed(1)} CU` : '—'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-1.5 border-t border-hairline pt-2 text-[11px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setAnchorPopoverOpen(false);
+                  setNav('accounts');
+                  onSelect?.();
+                }}
+                className="text-brand hover:underline cursor-pointer"
+              >
+                {locale === 'zh' ? '管理账号' : 'Accounts'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAnchorPopoverOpen(false);
+                  setConnModalOpen(true);
+                }}
+                className="text-muted hover:text-ink cursor-pointer"
+              >
+                {locale === 'zh' ? '连接设置' : 'Connection'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => {
+            if (!enabled || authError || networkError) {
+              setConnModalOpen(true);
+            } else {
+              setAnchorPopoverOpen((v) => !v);
+            }
+          }}
+          data-testid="sidebar-cu-anchor"
+          className="flex w-full items-center gap-2 rounded-full border border-hairline bg-surface px-3.5 py-2 text-left text-xs shadow-xs transition-all duration-150 hover:border-border-strong active:scale-[0.985] cursor-pointer"
+        >
+          <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+            {activeWorkloadCount > 0 && enabled && !authError && !networkError && (
+              <span className="absolute inset-0 rounded-full bg-brand animate-status-halo" />
+            )}
+            <span
+              className={`relative h-2 w-2 rounded-full ${
+                !enabled
+                  ? 'bg-brand'
+                  : authError || networkError
+                    ? 'bg-danger'
+                    : activeWorkloadCount > 0
+                      ? 'bg-brand'
+                      : 'bg-ok'
+              }`}
+            />
+          </span>
+          <span className="truncate font-mono text-[11.5px] font-medium text-ink tabular">
+            {!enabled
+              ? connectionState === 'connecting'
+                ? t.auth.connecting
+                : t.auth.disconnected
+              : authError
+                ? t.auth.authError
+                : networkError
+                  ? t.auth.networkError
+                  : knownBalanceAccounts.length > 0
+                    ? `${totalCuBalance.toFixed(0)} CU · ${
+                        activeWorkloadCount > 0
+                          ? locale === 'zh'
+                            ? `${activeWorkloadCount} 运行中`
+                            : `${activeWorkloadCount} active`
+                          : locale === 'zh'
+                            ? '休眠'
+                            : 'Idle'
+                      }`
+                    : activeWorkloadCount > 0
+                      ? locale === 'zh'
+                        ? `${activeWorkloadCount} 运行中`
+                        : `${activeWorkloadCount} active`
+                      : locale === 'zh'
+                        ? '已连接 · 休眠'
+                        : 'Connected · Idle'}
+          </span>
+        </button>
+
+        <div className="mt-2 flex items-center justify-between px-2 text-[11px] text-muted">
+          <span>
+            {activeWorkloadCount > 0
+              ? locale === 'zh'
+                ? '跑完自动释放回 0 CU'
+                : 'Auto-releases to 0 CU'
+              : locale === 'zh'
+                ? '闲置 0 消耗'
+                : '0 CU when idle'}
+          </span>
           <button
             type="button"
             onClick={() => setShortcutsOpen(true)}
-            className="inline-flex items-center gap-1 rounded border border-hairline px-1.5 py-0.5 text-[10px] text-muted hover:text-ink hover:border-border-strong cursor-pointer"
+            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[10px] text-muted hover:bg-subtle hover:text-ink cursor-pointer"
             title={locale === 'zh' ? '键盘快捷键 (?)' : 'Keyboard Shortcuts (?)'}
           >
             <Keyboard className="h-3 w-3" />
@@ -1082,21 +1247,21 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className="min-h-screen bg-canvas text-ink flex">
-      {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:block w-60 shrink-0 border-r border-hairline bg-surface sticky top-0 h-screen">
+    <div className="min-h-screen bg-zen-canvas text-ink flex">
+      {/* Desktop Left Invisible Rail (V03 — 208px transparent rail with 1px hairline) */}
+      <aside className="hidden lg:block w-[208px] shrink-0 border-r border-hairline bg-canvas/80 sticky top-0 h-screen">
         {renderSidebarContent()}
       </aside>
 
       {/* Mobile Drawer Sidebar */}
       {mobileNavOpen && (
         <div
-          className="fixed inset-0 z-40 flex lg:hidden bg-black/50"
+          className="fixed inset-0 z-40 flex lg:hidden bg-black/40 backdrop-blur-[1px]"
           onClick={(e) => {
             if (e.target === e.currentTarget) setMobileNavOpen(false);
           }}
         >
-          <aside className="w-64 max-w-[82vw] h-full bg-surface border-r border-hairline">
+          <aside className="w-64 max-w-[82vw] h-full bg-surface border-r border-hairline shadow-popover">
             {renderSidebarContent(() => setMobileNavOpen(false))}
           </aside>
         </div>
@@ -1104,46 +1269,50 @@ export const App: React.FC = () => {
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Bar */}
-        <header className="sticky top-0 z-30 h-14 border-b border-hairline bg-surface px-4 lg:px-6 flex items-center justify-between gap-3">
+        {/* Whisper-Quiet Top Utility Strip */}
+        <header
+          className={`sticky top-0 z-30 h-14 px-4 sm:px-8 flex items-center justify-between gap-3 bg-canvas/85 backdrop-blur-md ${
+            nav === 'quickstart' ? '' : 'border-b border-hairline/70'
+          }`}
+        >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation"
-              className="lg:hidden rounded-md border border-hairline p-1.5 text-muted hover:bg-subtle hover:text-ink cursor-pointer"
+              className="lg:hidden rounded-lg border border-hairline bg-surface p-1.5 text-muted hover:bg-subtle hover:text-ink cursor-pointer"
             >
               <List className="h-4 w-4" />
             </button>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
+            {nav !== 'quickstart' && (
+              <div className="min-w-0">
                 <h1 className="truncate text-sm font-semibold tracking-tight text-ink">
                   {t.titles[nav]}
                 </h1>
+                <p className="hidden sm:block truncate text-[11px] text-muted">
+                  {t.subtitles[nav]}
+                </p>
               </div>
-              <p className="hidden sm:block truncate text-[11px] text-muted">
-                {t.subtitles[nav]}
-              </p>
-            </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {/* Connection Status Button -> Opens ConnectionModal */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Compact Connection Status Trigger -> Opens ConnectionModal */}
             <button
               type="button"
               onClick={() => setConnModalOpen(true)}
-              className={`inline-flex h-8 items-center gap-2 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
                 connectionState === 'disconnected'
                   ? 'border-brand-border bg-brand-soft text-brand hover:bg-brand-soft/80'
                   : connectionState === 'connecting'
                     ? 'border-warn/35 bg-warn-soft text-warn'
                     : authError || networkError
                       ? 'border-danger/35 bg-danger-soft text-danger'
-                      : 'border-hairline bg-surface text-ink hover:bg-subtle'
+                      : 'border-hairline bg-surface text-secondary hover:border-border-strong hover:text-ink'
               }`}
             >
               <span
-                className={`h-2 w-2 rounded-full ${
+                className={`h-1.5 w-1.5 rounded-full ${
                   connectionState === 'disconnected'
                     ? 'bg-brand'
                     : connectionState === 'connecting'
@@ -1167,22 +1336,25 @@ export const App: React.FC = () => {
             </button>
 
             {enabled && (
-              <Button
-                variant="secondary"
-                size="md"
+              <button
+                type="button"
                 onClick={() => void refreshAll()}
                 aria-label={t.actions.refresh}
                 title={t.actions.refresh}
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
               >
-                <ArrowsClockwise className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{t.actions.refresh}</span>
-              </Button>
+                <ArrowsClockwise
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    isFetchingAny ? 'animate-spin text-brand' : ''
+                  }`}
+                />
+              </button>
             )}
 
             <button
               type="button"
               onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
-              className="h-8 rounded-md border border-hairline bg-surface px-2.5 font-mono text-[11px] font-medium text-secondary hover:bg-subtle hover:text-ink transition-colors cursor-pointer"
+              className="h-8 rounded-full border border-transparent px-2.5 font-mono text-[11px] font-medium text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
             >
               {locale === 'zh' ? 'EN' : '中文'}
             </button>
@@ -1191,15 +1363,19 @@ export const App: React.FC = () => {
               type="button"
               onClick={() => setDark((d) => !d)}
               aria-label="Toggle theme"
-              className="flex h-8 w-8 items-center justify-center rounded-md border border-hairline bg-surface text-secondary hover:bg-subtle hover:text-ink transition-colors cursor-pointer"
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-transparent text-muted hover:border-hairline hover:bg-surface hover:text-ink transition-colors cursor-pointer"
             >
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           </div>
         </header>
 
-        {/* Main Workspace Canvas */}
-        <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 py-5 lg:px-6 lg:py-6 space-y-5">
+        {/* Main Workspace Canvas — Calm Centered Reading Width */}
+        <main
+          className={`flex-1 w-full mx-auto px-4 sm:px-8 pb-14 space-y-6 ${
+            nav === 'quickstart' ? 'max-w-[1000px] pt-3' : 'max-w-[1120px] pt-6'
+          }`}
+        >
           {/* Toast Notification (aria-live polite) */}
           <div aria-live="polite" aria-atomic="true">
           {toast && (
@@ -1676,10 +1852,10 @@ export const App: React.FC = () => {
               {nav === 'jobs' && (
                 <div className="space-y-4 animate-panel">
                   {/* Filter & Search Bar */}
-                  <Card className="p-3.5">
+                  <Card className="p-4">
                     <div className="flex flex-wrap items-center gap-2.5">
                       <div className="relative flex-1 min-w-[180px]">
-                        <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                         <input
                           ref={jobSearchRef}
                           value={jobSearch}
@@ -1690,7 +1866,7 @@ export const App: React.FC = () => {
                               : 'Search Job ID, template, account (press /)'
                           }
                           aria-label={locale === 'zh' ? '搜索计算任务' : 'Search jobs'}
-                          className="h-8 w-full rounded-md border border-hairline bg-canvas pl-8 pr-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                         />
                       </div>
 
@@ -1699,7 +1875,7 @@ export const App: React.FC = () => {
                           value={jobStatusFilter}
                           onChange={(e) => setJobStatusFilter(e.target.value)}
                           aria-label={locale === 'zh' ? '按状态筛选' : 'Filter by status'}
-                          className="h-8 appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                         >
                           <option value="all">{locale === 'zh' ? '全部状态' : 'All Status'}</option>
                           {[
@@ -1717,7 +1893,7 @@ export const App: React.FC = () => {
                             </option>
                           ))}
                         </select>
-                        <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                       </div>
 
                       <div className="relative">
@@ -1725,7 +1901,7 @@ export const App: React.FC = () => {
                           value={jobAccountFilter}
                           onChange={(e) => setJobAccountFilter(e.target.value)}
                           aria-label={locale === 'zh' ? '按账号筛选' : 'Filter by account'}
-                          className="h-8 appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                         >
                           <option value="all">{locale === 'zh' ? '全部账号' : 'All Accounts'}</option>
                           {accounts.map((a) => (
@@ -1734,7 +1910,7 @@ export const App: React.FC = () => {
                             </option>
                           ))}
                         </select>
-                        <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                       </div>
 
                       <div className="relative">
@@ -1742,7 +1918,7 @@ export const App: React.FC = () => {
                           value={jobTemplateFilter}
                           onChange={(e) => setJobTemplateFilter(e.target.value)}
                           aria-label={locale === 'zh' ? '按模板筛选' : 'Filter by template'}
-                          className="h-8 appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                         >
                           <option value="all">{locale === 'zh' ? '全部模板' : 'All Templates'}</option>
                           {templates.map((tpl) => (
@@ -1751,7 +1927,7 @@ export const App: React.FC = () => {
                             </option>
                           ))}
                         </select>
-                        <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                       </div>
 
                       <span className="ml-auto font-mono text-[11px] text-muted tabular">
@@ -1843,22 +2019,22 @@ export const App: React.FC = () => {
                         {/* Desktop Table (>= md) */}
                         <div className="hidden md:block overflow-x-auto">
                           <table className="w-full text-left text-xs">
-                            <thead className="border-b border-hairline bg-subtle/60 text-muted">
+                            <thead className="border-b border-hairline bg-subtle/40 text-muted">
                               <tr>
-                                <th className="px-4 py-2.5 font-medium">Job ID</th>
-                                <th className="px-4 py-2.5 font-medium">
+                                <th className="px-5 py-3 font-medium">Job ID</th>
+                                <th className="px-5 py-3 font-medium">
                                   {locale === 'zh' ? '模板' : 'Template'}
                                 </th>
-                                <th className="px-4 py-2.5 font-medium">
+                                <th className="px-5 py-3 font-medium">
                                   {locale === 'zh' ? '加速器' : 'Accelerator'}
                                 </th>
-                                <th className="px-4 py-2.5 font-medium">
+                                <th className="px-5 py-3 font-medium">
                                   {locale === 'zh' ? '状态' : 'Status'}
                                 </th>
-                                <th className="px-4 py-2.5 font-medium">
+                                <th className="px-5 py-3 font-medium">
                                   {locale === 'zh' ? '释放审计' : 'Cleanup'}
                                 </th>
-                                <th className="px-4 py-2.5 font-medium text-right">
+                                <th className="px-5 py-3 font-medium text-right">
                                   {locale === 'zh' ? '预估 CU' : 'Est. CU'}
                                 </th>
                               </tr>
@@ -1867,29 +2043,33 @@ export const App: React.FC = () => {
                               {pagedJobs.map((job) => (
                                 <tr
                                   key={job.id}
-                                  className="hover:bg-subtle/60 transition-colors"
+                                  onClick={() => setSelectedJobId(job.id)}
+                                  className="group hover:bg-subtle/55 transition-colors cursor-pointer"
                                 >
-                                  <td className="px-4 py-3 font-mono font-medium">
+                                  <td className="px-5 py-3.5 font-mono font-medium">
                                     <button
                                       type="button"
-                                      onClick={() => setSelectedJobId(job.id)}
-                                      className="text-brand hover:underline cursor-pointer"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedJobId(job.id);
+                                      }}
+                                      className="text-brand group-hover:underline cursor-pointer"
                                     >
                                       {job.id.slice(0, 8)}
                                     </button>
                                   </td>
-                                  <td className="px-4 py-3 font-medium text-secondary">
+                                  <td className="px-5 py-3.5 font-medium text-secondary">
                                     {job.template_name ?? 'custom-script'}
                                   </td>
-                                  <td className="px-4 py-3 font-mono text-muted">
+                                  <td className="px-5 py-3.5 font-mono text-muted">
                                     {String(job.payload.accelerator ?? 'CPU')}
                                   </td>
-                                  <td className="px-4 py-3">
+                                  <td className="px-5 py-3.5">
                                     <Badge tone={statusToTone(job.status)} mono={false}>
                                       {formatJobStatus(job.status, locale)}
                                     </Badge>
                                   </td>
-                                  <td className="px-4 py-3">
+                                  <td className="px-5 py-3.5">
                                     <Badge
                                       tone={statusToTone(job.runtime_cleanup_state)}
                                       mono={false}
@@ -1897,8 +2077,11 @@ export const App: React.FC = () => {
                                       {formatCleanupState(job.runtime_cleanup_state, locale)}
                                     </Badge>
                                   </td>
-                                  <td className="px-4 py-3 text-right font-mono text-ink tabular">
-                                    {job.estimated_cu.toFixed(3)}
+                                  <td className="px-5 py-3.5 text-right font-mono text-ink tabular">
+                                    <span className="inline-flex items-center justify-end gap-2">
+                                      <span>{job.estimated_cu.toFixed(3)}</span>
+                                      <CaretRight className="h-3 w-3 text-muted opacity-0 transition-all duration-150 group-hover:opacity-100 group-hover:translate-x-0.5" />
+                                    </span>
                                   </td>
                                 </tr>
                               ))}
@@ -2091,7 +2274,7 @@ export const App: React.FC = () => {
                             value={newAccProvider}
                             onChange={(e) => setNewAccProvider(e.target.value)}
                             aria-label="Compute Provider"
-                            className="h-8 w-full sm:w-32 appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            className="h-9 w-full sm:w-32 appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                           >
                             {(providers.length > 0
                               ? providers.map((p) => p.name)
@@ -2107,14 +2290,14 @@ export const App: React.FC = () => {
                         <input
                           value={newAccId}
                           onChange={(e) => setNewAccId(e.target.value)}
-                          placeholder="Account ID (e.g. acc-primary)"
-                          className="h-8 w-full sm:w-52 rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          placeholder="Account ID (e.g. my-colab)"
+                          className="h-9 w-full sm:w-56 rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                         />
                         <input
                           value={newAccLabel}
                           onChange={(e) => setNewAccLabel(e.target.value)}
                           placeholder="Label (e.g. My Colab Account / Local GPU)"
-                          className="h-8 flex-1 rounded-md border border-hairline bg-canvas px-2.5 text-xs text-ink focus:border-brand focus:outline-none"
+                          className="h-9 flex-1 rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                         />
                         <Button type="submit" variant="primary">
                           <Plus className="h-3.5 w-3.5" />
@@ -2338,14 +2521,14 @@ export const App: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="shortcuts-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px] p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget) setShortcutsOpen(false);
           }}
         >
           <div
             ref={shortcutsRef}
-            className="w-full max-w-sm rounded-lg border border-hairline bg-surface animate-panel"
+            className="w-full max-w-sm rounded-2xl border border-hairline bg-surface shadow-popover animate-panel"
           >
             <div className="flex items-center justify-between border-b border-hairline px-5 py-3.5">
               <div className="flex items-center gap-2">

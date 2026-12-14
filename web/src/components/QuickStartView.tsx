@@ -1,22 +1,22 @@
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowsClockwise,
   CaretDown,
   ChartBar,
+  Check,
   CheckCircle,
   Copy,
   Cpu,
   Database,
   FileText,
   FilmStrip,
-  Gauge,
   Image as ImageIcon,
   Lightning,
   MagnifyingGlass,
   MusicNote,
   Plus,
   Scales,
-  SlidersHorizontal,
   TerminalWindow,
   Translate,
   Trash,
@@ -26,11 +26,6 @@ import {
   X,
 } from '@phosphor-icons/react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  type A2UIActionEvent,
-  A2UIMessageProcessor,
-  type A2UISurfaceState,
-} from '../lib/a2ui';
 import type {
   AccountRecord,
   ApiClient,
@@ -47,18 +42,16 @@ import {
   formatJobStatus,
   type Locale,
 } from '../lib/i18n';
-import { A2UISurface } from './A2UISurface';
 import {
   ModelBrandLogo,
   type ModelLogoKey,
   resolveLogoKeyForModelId,
 } from './ModelBrandLogo';
-import { GRID_PAGE_SIZES, Pagination, useClientPagination } from './ui/Pagination';
+import { LEDGER_PAGE_SIZES, Pagination, useClientPagination } from './ui/Pagination';
 import {
   Badge,
   Button,
   Card,
-  ResourceStrip,
   Stepper,
   statusToTone,
 } from './ui/primitives';
@@ -1514,15 +1507,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   locale,
   connected,
   hasAdminScope,
-  isLoading,
-  isError,
   draft,
   draftRestored = false,
   onDraftChange,
   onResetDraft,
   accounts,
-  runtimes,
-  providers,
   templates,
   presets,
   recentJobs,
@@ -1534,11 +1523,13 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const t = copy[locale];
   const [catalogView, setCatalogView] = useState<'models' | 'recipes'>('models');
   const [modelFilter, setModelFilter] = useState<string>('all');
-  const [gpuFilter, setGpuFilter] = useState<'all' | 't4' | 'l4' | 'burst'>('all');
+  const [gpuFilter, setGpuFilter] = useState<'all' | 'T4' | 'L4' | 'G4' | 'A100'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const catalogTopRef = useRef<HTMLDivElement | null>(null);
   const [moeEngine, setMoeEngine] = useState<'strata' | 'magnitude'>('strata');
   const [moePack, setMoePack] = useState<'balanced' | 'compact'>('balanced');
+  const [copiedModelId, setCopiedModelId] = useState(false);
+  const [confirmingLaunch, setConfirmingLaunch] = useState(false);
   const step = draft.step;
   const setStep = (s: 1 | 2 | 3) => onDraftChange({ step: s });
   const selectedRecipe = useMemo(
@@ -1780,17 +1771,6 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       ? estimate.accelerators.find((a) => a.accelerator === accelerator) ?? null
       : null;
 
-  const effectiveSummaryModel =
-    selectedRecipe.template === 'whisper-transcription'
-      ? `faster-whisper (${whisperSize})`
-      : selectedRecipe.template === 'ocr-pdf-parsing'
-        ? `PyMuPDF + RapidOCR (${ocrDpi} DPI)`
-        : selectedRecipe.template === 'llm-eval-arena'
-          ? `${modelId} vs ${modelBId} (${quant})`
-          : selectedRecipe.template === 'llm-batch-inference'
-            ? `${modelId} (${quant})`
-            : modelId;
-
   // Preflight blockers evaluated BEFORE user clicks confirm
   const preflightBlockers = useMemo(() => {
     const items: string[] = [];
@@ -1839,179 +1819,59 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     locale,
   ]);
 
-  const confirmSurface: A2UISurfaceState = useMemo(() => {
-    const proc = new A2UIMessageProcessor();
-    const inputSummary = !selectedRecipe.requiresInput
-      ? locale === 'zh'
-        ? '零输入模板（无需上传）'
-        : 'Zero-input recipe'
-      : currentInput.artifactId.trim()
-        ? currentInput.verifiedByUpload && currentInput.filename
-          ? currentInput.filename
-          : `${currentInput.artifactId.trim()} (${
-              locale === 'zh' ? '手工填写，未经文件名预检' : 'manual ID, unverified filename'
-            })`
-        : locale === 'zh'
-          ? '尚未上传'
-          : 'Not uploaded';
+  // Auto-run real VRAM & CU preflight whenever entering Step 2 or parameters become stale
+  useEffect(() => {
+    if (step !== 2 || !connected) return;
+    if (estimate !== null && !estimateStale) return;
+    const timer = window.setTimeout(() => {
+      void runEstimate();
+    }, 120);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, connected, estimate, estimateStale, modelId, modelBId, quant, minutes, whisperSize, ocrDpi]);
 
-    const estLabel =
-      matchedEstimateAcc !== null
-        ? `~${matchedEstimateAcc.estimated_job_cu} CU (${estimate?.total_vram_gb} GB VRAM)`
-        : estimateStale
-          ? locale === 'zh'
-            ? '体检已过期（建议重新体检）'
-            : 'Stale (re-run check recommended)'
-          : locale === 'zh'
-            ? '未体检（可选但建议先体检）'
-            : 'Not checked';
+  // Esc in Step 2 smoothly returns to Step 1
+  useEffect(() => {
+    if (step !== 2) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      e.preventDefault();
+      setConfirmingLaunch(false);
+      setStep(1);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [step]);
 
-    const gateLabel =
-      backendEstCu !== null
-        ? locale === 'zh'
-          ? `${backendEstCu} CU / 硬上限 ${maxCu.toFixed(1)} CU（超限将拒绝启动）`
-          : `${backendEstCu} CU vs hard cap ${maxCu.toFixed(1)} CU`
-        : locale === 'zh'
-          ? `硬上限 ${maxCu.toFixed(1)} CU`
-          : `Hard cap ${maxCu.toFixed(1)} CU`;
+  useEffect(() => {
+    setConfirmingLaunch(false);
+  }, [step, modelId, accelerator, quant, minutes, maxCu, activeAccount]);
 
-    proc.processMessage({
-      type: 'createSurface',
-      surfaceId: 'quickstart_confirm',
-      rootId: 'root',
-      catalogVersion: 'colab-casa/v1',
-      dataModel: {
-        recipe: locale === 'zh' ? selectedRecipe.titleZh : selectedRecipe.titleEn,
-        template: selectedRecipe.template,
-        model: effectiveSummaryModel,
-        modelId,
-        modelBId,
-        whisperSize,
-        ocrDpi,
-        quant,
-        minutes,
-        gpu: accelerator,
-        inputRef: inputSummary,
-        inputArtifactId: currentInput.artifactId.trim(),
-        estimateSummary: estLabel,
-        budgetGate: gateLabel,
-        maxCu,
-        billingNote:
-          locale === 'zh'
-            ? '实际扣费以供应商实时计费为准；任务结束后自动尝试释放 GPU，请以释放审计状态为准'
-            : 'Actual billing is metered by provider; auto-release attempted on exit (check cleanup audit)',
-        account: activeAccount || (locale === 'zh' ? '(未选择账号)' : '(no account)'),
-      },
-      components: [
-        {
-          id: 'root',
-          type: 'Column',
-          props: { gap: 'md' },
-          children: ['hdr', 'kv', 'note', 'btn'],
-        },
-        {
-          id: 'hdr',
-          type: 'Row',
-          props: { justify: 'between' },
-          children: ['title', 'badge'],
-        },
-        {
-          id: 'title',
-          type: 'Heading',
-          props: {
-            level: 3,
-            text:
-              locale === 'zh' ? '启动前预检确认' : 'Preflight Launch Confirmation',
-          },
-        },
-        {
-          id: 'badge',
-          type: 'Badge',
-          props: { label: 'A2UI v1.0', tone: 'brand' },
-        },
-        {
-          id: 'kv',
-          type: 'KeyValueTable',
-          props: {
-            rows: [
-              { key: locale === 'zh' ? '任务模板' : 'Template', value: '$.recipe' },
-              { key: locale === 'zh' ? '模型 / 参数' : 'Config', value: '$.model' },
-              { key: locale === 'zh' ? '目标加速器' : 'Accelerator', value: '$.gpu' },
-              { key: locale === 'zh' ? '输入数据' : 'Input', value: '$.inputRef' },
-              { key: locale === 'zh' ? '体检估算' : 'VRAM/CU Check', value: '$.estimateSummary' },
-              { key: locale === 'zh' ? '提交前预算门禁' : 'Hard Budget Gate', value: '$.budgetGate' },
-              { key: locale === 'zh' ? '执行账号' : 'Account', value: '$.account' },
-            ],
-          },
-        },
-        {
-          id: 'note',
-          type: 'Text',
-          props: {
-            tone: 'muted',
-            text: '$.billingNote',
-          },
-        },
-        {
-          id: 'btn',
-          type: 'ActionButton',
-          props: {
-            actionId: 'wizard_launch',
-            label: locale === 'zh' ? '确认配置并启动 GPU 任务' : 'Confirm & Launch Job',
-            variant: 'primary',
-            requiresConfirmation: true,
-            confirmLabel:
-              locale === 'zh'
-                ? `确认在 ${accelerator} 上启动 ${selectedRecipe.template}？（预算硬上限 ${maxCu.toFixed(1)} CU，完成后尝试自动释放 GPU）`
-                : `Launch ${selectedRecipe.template} on ${accelerator}? (Hard cap ${maxCu.toFixed(1)} CU; auto-release attempted on exit.)`,
-          },
-        },
-      ],
-    });
-    return proc.getSurface('quickstart_confirm')!;
-  }, [
-    locale,
-    selectedRecipe,
-    effectiveSummaryModel,
-    modelId,
-    modelBId,
-    whisperSize,
-    ocrDpi,
-    quant,
-    minutes,
-    accelerator,
-    currentInput,
-    matchedEstimateAcc,
-    estimate,
-    estimateStale,
-    backendEstCu,
-    maxCu,
-    activeAccount,
-  ]);
-
-  const handleConfirmAction = async (ev: A2UIActionEvent) => {
-    if (ev.actionId !== 'wizard_launch') return;
+  const handleLaunchBatch = async () => {
     if (preflightBlockers.length > 0) {
       setLaunchError(preflightBlockers[0]);
+      setConfirmingLaunch(false);
       return;
     }
 
     setLaunching(true);
     setLaunchError(null);
+    setConfirmingLaunch(false);
     try {
-      // Consume frozen A2UI snapshot values rather than live mutable state
-      const dm = ev.dataModel;
-      const snapTemplate = String(dm.template ?? selectedRecipe.template);
-      const snapAcc = String(dm.gpu ?? accelerator);
-      const snapQuant = String(dm.quant ?? quant);
-      const snapMinutes = Number(dm.minutes ?? minutes);
-      const snapMaxCu = Number(dm.maxCu ?? maxCu);
-      const snapAccount = String(dm.account ?? activeAccount);
-      const snapArtifactId = String(dm.inputArtifactId ?? '').trim();
-      const snapModelA = String(dm.modelId ?? modelId);
-      const snapModelB = String(dm.modelBId ?? modelBId);
-      const snapWhisper = String(dm.whisperSize ?? whisperSize);
-      const snapOcrDpi = Number(dm.ocrDpi ?? ocrDpi);
+      const snapTemplate = selectedRecipe.template;
+      const snapAcc = accelerator;
+      const snapQuant = quant;
+      const snapMinutes = minutes;
+      const snapMaxCu = maxCu;
+      const snapAccount = activeAccount;
+      const snapArtifactId = currentInput.artifactId.trim();
+      const snapModelA = modelId;
+      const snapModelB = modelBId;
+      const snapWhisper = whisperSize;
+      const snapOcrDpi = ocrDpi;
 
       const llmQuant = snapQuant === 'awq-4bit' ? 'awq' : snapQuant === 'fp8' ? 'fp8' : 'auto';
       let params: Record<string, unknown>;
@@ -2062,32 +1922,26 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     ? recentJobs.find((j) => j.id === createdJobId) ?? null
     : null;
 
-  const step1Complete = Boolean(selectedRecipe.template) && !blockedAccelerators.has(accelerator);
-  const step2Complete = preflightBlockers.length === 0;
-
   const steps = useMemo(
     () => [
       {
         id: 1,
-        label: locale === 'zh' ? '选择模板与配置' : 'Template & Config',
-        description: locale === 'zh' ? '参数设定与显存/CU 体检' : 'Parameters & VRAM check',
-        completed: step1Complete,
+        label: locale === 'zh' ? '选模型' : 'Select Model',
+        completed: step > 1,
       },
       {
         id: 2,
-        label: locale === 'zh' ? '账号、输入与预检' : 'Account & Preflight',
-        description: locale === 'zh' ? '数据上传与 A2UI 确认' : 'Input upload & A2UI confirm',
-        completed: step2Complete && Boolean(createdJobId),
+        label: locale === 'zh' ? '检显存与预算' : 'VRAM & Budget',
+        completed: step > 2 || Boolean(createdJobId),
       },
       {
         id: 3,
-        label: locale === 'zh' ? '执行进度与产物' : 'Execution & Artifacts',
-        description: locale === 'zh' ? '实时日志与释放审计' : 'Live logs & release audit',
+        label: locale === 'zh' ? '启动完成' : 'Launched',
         completed: trackedJob?.status === 'succeeded',
         disabled: !createdJobId,
       },
     ],
-    [locale, step1Complete, step2Complete, createdJobId, trackedJob?.status]
+    [locale, step, createdJobId, trackedJob?.status]
   );
 
   const categoryCounts = useMemo(() => {
@@ -2102,11 +1956,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     const q = searchQuery.trim().toLowerCase();
     return FULL_MODEL_CATALOG.filter((m) => {
       if (modelFilter !== 'all' && m.category !== modelFilter) return false;
-      if (gpuFilter === 't4' && !m.t4Fit) return false;
-      if (gpuFilter === 'l4' && m.preferredGpu !== 'L4') return false;
-      if (gpuFilter === 'burst' && m.preferredGpu !== 'A100' && m.preferredGpu !== 'G4') {
-        return false;
-      }
+      if (gpuFilter === 'T4' && !m.t4Fit) return false;
+      if (gpuFilter === 'L4' && m.preferredGpu !== 'L4') return false;
+      if (gpuFilter === 'G4' && m.preferredGpu !== 'G4') return false;
+      if (gpuFilter === 'A100' && m.preferredGpu !== 'A100') return false;
       if (!q) return true;
       return (
         m.shortName.toLowerCase().includes(q) ||
@@ -2122,21 +1975,49 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
   const modelsPagination = useClientPagination(
     filteredModels,
-    12,
-    GRID_PAGE_SIZES,
+    6,
+    LEDGER_PAGE_SIZES,
     `${modelFilter}|${gpuFilter}|${searchQuery}`
   );
 
-  const recipesPagination = useClientPagination(RECIPES, 12, GRID_PAGE_SIZES);
+  const recipesPagination = useClientPagination(RECIPES, 6, LEDGER_PAGE_SIZES);
 
   const activeCatalogModel = useMemo(
     () => FULL_MODEL_CATALOG.find((m) => m.id === modelId) ?? null,
     [modelId]
   );
 
+  const activeAccountObj = useMemo(
+    () => accounts.find((a) => a.id === activeAccount) ?? null,
+    [accounts, activeAccount]
+  );
+
+  const selectCatalogModel = (m: CatalogModelCard, advanceToStep2 = false) => {
+    const isBurst = m.preferredGpu === 'A100' || m.preferredGpu === 'G4';
+    onDraftChange({
+      template: m.template,
+      modelId: m.id,
+      quant: m.defaultQuant,
+      accelerator: m.preferredGpu,
+      acceleratorTouched: false,
+      ...(isBurst && maxCu < 5.0 ? { maxCu: 6.0 } : {}),
+      ...(m.template === 'whisper-transcription' ? { whisperSize: 'large-v3' } : {}),
+      ...(advanceToStep2 ? { step: 2 } : {}),
+    });
+    if (m.template === 'moe-tiered-inference') {
+      setMoeEngine(m.endpointEngine === 'magnitude' ? 'magnitude' : 'strata');
+      setMoePack(m.defaultQuant === 'awq-4bit' ? 'compact' : 'balanced');
+    }
+    setEstimate(null);
+    setEstimateNote(null);
+    setEstimateStale(false);
+    invalidateEstimate();
+  };
+
   const handleResetAll = () => {
     setCreatedJobId(null);
     setLaunchError(null);
+    setConfirmingLaunch(false);
     setInputsByTemplate({});
     setEstimate(null);
     setEstimateStale(false);
@@ -2145,11 +2026,40 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     onResetDraft();
   };
 
+  const GPU_META: Record<string, { vram: string; noteZh: string; noteEn: string }> = {
+    T4: { vram: '16GB', noteZh: '轻量高性价比', noteEn: 'Lightweight & economical' },
+    L4: { vram: '24GB', noteZh: '主力多模态与中大模型', noteEn: 'Balanced multimodal & mid LLMs' },
+    G4: { vram: '96GB', noteZh: '96GB 突发旗舰性价比之王', noteEn: '96GB burst flagship value' },
+    A100: { vram: '40GB', noteZh: '高带宽 FP8/BF16 突发', noteEn: 'High-bandwidth FP8/BF16 burst' },
+    H100: { vram: '80GB', noteZh: '极速旗舰算力', noteEn: 'Maximum throughput burst' },
+    CPU: { vram: 'RAM', noteZh: '纯 CPU 零 GPU 消耗', noteEn: 'CPU-only lightweight run' },
+  };
+
+  const step2GpuList = useMemo(() => {
+    const core = ['T4', 'L4', 'G4', 'A100'];
+    const merged = core.filter((g) => allowedAccelerators.includes(g));
+    for (const g of allowedAccelerators) {
+      if (!merged.includes(g) && g !== 'CPU') merged.push(g);
+    }
+    if (merged.length === 0) return allowedAccelerators;
+    return merged.slice(0, 4);
+  }, [allowedAccelerators]);
+
+  const activeEstimateBar = useMemo(() => {
+    const used = estimate?.total_vram_gb ?? null;
+    const cap = matchedEstimateAcc?.vram_gb ?? (accelerator === 'T4' ? 16 : accelerator === 'L4' ? 24 : accelerator === 'G4' ? 96 : accelerator === 'A100' ? 40 : 80);
+    const pct = used !== null && cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+    const blocked = blockedAccelerators.has(accelerator);
+    return { used, cap, pct, blocked };
+  }, [estimate, matchedEstimateAcc, accelerator, blockedAccelerators]);
+
+  const hasActiveFilters = modelFilter !== 'all' || gpuFilter !== 'all' || searchQuery.trim().length > 0;
+
   return (
     <div className="space-y-5 animate-panel">
       {/* Draft / Template Reuse Notice */}
       {(draft.reuseNotice || draftRestored) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand-border bg-brand-soft/60 px-3.5 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-border bg-brand-soft/70 px-4 py-2.5 text-xs">
           <span className="text-ink">
             {draft.reuseNotice ??
               (locale === 'zh'
@@ -2177,19 +2087,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           </Button>
         </div>
       )}
-      {/* Core Resource Overview Strip (zero fake metrics) */}
-      <ResourceStrip
-        locale={locale}
-        connected={connected}
-        isLoading={isLoading}
-        isError={isError}
-        accounts={accounts}
-        runtimes={runtimes}
-        jobs={recentJobs}
-        providers={providers}
-      />
 
-      {/* Horizontal Stepper with real completion states */}
+      {/* Centered Breathing 3-Step Stepper (V04) */}
       <Stepper
         steps={steps}
         current={step}
@@ -2199,273 +2098,281 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         }}
       />
 
-      {/* STEP 1: Template Cards + Dynamic Config & VRAM/CU Preflight */}
+      {/* STEP 1: Calm Zen Ledger — 6-Row Headerless Breathable List (V03 × V04) */}
       {step === 1 && (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* Left: Full 60-Model Catalog OR Task Recipes */}
-          <div ref={catalogTopRef} className="xl:col-span-7 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex rounded-md border border-hairline bg-surface p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setCatalogView('models')}
-                  className={`rounded px-2.5 py-1 font-medium cursor-pointer transition-colors ${
-                    catalogView === 'models'
-                      ? 'bg-brand text-white'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
+        <Card className="overflow-hidden animate-stage-enter">
+          <div ref={catalogTopRef} className="px-5 sm:px-8 pt-7 pb-4 space-y-4">
+            {/* Stage Header Row */}
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1">
+                <h2 className="text-[20px] font-semibold tracking-[-0.024em] leading-tight text-ink">
+                  {catalogView === 'models'
+                    ? locale === 'zh'
+                      ? '选择一款开源模型'
+                      : 'Choose an Open-Weight Model'
+                    : locale === 'zh'
+                      ? '按任务场景选择模板'
+                      : 'Choose by Workload Recipe'}
+                </h2>
+                <p className="text-[12.5px] text-muted">
                   {locale === 'zh'
-                    ? `全部模型目录 (${FULL_MODEL_CATALOG.length})`
-                    : `All Models (${FULL_MODEL_CATALOG.length})`}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCatalogView('recipes')}
-                  className={`rounded px-2.5 py-1 font-medium cursor-pointer transition-colors ${
-                    catalogView === 'recipes'
-                      ? 'bg-brand text-white'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
-                  {locale === 'zh'
-                    ? `按任务场景 (${RECIPES.length})`
-                    : `By Recipe (${RECIPES.length})`}
-                </button>
+                    ? '按需拉起，跑完自动释放回 0 CU'
+                    : 'Spins up on demand and auto-releases back to 0 CU when finished'}
+                </p>
               </div>
 
-              {catalogView === 'models' && (
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                  {(
-                    [
-                      { id: 'all', zh: '全部显卡', en: 'All GPUs' },
-                      { id: 't4', zh: 'T4 16GB (~0.5 CU/15m)', en: 'T4 (~0.5 CU/15m)' },
-                      { id: 'l4', zh: 'L4 24GB (~1.2 CU/15m)', en: 'L4 (~1.2 CU/15m)' },
-                      {
-                        id: 'burst',
-                        zh: 'A100 / G4 突发 (~2.6–2.9 CU/15m)',
-                        en: 'A100 / G4 Burst (~2.6–2.9 CU/15m)',
-                      },
-                    ] as const
-                  ).map((g) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => setGpuFilter(g.id)}
-                      className={`rounded border px-2 py-0.5 cursor-pointer transition-colors ${
-                        gpuFilter === g.id
-                          ? 'border-brand bg-brand-soft text-brand font-medium'
-                          : 'border-hairline bg-surface text-muted hover:text-ink'
-                      }`}
-                    >
-                      {locale === 'zh' ? g.zh : g.en}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {catalogView === 'models' && (
-              <div className="space-y-2 rounded-lg border border-hairline bg-surface p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative flex-1 min-w-[200px]">
-                    <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                {catalogView === 'models' && (
+                  <div className="relative flex-1 sm:flex-none sm:w-64">
+                    <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder={
-                        locale === 'zh'
-                          ? '搜索模型名、厂商、参数量或用途（如 Qwen / Gemma / Phi-4 / OCR）...'
-                          : 'Search model, vendor, params, or task (e.g. Qwen, Gemma, Phi-4, OCR)...'
+                        locale === 'zh' ? '搜索模型或用途…' : 'Search model or use case…'
                       }
                       aria-label={locale === 'zh' ? '搜索模型目录' : 'Search model catalog'}
-                      className="h-8 w-full rounded-md border border-hairline bg-canvas pl-8 pr-7 text-xs text-ink placeholder:text-muted focus:border-brand focus:outline-none"
+                      className="h-9 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-8 text-xs text-ink placeholder:text-muted focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                     />
                     {searchQuery && (
                       <button
                         type="button"
                         onClick={() => setSearchQuery('')}
                         aria-label={locale === 'zh' ? '清除搜索' : 'Clear search'}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-ink cursor-pointer"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink cursor-pointer"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
-                  <span className="font-mono text-[11px] text-muted tabular">
-                    {locale === 'zh'
-                      ? `匹配 ${filteredModels.length} / ${FULL_MODEL_CATALOG.length}`
-                      : `${filteredModels.length} / ${FULL_MODEL_CATALOG.length} matched`}
-                  </span>
-                </div>
+                )}
 
-                <div className="flex flex-wrap gap-1">
-                  {[
-                    { id: 'all', zh: '全部', en: 'All' },
-                    { id: 'llm', zh: '通用与 Agent', en: 'LLM & Agent' },
-                    { id: 'rag', zh: '向量与精排', en: 'Embed & Rerank' },
-                    { id: 'translation', zh: '专业翻译', en: 'Translation' },
-                    { id: 'ocr_vision', zh: 'OCR 与视觉', en: 'OCR & Vision' },
-                    { id: 'image', zh: '设计生图', en: 'Image Design' },
-                    { id: 'audio', zh: '语音转写', en: 'Audio & TTS' },
-                    { id: 'media', zh: '音乐与视频', en: 'Music & Video' },
-                  ].map((cat) => (
+                <div className="inline-flex rounded-xl border border-hairline bg-canvas p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setCatalogView('models')}
+                    className={`rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
+                      catalogView === 'models'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    {locale === 'zh'
+                      ? `模型 (${FULL_MODEL_CATALOG.length})`
+                      : `Models (${FULL_MODEL_CATALOG.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCatalogView('recipes')}
+                    className={`rounded-lg px-2.5 py-1.5 font-medium transition-colors cursor-pointer ${
+                      catalogView === 'recipes'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    {locale === 'zh'
+                      ? `场景 (${RECIPES.length})`
+                      : `Recipes (${RECIPES.length})`}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Quiet Single-Line Filter Bar (V03: All / T4 / L4 / G4 / A100 + Category Dropdown) */}
+            {catalogView === 'models' && (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { id: 'all', label: locale === 'zh' ? '全部' : 'All' },
+                      { id: 'T4', label: 'T4' },
+                      { id: 'L4', label: 'L4' },
+                      { id: 'G4', label: 'G4' },
+                      { id: 'A100', label: 'A100' },
+                    ] as const
+                  ).map((g) => (
                     <button
-                      key={cat.id}
+                      key={g.id}
                       type="button"
-                      onClick={() => setModelFilter(cat.id)}
-                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] cursor-pointer transition-colors ${
-                        modelFilter === cat.id
-                          ? 'border-brand bg-brand-soft text-brand font-medium'
-                          : 'border-hairline bg-canvas text-muted hover:text-ink'
+                      onClick={() => setGpuFilter(g.id)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        gpuFilter === g.id
+                          ? 'bg-brand-soft text-brand'
+                          : 'text-muted hover:bg-subtle hover:text-ink'
                       }`}
                     >
-                      <span>{locale === 'zh' ? cat.zh : cat.en}</span>
-                      <span className="font-mono text-[10px] opacity-70">
-                        {categoryCounts[cat.id] ?? 0}
-                      </span>
+                      {g.label}
                     </button>
                   ))}
                 </div>
-              </div>
-            )}
 
-            {catalogView === 'models' ? (
-              filteredModels.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-hairline bg-surface p-8 text-center space-y-2">
-                  <p className="text-xs text-muted">
-                    {locale === 'zh'
-                      ? '没有匹配当前筛选条件的模型。'
-                      : 'No models match the active filters.'}
-                  </p>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setModelFilter('all');
-                      setGpuFilter('all');
-                    }}
-                  >
-                    {locale === 'zh' ? '重置全部筛选' : 'Reset Filters'}
-                  </Button>
-                </div>
-              ) : (
-              <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" data-testid="model-catalog-grid">
-                {modelsPagination.pageItems.map((m) => {
-                  const active = modelId === m.id && selectedRecipe.template === m.template;
-                  return (
+                <div className="flex items-center gap-2">
+                  {hasActiveFilters && (
                     <button
-                      key={m.id}
                       type="button"
-                      data-model-card={m.id}
                       onClick={() => {
-                        const isBurst = m.preferredGpu === 'A100' || m.preferredGpu === 'G4';
-                        onDraftChange({
-                          template: m.template,
-                          modelId: m.id,
-                          quant: m.defaultQuant,
-                          accelerator: m.preferredGpu,
-                          acceleratorTouched: false,
-                          ...(isBurst && maxCu < 5.0 ? { maxCu: 6.0 } : {}),
-                          ...(m.template === 'whisper-transcription'
-                            ? { whisperSize: 'large-v3' }
-                            : {}),
-                        });
-                        if (m.template === 'moe-tiered-inference') {
-                          setMoeEngine(m.endpointEngine === 'magnitude' ? 'magnitude' : 'strata');
-                          setMoePack(m.defaultQuant === 'awq-4bit' ? 'compact' : 'balanced');
-                        }
-                        setEstimate(null);
-                        setEstimateNote(null);
-                        setEstimateStale(false);
-                        invalidateEstimate();
+                        setSearchQuery('');
+                        setModelFilter('all');
+                        setGpuFilter('all');
                       }}
-                      className={`group flex flex-col justify-between text-left rounded-lg border p-3.5 transition-colors cursor-pointer ${
-                        active
-                          ? 'border-brand bg-brand-soft/45'
-                          : 'border-hairline bg-surface hover:border-border-strong hover:bg-subtle/40'
+                      className="text-xs text-muted hover:text-brand transition-colors cursor-pointer"
+                    >
+                      {locale === 'zh' ? '重置' : 'Reset'}
+                    </button>
+                  )}
+
+                  <div className="relative">
+                    <select
+                      value={modelFilter}
+                      onChange={(e) => setModelFilter(e.target.value)}
+                      aria-label={locale === 'zh' ? '按任务分类筛选' : 'Filter by category'}
+                      className={`h-8 appearance-none rounded-lg border pl-3 pr-7 text-xs transition-colors focus:border-brand focus:outline-none cursor-pointer ${
+                        modelFilter !== 'all'
+                          ? 'border-brand-border bg-brand-soft text-brand font-medium'
+                          : 'border-transparent bg-transparent text-secondary hover:bg-subtle'
                       }`}
                     >
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <ModelBrandLogo logoKey={m.logoKey} size="md" active={active} />
-                            <div className="min-w-0">
-                              <h3 className="truncate text-xs font-semibold text-ink">
-                                {m.shortName}
-                              </h3>
-                              <div className="truncate text-[10px] text-muted">
-                                {m.vendor} · {m.released}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {m.licenseWarn && m.licenseNote ? (
-                              <Badge tone="warn" mono={false}>
-                                {m.licenseNote}
-                              </Badge>
-                            ) : active ? (
-                              <Badge tone="brand" mono={false}>
-                                {locale === 'zh' ? '已选' : 'Active'}
-                              </Badge>
-                            ) : m.licenseNote ? (
-                              <span className="rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                                {m.licenseNote}
-                              </span>
-                            ) : null}
-                          </div>
+                      {[
+                        { id: 'all', zh: '全部分类', en: 'All Categories' },
+                        { id: 'llm', zh: '通用与 Agent', en: 'LLM & Agent' },
+                        { id: 'rag', zh: '向量与精排', en: 'Embed & Rerank' },
+                        { id: 'translation', zh: '专业翻译', en: 'Translation' },
+                        { id: 'ocr_vision', zh: 'OCR 与视觉', en: 'OCR & Vision' },
+                        { id: 'image', zh: '设计生图', en: 'Image Design' },
+                        { id: 'audio', zh: '语音转写', en: 'Audio & TTS' },
+                        { id: 'media', zh: '音乐与视频', en: 'Music & Video' },
+                      ].map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {locale === 'zh' ? cat.zh : cat.en} ({categoryCounts[cat.id] ?? 0})
+                        </option>
+                      ))}
+                    </select>
+                    <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Calm 6-Row Headerless Ledger Body */}
+          {catalogView === 'models' ? (
+            filteredModels.length === 0 ? (
+              <div className="border-t border-hairline px-8 py-14 text-center space-y-3">
+                <p className="text-xs text-muted">
+                  {locale === 'zh'
+                    ? '没有匹配当前筛选条件的模型。'
+                    : 'No models match the active filters.'}
+                </p>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setModelFilter('all');
+                    setGpuFilter('all');
+                  }}
+                >
+                  {locale === 'zh' ? '重置全部筛选' : 'Reset Filters'}
+                </Button>
+              </div>
+            ) : (
+              <div
+                className="border-t border-hairline divide-y divide-hairline"
+                data-testid="model-catalog-grid"
+              >
+                {modelsPagination.pageItems.map((m, idx) => {
+                  const active = modelId === m.id;
+                  return (
+                    <div
+                      key={m.id}
+                      role="button"
+                      tabIndex={0}
+                      data-model-card={m.id}
+                      style={{ '--row-idx': idx } as React.CSSProperties}
+                      onClick={() => selectCatalogModel(m, false)}
+                      onDoubleClick={() => selectCatalogModel(m, true)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          selectCatalogModel(m, e.key === 'Enter');
+                        }
+                      }}
+                      className={`animate-ledger-row group relative flex min-h-[72px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-3.5 transition-colors duration-150 cursor-pointer ${
+                        active
+                          ? 'bg-brand-soft/80'
+                          : 'bg-surface hover:bg-subtle/55'
+                      }`}
+                    >
+                      <span
+                        className={`absolute left-0 top-0 bottom-0 w-[3px] bg-brand transition-opacity duration-200 ${
+                          active ? 'opacity-100' : 'opacity-0 group-hover:opacity-25'
+                        }`}
+                      />
+
+                      <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                        <div className="shrink-0 transition-transform duration-200 ease-out group-hover:scale-[1.04]">
+                          <ModelBrandLogo logoKey={m.logoKey} size="md" active={active} />
                         </div>
-                        <p className="mt-2 text-xs text-muted leading-relaxed">
-                          {locale === 'zh' ? m.descZh : m.descEn}
-                        </p>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
+                              {m.shortName}
+                            </span>
+                            <span className="sm:hidden shrink-0 font-mono text-[10.5px] text-muted tabular">
+                              {m.preferredGpu}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 truncate text-xs text-muted">
+                            {locale === 'zh' ? m.descZh : m.descEn}
+                          </p>
+                        </div>
                       </div>
 
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-hairline/70 font-mono text-[10px]">
-                        <span className="text-secondary">{m.paramsLabel}</span>
-                        <span className="inline-flex items-center gap-1.5">
-                          <span
-                            className={`rounded px-1.5 py-0.5 ${
-                              m.preferredGpu === 'A100' || m.preferredGpu === 'G4'
-                                ? 'bg-warn-soft text-warn font-medium'
-                                : 'bg-subtle text-muted'
-                            }`}
-                          >
-                            {formatEst15MinCu(m.preferredGpu)}
-                          </span>
-                          <span className="text-brand font-medium">{m.gpuRating}</span>
+                      <div className="flex shrink-0 items-center gap-3 sm:gap-4">
+                        <span
+                          className={`hidden sm:inline font-mono text-xs tabular whitespace-nowrap transition-colors ${
+                            active
+                              ? 'text-brand font-medium'
+                              : 'text-muted/85 group-hover:text-secondary'
+                          }`}
+                        >
+                          {m.preferredGpu} · {formatEst15MinCu(m.preferredGpu)}
                         </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectCatalogModel(m, true);
+                          }}
+                          className={`group/next inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-brand hover:bg-brand-soft transition-all duration-150 cursor-pointer ${
+                            active
+                              ? 'opacity-100'
+                              : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
+                          }`}
+                        >
+                          <span>{locale === 'zh' ? '继续' : 'Next'}</span>
+                          <ArrowRight className="h-3 w-3 transition-transform duration-150 group-hover/next:translate-x-0.5" />
+                        </button>
                       </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
-              <Pagination
-                page={modelsPagination.page}
-                pageSize={modelsPagination.pageSize}
-                totalItems={modelsPagination.totalItems}
-                onPageChange={modelsPagination.setPage}
-                onPageSizeChange={modelsPagination.setPageSize}
-                pageSizeOptions={modelsPagination.pageSizeOptions}
-                locale={locale}
-                variant="standalone"
-                testId="pagination-models"
-                scrollTargetRef={catalogTopRef}
-              />
-              </>
-              )
-            ) : (
-            <>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" data-testid="recipe-catalog-grid">
+            )
+          ) : (
+            <div
+              className="border-t border-hairline divide-y divide-hairline"
+              data-testid="recipe-catalog-grid"
+            >
               {recipesPagination.pageItems.map((rec) => {
                 const Icon = rec.icon;
                 const active = rec.template === selectedRecipe.template;
                 return (
-                  <button
+                  <div
                     key={rec.template}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       setSelectedRecipe(rec);
                       setModelId(rec.defaultModel);
@@ -2476,195 +2383,821 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       setEstimateStale(false);
                       invalidateEstimate();
                     }}
-                    className={`group flex flex-col justify-between text-left rounded-lg border p-4 transition-colors cursor-pointer ${
-                      active
-                        ? 'border-brand bg-brand-soft/45'
-                        : 'border-hairline bg-surface hover:border-border-strong hover:bg-subtle/40'
+                    onDoubleClick={() => {
+                      setSelectedRecipe(rec);
+                      setModelId(rec.defaultModel);
+                      setQuant(rec.defaultQuant);
+                      setAcceleratorTouched(false);
+                      setStep(2);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedRecipe(rec);
+                        setModelId(rec.defaultModel);
+                        setQuant(rec.defaultQuant);
+                        setAcceleratorTouched(false);
+                        if (e.key === 'Enter') setStep(2);
+                      }
+                    }}
+                    className={`group relative flex min-h-[70px] items-center justify-between gap-4 px-6 sm:px-8 py-3.5 transition-colors cursor-pointer ${
+                      active ? 'bg-brand-soft/80' : 'bg-surface hover:bg-subtle/50'
                     }`}
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-2.5">
-                        <div
-                          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md border ${
-                            active
-                              ? 'border-brand-border bg-brand-soft text-brand'
-                              : 'border-hairline bg-subtle text-secondary group-hover:text-ink'
-                          }`}
-                        >
-                          <Icon className="h-4 w-4" weight="duotone" />
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {rec.recommendedStarter && !active && (
-                            <Badge tone="ok" mono={false}>
-                              {locale === 'zh' ? '推荐入门' : 'Starter'}
-                            </Badge>
-                          )}
-                          {active && (
-                            <Badge tone="brand" mono={false}>
-                              {locale === 'zh' ? '已选择' : 'Selected'}
-                            </Badge>
-                          )}
-                        </div>
+                    {active && (
+                      <span className="absolute left-0 top-0 bottom-0 w-[3px] bg-brand" />
+                    )}
+                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                      <div
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                          active
+                            ? 'border-brand-border bg-brand-soft text-brand'
+                            : 'border-hairline bg-subtle text-secondary'
+                        }`}
+                      >
+                        <Icon className="h-4 w-4" weight="duotone" />
                       </div>
-                      <h3 className="mt-3 text-sm font-semibold text-ink leading-snug">
-                        {locale === 'zh' ? rec.titleZh : rec.titleEn}
-                      </h3>
-                      <p className="mt-1 text-xs text-muted leading-relaxed">
-                        {locale === 'zh' ? rec.descZh : rec.descEn}
-                      </p>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13.5px] font-semibold text-ink">
+                          {locale === 'zh' ? rec.titleZh : rec.titleEn}
+                        </div>
+                        <p className="mt-0.5 truncate text-xs text-muted">
+                          {locale === 'zh' ? rec.descZh : rec.descEn}
+                        </p>
+                      </div>
                     </div>
-
-                    <div className="mt-3.5 flex flex-wrap gap-1.5 pt-2.5 border-t border-hairline/70">
-                      {rec.tags.map((tag) => (
-                        <span
-                          key={tag}
-                          className="rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-muted"
-                        >
-                          {tag}
-                        </span>
-                      ))}
+                    <div className="flex shrink-0 items-center gap-4">
+                      <span className="hidden sm:inline font-mono text-[11px] text-muted">
+                        {rec.template}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedRecipe(rec);
+                          setModelId(rec.defaultModel);
+                          setQuant(rec.defaultQuant);
+                          setAcceleratorTouched(false);
+                          setStep(2);
+                        }}
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-brand transition-opacity cursor-pointer ${
+                          active
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100'
+                        }`}
+                      >
+                        <span>{locale === 'zh' ? '继续' : 'Next'}</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
-            <Pagination
-              page={recipesPagination.page}
-              pageSize={recipesPagination.pageSize}
-              totalItems={recipesPagination.totalItems}
-              onPageChange={recipesPagination.setPage}
-              onPageSizeChange={recipesPagination.setPageSize}
-              pageSizeOptions={recipesPagination.pageSizeOptions}
-              locale={locale}
-              variant="standalone"
-              testId="pagination-recipes"
-              scrollTargetRef={catalogTopRef}
-            />
-            </>
-            )}
-          </div>
+          )}
 
-          {/* Right: Dynamic Configuration + VRAM & CU Preflight */}
-          <Card className="xl:col-span-5 xl:sticky xl:top-20 p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3 border-b border-hairline pb-3.5">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <ModelBrandLogo
-                  logoKey={activeCatalogModel?.logoKey ?? resolveLogoKeyForModelId(modelId)}
-                  size="md"
-                  active
+          {/* Stage Footer: Inline Pagination + Single Calm Cobalt CTA */}
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-hairline px-6 sm:px-8 py-4 bg-surface">
+            <div className="min-w-0">
+              {catalogView === 'models' ? (
+                <Pagination
+                  page={modelsPagination.page}
+                  pageSize={modelsPagination.pageSize}
+                  totalItems={modelsPagination.totalItems}
+                  onPageChange={modelsPagination.setPage}
+                  onPageSizeChange={modelsPagination.setPageSize}
+                  pageSizeOptions={modelsPagination.pageSizeOptions}
+                  locale={locale}
+                  variant="inline"
+                  compact
+                  testId="pagination-models"
+                  scrollTargetRef={catalogTopRef}
                 />
-                <div className="min-w-0">
-                  <h2 className="truncate text-sm font-semibold text-ink">
-                    {activeCatalogModel?.shortName ??
-                      (locale === 'zh' ? '模板参数与显存体检' : 'Parameters & VRAM Preflight')}
-                  </h2>
-                  <p className="mt-0.5 truncate font-mono text-[11px] text-muted">
-                    {selectedRecipe.template}
-                    {activeCatalogModel ? ` · ${activeCatalogModel.vendor}` : ''}
-                  </p>
-                </div>
-              </div>
-              <Badge tone="neutral">{allowedAccelerators.join(' · ')}</Badge>
+              ) : (
+                <Pagination
+                  page={recipesPagination.page}
+                  pageSize={recipesPagination.pageSize}
+                  totalItems={recipesPagination.totalItems}
+                  onPageChange={recipesPagination.setPage}
+                  onPageSizeChange={recipesPagination.setPageSize}
+                  pageSizeOptions={recipesPagination.pageSizeOptions}
+                  locale={locale}
+                  variant="inline"
+                  compact
+                  testId="pagination-recipes"
+                  scrollTargetRef={catalogTopRef}
+                />
+              )}
             </div>
 
-            <div className="space-y-3">
-              {selectedRecipe.template === 'whisper-transcription' &&
-              modelId.toLowerCase().includes('whisper') ? (
-                <label className="block space-y-1">
-                  <span className="block text-xs font-medium text-secondary">
-                    {locale === 'zh' ? 'Whisper 模型尺寸' : 'Whisper Model Size'}
-                  </span>
-                  <div className="relative">
-                    <select
-                      value={whisperSize}
-                      onChange={(e) => {
-                        setWhisperSize(e.target.value);
-                        invalidateEstimate();
-                      }}
-                      className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                    >
-                      <option value="large-v3-turbo">large-v3-turbo (~0.8B · 推荐)</option>
-                      <option value="large-v3">large-v3 (~1.55B)</option>
-                      <option value="medium">medium (~0.77B)</option>
-                      <option value="small">small (~0.24B)</option>
-                    </select>
-                    <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                  </div>
-                </label>
+            <Button
+              variant="primary"
+              className="group/cta w-full sm:w-auto px-5 py-2.5 text-[13px]"
+              onClick={() => setStep(2)}
+            >
+              <span>
+                {locale === 'zh' ? '下一步：检查显存与费用' : 'Next: VRAM & Cost'}
+              </span>
+              <ArrowRight className="h-3.5 w-3.5 transition-transform duration-150 group-hover/cta:translate-x-0.5" />
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* STEP 2: Spacious Two-Column VRAM Preflight & Budget Stage (V04) */}
+      {step === 2 && (
+        <Card className="p-5 sm:p-8 space-y-6 animate-stage-enter">
+          {/* Top Navigation Bar inside Stage */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setStep(1)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>{locale === 'zh' ? '返回重选模型' : 'Back to Models'}</span>
+              <span className="hidden sm:inline rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-muted">
+                Esc
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(modelId);
+                setCopiedModelId(true);
+                window.setTimeout(() => setCopiedModelId(false), 1800);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-secondary hover:border-border-strong hover:text-ink transition-colors cursor-pointer"
+            >
+              <span className="truncate max-w-[260px]">{modelId}</span>
+              {copiedModelId ? (
+                <Check className="h-3 w-3 text-ok shrink-0" />
               ) : (
-                <>
-                  <label className="block space-y-1">
-                    <span className="block text-xs font-medium text-secondary">
-                      {selectedRecipe.template === 'llm-eval-arena'
-                        ? locale === 'zh'
-                          ? '候选模型 A (HF Model ID)'
-                          : 'Model A (HF Model ID)'
-                        : locale === 'zh'
-                          ? 'Hugging Face 模型 ID 或预置'
-                          : 'HF Model ID or Preset'}
+                <Copy className="h-3 w-3 text-muted shrink-0" />
+              )}
+            </button>
+          </div>
+
+          {/* Model Identity Strip */}
+          <div className="flex items-start gap-4 border-b border-hairline pb-5">
+            <ModelBrandLogo
+              logoKey={activeCatalogModel?.logoKey ?? resolveLogoKeyForModelId(modelId)}
+              size="lg"
+              active
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                <h2 className="text-lg font-semibold tracking-tight text-ink">
+                  {activeCatalogModel?.shortName ?? selectedRecipe.titleZh}
+                </h2>
+                <span className="font-mono text-xs text-muted">
+                  {activeCatalogModel
+                    ? `${activeCatalogModel.vendor} · ${activeCatalogModel.paramsLabel}`
+                    : selectedRecipe.template}
+                </span>
+                {activeCatalogModel?.licenseNote && (
+                  <Badge tone={activeCatalogModel.licenseWarn ? 'warn' : 'neutral'} mono={false}>
+                    {activeCatalogModel.licenseNote}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-muted leading-relaxed">
+                {activeCatalogModel
+                  ? locale === 'zh'
+                    ? activeCatalogModel.descZh
+                    : activeCatalogModel.descEn
+                  : locale === 'zh'
+                    ? selectedRecipe.descZh
+                    : selectedRecipe.descEn}
+              </p>
+            </div>
+          </div>
+
+          {/* Generous Two-Column Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            {/* Left Column: Live VRAM Safety Bar + 2x2 GPU Selector + Optional Input Upload */}
+            <div className="lg:col-span-7 space-y-5">
+              {/* VRAM Safety Bar */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-secondary">
+                      {locale === 'zh' ? '显存安全体检' : 'VRAM Safety Check'}
                     </span>
-                    <input
-                      value={modelId}
-                      onChange={(e) => {
-                        setModelId(e.target.value);
-                        invalidateEstimate();
-                      }}
-                      list="casa-model-presets"
-                      className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                    />
-                    <datalist id="casa-model-presets">
-                      {presets.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.display_name} ({p.params_b}B)
-                        </option>
-                      ))}
-                    </datalist>
-                  </label>
-
-                  {selectedRecipe.template === 'ocr-pdf-parsing' && (
-                    <label className="block space-y-1">
-                      <span className="block text-xs font-medium text-secondary">
-                        {locale === 'zh' ? 'PDF 渲染 DPI' : 'PDF Render DPI'}
-                      </span>
-                      <input
-                        type="number"
-                        min={72}
-                        max={300}
-                        value={ocrDpi}
-                        onChange={(e) => {
-                          setOcrDpi(Number(e.target.value) || 150);
-                          invalidateEstimate();
-                        }}
-                        className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                    <button
+                      type="button"
+                      disabled={estimating}
+                      onClick={() => void runEstimate()}
+                      title={locale === 'zh' ? '重新体检' : 'Re-run check'}
+                      className="rounded p-1 text-muted hover:bg-subtle hover:text-ink transition-colors cursor-pointer disabled:opacity-40"
+                    >
+                      <ArrowsClockwise
+                        className={`h-3.5 w-3.5 ${estimating ? 'animate-spin' : ''}`}
                       />
-                    </label>
-                  )}
+                    </button>
+                  </div>
 
-                  {selectedRecipe.template === 'moe-tiered-inference' && (
-                    <div className="grid grid-cols-2 gap-2.5 rounded-md border border-brand-border bg-brand-soft/40 p-2.5">
+                  {estimating ? (
+                    <span className="text-xs text-muted">
+                      {locale === 'zh' ? '正在测算…' : 'Checking…'}
+                    </span>
+                  ) : activeEstimateBar.blocked ? (
+                    <Badge tone="danger" mono={false}>
+                      {locale === 'zh' ? '显存不足 · 建议升级显卡' : 'OOM · Upgrade GPU'}
+                    </Badge>
+                  ) : estimate ? (
+                    <Badge tone="ok" mono={false}>
+                      {locale === 'zh' ? '显存充裕 · 安全运行' : 'VRAM Safe · Ready'}
+                    </Badge>
+                  ) : null}
+                </div>
+
+                {/* Calibrated VRAM Safety Optical Gauge with 80% safe headroom tick */}
+                <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-subtle">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                      activeEstimateBar.blocked ? 'bg-danger' : 'bg-ok'
+                    }`}
+                    style={{
+                      width: `${Math.max(activeEstimateBar.used !== null ? 6 : 0, activeEstimateBar.pct)}%`,
+                    }}
+                  />
+                  <span
+                    aria-hidden="true"
+                    title={locale === 'zh' ? '80% 安全显存警戒线' : '80% safe headroom marker'}
+                    className="pointer-events-none absolute top-0 bottom-0 left-[80%] w-px bg-ink/20"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+                  <span className="font-mono tabular">
+                    {activeEstimateBar.used !== null
+                      ? locale === 'zh'
+                        ? `预计占用 ${activeEstimateBar.used} GB / NVIDIA ${accelerator} ${activeEstimateBar.cap} GB (${activeEstimateBar.pct}%)`
+                        : `Est. ${activeEstimateBar.used} GB / NVIDIA ${accelerator} ${activeEstimateBar.cap} GB (${activeEstimateBar.pct}%)`
+                      : locale === 'zh'
+                        ? `目标加速器：${accelerator}（正在读取实时显存预估…）`
+                        : `Target: ${accelerator} (loading live VRAM estimate…)`}
+                  </span>
+                  {activeEstimateBar.blocked && estimate?.recommended_accelerator && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccelerator(estimate.recommended_accelerator!);
+                        setAcceleratorTouched(true);
+                      }}
+                      className="text-xs font-medium text-brand hover:underline cursor-pointer"
+                    >
+                      {locale === 'zh'
+                        ? `一键切换至 ${estimate.recommended_accelerator}`
+                        : `Switch to ${estimate.recommended_accelerator}`}
+                    </button>
+                  )}
+                </div>
+
+                {estimateNote && (
+                  <p className="text-[11px] text-muted leading-relaxed">{estimateNote}</p>
+                )}
+
+                {estimate?.suggestion && activeEstimateBar.blocked && (
+                  <div className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs text-danger">
+                    <WarningCircle className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
+                    <span>{estimate.suggestion}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* 2x2 Spacious GPU Selector Cards */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-secondary">
+                    {locale === 'zh' ? '运行显卡' : 'GPU Accelerator'}
+                  </span>
+                  <span className="text-[11px] text-muted">
+                    {locale === 'zh' ? '按秒计费 · 随时切换' : 'Billed by usage · Switch anytime'}
+                  </span>
+                </div>
+
+                <div
+                  className={`grid grid-cols-1 gap-3 ${
+                    step2GpuList.length === 3
+                      ? 'sm:grid-cols-3'
+                      : step2GpuList.length === 1
+                        ? ''
+                        : 'sm:grid-cols-2'
+                  }`}
+                >
+                  {step2GpuList.map((gpu) => {
+                    const meta = GPU_META[gpu] ?? {
+                      vram: '',
+                      noteZh: '按需算力档位',
+                      noteEn: 'On-demand tier',
+                    };
+                    const estAcc =
+                      estimate && !estimateStale
+                        ? estimate.accelerators.find((a) => a.accelerator === gpu) ?? null
+                        : null;
+                    const isSelected = accelerator === gpu;
+                    const isRec =
+                      estAcc?.status === 'recommended' ||
+                      (!estAcc && activeCatalogModel?.preferredGpu === gpu);
+                    const isOom =
+                      estAcc?.status === 'oom' || estAcc?.status === 'incompatible_arch';
+
+                    return (
+                      <button
+                        key={gpu}
+                        type="button"
+                        onClick={() => {
+                          setAccelerator(gpu);
+                          setAcceleratorTouched(true);
+                        }}
+                        className={`rounded-xl border p-3.5 text-left transition-all duration-150 ease-out active:scale-[0.985] cursor-pointer ${
+                          isSelected
+                            ? isOom
+                              ? 'border-danger bg-danger-soft/40'
+                              : 'border-brand bg-brand-soft/75'
+                            : isOom
+                              ? 'border-hairline bg-canvas/60 opacity-65 hover:opacity-90'
+                              : 'border-hairline bg-canvas/40 hover:border-border-strong hover:bg-surface'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-semibold text-ink">
+                            {gpu} {estAcc ? `${estAcc.vram_gb}GB` : meta.vram}
+                          </span>
+                          {isOom ? (
+                            <span className="text-[11px] font-medium text-danger shrink-0">
+                              {estAcc?.status === 'incompatible_arch'
+                                ? locale === 'zh'
+                                  ? '不兼容'
+                                  : 'Incompat.'
+                                : locale === 'zh'
+                                  ? '显存不足'
+                                  : 'OOM'}
+                            </span>
+                          ) : isRec ? (
+                            <span className="text-[11px] font-medium text-brand shrink-0">
+                              {locale === 'zh' ? '推荐' : 'Rec'}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="mt-1.5 font-mono text-xs text-secondary tabular">
+                          {formatEst15MinCu(gpu)}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-muted tabular">
+                          {estAcc && !isOom
+                            ? locale === 'zh'
+                              ? `本次约 ${estAcc.estimated_job_cu} CU`
+                              : `Est. ${estAcc.estimated_job_cu} CU`
+                            : locale === 'zh'
+                              ? meta.noteZh
+                              : meta.noteEn}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Required Input Upload (only shown when recipe needs files) */}
+              {selectedRecipe.requiresInput && (
+                <div className="space-y-2.5 rounded-xl border border-hairline bg-canvas p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-medium text-ink">
+                      <UploadSimple className="h-3.5 w-3.5 text-brand" />
+                      {locale === 'zh' ? '上传输入文件' : 'Upload Input File'}
+                    </span>
+                    <Badge tone="neutral">{selectedRecipe.expectedInputName}</Badge>
+                  </div>
+                  {(selectedRecipe.formatHintZh || selectedRecipe.formatHintEn) && (
+                    <p className="text-[11px] text-muted leading-relaxed">
+                      {locale === 'zh' ? selectedRecipe.formatHintZh : selectedRecipe.formatHintEn}
+                    </p>
+                  )}
+                  <input
+                    type="file"
+                    accept={selectedRecipe.acceptedExtensions?.join(',')}
+                    disabled={uploadingFile}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      const exts = selectedRecipe.acceptedExtensions ?? [];
+                      const lowerName = f.name.toLowerCase();
+                      if (exts.length > 0 && !exts.some((ext) => lowerName.endsWith(ext))) {
+                        updateCurrentInput({
+                          error:
+                            locale === 'zh'
+                              ? `文件格式不匹配：当前模板仅接受 ${exts.join(' / ')}，已阻止上传 ${f.name}`
+                              : `Unsupported extension: expected ${exts.join(' / ')}, got ${f.name}`,
+                        });
+                        e.target.value = '';
+                        return;
+                      }
+                      setUploadingFile(true);
+                      updateCurrentInput({ filename: '', verifiedByUpload: false, error: null });
+                      try {
+                        const art = await client.uploadStagedInput(f);
+                        updateCurrentInput({
+                          artifactId: art.id,
+                          filename: `${art.filename} (${art.sha256.slice(0, 8)})`,
+                          verifiedByUpload: true,
+                          error: null,
+                        });
+                        setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
+                        onNotify('ok', `Uploaded ${art.filename}`);
+                      } catch (err) {
+                        updateCurrentInput({
+                          error: err instanceof Error ? err.message : String(err),
+                        });
+                      } finally {
+                        setUploadingFile(false);
+                        e.target.value = '';
+                      }
+                    }}
+                    className="block w-full text-xs text-muted file:mr-3 file:rounded-lg file:border file:border-hairline file:bg-surface file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-ink hover:file:bg-subtle file:cursor-pointer"
+                  />
+                  {uploadingFile && (
+                    <p className="text-[11px] font-medium text-brand">
+                      {locale === 'zh' ? '正在上传输入文件…' : 'Uploading input file…'}
+                    </p>
+                  )}
+                  {currentInput.error && (
+                    <div className="flex items-start gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-[11px] text-danger">
+                      <WarningCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" weight="fill" />
+                      <span>{currentInput.error}</span>
+                    </div>
+                  )}
+                  {currentInput.verifiedByUpload && currentInput.filename && (
+                    <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-ok">
+                      <span className="flex items-center gap-1.5 truncate">
+                        <CheckCircle className="h-3.5 w-3.5 shrink-0" weight="fill" />
+                        <span className="truncate">{currentInput.filename}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateCurrentInput({
+                            artifactId: '',
+                            filename: '',
+                            verifiedByUpload: false,
+                            error: null,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 text-muted hover:text-danger cursor-pointer"
+                      >
+                        <Trash className="h-3 w-3" />
+                        {locale === 'zh' ? '清除' : 'Clear'}
+                      </button>
+                    </div>
+                  )}
+                  <input
+                    value={currentInput.artifactId}
+                    onChange={(e) => {
+                      updateCurrentInput({
+                        artifactId: e.target.value,
+                        filename: '',
+                        verifiedByUpload: false,
+                        error: null,
+                      });
+                      setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
+                    }}
+                    placeholder={
+                      locale === 'zh'
+                        ? '或粘贴已上传的 Input Artifact ID'
+                        : 'Or paste an existing Input Artifact ID'
+                    }
+                    className="h-8 w-full rounded-lg border border-hairline bg-surface px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {/* Zero-account quick onboarding */}
+              {accounts.length === 0 && (
+                <div className="rounded-xl border border-brand-border bg-brand-soft/60 p-4 space-y-2.5">
+                  {!hasAdminScope ? (
+                    <p className="text-xs text-secondary leading-relaxed">
+                      {locale === 'zh'
+                        ? '当前 API Key 缺少 admin 作用域，请点击顶部连接状态以 Admin Key 重连后登记账号。'
+                        : 'Current API key lacks admin scope; reconnect with Admin Key to register an account.'}
+                    </p>
+                  ) : (
+                    <>
+                      <p className="text-xs font-medium text-ink">
+                        {locale === 'zh'
+                          ? '尚未登记算力账号，先快捷创建一条记录：'
+                          : 'No account registered yet. Create one quickly:'}
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          value={quickAccId}
+                          onChange={(e) => setQuickAccId(e.target.value)}
+                          placeholder="my-colab"
+                          className="h-8 rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                        />
+                        <input
+                          value={quickAccLabel}
+                          onChange={(e) => setQuickAccLabel(e.target.value)}
+                          placeholder="My Colab Account"
+                          className="h-8 flex-1 rounded-lg border border-hairline bg-surface px-2.5 text-xs text-ink"
+                        />
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={creatingAcc}
+                          onClick={async () => {
+                            if (!quickAccId.trim() || !quickAccLabel.trim()) return;
+                            setCreatingAcc(true);
+                            try {
+                              const created = await client.createAccount(
+                                quickAccId.trim(),
+                                quickAccLabel.trim(),
+                                'colab'
+                              );
+                              setAccountId(created.id);
+                              setJustRegisteredColabId(created.id);
+                              onNotify('ok', `Account ${created.id} created`);
+                              await onRefresh();
+                            } catch (err) {
+                              onNotify('danger', err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setCreatingAcc(false);
+                            }
+                          }}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          {creatingAcc ? '...' : locale === 'zh' ? '快捷登记' : 'Register'}
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {justRegisteredColabId && (
+                <div className="rounded-xl border border-hairline bg-canvas p-3.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-ink">
+                      {locale === 'zh'
+                        ? `账号 ${justRegisteredColabId} 已创建 · 真实 Colab 请执行授权命令`
+                        : `Account ${justRegisteredColabId} created · Run OAuth CLI for real Colab`}
+                    </span>
+                    <Badge tone="warn" mono={false}>OAuth</Badge>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 truncate rounded-lg border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink">
+                      colab-casa accounts auth {justRegisteredColabId}
+                    </code>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(
+                          `colab-casa accounts auth ${justRegisteredColabId}`
+                        );
+                        setCopiedAuthCmd(true);
+                        window.setTimeout(() => setCopiedAuthCmd(false), 2000);
+                      }}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      {copiedAuthCmd ? (locale === 'zh' ? '已复制' : 'Copied') : (locale === 'zh' ? '复制' : 'Copy')}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Right Column: 15m CU Budget Card + Auto-Release Guard + Collapsible Advanced + Dual Actions */}
+            <div className="lg:col-span-5 space-y-3.5 lg:border-l lg:border-hairline lg:pl-8">
+              {/* 15m CU Cost Card */}
+              <div className="rounded-xl border border-hairline bg-canvas/60 p-4 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-muted">
+                  <span>{locale === 'zh' ? '预计费用参考' : 'Estimated Cost'}</span>
+                  <span className="truncate font-mono">
+                    {activeAccountObj?.label ?? activeAccount ?? '—'}
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="font-mono text-2xl font-semibold tracking-tight text-ink tabular">
+                    {locale === 'zh' ? '约 ' : ''}
+                    {formatEst15MinCu(accelerator).replace('/15m', '')}
+                  </span>
+                  <span className="text-xs text-muted">
+                    {locale === 'zh' ? '/ 15 分钟' : '/ 15 min'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-muted space-y-0.5 leading-relaxed">
+                  <div>
+                    {activeAccountObj?.cu_balance !== null && activeAccountObj?.cu_balance !== undefined
+                      ? locale === 'zh'
+                        ? `当前账号余 ${activeAccountObj.cu_balance.toFixed(1)} CU`
+                        : `Account balance: ${activeAccountObj.cu_balance.toFixed(1)} CU`
+                      : locale === 'zh'
+                        ? '实际扣费以 Google Colab 实时计费为准'
+                        : 'Actual billing is metered live by Colab'}
+                    {backendRatePerHr !== null &&
+                      ` · ${backendRatePerHr.toFixed(2)} CU/${locale === 'zh' ? '小时' : 'hr'}`}
+                  </div>
+                  <div>
+                    {locale === 'zh'
+                      ? `预算硬上限 ${maxCu.toFixed(1)} CU · 最长 ${minutes} 分钟`
+                      : `Hard budget cap ${maxCu.toFixed(1)} CU · Max ${minutes}m`}
+                    {backendEstCu !== null && ` (${backendEstCu} CU)`}
+                  </div>
+                </div>
+              </div>
+
+              {/* Emerald Auto-Release Guard Strip */}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-ok/25 bg-ok-soft px-4 py-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-ok">
+                    {locale === 'zh' ? '跑完自动释放回 0 CU' : 'Auto-Releases to 0 CU'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-ok/80">
+                    {locale === 'zh'
+                      ? '任务结束后自动回收远端显卡，绝不长期常驻扣费'
+                      : 'Automatically stops GPU runtime on exit; never runs 24/7'}
+                  </div>
+                </div>
+                <span className="flex h-5 w-9 shrink-0 items-center justify-end rounded-full bg-ok p-0.5">
+                  <span className="h-4 w-4 rounded-full bg-white shadow-xs" />
+                </span>
+              </div>
+
+              {/* Collapsible Advanced Options (Collapsed by default!) */}
+              <div className="rounded-xl border border-hairline bg-surface overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  aria-expanded={showAdvanced}
+                  className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs hover:bg-subtle/50 transition-colors cursor-pointer"
+                >
+                  <span className="font-medium text-secondary">
+                    {locale === 'zh' ? '高级选项' : 'Advanced Options'}
+                  </span>
+                  <span className="flex items-center gap-1.5 min-w-0 font-mono text-[11px] text-muted">
+                    <span className="truncate">
+                      {quant.toUpperCase()} · {minutes}m · {activeAccount || '—'}
+                    </span>
+                    <CaretDown
+                      className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                        showAdvanced ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {showAdvanced && (
+                  <div className="border-t border-hairline bg-canvas/50 p-4 space-y-3 text-xs">
+                    <div className="grid grid-cols-2 gap-3">
                       <label className="block space-y-1">
                         <span className="block text-[11px] font-medium text-secondary">
-                          {locale === 'zh' ? '分级卸载引擎' : 'Tiered Engine'}
+                          {locale === 'zh' ? '量化精度' : 'Quantization'}
                         </span>
                         <div className="relative">
                           <select
-                            value={moeEngine}
-                            onChange={(e) =>
-                              setMoeEngine(e.target.value as 'strata' | 'magnitude')
-                            }
-                            className="h-8 w-full appearance-none rounded-md border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            value={quant}
+                            onChange={(e) => {
+                              setQuant(e.target.value);
+                              invalidateEstimate();
+                            }}
+                            className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                           >
-                            <option value="strata">Strata (C++/Py)</option>
-                            <option value="magnitude">Magnitude (Rust)</option>
+                            <option value="awq-4bit">AWQ 4-bit</option>
+                            <option value="fp8">FP8 (L4/G4+)</option>
+                            <option value="fp16">FP16</option>
+                            <option value="bf16">BF16 (L4/A100+)</option>
                           </select>
                           <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                         </div>
                       </label>
+
                       <label className="block space-y-1">
                         <span className="block text-[11px] font-medium text-secondary">
-                          {locale === 'zh' ? '显存分级包' : 'VRAM Pack'}
+                          {locale === 'zh'
+                            ? `最长时长 (≤${maxMinutes}m)`
+                            : `Timeout (≤${maxMinutes}m)`}
                         </span>
-                        <div className="relative">
+                        <input
+                          type="number"
+                          min={2}
+                          max={maxMinutes}
+                          value={minutes}
+                          onChange={(e) => {
+                            const val = Math.max(2, Math.min(maxMinutes, Number(e.target.value) || 20));
+                            setMinutes(val);
+                            invalidateEstimate();
+                          }}
+                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="block space-y-1">
+                      <span className="block text-[11px] font-medium text-secondary">
+                        {locale === 'zh' ? '执行账号' : 'Compute Account'}
+                      </span>
+                      <div className="relative">
+                        <select
+                          value={activeAccount}
+                          onChange={(e) => setAccountId(e.target.value)}
+                          className="h-8 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                        >
+                          {accounts.length === 0 ? (
+                            <option value="">{locale === 'zh' ? '暂无账号' : 'No accounts'}</option>
+                          ) : (
+                            accounts.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {a.id} ({a.provider}) — {a.label}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                        <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                      </div>
+                    </label>
+
+                    <label className="block space-y-1" title={t.terms.cu}>
+                      <span className="flex items-center justify-between text-[11px] font-medium text-secondary">
+                        <span>{locale === 'zh' ? '预算硬上限' : 'Hard Budget Cap'}</span>
+                        <span className="font-mono text-ink tabular">{maxCu.toFixed(1)} CU</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={25}
+                        step={0.5}
+                        value={maxCu}
+                        onChange={(e) => setMaxCu(Number(e.target.value))}
+                        className="w-full accent-brand cursor-pointer"
+                      />
+                    </label>
+
+                    {/* Custom HF Model ID & Template-Specific Knobs */}
+                    {selectedRecipe.template === 'whisper-transcription' &&
+                    modelId.toLowerCase().includes('whisper') ? (
+                      <label className="block space-y-1">
+                        <span className="block text-[11px] font-medium text-secondary">
+                          {locale === 'zh' ? 'Whisper 尺寸' : 'Whisper Size'}
+                        </span>
+                        <select
+                          value={whisperSize}
+                          onChange={(e) => {
+                            setWhisperSize(e.target.value);
+                            invalidateEstimate();
+                          }}
+                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                        >
+                          <option value="large-v3-turbo">large-v3-turbo (~0.8B)</option>
+                          <option value="large-v3">large-v3 (~1.55B)</option>
+                          <option value="medium">medium (~0.77B)</option>
+                          <option value="small">small (~0.24B)</option>
+                        </select>
+                      </label>
+                    ) : (
+                      <label className="block space-y-1">
+                        <span className="block text-[11px] font-medium text-secondary">
+                          {locale === 'zh' ? 'Hugging Face 模型 ID' : 'HF Model ID'}
+                        </span>
+                        <input
+                          value={modelId}
+                          onChange={(e) => {
+                            setModelId(e.target.value);
+                            invalidateEstimate();
+                          }}
+                          list="casa-model-presets"
+                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                        />
+                        <datalist id="casa-model-presets">
+                          {presets.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.display_name} ({p.params_b}B)
+                            </option>
+                          ))}
+                        </datalist>
+                      </label>
+                    )}
+
+                    {selectedRecipe.template === 'moe-tiered-inference' && (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <label className="block space-y-1">
+                          <span className="block text-[11px] font-medium text-secondary">
+                            {locale === 'zh' ? '卸载引擎' : 'Engine'}
+                          </span>
+                          <select
+                            value={moeEngine}
+                            onChange={(e) => setMoeEngine(e.target.value as 'strata' | 'magnitude')}
+                            className="h-8 w-full rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
+                          >
+                            <option value="strata">Strata</option>
+                            <option value="magnitude">Magnitude</option>
+                          </select>
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="block text-[11px] font-medium text-secondary">
+                            {locale === 'zh' ? '显存分级包' : 'VRAM Pack'}
+                          </span>
                           <select
                             value={moePack}
                             onChange={(e) => {
@@ -2677,719 +3210,334 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                               });
                               invalidateEstimate();
                             }}
-                            className="h-8 w-full appearance-none rounded-md border border-hairline bg-surface pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            className="h-8 w-full rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
                           >
-                            <option value="balanced">Balanced (22.6GB · L4)</option>
-                            <option value="compact">Compact (11.5GB · T4)</option>
+                            <option value="balanced">Balanced (L4)</option>
+                            <option value="compact">Compact (T4)</option>
                           </select>
-                          <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                        </div>
+                        </label>
+                      </div>
+                    )}
+
+                    {selectedRecipe.template === 'ocr-pdf-parsing' && (
+                      <label className="block space-y-1">
+                        <span className="block text-[11px] font-medium text-secondary">PDF DPI</span>
+                        <input
+                          type="number"
+                          min={72}
+                          max={300}
+                          value={ocrDpi}
+                          onChange={(e) => {
+                            setOcrDpi(Number(e.target.value) || 150);
+                            invalidateEstimate();
+                          }}
+                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                        />
                       </label>
-                    </div>
-                  )}
+                    )}
 
-                  {selectedRecipe.template === 'llm-eval-arena' && (
-                    <label className="block space-y-1">
-                      <span className="block text-xs font-medium text-secondary">
-                        {locale === 'zh' ? '候选模型 B (HF Model ID)' : 'Model B (HF Model ID)'}
-                      </span>
-                      <input
-                        value={modelBId}
-                        onChange={(e) => {
-                          setModelBId(e.target.value);
-                          invalidateEstimate();
-                        }}
-                        list="casa-model-presets"
-                        className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                      />
-                    </label>
-                  )}
-                </>
-              )}
-
-              {/* Collapsible Advanced Settings (Quantization & Timeout Minutes) */}
-              <div className="pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setShowAdvanced((v) => !v)}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted hover:text-ink cursor-pointer"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>
-                    {locale === 'zh' ? '高级参数（量化精度与超时）' : 'Advanced (Quant & Timeout)'}
-                  </span>
-                  <span className="font-mono text-[10px] text-secondary">
-                    · {quant} · {minutes}m
-                  </span>
-                </button>
-              </div>
-
-              {showAdvanced && (
-                <div className="grid grid-cols-2 gap-3 rounded-md border border-hairline bg-canvas p-3">
-                  <label className="block space-y-1" title={t.terms.quant}>
-                    <span className="block text-xs font-medium text-secondary">
-                      {locale === 'zh' ? '量化精度' : 'Quantization'}
-                    </span>
-                    <div className="relative">
-                      <select
-                        value={quant}
-                        onChange={(e) => {
-                          setQuant(e.target.value);
-                          invalidateEstimate();
-                        }}
-                        className="h-8 w-full appearance-none rounded-md border border-hairline bg-surface pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                      >
-                        <option value="awq-4bit">AWQ 4-bit</option>
-                        <option value="fp8">FP8 (L4/G4/H100)</option>
-                        <option value="fp16">FP16</option>
-                        <option value="bf16">BF16 (L4/A100+)</option>
-                      </select>
-                      <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                    </div>
-                  </label>
-
-                  <label className="block space-y-1">
-                    <span className="block text-xs font-medium text-secondary">
-                      {locale === 'zh'
-                        ? `预计时长 (≤${maxMinutes}分)`
-                        : `Timeout (≤${maxMinutes}m)`}
-                    </span>
-                    <input
-                      type="number"
-                      min={2}
-                      max={maxMinutes}
-                      value={minutes}
-                      onChange={(e) => {
-                        const val = Math.max(2, Math.min(maxMinutes, Number(e.target.value) || 20));
-                        setMinutes(val);
-                        invalidateEstimate();
-                      }}
-                      className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                    />
-                  </label>
-                </div>
-              )}
-
-              {/* 15-Minute On-Demand Burst CU Hint */}
-              <div className="flex items-start justify-between gap-2 rounded-md border border-hairline bg-canvas px-3 py-2 text-[11px]">
-                <div className="min-w-0">
-                  <span className="font-medium text-ink">
-                    {locale === 'zh'
-                      ? `按需突发参考（${accelerator} · 15 分钟）`
-                      : `On-Demand Burst Ref (${accelerator} · 15m)`}
-                  </span>
-                  <p className="mt-0.5 text-[10px] text-muted leading-snug">
-                    {locale === 'zh'
-                      ? '跑完自动尝试释放 GPU（0 CU 休眠）；实际扣费以 Google Colab 实时计费为准。'
-                      : 'Auto-releases GPU on exit (0 CU idle); actual billing is metered live by Colab.'}
-                  </p>
-                </div>
-                <span className="shrink-0 rounded bg-brand-soft px-2 py-0.5 font-mono text-[11px] font-semibold text-brand tabular">
-                  {formatEst15MinCu(accelerator)}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <Button
-                  variant="secondary"
-                  disabled={estimating}
-                  onClick={() => void runEstimate()}
-                  className="flex-1"
-                >
-                  <Gauge className="h-3.5 w-3.5 text-brand" />
-                  {estimating
-                    ? locale === 'zh'
-                      ? '体检中...'
-                      : 'Checking...'
-                    : locale === 'zh'
-                      ? '运行显存与 CU 体检'
-                      : 'Run VRAM & CU Check'}
-                </Button>
-                <Button variant="primary" onClick={() => setStep(2)}>
-                  {locale === 'zh' ? '批处理下一步' : 'Batch Next'}
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-
-              {onDeployAsEndpoint &&
-                ['embedding', 'rerank', 'llm'].includes(selectedRecipe.taskType) && (
-                  <Button
-                    variant="secondary"
-                    className="w-full"
-                    onClick={() => {
-                      const featured = FULL_MODEL_CATALOG.find((m) => m.id === modelId);
-                      const cap =
-                        featured?.endpointCap ??
-                        (selectedRecipe.taskType === 'embedding'
-                          ? 'embedding'
-                          : selectedRecipe.taskType === 'rerank'
-                            ? 'rerank'
-                            : 'llm');
-                      const slug =
-                        featured?.endpointSlug ??
-                        `ep-${modelId.split('/').pop()?.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) ?? 'model'}`;
-                      onDeployAsEndpoint({
-                        id: slug,
-                        name: featured?.shortName ?? modelId.split('/').pop() ?? 'Model Endpoint',
-                        capability: cap,
-                        engine:
-                          featured?.endpointEngine ??
-                          (selectedRecipe.template === 'moe-tiered-inference' ? moeEngine : 'auto'),
-                        model_name: modelId,
-                        quantization: quant === 'awq-4bit' ? 'awq' : quant,
-                        accelerator,
-                        idle_ttl_seconds: 300,
-                        max_daily_cu: accelerator === 'L4' ? 10.0 : 5.0,
-                      });
-                    }}
-                  >
-                    <Lightning className="h-3.5 w-3.5 text-brand" weight="duotone" />
-                    {locale === 'zh'
-                      ? '一键部署为 Scale-to-Zero 按需 API 端点'
-                      : 'Deploy as Scale-to-Zero API Endpoint'}
-                  </Button>
-                )}
-            </div>
-
-            {/* Dynamic Preflight Estimate Result */}
-            {estimate ? (
-              <div className="rounded-md border border-hairline bg-canvas p-3.5 space-y-3 text-xs">
-                <div className="flex items-center justify-between gap-2 border-b border-hairline pb-2.5">
-                  <div className="flex items-center gap-2 font-mono text-muted">
-                    <span>
-                      {estimate.params_b}B · {estimate.quantization} · {estimate.source}
-                    </span>
-                    {estimateStale && (
-                      <Badge tone="warn" mono={false}>
-                        {locale === 'zh' ? '已过期' : 'Stale'}
-                      </Badge>
+                    {selectedRecipe.template === 'llm-eval-arena' && (
+                      <label className="block space-y-1">
+                        <span className="block text-[11px] font-medium text-secondary">
+                          {locale === 'zh' ? '对比模型 B' : 'Model B'}
+                        </span>
+                        <input
+                          value={modelBId}
+                          onChange={(e) => {
+                            setModelBId(e.target.value);
+                            invalidateEstimate();
+                          }}
+                          list="casa-model-presets"
+                          className="h-8 w-full rounded-lg border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
+                        />
+                      </label>
                     )}
                   </div>
-                  <div className="font-mono font-semibold text-ink tabular">
-                    ≈ {estimate.total_vram_gb} GB VRAM
-                  </div>
-                </div>
-
-                {estimateNote && (
-                  <p className="text-[11px] text-secondary leading-relaxed">{estimateNote}</p>
                 )}
-
-                {estimate.suggestion && (
-                  <div className="flex items-start gap-2 rounded border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11px] text-danger">
-                    <WarningCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" weight="fill" />
-                    <span>{estimate.suggestion}</span>
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
-                  {estimate.accelerators
-                    .filter((a) => allowedAccelerators.includes(a.accelerator))
-                    .map((a) => {
-                      const blocked = a.status === 'oom' || a.status === 'incompatible_arch';
-                      const isSelected = accelerator === a.accelerator;
-                      return (
-                        <button
-                          key={a.accelerator}
-                          type="button"
-                          disabled={blocked}
-                          onClick={() => {
-                            setAccelerator(a.accelerator);
-                            setAcceleratorTouched(true);
-                          }}
-                          className={`w-full flex items-center justify-between gap-2 rounded-md border px-3 py-2 font-mono text-[11px] transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
-                            isSelected
-                              ? 'border-brand bg-brand-soft/60 text-ink'
-                              : 'border-hairline bg-surface text-secondary hover:border-border-strong'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2">
-                            <span className="font-semibold text-ink">{a.accelerator}</span>
-                            <span className="text-muted">{a.vram_gb} GB</span>
-                          </span>
-                          <span className="flex items-center gap-2 tabular">
-                            {a.status === 'recommended' ? (
-                              <>
-                                <Badge tone="brand">REC</Badge>
-                                <span className="text-ink">~{a.estimated_job_cu} CU</span>
-                              </>
-                            ) : a.status === 'fits' ? (
-                              <span className="text-ok">~{a.estimated_job_cu} CU</span>
-                            ) : a.status === 'incompatible_arch' ? (
-                              <span className="text-danger">
-                                {locale === 'zh' ? '架构不兼容' : 'Incompatible'}
-                              </span>
-                            ) : (
-                              <span className="text-danger">
-                                {locale === 'zh' ? '显存不足' : 'OOM'}
-                              </span>
-                            )}
-                          </span>
-                        </button>
-                      );
-                    })}
-                </div>
               </div>
-            ) : (
-              <div className="rounded-md border border-dashed border-hairline bg-canvas px-3.5 py-3 text-xs text-muted">
-                {locale === 'zh'
-                  ? '尚未体检：点击「运行显存与 CU 体检」，将按当前模型、量化与运行时长动态推荐最省 CU 的兼容 GPU。'
-                  : 'Not checked yet: run VRAM & CU Check to match your model and quantization against compatible GPUs.'}
-              </div>
-            )}
-          </Card>
-        </div>
-      )}
 
-      {/* STEP 2: Account, Input Upload, Budget & A2UI Confirm */}
-      {step === 2 && (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          <Card className="xl:col-span-6 p-5 space-y-4">
-            <div className="flex items-center justify-between border-b border-hairline pb-3">
-              <h2 className="text-sm font-semibold text-ink">
-                {locale === 'zh' ? '执行账号、输入与预算护栏' : 'Account, Input & Guardrails'}
-              </h2>
-              <Button variant="ghost" size="sm" onClick={() => setStep(1)}>
-                <ArrowLeft className="h-3.5 w-3.5" />
-                {locale === 'zh' ? '返回上一步' : 'Back'}
-              </Button>
-            </div>
-
-            <label className="block space-y-1">
-              <span className="block text-xs font-medium text-secondary">
-                {locale === 'zh' ? '算力执行账号' : 'Compute Account'}
-              </span>
-              <div className="relative">
-                <select
-                  value={activeAccount}
-                  onChange={(e) => setAccountId(e.target.value)}
-                  className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+              {/* Preflight Blockers / Launch Error */}
+              {preflightBlockers.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-warn/30 bg-warn-soft p-3 space-y-1 text-xs"
                 >
-                  {accounts.length === 0 ? (
-                    <option value="">
-                      {locale === 'zh' ? '暂无账号（可在下方快捷登记）' : 'No accounts yet'}
-                    </option>
-                  ) : (
-                    accounts.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.id} ({a.provider}) — {a.label}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-              </div>
-            </label>
+                  <div className="font-semibold text-warn">
+                    {locale === 'zh' ? '启动前需先处理：' : 'Resolve before launching:'}
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-secondary">
+                    {preflightBlockers.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
-            {accounts.length === 0 && (
-              <div className="rounded-md border border-brand-border bg-brand-soft/60 p-3.5 space-y-2.5">
-                {!hasAdminScope ? (
-                  <p className="text-xs text-secondary leading-relaxed">
-                    {locale === 'zh'
-                      ? '当前连接的 API Key 缺少 admin 作用域，无法直接登记新账号。请点击右上角连接状态，使用控制平面生成的 Admin Key（.bootstrap_api_key）重新连接。'
-                      : 'Your current API key lacks the admin scope required to register accounts. Reconnect with the Admin Key (.bootstrap_api_key) from the top bar.'}
-                  </p>
+              {launchError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-danger/30 bg-danger-soft p-3 text-xs text-danger"
+                >
+                  <WarningCircle className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
+                  <div className="min-w-0 break-words">{launchError}</div>
+                </div>
+              )}
+
+              {/* Primary Dual Actions */}
+              <div className="space-y-2.5 pt-1">
+                {!confirmingLaunch ? (
+                  <Button
+                    variant="primary"
+                    disabled={launching || preflightBlockers.length > 0}
+                    onClick={() => setConfirmingLaunch(true)}
+                    className="w-full py-2.5 text-[13px]"
+                  >
+                    {launching
+                      ? locale === 'zh'
+                        ? '正在提交任务…'
+                        : 'Submitting…'
+                      : locale === 'zh'
+                        ? '发起批处理任务'
+                        : 'Launch Batch Job'}
+                  </Button>
                 ) : (
-                  <>
-                    <p className="text-xs font-medium text-ink">
+                  <div className="rounded-xl border border-brand-border bg-brand-soft p-3 space-y-2.5 text-xs animate-panel">
+                    <p className="text-ink leading-relaxed">
                       {locale === 'zh'
-                        ? '尚未登记算力账号？可先创建账号记录（真实 Colab 需随后在终端完成 OAuth 授权）：'
-                        : 'No account registered yet. Create an account record first (real Colab requires OAuth via CLI):'}
+                        ? `确认在 ${accelerator} 上运行 ${activeCatalogModel?.shortName ?? selectedRecipe.template}？（预算上限 ${maxCu.toFixed(1)} CU，完成后自动释放）`
+                        : `Launch ${activeCatalogModel?.shortName ?? selectedRecipe.template} on ${accelerator}? (Cap ${maxCu.toFixed(1)} CU, auto-releases on exit)`}
                     </p>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        value={quickAccId}
-                        onChange={(e) => setQuickAccId(e.target.value)}
-                        placeholder="my-colab"
-                        className="h-8 rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink"
-                      />
-                      <input
-                        value={quickAccLabel}
-                        onChange={(e) => setQuickAccLabel(e.target.value)}
-                        placeholder="My Colab Account"
-                        className="h-8 flex-1 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
-                      />
+                    <div className="flex items-center gap-2">
                       <Button
                         variant="primary"
-                        disabled={creatingAcc}
-                        onClick={async () => {
-                          if (!quickAccId.trim() || !quickAccLabel.trim()) return;
-                          setCreatingAcc(true);
-                          try {
-                            const created = await client.createAccount(
-                              quickAccId.trim(),
-                              quickAccLabel.trim(),
-                              'colab'
-                            );
-                            setAccountId(created.id);
-                            setJustRegisteredColabId(created.id);
-                            onNotify(
-                              'ok',
-                              locale === 'zh'
-                                ? `账号记录 ${created.id} 已创建（真实 Colab 请继续完成 OAuth 授权）`
-                                : `Account record ${created.id} created (complete OAuth for real Colab)`
-                            );
-                            await onRefresh();
-                          } catch (err) {
-                            onNotify('danger', err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setCreatingAcc(false);
-                          }
-                        }}
+                        disabled={launching}
+                        onClick={() => void handleLaunchBatch()}
+                        className="flex-1"
                       >
-                        <Plus className="h-3.5 w-3.5" />
-                        {creatingAcc ? '...' : locale === 'zh' ? '快捷登记' : 'Register'}
+                        {launching
+                          ? locale === 'zh'
+                            ? '启动中…'
+                            : 'Launching…'
+                          : locale === 'zh'
+                            ? '确认并启动'
+                            : 'Confirm Launch'}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        disabled={launching}
+                        onClick={() => setConfirmingLaunch(false)}
+                      >
+                        {locale === 'zh' ? '取消' : 'Cancel'}
                       </Button>
                     </div>
-                  </>
-                )}
-              </div>
-            )}
-
-            {justRegisteredColabId && (
-              <div className="rounded-md border border-hairline bg-canvas p-3 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-ink">
-                    {locale === 'zh'
-                      ? `记录 ${justRegisteredColabId} 已创建 · 下一步：完成 OAuth 授权`
-                      : `Record ${justRegisteredColabId} created · Next: OAuth authorization`}
-                  </span>
-                  <Badge tone="warn" mono={false}>
-                    {locale === 'zh' ? '真实 Colab 需授权' : 'OAuth required'}
-                  </Badge>
-                </div>
-                <p className="text-[11px] text-muted leading-relaxed">
-                  {locale === 'zh'
-                    ? 'Mock 预览模式下可直接启动任务；若使用真实 Google Colab，请在服务端终端运行以下命令完成 OAuth 授权后再刷新：'
-                    : 'In mock mode you can launch immediately; for real Google Colab, run this CLI command on the server host:'}
-                </p>
-                <div className="flex items-center gap-2">
-                  <code className="flex-1 truncate rounded border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink">
-                    colab-casa accounts auth {justRegisteredColabId}
-                  </code>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(
-                        `colab-casa accounts auth ${justRegisteredColabId}`
-                      );
-                      setCopiedAuthCmd(true);
-                      window.setTimeout(() => setCopiedAuthCmd(false), 2000);
-                    }}
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    {copiedAuthCmd
-                      ? locale === 'zh'
-                        ? '已复制'
-                        : 'Copied'
-                      : locale === 'zh'
-                        ? '复制命令'
-                        : 'Copy'}
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {selectedRecipe.requiresInput && (
-              <div
-                className="space-y-2.5 rounded-md border border-hairline bg-canvas p-3.5"
-                title={t.terms.artifact}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-ink">
-                    <UploadSimple className="h-3.5 w-3.5 text-brand" />
-                    {locale === 'zh' ? '上传输入文件' : 'Upload Input File'}
-                  </span>
-                  <Badge tone="neutral">{selectedRecipe.expectedInputName}</Badge>
-                </div>
-
-                {(selectedRecipe.formatHintZh || selectedRecipe.formatHintEn) && (
-                  <p className="text-[11px] text-muted leading-relaxed">
-                    {locale === 'zh' ? selectedRecipe.formatHintZh : selectedRecipe.formatHintEn}
-                  </p>
-                )}
-
-                <input
-                  type="file"
-                  accept={selectedRecipe.acceptedExtensions?.join(',')}
-                  disabled={uploadingFile}
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const exts = selectedRecipe.acceptedExtensions ?? [];
-                    const lowerName = f.name.toLowerCase();
-                    if (exts.length > 0 && !exts.some((ext) => lowerName.endsWith(ext))) {
-                      updateCurrentInput({
-                        error:
-                          locale === 'zh'
-                            ? `文件格式不匹配：当前模板仅接受 ${exts.join(' / ')}，已阻止上传 ${f.name}`
-                            : `Unsupported extension: expected ${exts.join(' / ')}, got ${f.name}`,
-                      });
-                      e.target.value = '';
-                      return;
-                    }
-                    setUploadingFile(true);
-                    updateCurrentInput({
-                      filename: '',
-                      verifiedByUpload: false,
-                      error: null,
-                    });
-                    try {
-                      const art = await client.uploadStagedInput(f);
-                      updateCurrentInput({
-                        artifactId: art.id,
-                        filename: `${art.filename} (${art.sha256.slice(0, 8)})`,
-                        verifiedByUpload: true,
-                        error: null,
-                      });
-                      setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
-                      onNotify('ok', `Uploaded ${art.filename}`);
-                    } catch (err) {
-                      updateCurrentInput({
-                        error: err instanceof Error ? err.message : String(err),
-                      });
-                    } finally {
-                      setUploadingFile(false);
-                      e.target.value = '';
-                    }
-                  }}
-                  className="block w-full text-xs text-muted file:mr-3 file:h-7 file:rounded-md file:border file:border-hairline file:bg-surface file:px-2.5 file:text-xs file:font-medium file:text-ink hover:file:bg-subtle file:cursor-pointer"
-                />
-
-                {uploadingFile && (
-                  <p className="text-[11px] font-medium text-brand">
-                    {locale === 'zh' ? '正在上传输入文件...' : 'Uploading input file...'}
-                  </p>
-                )}
-
-                {currentInput.error && (
-                  <div className="flex items-start gap-1.5 rounded border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11px] text-danger">
-                    <WarningCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" weight="fill" />
-                    <span>{currentInput.error}</span>
                   </div>
                 )}
 
-                {currentInput.verifiedByUpload && currentInput.filename && (
-                  <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-ok">
-                    <span className="flex items-center gap-1.5 truncate">
-                      <CheckCircle className="h-3.5 w-3.5 shrink-0" weight="fill" />
-                      <span className="truncate">{currentInput.filename}</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateCurrentInput({
-                          artifactId: '',
-                          filename: '',
-                          verifiedByUpload: false,
-                          error: null,
-                        })
-                      }
-                      className="inline-flex items-center gap-1 text-muted hover:text-danger cursor-pointer"
+                {onDeployAsEndpoint &&
+                  ['embedding', 'rerank', 'llm'].includes(selectedRecipe.taskType) && (
+                    <Button
+                      variant="secondary"
+                      className="w-full py-2.5 text-[13px] border-ink/20 hover:border-ink/40"
+                      onClick={() => {
+                        const featured = FULL_MODEL_CATALOG.find((m) => m.id === modelId);
+                        const cap =
+                          featured?.endpointCap ??
+                          (selectedRecipe.taskType === 'embedding'
+                            ? 'embedding'
+                            : selectedRecipe.taskType === 'rerank'
+                              ? 'rerank'
+                              : 'llm');
+                        const slug =
+                          featured?.endpointSlug ??
+                          `ep-${modelId.split('/').pop()?.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) ?? 'model'}`;
+                        onDeployAsEndpoint({
+                          id: slug,
+                          name: featured?.shortName ?? modelId.split('/').pop() ?? 'Model Endpoint',
+                          capability: cap,
+                          engine:
+                            featured?.endpointEngine ??
+                            (selectedRecipe.template === 'moe-tiered-inference' ? moeEngine : 'auto'),
+                          model_name: modelId,
+                          quantization: quant === 'awq-4bit' ? 'awq' : quant,
+                          accelerator,
+                          idle_ttl_seconds: 300,
+                          max_daily_cu: accelerator === 'L4' ? 10.0 : 5.0,
+                        });
+                      }}
                     >
-                      <Trash className="h-3 w-3" />
-                      {locale === 'zh' ? '清除' : 'Clear'}
-                    </button>
-                  </div>
-                )}
-
-                <input
-                  value={currentInput.artifactId}
-                  onChange={(e) => {
-                    updateCurrentInput({
-                      artifactId: e.target.value,
-                      filename: '',
-                      verifiedByUpload: false,
-                      error: null,
-                    });
-                    setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
-                  }}
-                  placeholder={
-                    locale === 'zh'
-                      ? '或粘贴已上传的 Input Artifact ID'
-                      : 'Or paste an existing Input Artifact ID'
-                  }
-                  className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                />
+                      <Lightning className="h-3.5 w-3.5 text-brand" weight="duotone" />
+                      {locale === 'zh'
+                        ? '部署按需 API 端点'
+                        : 'Deploy Scale-to-Zero Endpoint'}
+                    </Button>
+                  )}
               </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="block space-y-1">
-                <span className="block text-xs font-medium text-secondary">
-                  {locale === 'zh' ? '目标加速器' : 'Accelerator'}
-                </span>
-                <div className="relative">
-                  <select
-                    value={accelerator}
-                    onChange={(e) => {
-                      setAccelerator(e.target.value);
-                      setAcceleratorTouched(true);
-                    }}
-                    className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-8 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                  >
-                    {allowedAccelerators.map((g) => (
-                      <option key={g} value={g} disabled={blockedAccelerators.has(g)}>
-                        {g}
-                        {blockedAccelerators.has(g)
-                          ? locale === 'zh'
-                            ? ' (不兼容/显存不足)'
-                            : ' (blocked)'
-                          : ''}
-                      </option>
-                    ))}
-                  </select>
-                  <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                </div>
-              </label>
-
-              <label className="block space-y-1" title={t.terms.cu}>
-                <span className="flex items-center justify-between text-xs font-medium text-secondary">
-                  <span>{locale === 'zh' ? '提交前预算硬上限' : 'Hard Budget Cap'}</span>
-                  <span className="font-mono text-ink tabular">{maxCu.toFixed(1)} CU</span>
-                </span>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={25}
-                  step={0.5}
-                  value={maxCu}
-                  onChange={(e) => setMaxCu(Number(e.target.value))}
-                  className="mt-2.5 w-full accent-brand cursor-pointer"
-                />
-              </label>
             </div>
-          </Card>
-
-          <div className="xl:col-span-6 space-y-3">
-            {preflightBlockers.length > 0 && (
-              <div
-                role="alert"
-                className="rounded-lg border border-warn/35 bg-warn-soft p-3.5 space-y-1.5 text-xs"
-              >
-                <div className="font-semibold text-warn">
-                  {locale === 'zh'
-                    ? '启动前还需补齐以下项目：'
-                    : 'Resolve before launching:'}
-                </div>
-                <ul className="list-disc pl-4 space-y-1 text-secondary">
-                  {preflightBlockers.map((item, idx) => (
-                    <li key={idx}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {launchError && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-lg border border-danger/35 bg-danger-soft p-3.5 text-xs text-danger"
-              >
-                <WarningCircle className="mt-0.5 h-4 w-4 shrink-0" weight="fill" />
-                <div className="min-w-0 break-words">{launchError}</div>
-              </div>
-            )}
-
-            <A2UISurface
-              surface={confirmSurface}
-              locale={locale}
-              busyActionId={launching ? 'wizard_launch' : null}
-              onDataChange={() => {}}
-              onAction={handleConfirmAction}
-            />
           </div>
-        </div>
+        </Card>
       )}
 
-      {/* STEP 3: Execution Progress & Artifacts (strictly bound to createdJobId) */}
+      {/* STEP 3: Serene Concentric Ripple Wake Confirmation & Live Audit (V04) */}
       {step === 3 && (
-        <Card className="p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3.5">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">
-                {locale === 'zh' ? '本次任务执行状态与产物' : 'Execution Status & Artifacts'}
-              </h2>
-              <p className="mt-0.5 text-xs text-muted">
-                {locale === 'zh'
-                  ? '每 4 秒自动刷新任务状态与远端 GPU 释放审计结果。'
-                  : 'Auto-polling job status and remote GPU cleanup audit every 4 seconds.'}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="ghost" size="sm" onClick={handleResetAll}>
-                {locale === 'zh' ? '清空重新开始' : 'Start Fresh'}
-              </Button>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  setCreatedJobId(null);
-                  setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
-                  setStep(1);
-                }}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                {locale === 'zh' ? '沿用配置微调' : 'Tweak & Run Another'}
-              </Button>
-              {trackedJob && (
-                <Button variant="primary" onClick={() => onInspectJob(trackedJob.id)}>
-                  <TerminalWindow className="h-3.5 w-3.5" />
-                  {locale === 'zh' ? '查看日志与下载产物' : 'Open Logs & Artifacts'}
-                </Button>
-              )}
-            </div>
-          </div>
-
+        <Card className="p-6 sm:p-10 space-y-6 animate-stage-enter">
           {trackedJob ? (
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-px overflow-hidden rounded-md border border-hairline bg-hairline">
-                <div className="bg-canvas px-3.5 py-2.5">
-                  <div className="text-[11px] text-muted">Job ID</div>
-                  <div className="mt-1 font-mono text-xs font-semibold text-ink">
+            <div className="mx-auto max-w-2xl text-center space-y-6">
+              {/* Calm Harmonic 3-Ring Concentric Wake Instrument */}
+              <div className="flex flex-col items-center gap-2" data-motion-slot="wake-ripple">
+                <div className="relative flex h-28 w-28 items-center justify-center">
+                  <span
+                    className={`absolute inset-0 rounded-full border ${
+                      trackedJob.status === 'failed'
+                        ? 'border-danger/20'
+                        : trackedJob.status === 'succeeded'
+                          ? 'border-ok/20'
+                          : 'border-brand/25 animate-zen-ripple'
+                    }`}
+                  />
+                  <span
+                    className={`absolute inset-2.5 rounded-full border ${
+                      trackedJob.status === 'failed'
+                        ? 'border-danger/30'
+                        : trackedJob.status === 'succeeded'
+                          ? 'border-ok/30'
+                          : 'border-brand/35 animate-zen-ripple-delayed'
+                    }`}
+                  />
+                  <span
+                    className={`absolute inset-5 rounded-full border ${
+                      trackedJob.status === 'failed'
+                        ? 'border-danger/40'
+                        : trackedJob.status === 'succeeded'
+                          ? 'border-ok/40'
+                          : 'border-brand/45 animate-zen-ripple-late'
+                    }`}
+                  />
+                  <span
+                    className={`relative flex h-12 w-12 items-center justify-center rounded-full border shadow-xs transition-colors duration-300 ${
+                      trackedJob.status === 'failed'
+                        ? 'border-danger/40 bg-danger-soft text-danger'
+                        : trackedJob.status === 'succeeded'
+                          ? 'border-ok/40 bg-ok-soft text-ok'
+                          : 'border-brand-border bg-brand-soft text-brand'
+                    }`}
+                  >
+                    {trackedJob.status === 'failed' ? (
+                      <WarningCircle className="h-5 w-5" weight="fill" />
+                    ) : (
+                      <Check className="h-5 w-5" weight="bold" />
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <h2 className="text-[20px] font-semibold tracking-[-0.024em] text-ink">
+                  {trackedJob.status === 'succeeded'
+                    ? locale === 'zh'
+                      ? '算力执行完成 · 显卡已释放'
+                      : 'Compute Completed · GPU Released'
+                    : trackedJob.status === 'failed'
+                      ? locale === 'zh'
+                        ? '任务执行异常 · 请查看日志'
+                        : 'Execution Failed · Inspect Logs'
+                      : locale === 'zh'
+                        ? '算力已提交 · 任务运行中'
+                        : 'Workload Submitted · Running'}
+                </h2>
+                <p className="text-xs text-muted">
+                  {locale === 'zh'
+                    ? '每 4 秒自动刷新状态与远端 GPU 释放审计，完成后自动归零，无需守屏等待。'
+                    : 'Auto-polling status and GPU cleanup audit every 4 seconds; auto-releases on completion.'}
+                </p>
+              </div>
+
+              {/* Clean 4-Column Summary Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-hairline overflow-hidden rounded-xl border border-hairline bg-canvas/50 text-left">
+                <div className="p-3.5 space-y-1">
+                  <div className="text-[11px] text-muted">
+                    {locale === 'zh' ? '模型 / 任务' : 'Model / Job'}
+                  </div>
+                  <div className="truncate text-xs font-semibold text-ink">
+                    {activeCatalogModel?.shortName ?? trackedJob.template_name ?? 'custom'}
+                  </div>
+                  <div className="font-mono text-[11px] text-muted">
                     {trackedJob.id.slice(0, 12)}
                   </div>
                 </div>
-                <div className="bg-canvas px-3.5 py-2.5">
+
+                <div className="p-3.5 space-y-1">
+                  <div className="text-[11px] text-muted">
+                    {locale === 'zh' ? '显卡与预估' : 'GPU & Est.'}
+                  </div>
+                  <div className="font-mono text-xs font-semibold text-ink">
+                    NVIDIA {String(trackedJob.payload.accelerator ?? accelerator)}
+                  </div>
+                  <div className="font-mono text-[11px] text-muted tabular">
+                    {trackedJob.estimated_cu.toFixed(3)} CU
+                  </div>
+                </div>
+
+                <div className="p-3.5 space-y-1">
                   <div className="text-[11px] text-muted">
                     {locale === 'zh' ? '执行状态' : 'Status'}
                   </div>
-                  <div className="mt-1">
+                  <div className="pt-0.5">
                     <Badge tone={statusToTone(trackedJob.status)} mono={false}>
                       {formatJobStatus(trackedJob.status, locale)}
                     </Badge>
                   </div>
                 </div>
-                <div className="bg-canvas px-3.5 py-2.5">
+
+                <div className="p-3.5 space-y-1">
                   <div className="text-[11px] text-muted">
-                    {locale === 'zh' ? 'GPU 释放审计' : 'Cleanup Audit'}
+                    {locale === 'zh' ? '释放审计' : 'Cleanup'}
                   </div>
-                  <div className="mt-1">
+                  <div className="pt-0.5">
                     <Badge tone={statusToTone(trackedJob.runtime_cleanup_state)} mono={false}>
                       {formatCleanupState(trackedJob.runtime_cleanup_state, locale)}
                     </Badge>
                   </div>
                 </div>
-                <div className="bg-canvas px-3.5 py-2.5">
-                  <div className="text-[11px] text-muted">
-                    {locale === 'zh' ? '预估消耗' : 'Est. CU'}
-                  </div>
-                  <div className="mt-1 font-mono text-xs font-semibold text-ink tabular">
-                    {trackedJob.estimated_cu.toFixed(3)} CU
-                  </div>
-                </div>
               </div>
 
               {trackedJob.error_message && (
-                <div className="rounded-md border border-danger/30 bg-danger-soft px-3.5 py-2.5 text-xs text-danger">
+                <div className="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-left text-xs text-danger">
                   <span className="font-mono font-semibold">{trackedJob.error_code}: </span>
                   <span>{trackedJob.error_message}</span>
                 </div>
               )}
+
+              {/* Calm Action Buttons */}
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                <Button variant="primary" onClick={() => onInspectJob(trackedJob.id)}>
+                  <TerminalWindow className="h-3.5 w-3.5" />
+                  {locale === 'zh' ? '查看日志与下载产物' : 'Open Logs & Artifacts'}
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setCreatedJobId(null);
+                    setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
+                    setStep(1);
+                  }}
+                >
+                  {locale === 'zh' ? '返回再选一款模型' : 'Choose Another Model'}
+                </Button>
+                <Button variant="ghost" onClick={handleResetAll}>
+                  {locale === 'zh' ? '清空重来' : 'Start Fresh'}
+                </Button>
+              </div>
             </div>
           ) : (
-            <div className="py-8 text-center text-xs text-muted">
-              {locale === 'zh'
-                ? '尚未在本次向导中启动任务，请先在步骤 1–2 完成配置并确认启动。'
-                : 'No job launched in this wizard session yet. Complete steps 1–2 to submit.'}
+            <div className="py-10 text-center space-y-3">
+              <p className="text-xs text-muted">
+                {locale === 'zh'
+                  ? '尚未在本次向导中启动任务，请先在步骤 1–2 完成配置并确认启动。'
+                  : 'No job launched in this session yet. Complete steps 1–2 to submit.'}
+              </p>
+              <Button variant="secondary" size="sm" onClick={() => setStep(1)}>
+                {locale === 'zh' ? '返回步骤 1' : 'Back to Step 1'}
+              </Button>
             </div>
           )}
         </Card>

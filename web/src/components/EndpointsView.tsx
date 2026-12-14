@@ -281,7 +281,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   setIdleTtl(p.idle_ttl_seconds);
                   setMaxDailyCu(p.max_daily_cu);
                 }}
-                className="inline-flex items-center gap-1.5 rounded border border-hairline bg-canvas px-2 py-1 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-canvas px-2.5 py-1 font-mono text-[11px] text-secondary hover:border-brand/50 hover:bg-brand-soft/60 hover:text-brand transition-all active:scale-[0.98] cursor-pointer"
               >
                 <ModelBrandLogo logoKey={resolveLogoKeyForModelId(p.model_name)} size="xs" />
                 <span>{p.name}</span>
@@ -297,7 +297,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
           onPageSizeChange={presetsPagination.setPageSize}
           pageSizeOptions={presetsPagination.pageSizeOptions}
           locale={locale}
-          variant="standalone"
+          variant="inline"
           compact
           testId="pagination-endpoint-presets"
         />
@@ -317,7 +317,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   value={epId}
                   onChange={(e) => setEpId(e.target.value)}
                   placeholder="ep-bge-m3"
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
               <label className="block space-y-1">
@@ -327,7 +327,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <input
                   value={epName}
                   onChange={(e) => setEpName(e.target.value)}
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 text-xs text-ink focus:border-brand focus:outline-none"
+                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
               <label className="block space-y-1">
@@ -340,13 +340,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     onChange={(e) =>
                       setCapability(e.target.value as 'embedding' | 'rerank' | 'llm')
                     }
-                    className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                    className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                   >
                     <option value="embedding">embedding (OpenAI)</option>
                     <option value="rerank">rerank (Cohere/Jina)</option>
                     <option value="llm">llm (OpenAI Chat)</option>
                   </select>
-                  <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                  <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                 </div>
               </label>
               <label className="block space-y-1">
@@ -357,7 +357,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   <select
                     value={activeAcc}
                     onChange={(e) => setAccountId(e.target.value)}
-                    className="h-8 w-full appearance-none rounded-md border border-hairline bg-canvas pl-2.5 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                    className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
                   >
                     {accounts.length === 0 ? (
                       <option value="">
@@ -371,7 +371,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       ))
                     )}
                   </select>
-                  <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                  <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                 </div>
               </label>
             </div>
@@ -384,46 +384,55 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <input
                   value={modelName}
                   onChange={(e) => setModelName(e.target.value)}
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
               <label className="block space-y-1">
                 <span className="text-xs font-medium text-secondary">GPU / Quant / Engine</span>
                 <div className="grid grid-cols-3 gap-1.5">
-                  <select
-                    value={accelerator}
-                    onChange={(e) => setAccelerator(e.target.value)}
-                    className="h-8 rounded-md border border-hairline bg-canvas px-1.5 font-mono text-xs text-ink"
-                  >
-                    {['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'].map((g) => (
-                      <option key={g} value={g}>
-                        {g}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={quantization}
-                    onChange={(e) => setQuantization(e.target.value)}
-                    className="h-8 rounded-md border border-hairline bg-canvas px-1.5 font-mono text-xs text-ink"
-                  >
-                    {['auto', 'fp16', 'bf16', 'awq', 'fp8'].map((q) => (
-                      <option key={q} value={q}>
-                        {q}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={engine}
-                    onChange={(e) =>
-                      setEngine(e.target.value as 'auto' | 'vllm' | 'strata' | 'magnitude')
-                    }
-                    className="h-8 rounded-md border border-hairline bg-canvas px-1.5 font-mono text-xs text-ink"
-                  >
-                    <option value="auto">auto</option>
-                    <option value="vllm">vllm</option>
-                    <option value="strata">strata</option>
-                    <option value="magnitude">magnitude</option>
-                  </select>
+                  <div className="relative">
+                    <select
+                      value={accelerator}
+                      onChange={(e) => setAccelerator(e.target.value)}
+                      className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                    >
+                      {['T4', 'L4', 'A100', 'G4', 'H100', 'CPU'].map((g) => (
+                        <option key={g} value={g}>
+                          {g}
+                        </option>
+                      ))}
+                    </select>
+                    <CaretDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                  </div>
+                  <div className="relative">
+                    <select
+                      value={quantization}
+                      onChange={(e) => setQuantization(e.target.value)}
+                      className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                    >
+                      {['auto', 'fp16', 'bf16', 'awq', 'fp8'].map((q) => (
+                        <option key={q} value={q}>
+                          {q}
+                        </option>
+                      ))}
+                    </select>
+                    <CaretDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                  </div>
+                  <div className="relative">
+                    <select
+                      value={engine}
+                      onChange={(e) =>
+                        setEngine(e.target.value as 'auto' | 'vllm' | 'strata' | 'magnitude')
+                      }
+                      className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-2.5 pr-6 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                    >
+                      <option value="auto">auto</option>
+                      <option value="vllm">vllm</option>
+                      <option value="strata">strata</option>
+                      <option value="magnitude">magnitude</option>
+                    </select>
+                    <CaretDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                  </div>
                 </div>
               </label>
               <label className="block space-y-1">
@@ -437,7 +446,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     max={900}
                     value={idleTtl}
                     onChange={(e) => setIdleTtl(Number(e.target.value) || 300)}
-                    className="h-8 rounded-md border border-hairline bg-canvas px-2 font-mono text-xs text-ink"
+                    className="h-9 rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                   />
                   <input
                     type="number"
@@ -446,7 +455,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     step={0.5}
                     value={maxDailyCu}
                     onChange={(e) => setMaxDailyCu(Number(e.target.value) || 5)}
-                    className="h-8 rounded-md border border-hairline bg-canvas px-2 font-mono text-xs text-ink"
+                    className="h-9 rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                   />
                 </div>
               </label>
@@ -636,17 +645,20 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <span className="text-xs font-medium text-secondary">
                   {locale === 'zh' ? '测试端点' : 'Target Endpoint'}
                 </span>
-                <select
-                  value={selectedTestEp.id}
-                  onChange={(e) => setTestEpId(e.target.value)}
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs text-ink"
-                >
-                  {endpoints.map((ep) => (
-                    <option key={ep.id} value={ep.id}>
-                      {ep.id} ({ep.capability} · {ep.model_name})
-                    </option>
-                  ))}
-                </select>
+                <div className="relative">
+                  <select
+                    value={selectedTestEp.id}
+                    onChange={(e) => setTestEpId(e.target.value)}
+                    className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-8 font-mono text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors cursor-pointer"
+                  >
+                    {endpoints.map((ep) => (
+                      <option key={ep.id} value={ep.id}>
+                        {ep.id} ({ep.capability} · {ep.model_name})
+                      </option>
+                    ))}
+                  </select>
+                  <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                </div>
               </label>
 
               <label className="block space-y-1">
@@ -662,7 +674,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <input
                   value={testInput}
                   onChange={(e) => setTestInput(e.target.value)}
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 text-xs text-ink focus:border-brand focus:outline-none"
+                  className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 text-xs text-ink focus:border-brand focus:bg-surface focus:outline-none transition-colors"
                 />
               </label>
 

@@ -52,7 +52,7 @@ export const Badge: React.FC<{
   children: React.ReactNode;
 }> = ({ tone = 'neutral', mono = true, className = '', children }) => (
   <span
-    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium leading-none whitespace-nowrap ${
+    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium leading-none whitespace-nowrap ${
       mono ? 'font-mono' : ''
     } ${BADGE_TONE_CLASSES[tone]} ${className}`}
   >
@@ -68,22 +68,22 @@ export const Button: React.FC<
 > = ({ variant = 'secondary', size = 'md', className = '', type = 'button', ...rest }) => {
   const variantCls =
     variant === 'primary'
-      ? 'bg-brand text-white border border-transparent hover:bg-brand-hover'
+      ? 'bg-brand text-white border border-transparent shadow-cta hover:bg-brand-hover'
       : variant === 'danger'
-        ? 'bg-danger text-white border border-transparent hover:opacity-90'
+        ? 'bg-danger text-white border border-transparent hover:opacity-92'
         : variant === 'ghost'
           ? 'bg-transparent text-muted border border-transparent hover:bg-subtle hover:text-ink'
-          : 'bg-surface text-ink border border-hairline hover:bg-subtle hover:border-border-strong';
+          : 'bg-surface text-ink border border-hairline hover:bg-subtle/75 hover:border-border-strong';
 
   const sizeCls =
     size === 'sm'
-      ? 'h-8 sm:h-7 px-2.5 text-xs gap-1.5'
-      : 'h-9 sm:h-8 px-3 text-xs gap-1.5';
+      ? 'min-h-8 sm:min-h-7 px-3 py-1 text-xs gap-1.5'
+      : 'min-h-9 px-4 py-1.5 text-xs gap-1.5';
 
   return (
     <button
       type={type}
-      className={`inline-flex items-center justify-center rounded-md font-medium transition-colors disabled:opacity-45 disabled:pointer-events-none cursor-pointer ${variantCls} ${sizeCls} ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center rounded-xl font-medium transition-all duration-150 ease-out active:scale-[0.985] disabled:opacity-45 disabled:pointer-events-none cursor-pointer ${variantCls} ${sizeCls} ${className}`}
       {...rest}
     />
   );
@@ -93,7 +93,9 @@ export const Card: React.FC<{
   className?: string;
   children: React.ReactNode;
 }> = ({ className = '', children }) => (
-  <div className={`rounded-lg border border-hairline bg-surface ${className}`}>{children}</div>
+  <div className={`rounded-2xl border border-hairline bg-surface shadow-stage ${className}`}>
+    {children}
+  </div>
 );
 
 export const EmptyState: React.FC<{
@@ -105,14 +107,14 @@ export const EmptyState: React.FC<{
 }> = ({ icon, title, description, action, compact = false }) => (
   <div
     className={`flex flex-col items-center justify-center text-center ${
-      compact ? 'px-5 py-8' : 'px-6 py-14'
+      compact ? 'px-5 py-9' : 'px-6 py-16'
     }`}
   >
-    <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-md border border-hairline bg-subtle text-muted">
+    <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-xl border border-hairline bg-subtle text-muted">
       {icon ?? <Plugs className="h-4 w-4" />}
     </div>
-    <h3 className="text-sm font-semibold text-ink">{title}</h3>
-    <p className="mt-1 max-w-md text-xs text-muted leading-relaxed">{description}</p>
+    <h3 className="text-sm font-semibold tracking-tight text-ink">{title}</h3>
+    <p className="mt-1.5 max-w-md text-xs text-muted leading-relaxed">{description}</p>
     {action && <div className="mt-4">{action}</div>}
   </div>
 );
@@ -128,7 +130,7 @@ export const ErrorNotice: React.FC<{
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger-soft px-4 py-3 text-xs"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-xs animate-panel"
     >
       <div className="flex items-start gap-2.5 min-w-0 flex-1">
         <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" weight="fill" />
@@ -148,7 +150,7 @@ export const ErrorNotice: React.FC<{
               window.setTimeout(() => setCopied(false), 1800);
             }}
           >
-            <Copy className="h-3.5 w-3.5" />
+            {copied ? <Check className="h-3.5 w-3.5 text-ok" /> : <Copy className="h-3.5 w-3.5" />}
             {copied ? '已复制' : '复制'}
           </Button>
         )}
@@ -158,7 +160,7 @@ export const ErrorNotice: React.FC<{
             type="button"
             onClick={onDismiss}
             aria-label="Dismiss error"
-            className="rounded p-1 text-danger/70 hover:text-danger cursor-pointer"
+            className="rounded-lg p-1 text-danger/70 hover:text-danger transition-colors cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -181,63 +183,51 @@ export const Stepper: React.FC<{
   current: number;
   onSelect?: (stepId: number) => void;
 }> = ({ steps, current, onSelect }) => (
-  <nav
-    aria-label="Progress"
-    className="rounded-lg border border-hairline bg-surface px-4 py-3"
-  >
-    <ol className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-0">
+  <nav aria-label="Progress" className="py-1.5">
+    <ol className="flex flex-nowrap items-center justify-center">
       {steps.map((s, idx) => {
         const isCurrent = s.id === current;
         const isDone = s.completed !== undefined ? s.completed && !isCurrent : s.id < current;
         const isLast = idx === steps.length - 1;
         return (
-          <li
-            key={s.id}
-            className={`flex items-center ${isLast ? 'sm:flex-none' : 'sm:flex-1'}`}
-          >
+          <li key={s.id} className="flex items-center shrink-0">
             <button
               type="button"
               disabled={s.disabled}
               aria-current={isCurrent ? 'step' : undefined}
               onClick={() => onSelect?.(s.id)}
-              className="group flex items-center gap-2.5 text-left cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 focus-visible:rounded"
+              className="group inline-flex items-center gap-1.5 sm:gap-2 rounded-full px-1.5 sm:px-2.5 py-1 text-left transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
             >
               <span
-                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] font-semibold transition-colors ${
+                className={`flex h-5 w-5 sm:h-[22px] sm:w-[22px] shrink-0 items-center justify-center rounded-full text-[10.5px] sm:text-[11px] font-mono font-semibold transition-all duration-300 ${
                   isCurrent
-                    ? 'border-brand bg-brand text-white'
+                    ? 'bg-brand text-white ring-4 ring-brand/14 scale-[1.03]'
                     : isDone
-                      ? 'border-brand-border bg-brand-soft text-brand'
-                      : 'border-hairline bg-subtle text-muted group-hover:border-border-strong group-hover:text-ink'
+                      ? 'bg-ok text-white'
+                      : 'border border-hairline bg-surface text-muted group-hover:border-border-strong group-hover:text-ink'
                 }`}
               >
-                {isDone ? <Check className="h-3.5 w-3.5" weight="bold" /> : `0${s.id}`}
+                {isDone ? <Check className="h-3 w-3" weight="bold" /> : s.id}
               </span>
-              <span className="min-w-0">
-                <span
-                  className={`block text-xs font-medium whitespace-nowrap ${
-                    isCurrent
-                      ? 'text-ink'
-                      : isDone
-                        ? 'text-secondary'
-                        : 'text-muted group-hover:text-ink'
-                  }`}
-                >
-                  {s.label}
-                </span>
-                {s.description && (
-                  <span className="hidden md:block text-[11px] text-muted truncate">
-                    {s.description}
-                  </span>
-                )}
+              <span
+                className={`text-[11.5px] sm:text-[12.5px] tracking-[-0.01em] whitespace-nowrap transition-colors ${
+                  isCurrent
+                    ? 'font-semibold text-ink'
+                    : isDone
+                      ? 'font-medium text-secondary'
+                      : 'font-normal text-muted group-hover:text-ink'
+                }`}
+              >
+                {s.label}
               </span>
             </button>
             {!isLast && (
-              <div
-                className={`hidden sm:block mx-4 h-px flex-1 ${
-                  isDone ? 'bg-brand/40' : 'bg-hairline'
-                }`}
-              />
+              <div className="relative mx-1 sm:mx-4 h-[1.5px] w-4 sm:w-14 overflow-hidden rounded-full bg-hairline shrink-0">
+                <div
+                  className="absolute inset-y-0 left-0 rounded-full bg-ok/65 transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                  style={{ width: isDone ? '100%' : '0%' }}
+                />
+              </div>
             )}
           </li>
         );
@@ -277,7 +267,7 @@ export const ResourceStrip: React.FC<{
       return <span className="text-sm font-medium text-muted">{unavailableLabel}</span>;
     }
     if (isLoading) {
-      return <span className="inline-block h-5 w-16 rounded bg-subtle animate-pulse" />;
+      return <span className="inline-block h-5 w-16 rounded-md bg-subtle animate-pulse" />;
     }
     return content;
   };
@@ -285,16 +275,16 @@ export const ResourceStrip: React.FC<{
   return (
     <section
       aria-label={locale === 'zh' ? '核心资源概览' : 'Core Resource Overview'}
-      className="grid grid-cols-2 lg:grid-cols-4 gap-px overflow-hidden rounded-lg border border-hairline bg-hairline"
+      className="grid grid-cols-2 lg:grid-cols-4 gap-3.5"
     >
-      <div className="bg-surface px-4 py-3.5">
+      <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-muted">{t.metrics.balance}</span>
           {connected && !isError && frozenCount > 0 && (
             <Badge tone="danger">{frozenCount} Frozen</Badge>
           )}
         </div>
-        <div className="mt-1.5 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             knownBalances.length > 0 ? (
               <>
@@ -308,9 +298,9 @@ export const ResourceStrip: React.FC<{
         </div>
       </div>
 
-      <div className="bg-surface px-4 py-3.5">
+      <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
         <div className="text-[11px] font-medium text-muted">{t.metrics.activeRuntimes}</div>
-        <div className="mt-1.5 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             <>
               {activeRuntimes}
@@ -322,9 +312,9 @@ export const ResourceStrip: React.FC<{
         </div>
       </div>
 
-      <div className="bg-surface px-4 py-3.5">
+      <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
         <div className="text-[11px] font-medium text-muted">{t.metrics.queueJobs}</div>
-        <div className="mt-1.5 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             <>
               {activeJobs - queuedJobs}
@@ -338,9 +328,9 @@ export const ResourceStrip: React.FC<{
         </div>
       </div>
 
-      <div className="bg-surface px-4 py-3.5">
+      <div className="rounded-2xl border border-hairline bg-surface px-5 py-4 shadow-stage transition-colors hover:border-border-strong">
         <div className="text-[11px] font-medium text-muted">{t.metrics.providers}</div>
-        <div className="mt-1.5 font-mono text-xl font-semibold tracking-tight text-ink tabular">
+        <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-ink tabular">
           {renderMetricValue(
             providers.length > 0 ? (
               <div className="flex items-center gap-2">
