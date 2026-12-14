@@ -1081,8 +1081,8 @@ export const App: React.FC = () => {
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Whisper-Quiet Top Utility Strip */}
         <header
-          className={`sticky top-0 z-30 h-16 px-4 sm:px-8 flex items-center justify-between gap-3 bg-canvas/85 backdrop-blur-md ${
-            nav === 'quickstart' ? '' : 'border-b border-hairline/70'
+          className={`sticky top-0 z-30 px-4 sm:px-8 flex items-center justify-between gap-3 bg-canvas/85 backdrop-blur-md ${
+            nav === 'quickstart' ? 'h-12' : 'h-14 border-b border-hairline/70'
           }`}
         >
           <div className="flex items-center gap-3 min-w-0">
@@ -1182,8 +1182,8 @@ export const App: React.FC = () => {
 
         {/* Main Workspace Canvas — Calm Centered Reading Width */}
         <main
-          className={`flex-1 w-full mx-auto px-4 sm:px-8 pb-14 space-y-6 ${
-            nav === 'quickstart' ? 'max-w-[1080px] pt-3' : 'max-w-[1200px] pt-6'
+          className={`flex-1 w-full mx-auto px-4 sm:px-8 space-y-5 ${
+            nav === 'quickstart' ? 'max-w-[1080px] pt-1 pb-6' : 'max-w-[1200px] pt-6 pb-14'
           }`}
         >
           {/* Toast Notification (aria-live polite) */}

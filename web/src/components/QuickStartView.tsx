@@ -2256,14 +2256,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
   const modelsPagination = useClientPagination(
     filteredModels,
-    6,
+    5,
     LEDGER_PAGE_SIZES,
     `${modelFilter}|${gpuFilter}|${searchQuery}`
   );
 
   const recipesPagination = useClientPagination(
     filteredRecipes,
-    6,
+    5,
     LEDGER_PAGE_SIZES,
     `${recipeFilter}|${searchQuery}`
   );
@@ -2375,7 +2375,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       : recipeFilter !== 'all' || searchQuery.trim().length > 0;
 
   return (
-    <div className="space-y-5 animate-panel">
+    <div className="space-y-3 animate-panel">
       {/* Draft / Template Reuse Notice */}
       {(draft.reuseNotice || draftRestored) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-border bg-brand-soft/70 px-4 py-2.5 text-sm">
@@ -2420,7 +2420,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       {/* STEP 1: Calm Zen Ledger — 6-Row Headerless Breathable List (V03 × V04) */}
       {step === 1 && (
         <Card className="overflow-hidden animate-stage-enter">
-          <div ref={catalogTopRef} className="px-5 sm:px-8 pt-7 pb-4 space-y-4">
+          <div ref={catalogTopRef} className="px-5 sm:px-8 pt-5 pb-3 space-y-3">
             {/* Stage Header Row */}
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-1">
@@ -2638,7 +2638,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           selectCatalogModel(m, e.key === 'Enter');
                         }
                       }}
-                      className={`animate-ledger-row group relative flex min-h-[78px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-4 transition-colors duration-150 cursor-pointer ${
+                      className={`animate-ledger-row group relative flex min-h-[68px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-3 transition-colors duration-150 cursor-pointer ${
                         active
                           ? 'bg-brand-soft/80'
                           : 'bg-surface hover:bg-subtle/55'
@@ -2752,7 +2752,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         selectRecipe(rec, e.key === 'Enter');
                       }
                     }}
-                    className={`animate-ledger-row group relative flex min-h-[78px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-4 transition-colors duration-150 cursor-pointer ${
+                    className={`animate-ledger-row group relative flex min-h-[68px] items-center justify-between gap-3 sm:gap-4 px-5 sm:px-8 py-3 transition-colors duration-150 cursor-pointer ${
                       active ? 'bg-brand-soft/80' : 'bg-surface hover:bg-subtle/55'
                     }`}
                   >
@@ -2831,7 +2831,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           )}
 
           {/* Stage Footer: Inline Pagination + Single Calm Cobalt CTA */}
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-hairline px-6 sm:px-8 py-4 bg-surface">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-hairline px-5 sm:px-8 py-3 bg-surface">
             <div className="min-w-0">
               {catalogView === 'models' ? (
                 <Pagination

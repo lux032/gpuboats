@@ -2,7 +2,7 @@ import { CaretDown, CaretLeft, CaretRight } from '@phosphor-icons/react';
 import React, { useEffect, useMemo, useState } from 'react';
 import type { Locale } from '../../lib/i18n';
 
-export const LEDGER_PAGE_SIZES = [6, 12, 24] as const;
+export const LEDGER_PAGE_SIZES = [5, 10, 20] as const;
 export const GRID_PAGE_SIZES = [12, 24, 48] as const;
 export const TABLE_PAGE_SIZES = [10, 20, 50] as const;
 

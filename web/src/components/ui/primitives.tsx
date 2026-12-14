@@ -183,7 +183,7 @@ export const Stepper: React.FC<{
   current: number;
   onSelect?: (stepId: number) => void;
 }> = ({ steps, current, onSelect }) => (
-  <nav aria-label="Progress" className="py-1.5">
+  <nav aria-label="Progress" className="py-0.5">
     <ol className="flex flex-nowrap items-center justify-center">
       {steps.map((s, idx) => {
         const isCurrent = s.id === current;
