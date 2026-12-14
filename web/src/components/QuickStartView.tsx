@@ -59,6 +59,7 @@ import {
 
 interface RecipeCard {
   template: string;
+  category: RecipeCategory;
   taskType: 'embedding' | 'rerank' | 'llm' | 'audio' | 'ocr';
   requiresInput: boolean;
   expectedInputName?: string;
@@ -96,6 +97,42 @@ export interface EndpointPrefill {
 }
 
 type ModelCategory = 'llm' | 'rag' | 'translation' | 'ocr_vision' | 'image' | 'audio' | 'media';
+type RecipeCategory = ModelCategory | 'diagnostic';
+
+const CATEGORY_LABELS: Record<RecipeCategory | 'all', { zh: string; en: string }> = {
+  all: { zh: '全部', en: 'All' },
+  llm: { zh: '通用 Agent', en: 'LLM' },
+  rag: { zh: '向量精排', en: 'RAG' },
+  translation: { zh: '翻译', en: 'Translate' },
+  ocr_vision: { zh: 'OCR 视觉', en: 'Vision' },
+  image: { zh: '设计生图', en: 'Image' },
+  audio: { zh: '语音转写', en: 'Audio' },
+  media: { zh: '音视频', en: 'Media' },
+  diagnostic: { zh: '连通烟测', en: 'Smoke' },
+};
+
+const MODEL_CATEGORY_ORDER: Array<ModelCategory | 'all'> = [
+  'all',
+  'llm',
+  'rag',
+  'translation',
+  'ocr_vision',
+  'image',
+  'audio',
+  'media',
+];
+
+const RECIPE_CATEGORY_ORDER: Array<RecipeCategory | 'all'> = [
+  'all',
+  'rag',
+  'llm',
+  'translation',
+  'ocr_vision',
+  'image',
+  'audio',
+  'media',
+  'diagnostic',
+];
 
 const GPU_CU_PER_HOUR: Record<string, number> = {
   CPU: 0.1,
@@ -1240,6 +1277,7 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
 export const RECIPES: RecipeCard[] = [
   {
     template: 'embedding-benchmark',
+    category: 'rag',
     taskType: 'embedding',
     requiresInput: false,
     defaultModel: 'google/embeddinggemma-2',
@@ -1254,6 +1292,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'embedding-batch',
+    category: 'rag',
     taskType: 'embedding',
     requiresInput: true,
     expectedInputName: 'input.jsonl',
@@ -1271,6 +1310,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'translation-batch',
+    category: 'translation',
     taskType: 'llm',
     requiresInput: true,
     expectedInputName: 'texts.jsonl',
@@ -1288,6 +1328,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'llm-batch-inference',
+    category: 'llm',
     taskType: 'llm',
     requiresInput: true,
     expectedInputName: 'prompts.jsonl',
@@ -1305,6 +1346,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'ocr-pdf-parsing',
+    category: 'ocr_vision',
     taskType: 'ocr',
     requiresInput: true,
     expectedInputName: 'input.pdf',
@@ -1322,6 +1364,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'moe-tiered-inference',
+    category: 'llm',
     taskType: 'llm',
     requiresInput: true,
     expectedInputName: 'prompts.jsonl',
@@ -1339,6 +1382,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'image-design-gen',
+    category: 'image',
     taskType: 'ocr',
     requiresInput: true,
     expectedInputName: 'prompts.jsonl',
@@ -1356,6 +1400,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'tts-batch',
+    category: 'audio',
     taskType: 'audio',
     requiresInput: true,
     expectedInputName: 'texts.jsonl',
@@ -1373,6 +1418,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'music-gen-batch',
+    category: 'media',
     taskType: 'audio',
     requiresInput: true,
     expectedInputName: 'prompts.jsonl',
@@ -1390,6 +1436,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'video-gen-batch',
+    category: 'media',
     taskType: 'ocr',
     requiresInput: true,
     expectedInputName: 'prompts.jsonl',
@@ -1407,6 +1454,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'rerank-batch',
+    category: 'rag',
     taskType: 'rerank',
     requiresInput: true,
     expectedInputName: 'pairs.jsonl',
@@ -1424,6 +1472,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'whisper-transcription',
+    category: 'audio',
     taskType: 'audio',
     requiresInput: true,
     expectedInputName: 'audio.mp3',
@@ -1441,6 +1490,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'llm-eval-arena',
+    category: 'llm',
     taskType: 'llm',
     requiresInput: true,
     expectedInputName: 'eval_prompts.jsonl',
@@ -1458,6 +1508,7 @@ export const RECIPES: RecipeCard[] = [
   },
   {
     template: 'gpu-smoke-test',
+    category: 'diagnostic',
     taskType: 'embedding',
     requiresInput: false,
     defaultModel: '',
@@ -1565,6 +1616,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const t = copy[locale];
   const [catalogView, setCatalogView] = useState<'models' | 'recipes'>('models');
   const [modelFilter, setModelFilter] = useState<string>('all');
+  const [recipeFilter, setRecipeFilter] = useState<string>('all');
   const [gpuFilter, setGpuFilter] = useState<'all' | 'T4' | 'L4' | 'G4' | 'A100'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const catalogTopRef = useRef<HTMLDivElement | null>(null);
@@ -1591,6 +1643,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       const defaultModelProp = schemaProps.model_name?.default;
       extras.push({
         template: tpl.name,
+        category: 'diagnostic',
         taskType: 'llm',
         requiresInput: tpl.expected_inputs.length > 0,
         expectedInputName: tpl.expected_inputs[0]?.filename,
@@ -2152,6 +2205,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     return counts;
   }, []);
 
+  const recipeCategoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: allRecipes.length };
+    for (const r of allRecipes) {
+      counts[r.category] = (counts[r.category] ?? 0) + 1;
+    }
+    return counts;
+  }, [allRecipes]);
+
   const filteredModels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return FULL_MODEL_CATALOG.filter((m) => {
@@ -2168,10 +2229,30 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         m.paramsLabel.toLowerCase().includes(q) ||
         m.descZh.toLowerCase().includes(q) ||
         m.descEn.toLowerCase().includes(q) ||
+        CATEGORY_LABELS[m.category].zh.toLowerCase().includes(q) ||
+        CATEGORY_LABELS[m.category].en.toLowerCase().includes(q) ||
         (m.licenseNote?.toLowerCase().includes(q) ?? false)
       );
     });
   }, [modelFilter, gpuFilter, searchQuery]);
+
+  const filteredRecipes = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allRecipes.filter((rec) => {
+      if (recipeFilter !== 'all' && rec.category !== recipeFilter) return false;
+      if (!q) return true;
+      return (
+        rec.titleZh.toLowerCase().includes(q) ||
+        rec.titleEn.toLowerCase().includes(q) ||
+        rec.template.toLowerCase().includes(q) ||
+        rec.descZh.toLowerCase().includes(q) ||
+        rec.descEn.toLowerCase().includes(q) ||
+        CATEGORY_LABELS[rec.category].zh.toLowerCase().includes(q) ||
+        CATEGORY_LABELS[rec.category].en.toLowerCase().includes(q) ||
+        rec.tags.some((tag) => tag.toLowerCase().includes(q))
+      );
+    });
+  }, [allRecipes, recipeFilter, searchQuery]);
 
   const modelsPagination = useClientPagination(
     filteredModels,
@@ -2180,7 +2261,12 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     `${modelFilter}|${gpuFilter}|${searchQuery}`
   );
 
-  const recipesPagination = useClientPagination(allRecipes, 6, LEDGER_PAGE_SIZES);
+  const recipesPagination = useClientPagination(
+    filteredRecipes,
+    6,
+    LEDGER_PAGE_SIZES,
+    `${recipeFilter}|${searchQuery}`
+  );
 
   const activeCatalogModel = useMemo(
     () => FULL_MODEL_CATALOG.find((m) => m.id === modelId) ?? null,
@@ -2283,7 +2369,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     return { used, cap, pct, blocked, isCpu };
   }, [estimate, matchedEstimateAcc, accelerator, blockedAccelerators]);
 
-  const hasActiveFilters = modelFilter !== 'all' || gpuFilter !== 'all' || searchQuery.trim().length > 0;
+  const hasActiveFilters =
+    catalogView === 'models'
+      ? modelFilter !== 'all' || gpuFilter !== 'all' || searchQuery.trim().length > 0
+      : recipeFilter !== 'all' || searchQuery.trim().length > 0;
 
   return (
     <div className="space-y-5 animate-panel">
@@ -2352,31 +2441,35 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-                {catalogView === 'models' && (
-                  <div className="relative flex-1 sm:flex-none sm:w-64">
-                    <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder={
-                        locale === 'zh' ? '搜索模型或用途…' : 'Search model or use case…'
-                      }
-                      aria-label={locale === 'zh' ? '搜索模型目录' : 'Search model catalog'}
-                      className="h-9 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-8 text-xs text-ink placeholder:text-muted focus:border-brand focus:bg-surface focus:outline-none transition-colors"
-                    />
-                    {searchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setSearchQuery('')}
-                        aria-label={locale === 'zh' ? '清除搜索' : 'Clear search'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink cursor-pointer"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                )}
+                <div className="relative flex-1 sm:flex-none sm:w-64">
+                  <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={
+                      catalogView === 'models'
+                        ? locale === 'zh'
+                          ? '搜索模型或用途…'
+                          : 'Search model or use case…'
+                        : locale === 'zh'
+                          ? '搜索场景或模板名…'
+                          : 'Search recipe or template…'
+                    }
+                    aria-label={locale === 'zh' ? '搜索目录' : 'Search catalog'}
+                    className="h-9 w-full rounded-xl border border-hairline bg-canvas pl-8 pr-8 text-xs text-ink placeholder:text-muted focus:border-brand focus:bg-surface focus:outline-none transition-colors"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label={locale === 'zh' ? '清除搜索' : 'Clear search'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted hover:text-ink cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
 
                 <div className="inline-flex rounded-xl border border-hairline bg-canvas p-0.5 text-xs">
                   <button
@@ -2409,80 +2502,97 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               </div>
             </div>
 
-            {/* Quiet Single-Line Filter Bar (V03: All / T4 / L4 / G4 / A100 + Category Dropdown) */}
-            {catalogView === 'models' && (
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex flex-wrap items-center gap-1">
-                  {(
-                    [
-                      { id: 'all', label: locale === 'zh' ? '全部' : 'All' },
-                      { id: 'T4', label: 'T4' },
-                      { id: 'L4', label: 'L4' },
-                      { id: 'G4', label: 'G4' },
-                      { id: 'A100', label: 'A100' },
-                    ] as const
-                  ).map((g) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => setGpuFilter(g.id)}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                        gpuFilter === g.id
-                          ? 'bg-brand-soft text-brand'
-                          : 'text-muted hover:bg-subtle hover:text-ink'
-                      }`}
-                    >
-                      {g.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {hasActiveFilters && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchQuery('');
-                        setModelFilter('all');
-                        setGpuFilter('all');
-                      }}
-                      className="text-xs text-muted hover:text-brand transition-colors cursor-pointer"
-                    >
-                      {locale === 'zh' ? '重置' : 'Reset'}
-                    </button>
-                  )}
-
-                  <div className="relative">
-                    <select
-                      value={modelFilter}
-                      onChange={(e) => setModelFilter(e.target.value)}
-                      aria-label={locale === 'zh' ? '按任务分类筛选' : 'Filter by category'}
-                      className={`h-8 appearance-none rounded-lg border pl-3 pr-7 text-xs transition-colors focus:border-brand focus:outline-none cursor-pointer ${
-                        modelFilter !== 'all'
-                          ? 'border-brand-border bg-brand-soft text-brand font-medium'
-                          : 'border-transparent bg-transparent text-secondary hover:bg-subtle'
-                      }`}
-                    >
-                      {[
-                        { id: 'all', zh: '全部分类', en: 'All Categories' },
-                        { id: 'llm', zh: '通用与 Agent', en: 'LLM & Agent' },
-                        { id: 'rag', zh: '向量与精排', en: 'Embed & Rerank' },
-                        { id: 'translation', zh: '专业翻译', en: 'Translation' },
-                        { id: 'ocr_vision', zh: 'OCR 与视觉', en: 'OCR & Vision' },
-                        { id: 'image', zh: '设计生图', en: 'Image Design' },
-                        { id: 'audio', zh: '语音转写', en: 'Audio & TTS' },
-                        { id: 'media', zh: '音乐与视频', en: 'Music & Video' },
-                      ].map((cat) => (
-                        <option key={cat.id} value={cat.id}>
-                          {locale === 'zh' ? cat.zh : cat.en} ({categoryCounts[cat.id] ?? 0})
-                        </option>
-                      ))}
-                    </select>
-                    <CaretDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                  </div>
-                </div>
+            {/* Flat Quiet Category Tag Strip (Models & Recipes) + Compact GPU Filter (Models) */}
+            <div
+              className="flex flex-wrap items-center justify-between gap-2.5 pt-1"
+              data-testid="category-filter-bar"
+            >
+              <div className="flex flex-wrap items-center gap-1">
+                {(catalogView === 'models' ? MODEL_CATEGORY_ORDER : RECIPE_CATEGORY_ORDER).map(
+                  (catId) => {
+                    const count =
+                      catalogView === 'models'
+                        ? (categoryCounts[catId] ?? 0)
+                        : (recipeCategoryCounts[catId] ?? 0);
+                    if (catId !== 'all' && count === 0) return null;
+                    const activeCat =
+                      catalogView === 'models' ? modelFilter === catId : recipeFilter === catId;
+                    const label =
+                      locale === 'zh' ? CATEGORY_LABELS[catId].zh : CATEGORY_LABELS[catId].en;
+                    return (
+                      <button
+                        key={catId}
+                        type="button"
+                        data-cat-pill={catId}
+                        onClick={() =>
+                          catalogView === 'models'
+                            ? setModelFilter(catId)
+                            : setRecipeFilter(catId)
+                        }
+                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs transition-colors cursor-pointer ${
+                          activeCat
+                            ? 'bg-brand-soft text-brand font-medium'
+                            : 'text-muted hover:bg-subtle hover:text-ink'
+                        }`}
+                      >
+                        <span>{label}</span>
+                        <span
+                          className={`font-mono text-[10.5px] tabular ${
+                            activeCat ? 'text-brand/80' : 'text-muted/70'
+                          }`}
+                        >
+                          {count}
+                        </span>
+                      </button>
+                    );
+                  }
+                )}
               </div>
-            )}
+
+              <div className="flex items-center gap-2 shrink-0">
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setModelFilter('all');
+                      setRecipeFilter('all');
+                      setGpuFilter('all');
+                    }}
+                    className="text-xs text-muted hover:text-brand transition-colors cursor-pointer"
+                  >
+                    {locale === 'zh' ? '重置' : 'Reset'}
+                  </button>
+                )}
+
+                {catalogView === 'models' && (
+                  <div className="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-canvas p-0.5">
+                    {(
+                      [
+                        { id: 'all', label: locale === 'zh' ? '全卡' : 'All' },
+                        { id: 'T4', label: 'T4' },
+                        { id: 'L4', label: 'L4' },
+                        { id: 'G4', label: 'G4' },
+                        { id: 'A100', label: 'A100' },
+                      ] as const
+                    ).map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => setGpuFilter(g.id)}
+                        className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                          gpuFilter === g.id
+                            ? 'bg-surface text-brand font-medium shadow-xs'
+                            : 'text-muted hover:text-ink'
+                        }`}
+                      >
+                        {g.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Calm 6-Row Headerless Ledger Body */}
@@ -2545,9 +2655,20 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           <ModelBrandLogo logoKey={m.logoKey} size="md" active={active} />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
                             <span className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
                               {m.shortName}
+                            </span>
+                            <span
+                              className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium leading-none transition-colors ${
+                                active
+                                  ? 'border-brand-border/70 bg-surface/80 text-brand'
+                                  : 'border-hairline bg-canvas text-muted'
+                              }`}
+                            >
+                              {locale === 'zh'
+                                ? CATEGORY_LABELS[m.category].zh
+                                : CATEGORY_LABELS[m.category].en}
                             </span>
                             <span className="sm:hidden shrink-0 font-mono text-[10.5px] text-muted tabular">
                               {m.preferredGpu}
@@ -2590,6 +2711,24 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 })}
               </div>
             )
+          ) : filteredRecipes.length === 0 ? (
+            <div className="border-t border-hairline px-8 py-14 text-center space-y-3">
+              <p className="text-xs text-muted">
+                {locale === 'zh'
+                  ? '没有匹配当前筛选条件的任务场景。'
+                  : 'No workload recipes match the active filters.'}
+              </p>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setSearchQuery('');
+                  setRecipeFilter('all');
+                }}
+              >
+                {locale === 'zh' ? '重置全部筛选' : 'Reset Filters'}
+              </Button>
+            </div>
           ) : (
             <div
               className="border-t border-hairline divide-y divide-hairline"
@@ -2633,8 +2772,26 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         <Icon className="h-4 w-4" weight="duotone" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
-                          {locale === 'zh' ? rec.titleZh : rec.titleEn}
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
+                            {locale === 'zh' ? rec.titleZh : rec.titleEn}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium leading-none transition-colors ${
+                              active
+                                ? 'border-brand-border/70 bg-surface/80 text-brand'
+                                : 'border-hairline bg-canvas text-muted'
+                            }`}
+                          >
+                            {locale === 'zh'
+                              ? CATEGORY_LABELS[rec.category].zh
+                              : CATEGORY_LABELS[rec.category].en}
+                          </span>
+                          {!rec.requiresInput && (
+                            <span className="hidden sm:inline-flex shrink-0 rounded-md border border-ok/25 bg-ok-soft px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-ok">
+                              {locale === 'zh' ? '免输入' : 'Zero-Input'}
+                            </span>
+                          )}
                         </div>
                         <p className="mt-0.5 truncate text-xs text-muted">
                           {locale === 'zh' ? rec.descZh : rec.descEn}
