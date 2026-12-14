@@ -1,4 +1,5 @@
 import React from 'react';
+import acemusicLogo from '../assets/logos/acemusic.webp';
 import ai2Logo from '../assets/logos/ai2-color.svg';
 import baaiLogo from '../assets/logos/baai.svg';
 import baiduLogo from '../assets/logos/baidu-color.svg';
@@ -10,11 +11,14 @@ import hidreamLogo from '../assets/logos/hidream.webp';
 import huggingfaceLogo from '../assets/logos/huggingface-color.svg';
 import hunyuanLogo from '../assets/logos/hunyuan-color.svg';
 import ibmLogo from '../assets/logos/ibm.svg';
+import ideogramLogo from '../assets/logos/ideogram.svg';
 import jinaLogo from '../assets/logos/jina-color.svg';
 import kokoroLogo from '../assets/logos/kokoro.webp';
+import kreaLogo from '../assets/logos/krea.svg';
 import lingLogo from '../assets/logos/ling-color.svg';
 import liquidLogo from '../assets/logos/liquid.svg';
 import microsoftLogo from '../assets/logos/microsoft-color.svg';
+import minimaxLogo from '../assets/logos/minimax-color.svg';
 import mistralLogo from '../assets/logos/mistral-color.svg';
 import nanbeigeLogo from '../assets/logos/nanbeige.webp';
 import openaiLogo from '../assets/logos/openai.svg';
@@ -24,6 +28,7 @@ import qwenLogo from '../assets/logos/qwen-color.svg';
 import sensenovaLogo from '../assets/logos/sensenova-color.svg';
 import smollmLogo from '../assets/logos/smollm.webp';
 import thinkingMachinesLogo from '../assets/logos/thinkingmachines.webp';
+import wanaiLogo from '../assets/logos/wanai.webp';
 import zhipuLogo from '../assets/logos/zhipu-color.svg';
 
 export type ModelLogoKey =
@@ -52,6 +57,11 @@ export type ModelLogoKey =
   | 'nanbeige'
   | 'thinkingmachines'
   | 'kokoro'
+  | 'minimax'
+  | 'ideogram'
+  | 'krea'
+  | 'acemusic'
+  | 'wanai'
   | 'huggingface';
 
 interface LogoSpec {
@@ -93,6 +103,11 @@ const LOGO_MAP: Record<ModelLogoKey, LogoSpec> = {
     mono: true,
   },
   kokoro: { src: kokoroLogo, alt: 'hexgrad Kokoro', fullBleed: true },
+  minimax: { src: minimaxLogo, alt: 'MiniMax' },
+  ideogram: { src: ideogramLogo, alt: 'Ideogram', mono: true },
+  krea: { src: kreaLogo, alt: 'Krea', mono: true },
+  acemusic: { src: acemusicLogo, alt: 'ACE-Music', fullBleed: true },
+  wanai: { src: wanaiLogo, alt: 'Wan-AI' },
   huggingface: { src: huggingfaceLogo, alt: 'Hugging Face' },
 };
 
@@ -117,7 +132,9 @@ export function resolveLogoKeyForModelId(modelId: string): ModelLogoKey {
   if (lower.startsWith('jinaai/') || lower.includes('jina-')) return 'jina';
   if (lower.includes('molmo') || lower.startsWith('allenai/')) return 'ai2';
   if (lower.includes('ming-') || lower.startsWith('inclusionai/')) return 'ling';
-  if (lower.includes('whisper')) return 'openai';
+  if (lower.includes('whisper') || lower.startsWith('openai/') || lower.includes('gpt-oss')) {
+    return 'openai';
+  }
   if (lower.includes('flux') || lower.startsWith('black-forest-labs/')) return 'flux';
   if (lower.startsWith('zai-org/') || lower.includes('glm-')) return 'zhipu';
   if (lower.includes('deepseek')) return 'deepseek';
@@ -127,6 +144,11 @@ export function resolveLogoKeyForModelId(modelId: string): ModelLogoKey {
   if (lower.includes('nanbeige')) return 'nanbeige';
   if (lower.startsWith('thinkingmachines/') || lower.includes('inkling')) return 'thinkingmachines';
   if (lower.includes('kokoro') || lower.startsWith('hexgrad/')) return 'kokoro';
+  if (lower.startsWith('minimaxai/') || lower.includes('minimax')) return 'minimax';
+  if (lower.startsWith('ideogram-ai/') || lower.includes('ideogram')) return 'ideogram';
+  if (lower.startsWith('krea/') || lower.includes('krea-')) return 'krea';
+  if (lower.startsWith('ace-music/') || lower.includes('ace-step')) return 'acemusic';
+  if (lower.startsWith('wan-ai/') || lower.includes('wan2.')) return 'wanai';
   return 'huggingface';
 }
 
@@ -173,7 +195,6 @@ export const ModelBrandLogo: React.FC<ModelBrandLogoProps> = ({
       <img
         src={spec.src}
         alt={spec.alt}
-        loading="lazy"
         decoding="async"
         className={
           spec.fullBleed

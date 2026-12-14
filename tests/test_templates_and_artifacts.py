@@ -24,7 +24,7 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 def test_template_registry_and_security_guards() -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
     count = reg.reload()
-    assert count == 12
+    assert count == 14
     names = {t.name for t in reg.list_templates()}
     assert names == {
         "gpu-smoke-test",
@@ -39,6 +39,8 @@ def test_template_registry_and_security_guards() -> None:
         "image-design-gen",
         "moe-tiered-inference",
         "tts-batch",
+        "music-gen-batch",
+        "video-gen-batch",
     }
 
     emb = reg.get("embedding-batch")
@@ -80,6 +82,13 @@ def test_template_registry_and_security_guards() -> None:
     assert tts is not None
     tts.validate_params({"model_name": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "voice": "default"})
 
+    music = reg.get("music-gen-batch")
+    assert music is not None
+    music.validate_params({"model_name": "ACE-Music/Ace-Step1.5", "duration_seconds": 30})
+    video = reg.get("video-gen-batch")
+    assert video is not None
+    video.validate_params({"model_name": "Wan-AI/Wan2.2-TI2V-5B", "num_frames": 49})
+
 
 def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) -> None:
     admin_key = "cc_p2admin0_supersecretbootstrapkey999999"
@@ -101,7 +110,7 @@ def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) ->
         # 1. List templates via REST
         r_tpls = client.get("/api/v1/templates", headers=hdr)
         assert r_tpls.status_code == 200
-        assert len(r_tpls.json()) == 12
+        assert len(r_tpls.json()) == 14
 
         # 2. Create account
         assert (

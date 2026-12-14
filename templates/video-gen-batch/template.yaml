@@ -1,0 +1,54 @@
+name: video-gen-batch
+version: "1.0.0"
+description: Batch text/image-to-video generation via Wan2.2-TI2V-5B (Apache 2.0) on L4/A100/G4.
+entrypoint: run.py
+recommended_accelerators:
+  - A100
+  - G4
+  - L4
+default_timeout_seconds: 1200
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  L4: 4.82
+  A100: 11.77
+  G4: 10.50
+  H100: 22.00
+inputs:
+  - filename: prompts.jsonl
+    remote_path: /content/prompts.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: videos.jsonl
+    remote_path: /content/videos.jsonl
+parameters:
+  type: object
+  required:
+    - model_name
+  properties:
+    model_name:
+      type: string
+      minLength: 3
+      maxLength: 200
+      default: "Wan-AI/Wan2.2-TI2V-5B"
+    num_frames:
+      type: integer
+      minimum: 17
+      maximum: 161
+      default: 49
+    fps:
+      type: integer
+      minimum: 8
+      maximum: 30
+      default: 16
+    width:
+      type: integer
+      minimum: 480
+      maximum: 1280
+      default: 832
+    height:
+      type: integer
+      minimum: 320
+      maximum: 720
+      default: 480
+  additionalProperties: false

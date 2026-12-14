@@ -24,7 +24,7 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 @pytest.mark.asyncio
 async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
     presets = list_model_presets()
-    assert len(presets) >= 48
+    assert len(presets) >= 60
     preset_ids = {p.id for p in presets}
     for required_id in (
         "BAAI/bge-m3",
@@ -38,12 +38,18 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
         "Nanbeige/Nanbeige4.3-3B",
         "openbmb/MiniCPM5-15B-A2.5B",
         "thinkingmachines/Inkling-2-Mini",
+        "google/gemma-4-31B-it",
+        "openai/gpt-oss-120b",
         "tencent/Hy-MT3-7B",
         "Qwen/Qwen-Image-2.1",
         "Qwen/Qwen-Image-2.1-Turbo",
         "Tongyi-MAI/Z-Image-Turbo",
         "black-forest-labs/FLUX.2-klein-4B",
         "black-forest-labs/flux-3-image-klein",
+        "black-forest-labs/FLUX.2-dev",
+        "MiniMaxAI/MiniMax-H3-Image",
+        "ideogram-ai/Ideogram-4.6-dev",
+        "krea/Krea-2-Turbo",
         "HiDream-ai/HiDream-O1-Image",
         "zai-org/GLM-Image",
         "inclusionAI/Ming-Image-0.2-Design",
@@ -55,9 +61,35 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
         "Qwen/Qwen3-ASR-1.7B",
         "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
         "hexgrad/Kokoro-82M",
+        "MiniMaxAI/MiniMax-Music3",
+        "ACE-Music/Ace-Step1.5",
+        "Wan-AI/Wan2.2-TI2V-5B",
         "Systran/faster-whisper-large-v3",
     ):
         assert required_id in preset_ids
+
+    # Burst A100 / G4 96GB recommendations
+    res_g4_img = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="MiniMaxAI/MiniMax-H3-Image",
+            quantization="bf16",
+            task_type="ocr",
+            estimated_minutes=15,
+            fetch_hf=False,
+        )
+    )
+    assert res_g4_img.recommended_accelerator == "G4"
+
+    res_g4_120b = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="openai/gpt-oss-120b",
+            quantization="awq-4bit",
+            task_type="llm",
+            estimated_minutes=15,
+            fetch_hf=False,
+        )
+    )
+    assert res_g4_120b.recommended_accelerator == "G4"
 
     # Strata/Magnitude tiered offload check: Qwen4-35B-A3B fits T4 (Compact) and L4 (Balanced)
     res_q4_compact = await estimate_model_fit(
@@ -172,7 +204,7 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
 
 def test_v0_2_llm_recipes_and_rest_estimator_endpoints(tmp_path: Path) -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
-    assert reg.reload() == 12
+    assert reg.reload() == 14
     assert reg.get("translation-batch") is not None
     assert reg.get("image-design-gen") is not None
 

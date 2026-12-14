@@ -8,10 +8,12 @@ import {
   Cpu,
   Database,
   FileText,
+  FilmStrip,
   Gauge,
   Image as ImageIcon,
   Lightning,
   MagnifyingGlass,
+  MusicNote,
   Plus,
   Scales,
   SlidersHorizontal,
@@ -98,7 +100,22 @@ export interface EndpointPrefill {
   max_daily_cu: number;
 }
 
-type ModelCategory = 'llm' | 'rag' | 'translation' | 'ocr_vision' | 'image' | 'audio';
+type ModelCategory = 'llm' | 'rag' | 'translation' | 'ocr_vision' | 'image' | 'audio' | 'media';
+
+const GPU_CU_PER_HOUR: Record<string, number> = {
+  CPU: 0.1,
+  T4: 1.96,
+  L4: 4.82,
+  G4: 10.5,
+  A100: 11.77,
+  H100: 22.0,
+};
+
+function formatEst15MinCu(gpu: string): string {
+  const rate = GPU_CU_PER_HOUR[gpu] ?? 4.82;
+  const cu15 = (rate * 15) / 60;
+  return `~${cu15.toFixed(1)} CU/15m`;
+}
 
 interface CatalogModelCard {
   id: string;
@@ -109,7 +126,7 @@ interface CatalogModelCard {
   category: ModelCategory;
   paramsLabel: string;
   defaultQuant: 'fp16' | 'bf16' | 'awq-4bit' | 'fp8';
-  preferredGpu: 'T4' | 'L4';
+  preferredGpu: 'T4' | 'L4' | 'A100' | 'G4';
   t4Fit: boolean;
   gpuRating: string;
   licenseNote?: string;
@@ -499,6 +516,102 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     endpointSlug: 'ep-inkling2-mini',
     descZh: 'Thinking Machines Labs 爆款多模态推理小旗舰（4,300+ Likes），L4 单卡畅跑。',
     descEn: 'Thinking Machines 26.4B Apache 2.0 vision-reasoning flagship for single L4.',
+  },
+  // --- Burst Flagship LLMs (A100 40GB / G4 96GB On-Demand) ---
+  {
+    id: 'google/gemma-4-31B-it',
+    shortName: 'Gemma 4 31B',
+    vendor: 'Google DeepMind',
+    released: '2026-03',
+    logoKey: 'gemma',
+    category: 'llm',
+    paramsLabel: '31.3B · Q4 ~19GB · A100',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-gemma4-31b',
+    descZh: 'Google 31B 开源多模态旗舰（4,480+ Likes），A100 按需拉起跑完释放仅耗约 2.9 CU/15m。',
+    descEn: 'Google 31.3B Apache 2.0 multimodal flagship for on-demand A100 burst runs.',
+  },
+  {
+    id: 'google/gemma-4-26B-A4B-it',
+    shortName: 'Gemma 4 26B-A4B',
+    vendor: 'Google DeepMind',
+    released: '2026-03',
+    logoKey: 'gemma',
+    category: 'llm',
+    paramsLabel: '25.8B MoE (4B 激活) · Q4 ~15GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4/A100 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-gemma4-26b-moe',
+    descZh: '4B 稀疏激活 MoE，L4 跑 Q4 或 G4 跑满血 BF16 均极具性价比。',
+    descEn: 'Sparse 25.8B MoE (4B active) running fast on L4 Q4 or full BF16 on G4 96GB.',
+  },
+  {
+    id: 'zai-org/GLM-4.7-Flash',
+    shortName: 'GLM-4.7-Flash',
+    vendor: 'Zhipu AI (GLM)',
+    released: '2026-01',
+    logoKey: 'zhipu',
+    category: 'llm',
+    paramsLabel: '31.2B · Q4 ~18GB · A100',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100 ★★★★★',
+    licenseNote: 'MIT',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-glm47-flash',
+    descZh: '智谱 31.2B MIT 商用推理与中文长文批处理主力，A100 突发按需极省心。',
+    descEn: 'Zhipu 31.2B MIT reasoning & Chinese long-context burst powerhouse on A100.',
+  },
+  {
+    id: 'openai/gpt-oss-20b',
+    shortName: 'gpt-oss-20b',
+    vendor: 'OpenAI Open',
+    released: '2025-08',
+    logoKey: 'openai',
+    category: 'llm',
+    paramsLabel: '20.9B · Q4 ~14GB / BF16 38GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4/A100 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-gpt-oss-20b',
+    descZh: 'OpenAI 官方开源 20B（5,300+ Likes），L4 跑 4-bit 或 A100 40GB 跑原生满血。',
+    descEn: 'OpenAI 20.9B Apache 2.0 open model running Q4 on L4 or full BF16 on A100.',
+  },
+  {
+    id: 'openai/gpt-oss-120b',
+    shortName: 'gpt-oss-120b',
+    vendor: 'OpenAI Open',
+    released: '2025-08',
+    logoKey: 'openai',
+    category: 'llm',
+    paramsLabel: '116.8B MoE · MXFP4 ~62GB · G4',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'G4',
+    t4Fit: false,
+    gpuRating: 'G4 96GB ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'llm-batch-inference',
+    endpointCap: 'llm',
+    endpointSlug: 'ep-gpt-oss-120b',
+    descZh: '单张 Colab G4 96GB 突发直跑 120B OpenAI 开源旗舰，15 分钟仅约 2.6 CU！',
+    descEn: 'Run OpenAI 120B Apache 2.0 MoE on a single Colab G4 96GB (~2.6 CU/15m).',
   },
   // --- Remaining RAG: Embedding & Rerank ---
   {
@@ -915,6 +1028,132 @@ const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     descZh: '2026-11 爆火 3,250+ Likes！直接输出可无限缩放编辑的矢量 SVG 图标、配图与海报。',
     descEn: '3.34B MIT native vector SVG generator (3,250+ likes) for icons, UI & slides.',
   },
+  // --- Burst Flagship Image Generation (A100 40GB / G4 96GB) ---
+  {
+    id: 'MiniMaxAI/MiniMax-H3-Image',
+    shortName: 'MiniMax-H3-Image',
+    vendor: 'MiniMax',
+    released: '2026-11',
+    logoKey: 'minimax',
+    category: 'image',
+    paramsLabel: '33B DiT · 6-Step 4K · ~62GB',
+    defaultQuant: 'bf16',
+    preferredGpu: 'G4',
+    t4Fit: false,
+    gpuRating: 'G4 96GB ★★★★★',
+    licenseNote: 'MiniMax Custom',
+    licenseWarn: true,
+    template: 'image-design-gen',
+    descZh: 'MiniMax 开源 6 步直出 4K 超清图与多图参考编辑，G4 96GB 突发按需极快。',
+    descEn: 'MiniMax 6-step 4K image generator & multi-ref editor bursting on G4 96GB.',
+  },
+  {
+    id: 'black-forest-labs/FLUX.2-dev',
+    shortName: 'FLUX.2 [dev]',
+    vendor: 'Black Forest Labs',
+    released: '2025-11',
+    logoKey: 'flux',
+    category: 'image',
+    paramsLabel: '32.2B · FP8 ~34GB / BF16 62GB',
+    defaultQuant: 'fp8',
+    preferredGpu: 'G4',
+    t4Fit: false,
+    gpuRating: 'A100/G4 ★★★★★',
+    licenseNote: 'Non-Comm · Gated',
+    licenseWarn: true,
+    template: 'image-design-gen',
+    descZh: 'FLUX 第二代 32B 写实与人物细节天花板，A100 FP8 或 G4 96GB 突发满血出图。',
+    descEn: '32.2B FLUX.2 dev photorealism flagship bursting in FP8/BF16 on A100/G4.',
+  },
+  {
+    id: 'ideogram-ai/Ideogram-4.6-dev',
+    shortName: 'Ideogram 4.6 dev',
+    vendor: 'Ideogram AI',
+    released: '2026-12',
+    logoKey: 'ideogram',
+    category: 'image',
+    paramsLabel: '9.3B + Enc · ~33GB · A100',
+    defaultQuant: 'bf16',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100 ★★★★★',
+    licenseNote: 'Non-Comm · Gated',
+    licenseWarn: true,
+    template: 'image-design-gen',
+    descZh: '2026-12 最新发布，平面海报排版与复杂文字渲染极强，A100 40GB 按需出图。',
+    descEn: 'Dec 2026 Ideogram 4.6 dev typography & poster specialist on A100 40GB.',
+  },
+  {
+    id: 'krea/Krea-2-Turbo',
+    shortName: 'Krea 2 Turbo',
+    vendor: 'Krea AI',
+    released: '2026-06',
+    logoKey: 'krea',
+    category: 'image',
+    paramsLabel: '12.8B · ~33GB · Turbo',
+    defaultQuant: 'bf16',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100 ★★★★★',
+    licenseNote: 'Non-Comm · Gated',
+    licenseWarn: true,
+    template: 'image-design-gen',
+    descZh: '2,270+ Likes 写实美学极速 Turbo 旗舰，A100 40GB 15 分钟可批量产出高质感图集。',
+    descEn: 'Fast aesthetic 12.8B Turbo generator ideal for 15-min A100 batch runs.',
+  },
+  // --- Music & Video Burst Creation (3 models) ---
+  {
+    id: 'MiniMaxAI/MiniMax-Music3',
+    shortName: 'MiniMax-Music3',
+    vendor: 'MiniMax',
+    released: '2026-08',
+    logoKey: 'minimax',
+    category: 'media',
+    paramsLabel: '~35GB 全组件 · 编曲+人声',
+    defaultQuant: 'bf16',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100/G4 ★★★★★',
+    licenseNote: 'MiniMax Custom',
+    licenseWarn: true,
+    template: 'music-gen-batch',
+    descZh: 'MiniMax 开源完整编曲+自然人声音乐生成（1,565 Likes），A100/G4 按需批量作曲。',
+    descEn: 'MiniMax open full-song & vocal music generator bursting on A100 / G4 96GB.',
+  },
+  {
+    id: 'ACE-Music/Ace-Step1.5',
+    shortName: 'ACE-Step 1.5',
+    vendor: 'ACE-Music',
+    released: '2026-01',
+    logoKey: 'acemusic',
+    category: 'media',
+    paramsLabel: '3.5B · ~9.3GB · MIT',
+    defaultQuant: 'fp16',
+    preferredGpu: 'T4',
+    t4Fit: true,
+    gpuRating: 'T4/L4 ★★★★★',
+    licenseNote: 'MIT',
+    template: 'music-gen-batch',
+    descZh: 'MIT 商用无忧高速音乐生成（1,020+ Likes），T4/L4 低成本批量生成视频配乐。',
+    descEn: 'Commercial-safe MIT fast AI music generator (~9.3GB) running on T4 or L4.',
+  },
+  {
+    id: 'Wan-AI/Wan2.2-TI2V-5B',
+    shortName: 'Wan2.2-TI2V-5B',
+    vendor: 'Alibaba Wan-AI',
+    released: '2025-07',
+    logoKey: 'wanai',
+    category: 'media',
+    paramsLabel: '5B · ~18.6GB · 文/图生视频',
+    defaultQuant: 'bf16',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'L4 ★★★★ · A100 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'video-gen-batch',
+    descZh: '阿里通义万相 Apache 2.0 开源文生/图生视频模型，L4 可跑、A100 突发批量出片极快。',
+    descEn: 'Apache 2.0 5B text & image-to-video model bursting cleanly on L4 or A100.',
+  },
   // --- Audio ASR & TTS (5 models) ---
   {
     id: 'CohereLabs/cohere-transcribe-2.0',
@@ -1138,6 +1377,40 @@ export const RECIPES: RecipeCard[] = [
     descEn: 'Synthesize batch WAV narrations via Qwen3-TTS or ultra-light Kokoro-82M.',
   },
   {
+    template: 'music-gen-batch',
+    taskType: 'audio',
+    requiresInput: true,
+    expectedInputName: 'prompts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段（可选 duration 秒数），产出 WAV 音频',
+    formatHintEn: 'UTF-8 JSONL with prompt & optional duration (s) outputting WAV tracks',
+    defaultModel: 'ACE-Music/Ace-Step1.5',
+    defaultQuant: 'fp16',
+    icon: MusicNote,
+    tags: ['ACE-Step 1.5 / MiniMax-Music3', 'WAV', 'T4 / A100'],
+    titleZh: 'AI 音乐与人声批量作曲',
+    titleEn: 'Batch AI Music Generation',
+    descZh: '使用 ACE-Step 1.5（MIT 商用）或 MiniMax-Music3（A100/G4 突发）批量生成配乐与完整歌曲。',
+    descEn: 'Generate batch music tracks via ACE-Step 1.5 (MIT) or MiniMax-Music3 (A100/G4).',
+  },
+  {
+    template: 'video-gen-batch',
+    taskType: 'ocr',
+    requiresInput: true,
+    expectedInputName: 'prompts.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 prompt 字段，如 {"id":"clip-1","prompt":"Cinematic drone shot..."}',
+    formatHintEn: 'UTF-8 JSONL with prompt field outputting MP4 video clips',
+    defaultModel: 'Wan-AI/Wan2.2-TI2V-5B',
+    defaultQuant: 'bf16',
+    icon: FilmStrip,
+    tags: ['Wan2.2-TI2V-5B', 'Apache 2.0', 'L4 / A100'],
+    titleZh: 'AI 视频批量生成 (Wan2.2)',
+    titleEn: 'Batch AI Video Generation (Wan2.2)',
+    descZh: '基于通义万相 Wan2.2-TI2V-5B 在 L4/A100 上突发批量生成 MP4 视频素材，完成后自动释放 GPU。',
+    descEn: 'Burst batch MP4 generation with Apache 2.0 Wan2.2-TI2V-5B on L4 / A100.',
+  },
+  {
     template: 'rerank-batch',
     taskType: 'rerank',
     requiresInput: true,
@@ -1260,7 +1533,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const t = copy[locale];
   const [catalogView, setCatalogView] = useState<'models' | 'recipes'>('models');
   const [modelFilter, setModelFilter] = useState<string>('all');
-  const [gpuFilter, setGpuFilter] = useState<'all' | 't4' | 'l4_only'>('all');
+  const [gpuFilter, setGpuFilter] = useState<'all' | 't4' | 'l4' | 'burst'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [moeEngine, setMoeEngine] = useState<'strata' | 'magnitude'>('strata');
   const [moePack, setMoePack] = useState<'balanced' | 'compact'>('balanced');
@@ -1828,7 +2101,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     return FULL_MODEL_CATALOG.filter((m) => {
       if (modelFilter !== 'all' && m.category !== modelFilter) return false;
       if (gpuFilter === 't4' && !m.t4Fit) return false;
-      if (gpuFilter === 'l4_only' && m.t4Fit) return false;
+      if (gpuFilter === 'l4' && m.preferredGpu !== 'L4') return false;
+      if (gpuFilter === 'burst' && m.preferredGpu !== 'A100' && m.preferredGpu !== 'G4') {
+        return false;
+      }
       if (!q) return true;
       return (
         m.shortName.toLowerCase().includes(q) ||
@@ -1948,12 +2224,17 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
               </div>
 
               {catalogView === 'models' && (
-                <div className="inline-flex items-center gap-1 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
                   {(
                     [
                       { id: 'all', zh: '全部显卡', en: 'All GPUs' },
-                      { id: 't4', zh: 'T4 16GB 可跑', en: 'T4 16GB+' },
-                      { id: 'l4_only', zh: '仅 L4 24GB+', en: 'L4 24GB Only' },
+                      { id: 't4', zh: 'T4 16GB (~0.5 CU/15m)', en: 'T4 (~0.5 CU/15m)' },
+                      { id: 'l4', zh: 'L4 24GB (~1.2 CU/15m)', en: 'L4 (~1.2 CU/15m)' },
+                      {
+                        id: 'burst',
+                        zh: 'A100 / G4 突发 (~2.6–2.9 CU/15m)',
+                        en: 'A100 / G4 Burst (~2.6–2.9 CU/15m)',
+                      },
                     ] as const
                   ).map((g) => (
                     <button
@@ -2016,7 +2297,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     { id: 'translation', zh: '专业翻译', en: 'Translation' },
                     { id: 'ocr_vision', zh: 'OCR 与视觉', en: 'OCR & Vision' },
                     { id: 'image', zh: '设计生图', en: 'Image Design' },
-                    { id: 'audio', zh: '语音转写', en: 'Audio' },
+                    { id: 'audio', zh: '语音转写', en: 'Audio & TTS' },
+                    { id: 'media', zh: '音乐与视频', en: 'Music & Video' },
                   ].map((cat) => (
                     <button
                       key={cat.id}
@@ -2068,12 +2350,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                       type="button"
                       data-model-card={m.id}
                       onClick={() => {
+                        const isBurst = m.preferredGpu === 'A100' || m.preferredGpu === 'G4';
                         onDraftChange({
                           template: m.template,
                           modelId: m.id,
                           quant: m.defaultQuant,
                           accelerator: m.preferredGpu,
                           acceleratorTouched: false,
+                          ...(isBurst && maxCu < 5.0 ? { maxCu: 6.0 } : {}),
                           ...(m.template === 'whisper-transcription'
                             ? { whisperSize: 'large-v3' }
                             : {}),
@@ -2129,7 +2413,18 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
                       <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-hairline/70 font-mono text-[10px]">
                         <span className="text-secondary">{m.paramsLabel}</span>
-                        <span className="text-brand font-medium">{m.gpuRating}</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className={`rounded px-1.5 py-0.5 ${
+                              m.preferredGpu === 'A100' || m.preferredGpu === 'G4'
+                                ? 'bg-warn-soft text-warn font-medium'
+                                : 'bg-subtle text-muted'
+                            }`}
+                          >
+                            {formatEst15MinCu(m.preferredGpu)}
+                          </span>
+                          <span className="text-brand font-medium">{m.gpuRating}</span>
+                        </span>
                       </div>
                     </button>
                   );
@@ -2435,6 +2730,25 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   </label>
                 </div>
               )}
+
+              {/* 15-Minute On-Demand Burst CU Hint */}
+              <div className="flex items-start justify-between gap-2 rounded-md border border-hairline bg-canvas px-3 py-2 text-[11px]">
+                <div className="min-w-0">
+                  <span className="font-medium text-ink">
+                    {locale === 'zh'
+                      ? `按需突发参考（${accelerator} · 15 分钟）`
+                      : `On-Demand Burst Ref (${accelerator} · 15m)`}
+                  </span>
+                  <p className="mt-0.5 text-[10px] text-muted leading-snug">
+                    {locale === 'zh'
+                      ? '跑完自动尝试释放 GPU（0 CU 休眠）；实际扣费以 Google Colab 实时计费为准。'
+                      : 'Auto-releases GPU on exit (0 CU idle); actual billing is metered live by Colab.'}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded bg-brand-soft px-2 py-0.5 font-mono text-[11px] font-semibold text-brand tabular">
+                  {formatEst15MinCu(accelerator)}
+                </span>
+              </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Button

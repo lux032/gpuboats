@@ -1,0 +1,46 @@
+name: music-gen-batch
+version: "1.0.0"
+description: Batch AI music generation via ACE-Step 1.5 (MIT, T4/L4) or MiniMax-Music3 (A100/G4 burst).
+entrypoint: run.py
+recommended_accelerators:
+  - L4
+  - A100
+  - G4
+  - T4
+default_timeout_seconds: 900
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+  G4: 10.50
+  H100: 22.00
+inputs:
+  - filename: prompts.jsonl
+    remote_path: /content/prompts.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: tracks.jsonl
+    remote_path: /content/tracks.jsonl
+parameters:
+  type: object
+  required:
+    - model_name
+  properties:
+    model_name:
+      type: string
+      minLength: 3
+      maxLength: 200
+      default: "ACE-Music/Ace-Step1.5"
+    duration_seconds:
+      type: integer
+      minimum: 5
+      maximum: 240
+      default: 30
+    seed:
+      type: integer
+      minimum: 0
+      maximum: 2147483647
+      default: 42
+  additionalProperties: false

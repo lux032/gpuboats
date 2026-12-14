@@ -90,6 +90,17 @@ const ENDPOINT_PRESETS = [
     idle_ttl_seconds: 300,
     max_daily_cu: 10.0,
   },
+  {
+    id: 'ep-gpt-oss-120b',
+    name: 'gpt-oss-120b (G4 96GB)',
+    capability: 'llm' as const,
+    engine: 'auto' as const,
+    model_name: 'openai/gpt-oss-120b',
+    quantization: 'awq',
+    accelerator: 'G4',
+    idle_ttl_seconds: 300,
+    max_daily_cu: 12.0,
+  },
 ];
 
 function endpointTone(state: string) {
