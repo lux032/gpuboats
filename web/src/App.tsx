@@ -1110,7 +1110,9 @@ export const App: React.FC = () => {
         {/* Whisper-Quiet Top Utility Strip */}
         <header
           className={`sticky top-0 z-30 px-4 sm:px-8 flex items-center justify-between gap-3 bg-canvas/85 backdrop-blur-md ${
-            nav === 'quickstart' ? 'h-12' : 'h-14 border-b border-hairline/70'
+            nav === 'quickstart' || nav === 'endpoints'
+              ? 'h-12'
+              : 'h-14 border-b border-hairline/70'
           }`}
         >
           <div className="flex items-center gap-3 min-w-0">
@@ -1122,7 +1124,7 @@ export const App: React.FC = () => {
             >
               <List className="h-4 w-4" />
             </button>
-            {nav !== 'quickstart' && (
+            {nav !== 'quickstart' && nav !== 'endpoints' && (
               <div className="min-w-0">
                 <h1 className="truncate text-base font-semibold tracking-tight text-ink">
                   {t.titles[nav]}
@@ -1211,7 +1213,11 @@ export const App: React.FC = () => {
         {/* Main Workspace Canvas — Calm Centered Reading Width */}
         <main
           className={`flex-1 w-full mx-auto px-4 sm:px-8 space-y-5 ${
-            nav === 'quickstart' ? 'max-w-[1080px] pt-1 pb-6' : 'max-w-[1200px] pt-6 pb-14'
+            nav === 'quickstart'
+              ? 'max-w-[1080px] pt-1 pb-6'
+              : nav === 'endpoints'
+                ? 'max-w-[1040px] pt-2 pb-10'
+                : 'max-w-[1200px] pt-6 pb-14'
           }`}
         >
           {/* Toast Notification (aria-live polite) */}
