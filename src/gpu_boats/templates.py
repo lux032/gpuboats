@@ -66,8 +66,13 @@ class LoadedTemplate:
 
     def render_env_vars(self, params: dict[str, Any], timeout_seconds: int) -> dict[str, str]:
         env: dict[str, str] = {"GPUBOATS_TIMEOUT_SECONDS": str(timeout_seconds)}
+        reserved_keys = {"GPUBOATS_TIMEOUT_SECONDS", "GPUBOATS_WORKDIR"}
         for k, v in params.items():
             key = f"GPUBOATS_{k.upper()}"
+            if key in reserved_keys or k.upper().startswith("PYTHON"):
+                raise TemplateValidationError(
+                    f"Template parameter '{k}' maps to reserved environment key '{key}'"
+                )
             if isinstance(v, bool):
                 env[key] = "true" if v else "false"
             elif v is not None:

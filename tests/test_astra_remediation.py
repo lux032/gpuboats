@@ -378,12 +378,13 @@ async def test_p1_02_p2_06_cancel_job_and_stop_runtime_rbac(tmp_path: Path) -> N
             assert r_adm_job.status_code == 202
             adm_job_id = r_adm_job.json()["id"]
 
-            # P1-02: templates:run API key CANNOT cancel another principal's job -> 403
+            # P1-02: templates:run API key lacks jobs:write -> 403 FORBIDDEN_SCOPE
             r_deny = await adm_c.post(
                 f"/api/v1/jobs/{adm_job_id}/cancel",
                 headers={"Authorization": f"Bearer {tpl_key}"},
             )
             assert r_deny.status_code == 403
+            assert r_deny.json()["error_code"] == "FORBIDDEN"
 
             # jobs:write-only API key CAN cancel, but response MUST redact script_content
             r_cancel = await adm_c.post(
@@ -395,6 +396,35 @@ async def test_p1_02_p2_06_cancel_job_and_stop_runtime_rbac(tmp_path: Path) -> N
             assert r_cancel.json()["payload"]["script_content"] == "[REDACTED]"
 
             # P2-06: member CAN stop their OWN runtime, but CANNOT stop admin's runtime
+            r_adm_job2 = await adm_c.post(
+                "/api/v1/jobs",
+                headers=adm_h,
+                json={
+                    "account_id": "acc-rbac",
+                    "idempotency_key": "adm-rt-job-2",
+                    "accelerator": "CPU",
+                    "script_content": "print('admin')\n",
+                },
+            )
+            assert r_adm_job2.status_code == 202
+            adm_job2_id = r_adm_job2.json()["id"]
+            claimed_adm = await app.state.storage.claim_next_job("w1", lease_ttl_ms=60_000)
+            assert claimed_adm is not None and claimed_adm.id == adm_job2_id
+            rt_adm = await app.state.storage.write_ahead_runtime(
+                account_id="acc-rbac",
+                job_id=adm_job2_id,
+                attempt_token="boats-adm-rt-1",
+                worker_id="w1",
+                lease_epoch=claimed_adm.lease_epoch,
+                accelerator="CPU",
+                provider_mode="mock",
+            )
+            r_stop_adm = await mem_c.post(
+                f"/api/v1/runtimes/{rt_adm.id}/stop",
+                headers={"X-CSRF-Token": mem_csrf},
+            )
+            assert r_stop_adm.status_code == 403
+
             r_mem_job = await mem_c.post(
                 "/api/v1/templates/gpu-smoke-test/run",
                 headers={"X-CSRF-Token": mem_csrf},
@@ -1206,14 +1236,27 @@ def test_p2_15_p2_17_p2_18_p2_19_and_sdk_contract(
     ts = int(time.time())
     body = b'{"event_type":"job.succeeded"}'
     sig = sign_webhook_payload(secret, ts, body)
+    expired_ts = ts - 400
+    expired_sig = sign_webhook_payload(secret, expired_ts, body)
+    future_ts = ts + 400
+    future_sig = sign_webhook_payload(secret, future_ts, body)
     assert mod.GpuBoatsClient.verify_webhook_signature(secret, str(ts), sig, body) is True
-    assert mod.GpuBoatsClient.verify_webhook_signature(secret, str(ts - 400), sig, body) is False
+    assert (
+        mod.GpuBoatsClient.verify_webhook_signature(secret, str(expired_ts), expired_sig, body)
+        is False
+    )
+    assert (
+        mod.GpuBoatsClient.verify_webhook_signature(secret, str(future_ts), future_sig, body)
+        is False
+    )
+    assert mod.GpuBoatsClient.verify_webhook_signature(secret, None, sig, body) is False
+    assert mod.GpuBoatsClient.verify_webhook_signature(secret, str(ts), None, body) is False
     assert (
         mod.GpuBoatsClient.verify_webhook_signature(secret, str(ts), sig, b'{"tampered":1}')
         is False
     )
 
-    # Verify context manager + bounded 503 Retry-After retry
+    # Verify context manager + bounded 503 Retry-After retry ONLY for warming/draining codes
     calls = {"n": 0}
 
     class _FakeResp:
@@ -1246,3 +1289,122 @@ def test_p2_15_p2_17_p2_18_p2_19_and_sdk_contract(
         vecs = gb.embeddings("ep-1", ["hello"])
     assert calls["n"] == 2
     assert vecs == [[0.1, 0.2]]
+
+    # Terminal 503 GPU_KILL_SWITCH_ACTIVE MUST NOT be retried
+    ks_calls = {"n": 0}
+
+    def _fake_ks_urlopen(req: Any, timeout: float = 10.0) -> _FakeResp:
+        ks_calls["n"] += 1
+        raise urlerror.HTTPError(
+            req.full_url,
+            503,
+            "Service Unavailable",
+            Message(),
+            io.BytesIO(b'{"error_code":"GPU_KILL_SWITCH_ACTIVE"}'),
+        )
+
+    monkeypatch.setattr(mod.request, "urlopen", _fake_ks_urlopen)
+    with (
+        pytest.raises(urlerror.HTTPError),
+        mod.GpuBoatsClient("https://gpu.example.com", "gb_key", max_retry_seconds=30.0) as gb,
+    ):
+        gb.embeddings("ep-1", ["hello"])
+    assert ks_calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_pi_second_opinion_hardening_regressions(tmp_path: Path) -> None:
+    from gpu_boats.models import EndpointEmbeddingsRequest
+    from gpu_boats.providers._modal_bridge import _drain_stream
+    from gpu_boats.providers._ssh_transport import map_remote_path
+    from gpu_boats.providers.kaggle import _normalize_rel_input
+    from gpu_boats.providers.runpod import _map_remote_path as rp_map_path
+    from gpu_boats.providers.ssh import _map_remote_path as ssh_map_path
+
+    # 1. './.gb_exec' & './.pgids' traversal bypass blocked across all providers
+    sess_root = str(tmp_path / "sess")
+    for bad in ("./.gb_exec/run.py", "/content/./.gb_exec/run.py", "./.pgids/1"):
+        with pytest.raises(ValueError):
+            map_remote_path(sess_root, bad)
+        with pytest.raises(ValueError):
+            ssh_map_path(sess_root, bad)
+        with pytest.raises(ValueError):
+            rp_map_path(sess_root, bad)
+        with pytest.raises(ValueError):
+            _normalize_rel_input(bad)
+    with pytest.raises(ValueError):
+        _normalize_rel_input(".gb_exec/evil.py")
+
+    # 2. Kaggle runner filters reserved env keys and enforces PYTHONSAFEPATH='1' AFTER update
+    runner = _build_runner_script(
+        "print('ok')", "", {"PYTHONSAFEPATH": "0", "MY_PARAM": "hello"}
+    )
+    assert '"PYTHONSAFEPATH"' not in runner
+    assert runner.index("run_env.update(") < runner.index("run_env['PYTHONSAFEPATH'] = '1'")
+
+    # 3. Modal _drain_stream caps > 1 MiB output safely
+    chunks: list[str] = []
+    st: dict[str, Any] = {"truncated": False}
+    _drain_stream(["X" * 600_000, "Y" * 600_000], chunks, st)
+    assert st["truncated"] is True
+    assert len("".join(chunks)) == 1_048_576
+
+    # 4. AutoDL short empty page while total=100 fails closed
+    vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "run")
+    vault.save_account_secret_json(
+        "acc-ad-short",
+        "autodl",
+        {
+            "api_token": "tok_secret_1234567890",
+            "ssh_private_key_pem": ensure_runpod_ssh_keypair({})["ssh_private_key_pem"],
+        },
+    )
+    ad_short = AutoDLProvider(
+        vault,
+        tmp_path / "logs",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, json={"code": "Success", "data": {"list": [], "total": 100}}
+            )
+        ),
+    )
+    with pytest.raises(RuntimeError, match="pagination truncated"):
+        await ad_short.list_sessions("acc-ad-short")
+
+    # 5. Embedding request input bounds & global 413 JSON body limit + staged upload pruning
+    with pytest.raises(ValueError):
+        EndpointEmbeddingsRequest(input="A" * 40_000)
+
+    admin_key = "gb_pi_hardening_admin_secret_key_for_tests"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        adm_h = {"Authorization": f"Bearer {admin_key}"}
+        async with AsyncClient(transport=transport, base_url=_LOCAL_URL) as client:
+            r_big = await client.post(
+                "/api/v1/jobs",
+                headers={**adm_h, "Content-Type": "application/json"},
+                content=b'{"x":"' + b"A" * 2_200_000 + b'"}',
+            )
+            assert r_big.status_code == 413
+            assert r_big.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+
+            # Verify staged upload TTL pruning removes expired rows
+            rec = await app.state.storage.create_staged_upload(
+                filename="exp.txt",
+                rel_path="_staged/exp.txt",
+                size_bytes=10,
+                sha256="0" * 64,
+                ttl_seconds=60,
+            )
+            pruned = await app.state.storage.prune_expired_staged_uploads(
+                now=rec.created_at + 120_000
+            )
+            assert "_staged/exp.txt" in pruned
+            assert await app.state.storage.get_staged_upload(rec.id) is None

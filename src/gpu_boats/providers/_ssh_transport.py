@@ -118,7 +118,7 @@ def map_remote_path(
         rel = rel[len("/content/") :]
     rel = rel.lstrip("/")
     parts = [p for p in rel.split("/") if p]
-    if not parts or ".." in parts or "\x00" in rel:
+    if not parts or any(p in {".", ".."} for p in parts) or "\x00" in rel:
         raise ValueError(f"Invalid remote file path: {remote_path!r}")
     if not allow_exec_dir and parts[0] in {".gb_exec", ".pgids"}:
         raise ValueError(f"Reserved internal directory in remote path: {remote_path!r}")

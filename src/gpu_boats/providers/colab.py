@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -22,6 +23,19 @@ from gpu_boats.providers.parsers import (
     parse_whoami,
 )
 from gpu_boats.security import CredentialVault, LogSanitizer
+
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_BLOCKED_EXEC_ENV_KEYS = frozenset(
+    {
+        "GPUBOATS_WORKDIR",
+        "PYTHONSAFEPATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    }
+)
 
 
 class ColabProviderError(RuntimeError):
@@ -58,11 +72,12 @@ class ColabProvider:
         job_id: str | None = None,
         cmd_timeout: float = 120.0,
         cancel_event: asyncio.Event | None = None,
+        extra_secrets: list[str] | None = None,
     ) -> ExecResult:
         exe = shutil.which(self.colab_bin) or self.colab_bin
         self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.log_dir, 0o700)
-        sanitizer = LogSanitizer()
+        sanitizer = LogSanitizer(extra_secrets or None)
 
         async with self.vault.isolated_env(account_id) as (_run_dir, env):
             return await run_sanitized_subprocess(
@@ -166,14 +181,22 @@ class ColabProvider:
             "--timeout",
             str(float(timeout_seconds)),
         ]
+        secret_vals: list[str] = []
         for k, v in (env_vars or {}).items():
+            if not _SAFE_ENV_KEY_RE.match(k):
+                raise ValueError(f"Unsafe environment variable key for Colab: {k!r}")
+            if k in _BLOCKED_EXEC_ENV_KEYS:
+                continue
             args.extend(["--env", f"{k}={v}"])
+            if len(v) >= 8:
+                secret_vals.append(v)
         return await self._run_cli(
             account_id,
             args,
             job_id=job_id,
             cmd_timeout=float(timeout_seconds + 30),
             cancel_event=cancel_event,
+            extra_secrets=secret_vals,
         )
 
     async def download(

@@ -121,6 +121,12 @@ class Scheduler:
                 now_mono = time.monotonic()
                 if now_mono - self._last_auth_prune_monotonic >= 300.0:
                     await self.storage.prune_auth_tables()
+                    expired_staged = await self.storage.prune_expired_staged_uploads()
+                    for rel_path in expired_staged:
+                        try:
+                            await self.artifact_store.delete(rel_path)
+                        except Exception:
+                            logger.debug("Failed to delete expired staged upload %s", rel_path)
                     self._last_auth_prune_monotonic = now_mono
             except asyncio.CancelledError:
                 raise

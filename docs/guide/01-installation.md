@@ -60,7 +60,7 @@ GPU_BOATS_ARTIFACT_BACKEND=local
 
 > [!WARNING]
 > **两个最容易踩坑的配置项**：
-> 1. **`GPU_BOATS_ALLOWED_ORIGINS` 必须与浏览器实际访问的 `https://<域名>` 完全一致**（含协议与非标准端口），否则登录或点击按钮会返回 `403 CSRF Origin mismatch`。
+> 1. **`GPU_BOATS_ALLOWED_ORIGINS` 必须与浏览器实际访问的 `https://<域名>` 完全一致**（含协议与非标准端口），否则登录或点击按钮会返回 `403 CSRF_FAILED`（`Origin header does not match allowed application origin`）。
 > 2. **`GPU_BOATS_COOKIE_SECURE` 的合法枚举值仅为 `always` / `auto` / `never`**（不要填 `true`/`false`），公网 HTTPS 部署请保持 `always`。
 
 ### 第 2 步：构建并启动服务

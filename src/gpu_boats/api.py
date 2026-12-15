@@ -432,6 +432,67 @@ def require_scope(scope: str | None = None, *, allow_multipart: bool = False) ->
     return Depends(_dep)
 
 
+def require_any_scope(*scopes: str, allow_multipart: bool = False) -> Any:
+    """Require authentication with AT LEAST ONE of the given scopes."""
+
+    async def _dep(
+        request: Request,
+        services: Annotated[ControlPlaneServices, Depends(get_services)],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> AuthPrincipal:
+        if authorization is not None:
+            if not authorization.lower().startswith("bearer "):
+                raise ServiceError(
+                    "UNAUTHORIZED",
+                    "Unsupported Authorization scheme; expected Bearer API key",
+                    status_code=401,
+                )
+            token = authorization[7:].strip()
+            if not token:
+                raise ServiceError("UNAUTHORIZED", "Missing Bearer API key", status_code=401)
+            principal = await services.authenticate_api_key_principal(token, required_scope=None)
+            if not any(principal.has_scope(s) for s in scopes):
+                raise ServiceError(
+                    "FORBIDDEN",
+                    f"API key lacks required scope ({' or '.join(scopes)})",
+                    status_code=403,
+                )
+            return principal
+
+        raw_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if not raw_cookie:
+            raise ServiceError("UNAUTHORIZED", "Authentication required", status_code=401)
+
+        principal = await services.authenticate_session(raw_cookie, required_scope=None)
+        if not any(principal.has_scope(s) for s in scopes):
+            raise ServiceError(
+                "FORBIDDEN",
+                f"Account lacks required scope ({' or '.join(scopes)})",
+                status_code=403,
+            )
+
+        if request.method.upper() in _WRITE_METHODS:
+            csrf_hdr = request.headers.get("x-csrf-token")
+            if (
+                not csrf_hdr
+                or not principal.csrf_token
+                or not hmac.compare_digest(csrf_hdr, principal.csrf_token)
+            ):
+                raise ServiceError(
+                    "CSRF_FAILED", "Missing or invalid X-CSRF-Token header", status_code=403
+                )
+            _ip, is_https, _loopback, peer_trusted = _extract_client_context(request, services)
+            _verify_origin_and_fetch_site(
+                request, services, is_https=is_https, peer_trusted=peer_trusted
+            )
+            if not allow_multipart:
+                _require_json_content_type(request, allow_empty_body=True)
+
+        return principal
+
+    return Depends(_dep)
+
+
 def require_web_session(*, verify_csrf: bool = False) -> Any:
     async def _dep(
         request: Request,
@@ -764,11 +825,14 @@ async def create_user(
 
 @router.patch("/api/v1/users/{user_id}", response_model=UserRecord)
 async def update_user(
+    request: Request,
     user_id: str,
     req: UpdateUserRequest,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("admin")],
 ) -> UserRecord:
+    _ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+    _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
     return await services.update_user(user_id, req)
 
 
@@ -810,10 +874,13 @@ async def list_providers(
 
 @router.post("/api/v1/api-keys", response_model=CreateApiKeyResponse, status_code=201)
 async def create_api_key(
+    request: Request,
     req: CreateApiKeyRequest,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("admin")],
 ) -> CreateApiKeyResponse:
+    _ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+    _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
     return await services.create_api_key(req)
 
 
@@ -1219,10 +1286,13 @@ async def list_webhooks(
 
 @router.post("/api/v1/webhooks", response_model=CreateWebhookResponse, status_code=201)
 async def create_webhook(
+    request: Request,
     req: CreateWebhookRequest,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("webhooks:manage")],
 ) -> CreateWebhookResponse:
+    _ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+    _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
     return await services.create_webhook(req)
 
 
@@ -1290,7 +1360,7 @@ async def delete_endpoint(
 async def wake_endpoint(
     endpoint_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
-    _auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
+    _auth: Annotated[AuthPrincipal, require_any_scope("endpoints:invoke", "endpoints:manage")],
 ) -> ModelEndpointRecord:
     return await services.wake_endpoint(endpoint_id)
 

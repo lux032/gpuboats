@@ -15,6 +15,7 @@ import os
 import secrets
 import signal
 import sys
+import threading
 from typing import Any, NoReturn
 
 
@@ -151,6 +152,26 @@ _BLOCKED_EXEC_ENV_KEYS = frozenset(
 )
 
 
+_MAX_STREAM_CAPTURE_CHARS = 1_048_576  # 1 MiB per stream -> well under 4 MiB bridge JSON cap
+
+
+def _drain_stream(stream: Any, dest: list[str], state: dict[str, Any]) -> None:
+    total = 0
+    for line in stream:
+        text = str(line)
+        if total < _MAX_STREAM_CAPTURE_CHARS:
+            remaining = _MAX_STREAM_CAPTURE_CHARS - total
+            if len(text) <= remaining:
+                dest.append(text)
+                total += len(text)
+            else:
+                dest.append(text[:remaining])
+                total = _MAX_STREAM_CAPTURE_CHARS
+                state["truncated"] = True
+        else:
+            state["truncated"] = True
+
+
 def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
     sb = modal.Sandbox.from_id(str(req["sandbox_id"]))
     session_dir = str(req["session_dir"])
@@ -186,19 +207,34 @@ def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
         )
         out_chunks: list[str] = []
         err_chunks: list[str] = []
-        for line in proc.stdout:
-            out_chunks.append(line)
-        for line in proc.stderr:
-            err_chunks.append(line)
+        out_state: dict[str, Any] = {"truncated": False}
+        err_state: dict[str, Any] = {"truncated": False}
+        t_out = threading.Thread(
+            target=_drain_stream, args=(proc.stdout, out_chunks, out_state), daemon=True
+        )
+        t_err = threading.Thread(
+            target=_drain_stream, args=(proc.stderr, err_chunks, err_state), daemon=True
+        )
+        t_out.start()
+        t_err.start()
         rc = int(proc.wait())
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
     finally:
         with contextlib.suppress(Exception):
             sb.filesystem.remove(remote_script)
+    stdout_text = "".join(out_chunks)
+    stderr_text = "".join(err_chunks)
+    if out_state["truncated"]:
+        stdout_text += "\n...[TRUNCATED BY GPU.BOATS MODAL BRIDGE]...\n"
+    if err_state["truncated"]:
+        stderr_text += "\n...[TRUNCATED BY GPU.BOATS MODAL BRIDGE]...\n"
     return {
         "ok": True,
         "returncode": rc,
-        "stdout": "".join(out_chunks),
-        "stderr": "".join(err_chunks),
+        "stdout": stdout_text,
+        "stderr": stderr_text,
+        "truncated": bool(out_state["truncated"] or err_state["truncated"]),
     }
 
 

@@ -1651,6 +1651,25 @@ class ControlPlaneServices:
             or "\n" in filename
         ):
             raise ServiceError("INVALID_FILENAME", "Invalid upload filename", status_code=400)
+        # Enforce bounded staged upload quotas so members cannot exhaust disk (Shard 1 P1-2)
+        owner_id = principal.user_id if principal is not None else None
+        max_user_bytes = self.settings.max_artifact_bytes * 10
+        max_global_bytes = self.settings.max_artifact_bytes * 40
+        if owner_id is not None:
+            u_cnt, u_bytes = await self.storage.get_staged_upload_usage(owner_user_id=owner_id)
+            if u_cnt >= 50 or u_bytes + len(data) > max_user_bytes:
+                raise ServiceError(
+                    "UPLOAD_QUOTA_EXCEEDED",
+                    "User staged upload quota exceeded; wait for expired uploads to clear",
+                    status_code=413,
+                )
+        g_cnt, g_bytes = await self.storage.get_staged_upload_usage()
+        if g_cnt >= 200 or g_bytes + len(data) > max_global_bytes:
+            raise ServiceError(
+                "UPLOAD_QUOTA_EXCEEDED",
+                "Global staged upload storage quota exceeded",
+                status_code=413,
+            )
         rel_path = f"_staged/{secrets.token_hex(12)}_{filename}"
         try:
             size_bytes, digest = await self.artifact_store.put_bytes(rel_path, data)

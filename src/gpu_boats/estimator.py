@@ -46,14 +46,6 @@ class AcceleratorSpec:
     supports_bf16: bool
 
 
-ACCELERATOR_SPECS: tuple[AcceleratorSpec, ...] = (
-    AcceleratorSpec("T4", 16.0, 1.96, supports_fp8=False, supports_bf16=False),
-    AcceleratorSpec("L4", 24.0, 4.82, supports_fp8=True, supports_bf16=True),
-    AcceleratorSpec("A100", 40.0, 11.77, supports_fp8=False, supports_bf16=True),
-    AcceleratorSpec("G4", 96.0, 10.50, supports_fp8=True, supports_bf16=True),
-    AcceleratorSpec("H100", 80.0, 22.00, supports_fp8=True, supports_bf16=True),
-)
-
 # Single Source of Truth CU rate registry shared by estimator, templates, jobs, and endpoints.
 ESTIMATED_CU_PER_HOUR: dict[str, float] = {
     "CPU": 0.10,
@@ -76,6 +68,24 @@ ESTIMATED_CU_PER_HOUR: dict[str, float] = {
     "TPU_V5E8": 10.00,
     "TPU_V6E8": 16.00,
 }
+
+ACCELERATOR_SPECS: tuple[AcceleratorSpec, ...] = (
+    AcceleratorSpec(
+        "T4", 16.0, ESTIMATED_CU_PER_HOUR["T4"], supports_fp8=False, supports_bf16=False
+    ),
+    AcceleratorSpec(
+        "L4", 24.0, ESTIMATED_CU_PER_HOUR["L4"], supports_fp8=True, supports_bf16=True
+    ),
+    AcceleratorSpec(
+        "A100", 40.0, ESTIMATED_CU_PER_HOUR["A100"], supports_fp8=False, supports_bf16=True
+    ),
+    AcceleratorSpec(
+        "G4", 96.0, ESTIMATED_CU_PER_HOUR["G4"], supports_fp8=True, supports_bf16=True
+    ),
+    AcceleratorSpec(
+        "H100", 80.0, ESTIMATED_CU_PER_HOUR["H100"], supports_fp8=True, supports_bf16=True
+    ),
+)
 
 _NO_FP8_ACCELERATORS: frozenset[str] = frozenset(
     {

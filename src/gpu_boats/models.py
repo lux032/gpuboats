@@ -435,9 +435,27 @@ class CreateEndpointRequest(BaseModel):
 
 class EndpointEmbeddingsRequest(BaseModel):
     input: str | list[str]
-    model: str | None = None
+    model: str | None = Field(default=None, max_length=200)
     normalize: bool = True
     wait: bool = True
+
+    @field_validator("input")
+    @classmethod
+    def _validate_input_bounds(cls, v: str | list[str]) -> str | list[str]:
+        if isinstance(v, str):
+            if not v or len(v) > 32_768:
+                raise ValueError("input string length must be between 1 and 32768 characters")
+            return v
+        if not (1 <= len(v) <= 256):
+            raise ValueError("input list must contain between 1 and 256 texts")
+        total = 0
+        for item in v:
+            if len(item) > 16_384:
+                raise ValueError("each embedding input text must be at most 16384 characters")
+            total += len(item)
+            if total > 524_288:
+                raise ValueError("total embedding input characters must not exceed 524288")
+        return v
 
 
 class EndpointEmbeddingItem(BaseModel):
@@ -459,6 +477,18 @@ class EndpointRerankRequest(BaseModel):
     top_n: int | None = Field(default=None, ge=1, le=256)
     return_documents: bool = False
     wait: bool = True
+
+    @field_validator("documents")
+    @classmethod
+    def _validate_documents_bounds(cls, v: list[str]) -> list[str]:
+        total = 0
+        for doc in v:
+            if len(doc) > 32_768:
+                raise ValueError("each rerank document must be at most 32768 characters")
+            total += len(doc)
+            if total > 1_048_576:
+                raise ValueError("total rerank document characters must not exceed 1048576")
+        return v
 
 
 class EndpointRerankResult(BaseModel):

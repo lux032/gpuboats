@@ -71,6 +71,19 @@ def validate_kaggle_credentials(raw: dict[str, Any]) -> KaggleConfig:
     )
 
 
+_BLOCKED_EXEC_ENV_KEYS = frozenset(
+    {
+        "GPUBOATS_WORKDIR",
+        "PYTHONSAFEPATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    }
+)
+
+
 def _normalize_rel_input(remote_path: str) -> str:
     rel = remote_path.strip()
     if rel.startswith("/content/"):
@@ -83,6 +96,8 @@ def _normalize_rel_input(remote_path: str) -> str:
     parts = [p for p in rel.split("/") if p]
     if not parts or any(p in {".", ".."} for p in parts):
         raise ValueError(f"Invalid Kaggle relative path: {remote_path!r}")
+    if parts[0] in {".gb_exec", ".pgids"}:
+        raise ValueError(f"Reserved internal directory in Kaggle path: {remote_path!r}")
     return "/".join(parts)
 
 
@@ -96,6 +111,8 @@ def _build_runner_script(
     for k, v in env_vars.items():
         if not _SAFE_ENV_KEY_RE.match(k):
             raise ValueError(f"Unsafe environment variable key for Kaggle: {k!r}")
+        if k in _BLOCKED_EXEC_ENV_KEYS:
+            continue
         safe_env[k] = v
 
     lines = [
@@ -157,9 +174,9 @@ def _build_runner_script(
         "script_file = EXEC_DIR / '_gpuboats_user_script.py'",
         "script_file.write_text(USER_SCRIPT, encoding='utf-8')",
         "run_env = os.environ.copy()",
+        f"run_env.update({json.dumps(safe_env)})",
         "run_env['GPUBOATS_WORKDIR'] = str(WORKDIR)",
         "run_env['PYTHONSAFEPATH'] = '1'",
-        f"run_env.update({json.dumps(safe_env)})",
         "proc = subprocess.run(",
         "    [sys.executable, '-u', str(script_file)], env=run_env, cwd=str(WORKDIR)",
         ")",
@@ -328,6 +345,7 @@ class KaggleProvider:
         page_size = 50
         max_pages = 20
         rows: list[dict[str, str]] = []
+        completed = False
         for page in range(1, max_pages + 1):
             res = await self._run_cli(
                 account_id,
@@ -347,12 +365,36 @@ class KaggleProvider:
                 raise RuntimeError(
                     f"Kaggle kernels list failed (rc={res.returncode}): {res.stderr[:300]}"
                 )
-            reader = list(csv.DictReader(io.StringIO(res.stdout)))
-            if not reader:
+            raw_csv = res.stdout.strip()
+            if raw_csv.lower() == "no kernels found":
+                completed = True
                 break
-            rows.extend(reader)
-            if len(reader) < page_size:
+            if not raw_csv:
+                if page == 1:
+                    raise RuntimeError(
+                        "Kaggle kernels list returned empty output without CSV header"
+                    )
+                completed = True
                 break
+            csv_reader = csv.DictReader(io.StringIO(raw_csv))
+            fieldnames = [f.strip() for f in (csv_reader.fieldnames or []) if f]
+            if "ref" not in fieldnames:
+                raise RuntimeError(
+                    f"Kaggle kernels list CSV missing 'ref' column (headers={fieldnames!r})"
+                )
+            page_rows = list(csv_reader)
+            if not page_rows:
+                completed = True
+                break
+            rows.extend(page_rows)
+            if len(page_rows) < page_size:
+                completed = True
+                break
+        if not completed:
+            raise RuntimeError(
+                f"Kaggle kernels list pagination truncated after {max_pages} pages "
+                f"({len(rows)} rows fetched)"
+            )
 
         sessions: list[RemoteSession] = []
         seen_refs: set[str] = set()

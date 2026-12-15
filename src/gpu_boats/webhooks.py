@@ -8,10 +8,13 @@ import hmac
 import importlib.metadata
 import ipaddress
 import json
+import logging
 import secrets
 import socket
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -37,6 +40,9 @@ _AWS_IMDS_V6 = ipaddress.ip_network("fd00:ec2::254/128")
 _CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
 _DNS_TIMEOUT_SECONDS = 5.0
 _MAX_CONCURRENT_WEBHOOKS = 8
+# Dedicated small DNS executor so slow/blackhole webhook domains never starve default to_thread
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gb-webhook-dns")
+logger = logging.getLogger(__name__)
 
 
 def _package_version() -> str:
@@ -51,7 +57,10 @@ class WebhookValidationError(ValueError):
 
 
 def _check_ip_allowed(ip_str: str, *, allow_private: bool) -> None:
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(ip_str)
+    try:
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(ip_str)
+    except ValueError as exc:
+        raise WebhookValidationError(f"Invalid webhook target IP address: {ip_str!r}") from exc
     # Normalize IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254 / ::ffff:127.0.0.1)
     # before evaluating metadata/private rules so IPv6 wrapping can never bypass SSRF guards.
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -134,10 +143,14 @@ def validate_webhook_url(url: str, *, allow_private: bool = False) -> tuple[str,
 async def validate_webhook_url_async(
     url: str, *, allow_private: bool = False
 ) -> tuple[str, list[str]]:
-    """Non-blocking SSRF + bounded-timeout DNS validation off the event loop (P2-16)."""
+    """Non-blocking SSRF + bounded-timeout DNS validation on dedicated executor."""
+    loop = asyncio.get_running_loop()
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(validate_webhook_url, url, allow_private=allow_private),
+            loop.run_in_executor(
+                _DNS_EXECUTOR,
+                partial(validate_webhook_url, url, allow_private=allow_private),
+            ),
             timeout=_DNS_TIMEOUT_SECONDS,
         )
     except TimeoutError as exc:
@@ -277,57 +290,59 @@ class WebhookDispatcher:
         last_err_class: str | None = None
 
         for attempt in range(1, max_attempts + 1):
-            try:
-                norm_url, ips = await validate_webhook_url_async(
-                    webhook.url, allow_private=self.settings.allow_private_webhooks
+            async with self._delivery_sem:
+                try:
+                    norm_url, ips = await validate_webhook_url_async(
+                        webhook.url, allow_private=self.settings.allow_private_webhooks
+                    )
+                except WebhookValidationError:
+                    last_err_class = "ssrf_blocked"
+                    return False, None, last_err_class, attempt
+
+                pinned_ip = ips[0]
+                pinned_url, host_header, sni_host = _build_pinned_request_url(norm_url, pinned_ip)
+                ts = int(time.time())
+                sig = sign_webhook_payload(secret, ts, body_bytes)
+                headers = {
+                    "Content-Type": "application/json",
+                    "User-Agent": f"GPU.Boats-Webhook/{_package_version()}",
+                    "Host": host_header,
+                    "X-GpuBoats-Event": event_type,
+                    "X-GpuBoats-Timestamp": str(ts),
+                    "X-GpuBoats-Signature": sig,
+                }
+                extensions = (
+                    {"sni_hostname": sni_host} if norm_url.startswith("https://") else None
                 )
-            except WebhookValidationError:
-                last_err_class = "ssrf_blocked"
-                return False, None, last_err_class, attempt
 
-            pinned_ip = ips[0]
-            pinned_url, host_header, sni_host = _build_pinned_request_url(norm_url, pinned_ip)
-            ts = int(time.time())
-            sig = sign_webhook_payload(secret, ts, body_bytes)
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": f"GPU.Boats-Webhook/{_package_version()}",
-                "Host": host_header,
-                "X-GpuBoats-Event": event_type,
-                "X-GpuBoats-Timestamp": str(ts),
-                "X-GpuBoats-Signature": sig,
-            }
-            extensions = {"sni_hostname": sni_host} if norm_url.startswith("https://") else None
-
-            try:
-                async with (
-                    self._delivery_sem,
-                    httpx.AsyncClient(
-                        follow_redirects=False,
-                        timeout=self.settings.webhook_timeout_seconds,
-                    ) as client,
-                    client.stream(
-                        "POST",
-                        pinned_url,
-                        content=body_bytes,
-                        headers=headers,
-                        extensions=extensions,
-                    ) as resp,
-                ):
-                    # Stream response headers only; never buffer unbounded response bodies (P2-16)
-                    last_status = resp.status_code
-                    if 200 <= resp.status_code < 300:
-                        return True, resp.status_code, None, attempt
-                    if 300 <= resp.status_code < 400:
-                        last_err_class = "redirect_blocked"
-                        return False, resp.status_code, last_err_class, attempt
-                    last_err_class = f"http_{resp.status_code}"
-                    if 400 <= resp.status_code < 500:
-                        return False, resp.status_code, last_err_class, attempt
-            except httpx.TimeoutException:
-                last_err_class = "timeout"
-            except httpx.HTTPError:
-                last_err_class = "network_error"
+                try:
+                    async with (
+                        httpx.AsyncClient(
+                            follow_redirects=False,
+                            timeout=self.settings.webhook_timeout_seconds,
+                        ) as client,
+                        client.stream(
+                            "POST",
+                            pinned_url,
+                            content=body_bytes,
+                            headers=headers,
+                            extensions=extensions,
+                        ) as resp,
+                    ):
+                        # Stream response headers only; never buffer unbounded response bodies
+                        last_status = resp.status_code
+                        if 200 <= resp.status_code < 300:
+                            return True, resp.status_code, None, attempt
+                        if 300 <= resp.status_code < 400:
+                            last_err_class = "redirect_blocked"
+                            return False, resp.status_code, last_err_class, attempt
+                        last_err_class = f"http_{resp.status_code}"
+                        if 400 <= resp.status_code < 500:
+                            return False, resp.status_code, last_err_class, attempt
+                except httpx.TimeoutException:
+                    last_err_class = "timeout"
+                except httpx.HTTPError:
+                    last_err_class = "network_error"
 
             if attempt < max_attempts:
                 await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
@@ -363,12 +378,19 @@ class WebhookDispatcher:
             error_class=err_class,
         )
 
+    def _on_bg_task_done(self, task: asyncio.Task[None]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("Webhook background fanout failed: %s", exc)
+
     def dispatch_job_event(self, job: JobRecord, event_type: str) -> None:
         """Schedule non-blocking webhook fan-out for a terminal job event."""
         payload = build_job_event_payload(job, event_type)
         task = asyncio.create_task(self._fanout(event_type, payload))
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
 
     def dispatch_endpoint_event(
         self, ep: ModelEndpointRecord, event_type: str = "endpoint.state_changed"
@@ -377,14 +399,12 @@ class WebhookDispatcher:
         payload = build_endpoint_event_payload(ep, event_type)
         task = asyncio.create_task(self._fanout(event_type, payload))
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
 
-    async def _fanout(self, event_type: str, payload: dict[str, Any]) -> None:
-        webhooks = await self.storage.list_webhooks()
-        payload_json = json.dumps(payload, ensure_ascii=False)
-        for wh in webhooks:
-            if not wh.enabled or event_type not in wh.events:
-                continue
+    async def _deliver_and_record(
+        self, wh: WebhookRecord, event_type: str, payload: dict[str, Any], payload_json: str
+    ) -> None:
+        try:
             ok, http_status, err_class, attempts = await self._deliver_once(
                 wh, event_type, payload, max_attempts=3
             )
@@ -398,3 +418,21 @@ class WebhookDispatcher:
                 error_message=err_class,
                 delivered_at=now_ms() if ok else None,
             )
+        except Exception:
+            logger.exception("Unexpected error recording webhook delivery for %s", wh.id)
+
+    async def _fanout(self, event_type: str, payload: dict[str, Any]) -> None:
+        try:
+            webhooks = await self.storage.list_webhooks()
+            payload_json = json.dumps(payload, ensure_ascii=False)
+            targets = [wh for wh in webhooks if wh.enabled and event_type in wh.events]
+            if targets:
+                await asyncio.gather(
+                    *(
+                        self._deliver_and_record(wh, event_type, payload, payload_json)
+                        for wh in targets
+                    ),
+                    return_exceptions=True,
+                )
+        except Exception:
+            logger.exception("Webhook fanout failed for event %s", event_type)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -41,6 +43,89 @@ def _app_version() -> str:
         return importlib.metadata.version("gpu-boats")
     except importlib.metadata.PackageNotFoundError:
         return "0.2.1"
+
+
+class _BodyTooLargeError(Exception):
+    """Internal sentinel raised by _BodySizeLimitMiddleware when streaming body exceeds cap."""
+
+
+class _BodySizeLimitMiddleware:
+    """Pure-ASGI request body cap preventing unbounded JSON/multipart buffering (Shard 1 P1-2/3)."""
+
+    def __init__(self, app: Any, *, max_json_bytes: int, max_upload_bytes: int) -> None:
+        self.app = app
+        self.max_json_bytes = max_json_bytes
+        self.max_upload_bytes = max_upload_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path", ""))
+        if not path.startswith("/api/v1/"):
+            await self.app(scope, receive, send)
+            return
+        is_upload = (
+            path == "/api/v1/uploads"
+            or path.endswith("/artifacts")
+            or path.endswith("/checkpoints")
+        )
+        limit = self.max_upload_bytes if is_upload else self.max_json_bytes
+
+        # Fast-reject via Content-Length before Starlette parses JSON or spools multipart to disk
+        for raw_name, raw_val in scope.get("headers") or ():
+            if raw_name.lower() == b"content-length":
+                try:
+                    if int(raw_val.decode("ascii")) > limit:
+                        await self._send_413(send, limit)
+                        return
+                except ValueError:
+                    break
+
+        received = 0
+        response_started = False
+
+        async def _limited_receive() -> dict[str, Any]:
+            nonlocal received
+            msg: dict[str, Any] = await receive()
+            if msg.get("type") == "http.request":
+                chunk = msg.get("body") or b""
+                received += len(chunk)
+                if received > limit:
+                    raise _BodyTooLargeError
+            return msg
+
+        async def _tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, _limited_receive, _tracking_send)
+        except _BodyTooLargeError:
+            if not response_started:
+                await self._send_413(send, limit)
+
+    @staticmethod
+    async def _send_413(send: Any, limit: int) -> None:
+        body = json.dumps(
+            {
+                "error_code": "PAYLOAD_TOO_LARGE",
+                "message": f"Request body exceeds maximum allowed size of {limit} bytes",
+            }
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
 
 
 def create_app(
@@ -207,6 +292,11 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="GPU.Boats Control Plane", version=_app_version(), lifespan=lifespan
+    )
+    fastapi_app.add_middleware(
+        _BodySizeLimitMiddleware,
+        max_json_bytes=2_097_152,
+        max_upload_bytes=cfg.max_artifact_bytes + 1_048_576,
     )
     fastapi_app.add_exception_handler(ServiceError, service_error_handler)
     fastapi_app.add_exception_handler(RequestValidationError, request_validation_error_handler)

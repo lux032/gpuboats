@@ -54,7 +54,7 @@ def test_env_redaction_api_key_revoke_monthly_budget_and_staged_upload(tmp_path:
     )
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         hdr = {"Authorization": f"Bearer {admin_key}"}
 
         # 1. API Key list & revoke
@@ -155,7 +155,7 @@ def test_env_redaction_api_key_revoke_monthly_budget_and_staged_upload(tmp_path:
 
     # Restart app with same bootstrap_api_key -> must NOT resurrect revoked key
     app2 = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
-    with TestClient(app2) as client2:
+    with TestClient(app2, base_url="https://testserver") as client2:
         r_revoked = client2.get("/api/v1/jobs", headers={"Authorization": f"Bearer {admin_key}"})
         assert r_revoked.status_code == 401
 

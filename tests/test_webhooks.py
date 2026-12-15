@@ -100,7 +100,7 @@ async def test_webhook_api_crud_and_scope_enforcement(tmp_path: Path) -> None:
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="https://test") as client:
             admin_h = {"Authorization": f"Bearer {admin_key}"}
 
             # Create a scoped key WITHOUT webhooks:manage

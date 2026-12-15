@@ -457,21 +457,16 @@ export class ApiClient {
   }
 
   async logout(): Promise<void> {
-    try {
-      await this.rawFetch('/api/v1/auth/logout', { method: 'POST' });
-    } finally {
-      this.clearCsrfToken();
-    }
+    await this.rawFetch('/api/v1/auth/logout', { method: 'POST' });
+    this.clearCsrfToken();
   }
 
   async logoutAll(): Promise<{ revoked_sessions: number }> {
-    try {
-      return await this.request<{ revoked_sessions: number }>('/api/v1/auth/logout-all', {
-        method: 'POST',
-      });
-    } finally {
-      this.clearCsrfToken();
-    }
+    const res = await this.request<{ revoked_sessions: number }>('/api/v1/auth/logout-all', {
+      method: 'POST',
+    });
+    this.clearCsrfToken();
+    return res;
   }
 
   async changePassword(currentPassword: string, newPassword: string): Promise<AuthMeResponse> {

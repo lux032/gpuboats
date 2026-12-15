@@ -8,11 +8,16 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import time
 from typing import Any
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request
+
+_RETRYABLE_503_CODES = frozenset(
+    {"ENDPOINT_WARMING", "ENDPOINT_DRAINING", "ENDPOINT_NOT_READY"}
+)
 
 
 class GpuBoatsClient:
@@ -45,7 +50,11 @@ class GpuBoatsClient:
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         deadline = time.monotonic() + self.max_retry_seconds
+        first_attempt = True
         while True:
+            if not first_attempt and time.monotonic() >= deadline:
+                raise TimeoutError("GPU.Boats endpoint retry deadline exceeded")
+            first_attempt = False
             req = request.Request(  # noqa: S310
                 f"{self.base_url}{path}",
                 data=body,
@@ -59,17 +68,34 @@ class GpuBoatsClient:
                 with request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
                     return dict(json.loads(resp.read().decode("utf-8")))
             except urlerror.HTTPError as exc:
-                if exc.code != 503 or time.monotonic() >= deadline:
+                if exc.code != 503:
+                    raise
+                err_code = ""
+                try:
+                    raw_body = exc.read() if exc.fp is not None else b""
+                    parsed_err = json.loads(raw_body.decode("utf-8", errors="replace"))
+                    if isinstance(parsed_err, dict):
+                        err_code = str(parsed_err.get("error_code") or "")
+                except Exception:
+                    err_code = ""
+                if err_code not in _RETRYABLE_503_CODES:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise
                 raw_retry = exc.headers.get("Retry-After") if exc.headers else None
                 try:
                     wait_s = float(raw_retry) if raw_retry is not None else 5.0
+                    if not math.isfinite(wait_s) or wait_s < 0:
+                        wait_s = 5.0
                 except ValueError:
                     wait_s = 5.0
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                sleep_s = min(max(1.0, wait_s), remaining)
+                if sleep_s <= 0:
                     raise
-                time.sleep(min(max(1.0, wait_s), remaining))
+                time.sleep(sleep_s)
+                if time.monotonic() >= deadline:
+                    raise
 
     def embeddings(
         self,
@@ -80,8 +106,9 @@ class GpuBoatsClient:
         wait: bool = True,
     ) -> list[list[float]]:
         """Invoke an OpenAI-compatible Scale-to-Zero embedding endpoint."""
+        ep = urlparse.quote(endpoint_id, safe="")
         res = self._post_json(
-            f"/api/v1/endpoints/{endpoint_id}/embeddings",
+            f"/api/v1/endpoints/{ep}/embeddings",
             {"input": texts, "normalize": normalize, "wait": wait},
         )
         return [item["embedding"] for item in res["data"]]
@@ -97,8 +124,9 @@ class GpuBoatsClient:
         wait: bool = True,
     ) -> list[dict[str, Any]]:
         """Invoke a Cohere/Jina-compatible Scale-to-Zero rerank endpoint."""
+        ep = urlparse.quote(endpoint_id, safe="")
         res = self._post_json(
-            f"/api/v1/endpoints/{endpoint_id}/rerank",
+            f"/api/v1/endpoints/{ep}/rerank",
             {
                 "query": query,
                 "documents": documents,
@@ -119,8 +147,9 @@ class GpuBoatsClient:
         wait: bool = True,
     ) -> str:
         """Invoke an OpenAI-compatible Scale-to-Zero LLM chat endpoint (e.g. Qwen 27B/35B)."""
+        ep = urlparse.quote(endpoint_id, safe="")
         res = self._post_json(
-            f"/api/v1/endpoints/{endpoint_id}/chat/completions",
+            f"/api/v1/endpoints/{ep}/chat/completions",
             {
                 "messages": messages,
                 "max_tokens": max_tokens,
@@ -132,12 +161,20 @@ class GpuBoatsClient:
 
     @staticmethod
     def verify_webhook_signature(
-        secret: str, timestamp_header: str, signature_header: str, raw_body: bytes
+        secret: str,
+        timestamp_header: str | None,
+        signature_header: str | None,
+        raw_body: bytes,
     ) -> bool:
         """Verify X-GpuBoats-Signature (HMAC-SHA256) with 5-minute replay window."""
+        if not isinstance(timestamp_header, str) or not isinstance(signature_header, str):
+            return False
+        sig = signature_header.strip()
+        if not sig.startswith("sha256="):
+            return False
         try:
-            ts = int(timestamp_header)
-        except ValueError:
+            ts = int(timestamp_header.strip())
+        except (TypeError, ValueError):
             return False
         if abs(time.time() - ts) > 300:
             return False
@@ -146,4 +183,4 @@ class GpuBoatsClient:
             f"{ts}.".encode() + raw_body,
             hashlib.sha256,
         ).hexdigest()
-        return hmac.compare_digest(expected, signature_header)
+        return hmac.compare_digest(expected, sig)

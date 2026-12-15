@@ -120,7 +120,7 @@ uv run --no-dev gpu-boats auth reset-password \
 
 | 现象 | 常见原因 | 排查与解决方式 |
 | :--- | :--- | :--- |
-| 登录或提交表单报错 `403 CSRF Origin mismatch` | `.env` 中 `GPU_BOATS_ALLOWED_ORIGINS` 与浏览器访问地址不一致 | 将 `GPU_BOATS_ALLOWED_ORIGINS` 更新为精确的 `https://<你的域名>` 后重启容器 |
+| 登录或提交表单报错 `403 CSRF_FAILED`（Origin 不匹配） | `.env` 中 `GPU_BOATS_ALLOWED_ORIGINS` 与浏览器访问地址不一致 | 将 `GPU_BOATS_ALLOWED_ORIGINS` 更新为精确的 `https://<你的域名>` 后重启容器 |
 | 直接请求容器 `8000` 端口认证接口报 `400 HTTPS_REQUIRED` | 绕过了 Caddy 反向代理直接走明文 HTTP | 生产环境请始终通过 Caddy 的 `https://` 入口访问；本地调试可经 `ssh -L` 访问 `127.0.0.1` |
 | 容器启动报 `ValidationError: cookie_secure` | `.env` 中误将 `GPU_BOATS_COOKIE_SECURE` 写成了 `true` | 改为合法枚举值 `always`、`auto` 或 `never` |
 | 唤醒第二个端点报 `503 ENDPOINT_CAPACITY_EXCEEDED` | 达到单账号热态上限（默认 `1`） | 先休眠同账号的另一端点，或按配额调大 `GPU_BOATS_MAX_WARM_ENDPOINTS_PER_ACCOUNT` |

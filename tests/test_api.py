@@ -24,7 +24,7 @@ def test_rest_api_end_to_end(tmp_path: Path) -> None:
     provider = MockProvider(cfg.log_dir, create_delay=0.01, exec_delay=0.02)
     app = create_app(cfg, provider=provider, start_scheduler=True)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         # 1. Public healthz
         assert client.get("/healthz").status_code == 200
 
@@ -128,7 +128,7 @@ def test_list_jobs_pagination_and_filters(tmp_path: Path) -> None:
     provider = MockProvider(cfg.log_dir)
     app = create_app(cfg, provider=provider, start_scheduler=False)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         auth_hdr = {"Authorization": f"Bearer {admin_key}"}
         for acc_id in ("acc-a", "acc-b"):
             r_acc = client.post(

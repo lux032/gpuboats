@@ -29,7 +29,7 @@ async def test_endpoints_scale_to_zero_lifecycle_and_scopes(tmp_path: Path) -> N
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="https://test") as client:
             admin_h = {"Authorization": f"Bearer {admin_key}"}
 
             # Register account
@@ -163,7 +163,7 @@ async def test_endpoint_respects_gpu_kill_switch(tmp_path: Path) -> None:
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="https://test") as client:
             admin_h = {"Authorization": f"Bearer {admin_key}"}
             await client.post(
                 "/api/v1/accounts",
@@ -205,7 +205,7 @@ async def test_strata_and_magnitude_tiered_endpoint_support(tmp_path: Path) -> N
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="https://test") as client:
             admin_h = {"Authorization": f"Bearer {admin_key}"}
             await client.post(
                 "/api/v1/accounts",

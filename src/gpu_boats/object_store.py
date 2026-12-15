@@ -117,12 +117,14 @@ class S3ArtifactStore:
         self.prefix = prefix.lstrip("/")
         if self.prefix and not self.prefix.endswith("/"):
             self.prefix += "/"
+        normalized_access_key = (access_key_id or "").strip() or None
+        normalized_secret_key = (secret_access_key or "").strip() or None
         self._client = client or boto3.client(
             "s3",
             endpoint_url=normalized_endpoint,
             region_name=region_name,
-            aws_access_key_id=access_key_id,
-            aws_secret_access_key=secret_access_key,
+            aws_access_key_id=normalized_access_key,
+            aws_secret_access_key=normalized_secret_key,
             verify=_resolve_s3_tls_verify(),
             config=BotoConfig(
                 signature_version="s3v4",

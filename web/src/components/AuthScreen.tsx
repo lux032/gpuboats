@@ -94,6 +94,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
     }
 
+    if (!isSetup && status.altcha_enabled && username.trim() !== settledUsername) {
+      setSettledUsername(username.trim());
+      setAltchaPayload(null);
+      setErrorMsg(
+        zh
+          ? '正在按最新用户名同步安全验证，请稍候 1 秒后重试'
+          : 'Syncing security challenge for updated username; please retry in a moment'
+      );
+      return;
+    }
+
     if (status.altcha_enabled && !altchaPayload) {
       setErrorMsg(
         zh ? '请等待自托管 ALTCHA 安全验证完成' : 'Please wait for ALTCHA verification to finish'

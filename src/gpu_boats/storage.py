@@ -160,7 +160,9 @@ CREATE TABLE IF NOT EXISTS staged_uploads (
     rel_path TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    owner_user_id TEXT,
+    expires_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -430,6 +432,8 @@ class Storage:
         await cur_stg.close()
         if "owner_user_id" not in stg_cols:
             await conn.execute("ALTER TABLE staged_uploads ADD COLUMN owner_user_id TEXT")
+        if "expires_at" not in stg_cols:
+            await conn.execute("ALTER TABLE staged_uploads ADD COLUMN expires_at INTEGER")
         cur_u = await conn.execute("PRAGMA table_info(users)")
         user_cols = {str(r[1]) for r in await cur_u.fetchall()}
         await cur_u.close()
@@ -1822,6 +1826,36 @@ class Storage:
         since_ms = now_ms() - 30 * 86_400 * 1000
         return await self._sum_account_monthly_cu_in_tx(conn, account_id, since_ms)
 
+    async def get_staged_upload_usage(
+        self, *, owner_user_id: str | None = None
+    ) -> tuple[int, int]:
+        """Return (active_count, active_total_bytes) for quota enforcement (Shard 1 P1-2)."""
+        conn = self._require_read_conn()
+        now = now_ms()
+        if owner_user_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                FROM staged_uploads
+                WHERE owner_user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (owner_user_id, now),
+            )
+        else:
+            cur = await conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                FROM staged_uploads
+                WHERE expires_at IS NULL OR expires_at > ?
+                """,
+                (now,),
+            )
+        row = await cur.fetchone()
+        await cur.close()
+        if row is None:
+            return 0, 0
+        return int(row[0] or 0), int(row[1] or 0)
+
     async def create_staged_upload(
         self,
         *,
@@ -1830,18 +1864,21 @@ class Storage:
         size_bytes: int,
         sha256: str,
         owner_user_id: str | None = None,
+        ttl_seconds: int = 86_400,
     ) -> ArtifactRecord:
         ts = now_ms()
+        expires_at = ts + max(60, ttl_seconds) * 1000
         up_id = new_uuid()
         async with self._write_tx() as conn:
             await conn.execute(
                 """
                 INSERT INTO staged_uploads (
-                    id, filename, rel_path, size_bytes, sha256, created_at, owner_user_id
+                    id, filename, rel_path, size_bytes, sha256, created_at,
+                    owner_user_id, expires_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (up_id, filename, rel_path, size_bytes, sha256, ts, owner_user_id),
+                (up_id, filename, rel_path, size_bytes, sha256, ts, owner_user_id, expires_at),
             )
             await conn.commit()
         return ArtifactRecord(
@@ -1855,6 +1892,31 @@ class Storage:
             sha256=sha256,
             created_at=ts,
         )
+
+    async def prune_expired_staged_uploads(self, *, now: int | None = None) -> list[str]:
+        """Delete expired staged upload rows and return their rel_paths for object cleanup."""
+        cutoff = now if now is not None else now_ms()
+        legacy_cutoff = cutoff - 86_400 * 1000
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, rel_path FROM staged_uploads
+                WHERE (expires_at IS NOT NULL AND expires_at <= ?)
+                   OR (expires_at IS NULL AND created_at <= ?)
+                LIMIT 200
+                """,
+                (cutoff, legacy_cutoff),
+            )
+            rows = list(await cur.fetchall())
+            await cur.close()
+            if not rows:
+                return []
+            rel_paths: list[str] = []
+            for row in rows:
+                await conn.execute("DELETE FROM staged_uploads WHERE id = ?", (str(row[0]),))
+                rel_paths.append(str(row[1]))
+            await conn.commit()
+            return rel_paths
 
     async def get_staged_upload(self, upload_id: str) -> ArtifactRecord | None:
         conn = self._require_read_conn()

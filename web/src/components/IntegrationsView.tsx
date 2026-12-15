@@ -502,8 +502,8 @@ console.log(data);`;
                   </div>
                   <div className="rounded-xl bg-canvas px-3 py-2 text-xs text-muted">
                     {locale === 'zh'
-                      ? '自动推荐最小权限：仅推理调用 + 任务只读'
-                      : 'Recommended scope: endpoints:invoke + jobs:read'}
+                      ? '自动推荐最小权限：仅端点推理调用（endpoints:invoke）'
+                      : 'Recommended minimal scope: endpoints:invoke only'}
                   </div>
                 </div>
                 <div className="mt-4 pt-3.5 border-t border-hairline flex items-center justify-between text-[13px] font-medium text-brand">
@@ -953,8 +953,8 @@ console.log(data);`;
                   <span>
                     {snippetTab === 'mcp'
                       ? locale === 'zh'
-                        ? '将以上 JSON 放入你的 AI 编程工具的 MCP 配置文件，重启工具后即可使用 list_accounts / submit_job / get_job_status 等全部原子工具。'
-                        : 'Paste this into your AI harness MCP config and restart to enable all GPU.Boats tools.'
+                        ? '将以上 JSON 放入你的 AI 编程工具的 MCP 配置文件，重启后即可使用 run_template / list_accounts / get_job_status 等最小权限工具（如需 submit_job 自定义脚本，请自定义勾选 jobs:write）。'
+                        : 'Paste this into your AI harness MCP config and restart to use run_template / list_accounts / get_job_status (add jobs:write for custom submit_job scripts).'
                       : locale === 'zh'
                         ? '端点休眠时（0 CU）首次请求会自动唤醒 GPU，请确保客户端超时不少于 90 秒。'
                         : 'First request auto-wakes sleeping endpoints (0 CU); keep HTTP timeout >= 90s.'}

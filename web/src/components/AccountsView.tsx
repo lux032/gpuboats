@@ -684,6 +684,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       `host, port, user = ${JSON.stringify(h)}, ${p}, ${JSON.stringify(u)}`,
       `key = pathlib.Path(os.path.expanduser(${JSON.stringify(keyPath)})).read_text(encoding='utf-8')`,
       `kh = subprocess.check_output(['ssh-keyscan', '-p', str(port), '-t', 'ed25519', host], text=True).strip()`,
+      `fp = subprocess.check_output(['ssh-keygen', '-lf', '-'], input=kh + '\\n', text=True).strip()`,
+      `print('Verify host fingerprint against provider console before importing:', fp)`,
       `out = pathlib.Path('ssh.json')`,
       `out.write_text(json.dumps({`,
       `    'host': host, 'port': port, 'user': user,`,
@@ -2012,8 +2014,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       </span>
                       <span>
                         {locale === 'zh'
-                          ? '宿主机需通过 uv tool install --with six kaggle 安装 CLI；输入文件打包上限 8 MB。'
-                          : 'Host installs CLI via uv tool install --with six kaggle; 8 MB input bundle cap.'}
+                          ? '宿主机需通过 uv tool install --python 3.15.3 kaggle==2.2.5 安装 CLI；输入文件打包上限 8 MB。'
+                          : 'Host installs CLI via uv tool install --python 3.15.3 kaggle==2.2.5; 8 MB input bundle cap.'}
                       </span>
                     </li>
                   </ol>

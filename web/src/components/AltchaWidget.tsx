@@ -163,6 +163,20 @@ export const AltchaWidget: React.FC<AltchaWidgetProps> = ({
         (curVerified.expiresAtMs === null || curVerified.expiresAtMs - Date.now() > 15_000) &&
         lastFetchedRef.current?.username === normalizedUser
       ) {
+        const myReuseRun = ++runIdRef.current;
+        if (expiryTimerRef.current !== null) {
+          window.clearTimeout(expiryTimerRef.current);
+          expiryTimerRef.current = null;
+        }
+        if (curVerified.expiresAtMs !== null) {
+          const msLeft = Math.max(1000, curVerified.expiresAtMs - Date.now() - 3000);
+          expiryTimerRef.current = window.setTimeout(() => {
+            if (runIdRef.current !== myReuseRun) return;
+            verifiedRef.current = null;
+            setStatus('expired');
+            onVerifiedRef.current(null);
+          }, msLeft);
+        }
         setStatus('verified');
         onVerifiedRef.current(curVerified.payload);
         return;

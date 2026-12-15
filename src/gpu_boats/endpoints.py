@@ -1122,6 +1122,38 @@ class EndpointManager:
         self, endpoint_id: str, *, expected_cap: str, wait: bool
     ) -> AsyncGenerator[ModelEndpointRecord]:
         """Hold an in-flight lease while invoking so sleep/reap cannot tear down active GPU."""
+        # Fast-fail lock-free snapshot check so concurrent wait=false / draining callers never
+        # pile up behind a minute-long remote cold start or drain (Pi Shard 1 P1-1).
+        snap = await self.storage.get_endpoint(endpoint_id)
+        if snap is None:
+            raise EndpointError(
+                "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+            )
+        if snap.capability != expected_cap:
+            raise EndpointError(
+                "CAPABILITY_MISMATCH",
+                f"Endpoint '{snap.id}' has capability '{snap.capability}', "
+                f"expected '{expected_cap}'",
+                status_code=400,
+            )
+        if snap.state in ("draining", "stopping"):
+            raise EndpointError(
+                "ENDPOINT_DRAINING",
+                f"Endpoint '{snap.id}' is draining active requests before sleep; retry shortly",
+                status_code=503,
+                retry_after=15,
+            )
+        if not wait and (
+            snap.state == "warming"
+            or (snap.state != "warm" and self._lock_for(endpoint_id).locked())
+        ):
+            raise EndpointError(
+                "ENDPOINT_WARMING",
+                f"Endpoint '{snap.id}' is waking up; retry after 15s or pass wait=true",
+                status_code=503,
+                retry_after=15,
+            )
+
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -1377,9 +1409,15 @@ class EndpointManager:
                             ep.last_invoked_at is not None
                             and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ep_ts
                         )
+                        kill_switch_hit = (
+                            self.settings.gpu_kill_switch
+                            and ep.accelerator.upper() != "CPU"
+                        )
                         if self._inflight.get(cand.id, 0) > 0:
-                            # Stop admitting new requests once max_session or budget expires (P1-11)
-                            if (exhausted or max_sess_expired) and ep.state == "warm":
+                            # Stop admitting new requests once max_session/budget/kill-switch hits
+                            if (
+                                exhausted or max_sess_expired or kill_switch_hit
+                            ) and ep.state == "warm":
                                 draining_ep = await self.storage.update_endpoint_state(
                                     ep.id, state="draining"
                                 )
@@ -1391,6 +1429,7 @@ class EndpointManager:
                             or exhausted
                             or max_sess_expired
                             or idle_expired
+                            or kill_switch_hit
                         )
                     elif ep.state in ("warming", "stopping", "error") and (
                         ep.provider_runtime_id or ep.session_name

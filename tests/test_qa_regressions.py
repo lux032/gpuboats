@@ -101,7 +101,7 @@ async def test_bug003_bug006_bug009_metering_stop_runtime_auth_and_offset_bound(
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="https://test") as client:
             adm_h = {"Authorization": f"Bearer {admin_key}"}
 
             # Create account + endpoint with tight daily cap (0.075 CU: wake adds ~0.0653)

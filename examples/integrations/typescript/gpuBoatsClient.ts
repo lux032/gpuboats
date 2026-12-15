@@ -9,6 +9,12 @@ export interface RerankResult {
   document?: { text: string };
 }
 
+const RETRYABLE_503_CODES = new Set([
+  'ENDPOINT_WARMING',
+  'ENDPOINT_DRAINING',
+  'ENDPOINT_NOT_READY',
+]);
+
 export class GpuBoatsClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
@@ -22,7 +28,12 @@ export class GpuBoatsClient {
 
   private async postJson<T>(path: string, body: unknown): Promise<T> {
     const deadline = Date.now() + this.maxRetryMs;
+    let firstAttempt = true;
     while (true) {
+      if (!firstAttempt && Date.now() >= deadline) {
+        throw new Error('GPU.Boats endpoint retry deadline exceeded');
+      }
+      firstAttempt = false;
       const resp = await fetch(`${this.baseUrl}${path}`, {
         method: 'POST',
         headers: {
@@ -31,14 +42,31 @@ export class GpuBoatsClient {
         },
         body: JSON.stringify(body),
       });
-      if (resp.status === 503 && Date.now() < deadline) {
-        const retryHdr = resp.headers.get('retry-after');
-        const waitSec = retryHdr && Number.isFinite(Number(retryHdr)) ? Number(retryHdr) : 5;
-        const sleepMs = Math.min(Math.max(1000, waitSec * 1000), Math.max(0, deadline - Date.now()));
-        if (sleepMs > 0) {
-          await new Promise((r) => setTimeout(r, sleepMs));
-          continue;
+      if (resp.status === 503) {
+        const errText = await resp.text();
+        let errCode = '';
+        try {
+          const parsed = JSON.parse(errText) as { error_code?: unknown };
+          if (typeof parsed?.error_code === 'string') {
+            errCode = parsed.error_code;
+          }
+        } catch {
+          errCode = '';
         }
+        const remaining = deadline - Date.now();
+        if (RETRYABLE_503_CODES.has(errCode) && remaining > 0) {
+          const retryHdr = resp.headers.get('retry-after');
+          const parsedRetry = retryHdr !== null ? Number(retryHdr) : 5;
+          const waitSec = Number.isFinite(parsedRetry) && parsedRetry >= 0 ? parsedRetry : 5;
+          const sleepMs = Math.min(Math.max(1000, waitSec * 1000), remaining);
+          if (sleepMs > 0) {
+            await new Promise((r) => setTimeout(r, sleepMs));
+            if (Date.now() < deadline) {
+              continue;
+            }
+          }
+        }
+        throw new Error(`GPU.Boats HTTP 503: ${errText}`);
       }
       if (!resp.ok) {
         const text = await resp.text();
@@ -99,5 +127,47 @@ export class GpuBoatsClient {
       wait: opts.wait ?? true,
     });
     return res.choices[0]?.message.content ?? '';
+  }
+
+  /**
+   * Verify X-GpuBoats-Signature (HMAC-SHA256) with 5-minute replay window using Web Crypto.
+   * Works across Node.js 20+, Bun, Deno, and Cloudflare Workers.
+   */
+  static async verifyWebhookSignature(
+    secret: string,
+    timestampHeader: string | null | undefined,
+    signatureHeader: string | null | undefined,
+    rawBody: Uint8Array | string
+  ): Promise<boolean> {
+    if (!timestampHeader || !signatureHeader) return false;
+    const sig = signatureHeader.trim();
+    if (!sig.startsWith('sha256=')) return false;
+    const ts = Number.parseInt(timestampHeader.trim(), 10);
+    if (!Number.isFinite(ts) || String(ts) !== timestampHeader.trim()) return false;
+    if (Math.abs(Date.now() / 1000 - ts) > 300) return false;
+
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const prefixBytes = enc.encode(`${ts}.`);
+    const bodyBytes = typeof rawBody === 'string' ? enc.encode(rawBody) : rawBody;
+    const msg = new Uint8Array(prefixBytes.length + bodyBytes.length);
+    msg.set(prefixBytes, 0);
+    msg.set(bodyBytes, prefixBytes.length);
+
+    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, msg));
+    const expected =
+      'sha256=' + Array.from(mac, (b) => b.toString(16).padStart(2, '0')).join('');
+    if (expected.length !== sig.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expected.length; i += 1) {
+      diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
+    }
+    return diff === 0;
   }
 }

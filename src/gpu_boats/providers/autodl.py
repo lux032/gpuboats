@@ -327,7 +327,10 @@ class AutoDLProvider:
                 if len(all_items) >= total_count:
                     completed = True
                     break
-            if len(page_items) < page_size:
+                if not page_items:
+                    # Short/empty page while total_count reports more items -> fail closed!
+                    break
+            elif len(page_items) < page_size:
                 completed = True
                 break
         if not completed:
