@@ -20,7 +20,11 @@ def test_dockerfile_includes_openssh_and_nonroot_single_writer() -> None:
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "openssh-client" in dockerfile, "BUG-001: SSH/RunPod providers require openssh-client"
     assert "USER boats" in dockerfile
+    assert "HEALTHCHECK" in dockerfile
     assert '"--workers", "1"' in dockerfile
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert "web/node_modules" in dockerignore
+    assert ".git" in dockerignore
 
 
 def test_compose_forwards_all_app_env_vars_from_env_example() -> None:

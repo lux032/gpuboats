@@ -37,7 +37,11 @@ class WebhookValidationError(ValueError):
 
 
 def _check_ip_allowed(ip_str: str, *, allow_private: bool) -> None:
-    ip = ipaddress.ip_address(ip_str)
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(ip_str)
+    # Normalize IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254 / ::ffff:127.0.0.1)
+    # before evaluating metadata/private rules so IPv6 wrapping can never bypass SSRF guards.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     # Cloud metadata & link-local are ALWAYS blocked even when allow_private=True
     if isinstance(ip, ipaddress.IPv4Address) and ip in _LINK_LOCAL_V4:
         raise WebhookValidationError(

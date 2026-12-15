@@ -18,7 +18,7 @@ Built for AI Harnesses (**Antigravity**, **Claude Code**, **Codex**, **OpenCode*
   - **`runpod`**: On-demand GPU Pods over allowlisted HTTPS GraphQL (`api.runpod.io`) with automatic SSH public key injection, public port polling, and per-pod TOFU host-key pinning (`StrictHostKeyChecking=accept-new` + `GlobalKnownHostsFile=/dev/null`).
   - **`mock`**: Zero-CU deterministic provider for CI and local verification.
 - **Web Auth, Team RBAC & Self-Hosted ALTCHA PoW**:
-  - First-boot one-time `gb_setup_*` wizard or env-var headless bootstrap (`GPU_BOATS_ADMIN_USERNAME` / `GPU_BOATS_ADMIN_PASSWORD`), Argon2id hashing, HttpOnly `gpu_boats_session` cookies, CSRF double-submit protection, pure self-hosted SHA-256 ALTCHA Proof-of-Work anti-bot protection, and 3-tier RBAC (`admin` / `operator` / `viewer`).
+  - First-boot one-time `gb_setup_*` wizard or env-var headless bootstrap (`GPU_BOATS_ADMIN_USERNAME` / `GPU_BOATS_ADMIN_PASSWORD`), Argon2id hashing, HttpOnly `gpu_boats_session` cookies, CSRF double-submit protection, pure self-hosted SHA-256 ALTCHA Proof-of-Work anti-bot protection, and 2-tier RBAC (`admin` / `member`).
 - **14 Built-in Declarative Compute Templates** (`templates/`) & **Scale-to-Zero Model Endpoints**:
   - Covers `gpu-smoke-test`, `embedding-batch`, `rerank-batch`, `llm-batch-inference`, `moe-tiered-inference`, `translation-batch`, `ocr-pdf-parsing`, `image-design-gen`, `whisper-transcription`, `tts-batch`, `music-gen-batch`, `video-gen-batch`, `embedding-benchmark`, and `llm-eval-arena`, plus OpenAI/Cohere-compatible Scale-to-Zero endpoints (`/api/v1/endpoints/{id}/chat/completions`, `/embeddings`, `/rerank`).
 - **Object Storage & Checkpoints**:

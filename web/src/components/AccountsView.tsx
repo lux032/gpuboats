@@ -395,7 +395,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [sshPort, setSshPort] = useState('22');
   const [sshUser, setSshUser] = useState('ubuntu');
   const [sshKeyPath, setSshKeyPath] = useState('~/.ssh/id_ed25519');
-  const sshWorkDir = '/tmp/gpu-boats-jobs';
+  const sshWorkDir = '/home/ubuntu/.cache/gpu-boats-sessions';
 
   // Step 3 & ledger states
   const [createdAccount, setCreatedAccount] = useState<AccountRecord | null>(null);
@@ -672,23 +672,31 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     }
   };
 
-  const sshJsonPreview = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          host: sshHost.trim() || '192.168.1.50',
-          port: Number(sshPort) || 22,
-          username: sshUser.trim() || 'ubuntu',
-          private_key_path: sshKeyPath.trim() || '~/.ssh/id_ed25519',
-          remote_work_dir: sshWorkDir.trim() || '/tmp/gpu-boats-jobs',
-        },
-        null,
-        2
-      ),
-    [sshHost, sshPort, sshUser, sshKeyPath, sshWorkDir]
-  );
+  const sshJsonPreview = useMemo(() => {
+    const h = sshHost.trim() || '192.168.1.50';
+    const p = Number(sshPort) || 22;
+    const u = sshUser.trim() || 'ubuntu';
+    const keyPath = sshKeyPath.trim() || '~/.ssh/id_ed25519';
+    const root = sshWorkDir.trim() || `/home/${u}/.cache/gpu-boats-sessions`;
+    return [
+      `python3 - <<'PY'`,
+      `import json, os, pathlib, subprocess`,
+      `host, port, user = ${JSON.stringify(h)}, ${p}, ${JSON.stringify(u)}`,
+      `key = pathlib.Path(os.path.expanduser(${JSON.stringify(keyPath)})).read_text(encoding='utf-8')`,
+      `kh = subprocess.check_output(['ssh-keyscan', '-p', str(port), '-t', 'ed25519', host], text=True).strip()`,
+      `out = pathlib.Path('ssh.json')`,
+      `out.write_text(json.dumps({`,
+      `    'host': host, 'port': port, 'user': user,`,
+      `    'private_key_pem': key, 'known_hosts': kh,`,
+      `    'remote_root': ${JSON.stringify(root)}, 'python_bin': 'python3',`,
+      `}, indent=2), encoding='utf-8')`,
+      `os.chmod(out, 0o600)`,
+      `print('Wrote 0600 ssh.json')`,
+      `PY`,
+    ].join('\n');
+  }, [sshHost, sshPort, sshUser, sshKeyPath, sshWorkDir]);
 
-  const sshCliCmd = `gpu-boats accounts create ${cleanId || 'my-gpu-box'} "${accLabel.trim() || 'Local GPU'}" --provider ssh --credentials-file ssh.json`;
+  const sshCliCmd = `gpu-boats accounts create ${cleanId || 'my-gpu-box'} "${accLabel.trim() || 'Local GPU'}" --provider ssh --credentials-file ssh.json && rm -f ssh.json`;
 
   const groupedBalances = useMemo(
     () => summarizeBalancesByUnit(accounts, providers, locale, 2),
@@ -1312,7 +1320,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     <div className="space-y-2">
                       <div className="flex items-center justify-between text-[13px] font-medium text-ink">
                         <span>
-                          {locale === 'zh' ? '① 在终端保存为 ssh.json' : '① Save as ssh.json'}
+                          {locale === 'zh'
+                            ? '① 在宿主机终端生成 0600 ssh.json（自动写入私钥 PEM 与 known_hosts 指纹）'
+                            : '① Generate 0600 ssh.json on host (embeds PEM key + ssh-keyscan known_hosts)'}
                         </span>
                         <Button
                           variant="ghost"
@@ -1329,8 +1339,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                               ? '已复制'
                               : 'Copied'
                             : locale === 'zh'
-                              ? '复制 JSON'
-                              : 'Copy JSON'}
+                              ? '复制生成命令'
+                              : 'Copy Script'}
                         </Button>
                       </div>
                       <pre className="overflow-x-auto rounded-xl border border-hairline bg-canvas p-3 font-mono text-xs text-ink">
@@ -2088,8 +2098,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     </p>
                     <p>
                       {locale === 'zh'
-                        ? '左侧已按你填写的 IP 与路径实时拼好 ssh.json 和导入命令，直接在宿主机终端复制执行即可。'
-                        : 'Use the auto-generated ssh.json and CLI command on the left, then click refresh.'}
+                        ? '左侧已按你的主机信息拼好本地生成脚本（自动读取本机私钥 PEM 并通过 ssh-keyscan 采集严格主机指纹）与导入命令，加密写入 Vault 后会自动删除临时 ssh.json。'
+                        : 'Use the host-side script on the left to build a 0600 ssh.json (with private_key_pem + ssh-keyscan known_hosts), import it into Vault, and delete the temp file.'}
                     </p>
                   </div>
                 )}

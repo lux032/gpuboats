@@ -123,6 +123,14 @@ async def test_local_and_s3_artifact_object_stores(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         await s3_store.get_bytes("job-2/outputs/result.jsonl", max_bytes=1024)
 
+    # Empty/whitespace endpoint_url (e.g. from compose.yaml default) normalizes to None for AWS S3
+    s3_empty_ep = S3ArtifactStore(
+        bucket="gpu-boats-aws",
+        endpoint_url="   ",
+        client=fake_s3,
+    )
+    assert s3_empty_ep.bucket == "gpu-boats-aws"
+
     with pytest.raises(ValueError, match="https://"):
         S3ArtifactStore(
             bucket="gpu-boats-r2",

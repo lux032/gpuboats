@@ -35,6 +35,16 @@ def test_ssrf_permanently_blocks_cloud_metadata_even_when_private_allowed() -> N
         validate_webhook_url("http://169.254.169.254/latest/meta-data/", allow_private=True)
     with pytest.raises(WebhookValidationError):
         validate_webhook_url("https://169.254.169.254/hook", allow_private=True)
+    # IPv4-mapped IPv6 cloud metadata MUST also be permanently blocked (P1-7 regression)
+    with pytest.raises(WebhookValidationError):
+        validate_webhook_url(
+            "http://[::ffff:169.254.169.254]/latest/meta-data/", allow_private=True
+        )
+    with pytest.raises(WebhookValidationError):
+        validate_webhook_url("https://[::ffff:169.254.169.254]/hook", allow_private=False)
+    # IPv4-mapped IPv6 loopback MUST be blocked when allow_private=False
+    with pytest.raises(WebhookValidationError):
+        validate_webhook_url("https://[::ffff:127.0.0.1]/hook", allow_private=False)
     # Loopback is allowed only when allow_private=True
     url, ips = validate_webhook_url("http://127.0.0.1:9000/hook", allow_private=True)
     assert url == "http://127.0.0.1:9000/hook"

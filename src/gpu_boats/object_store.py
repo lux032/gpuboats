@@ -98,7 +98,10 @@ class S3ArtifactStore:
         secret_access_key: str | None = None,
         client: Any | None = None,
     ) -> None:
-        if endpoint_url is not None and not endpoint_url.lower().startswith("https://"):
+        normalized_endpoint = (endpoint_url or "").strip() or None
+        if normalized_endpoint is not None and not normalized_endpoint.lower().startswith(
+            "https://"
+        ):
             raise ValueError("S3 endpoint_url must use https:// (plaintext HTTP is forbidden)")
         self.bucket = bucket
         self.prefix = prefix.lstrip("/")
@@ -106,7 +109,7 @@ class S3ArtifactStore:
             self.prefix += "/"
         self._client = client or boto3.client(
             "s3",
-            endpoint_url=endpoint_url,
+            endpoint_url=normalized_endpoint,
             region_name=region_name,
             aws_access_key_id=access_key_id,
             aws_secret_access_key=secret_access_key,
