@@ -84,6 +84,16 @@ class LocalArtifactStore:
         await asyncio.to_thread(target.unlink, True)
 
 
+def _resolve_s3_tls_verify() -> bool | str:
+    """Honor CA bundles (AWS_CA_BUNDLE / REQUESTS_CA_BUNDLE) while never disabling TLS."""
+    raw = (os.environ.get("AWS_CA_BUNDLE") or os.environ.get("REQUESTS_CA_BUNDLE") or "").strip()
+    if not raw:
+        return True
+    if raw.lower() in {"false", "0", "no", "off"}:
+        raise ValueError("Disabling TLS verification via AWS_CA_BUNDLE is forbidden")
+    return raw
+
+
 class S3ArtifactStore:
     """S3-compatible / Cloudflare R2 artifact store with strict TLS verification."""
 
@@ -113,7 +123,7 @@ class S3ArtifactStore:
             region_name=region_name,
             aws_access_key_id=access_key_id,
             aws_secret_access_key=secret_access_key,
-            verify=True,
+            verify=_resolve_s3_tls_verify(),
             config=BotoConfig(
                 signature_version="s3v4",
                 retries={"max_attempts": 3, "mode": "standard"},

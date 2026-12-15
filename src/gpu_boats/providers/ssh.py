@@ -392,7 +392,10 @@ class SSHProvider:
         safe_session = _validate_session_name(session_or_endpoint)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         qdir = shlex.quote(session_dir)
-        qpat = shlex.quote(f"{session_dir}/run.py")
+        # Regex-escape session_dir and bracket-escape '[r]un\.py' so the remote
+        # `bash -c` cleanup command line NEVER self-matches `pkill -f` / `pgrep -f` (BUG-002).
+        escaped_dir = re.escape(session_dir)
+        qpat = shlex.quote(f"{escaped_dir}/[r]un\\.py")
         qpgid = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}.pgid")
         cmd = (
             f"if [ -f {qpgid} ]; then "

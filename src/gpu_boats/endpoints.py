@@ -373,6 +373,211 @@ class EndpointManager:
                 return False, f"runtime '{target}' still present after stop_runtime"
         return True, None
 
+    async def _wake_unlocked(self, ep: ModelEndpointRecord) -> ModelEndpointRecord:
+        """Internal wake helper — caller MUST hold self._lock_for(ep.id)."""
+        provider = await self._provider_for_endpoint(ep)
+        caps = provider.capabilities()
+        if ep.state == "warm" and ep.provider_runtime_id:
+            if caps.name == "mock" or ep.id in self._worker_tokens:
+                return ep
+            # BUG-008: Control Plane restarted and lost the in-memory worker token for a
+            # non-mock warm runtime. Fail-closed: stop and confirm release of the orphaned
+            # remote runtime BEFORE creating a fresh one (never spawn a second billing GPU).
+            ep = await self._sleep_unlocked(ep)
+        if not (caps.supports_endpoints and caps.supports_persistent_background_process):
+            raise EndpointError(
+                "PROVIDER_ENDPOINTS_UNSUPPORTED",
+                f"Provider '{caps.name}' does not support persistent Scale-to-Zero endpoints",
+                status_code=400,
+            )
+
+        session_name = f"ep-{ep.id}-{secrets.token_hex(4)}"
+        req_job_id = f"ep-{ep.id}-boot-{uuid.uuid4().hex[:8]}"
+        status, reserved_ep = await self.storage.atomic_try_start_endpoint_wake(
+            ep.id,
+            session_name=session_name,
+            max_per_account=self.settings.max_warm_endpoints_per_account,
+            max_total=self.settings.max_total_warm_endpoints,
+        )
+        if status == "warm" and reserved_ep is not None:
+            return reserved_ep
+        if status == "not_found" or reserved_ep is None:
+            raise EndpointError("NOT_FOUND", f"Endpoint '{ep.id}' not found", status_code=404)
+        if status == "cleanup_pending":
+            raise EndpointError(
+                "ENDPOINT_CLEANUP_PENDING",
+                f"Endpoint '{ep.id}' still has an unconfirmed remote runtime "
+                f"('{reserved_ep.provider_runtime_id}'); sleep/cleanup it before waking again",
+                status_code=409,
+            )
+        if status == "account_not_active":
+            raise EndpointError(
+                "ACCOUNT_NOT_ACTIVE",
+                f"Account '{ep.account_id}' is not active",
+                status_code=409,
+            )
+        if status == "daily_budget":
+            raise EndpointError(
+                "BUDGET_EXCEEDED",
+                f"Endpoint '{ep.id}' reached daily CU cap ({ep.max_daily_cu:.2f})",
+                status_code=422,
+            )
+        if status == "account_capacity":
+            raise EndpointError(
+                "ENDPOINT_CAPACITY_EXCEEDED",
+                f"Account '{ep.account_id}' reached max warm endpoints "
+                f"({self.settings.max_warm_endpoints_per_account}). "
+                "Sleep another endpoint first.",
+                status_code=503,
+                retry_after=30,
+            )
+        if status == "global_capacity":
+            raise EndpointError(
+                "GLOBAL_ENDPOINT_CAPACITY_EXCEEDED",
+                f"Control Plane reached max total warm endpoints "
+                f"({self.settings.max_total_warm_endpoints}).",
+                status_code=503,
+                retry_after=30,
+            )
+
+        provider_rt_id: str | None = None
+        try:
+            provider_rt_id = await provider.create_runtime(
+                ep.account_id,
+                session_name,
+                ep.accelerator,
+                job_id=req_job_id,
+            )
+            # Persist provider_runtime_id IMMEDIATELY before bootstrap so crashes/failures
+            # can never lose track of a billed remote runtime.
+            await self.storage.update_endpoint_state(
+                ep.id,
+                state="warming",
+                provider_runtime_id=provider_rt_id,
+                session_name=session_name,
+            )
+            worker_token = secrets.token_urlsafe(32)
+            self._worker_tokens[ep.id] = worker_token
+
+            if caps.name != "mock":
+                await self._bootstrap_remote_worker(
+                    provider, ep, session_name, worker_token, req_job_id
+                )
+
+            now = now_ms()
+            updated = await self.storage.update_endpoint_state(
+                ep.id,
+                state="warm",
+                provider_runtime_id=provider_rt_id,
+                session_name=session_name,
+                warmed_at=now,
+                last_invoked_at=now,
+                last_health_at=now,
+                health_failures=0,
+                clear_error=True,
+            )
+            rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+            await self.storage.add_endpoint_daily_cu(ep.id, round(rate * (2.0 / 60.0), 4))
+            if updated is None:
+                raise RuntimeError("Endpoint disappeared during wake")
+            return updated
+        except Exception as exc:
+            self._worker_tokens.pop(ep.id, None)
+            if provider_rt_id is not None:
+                stopped, stop_err = await self._stop_and_verify_runtime(
+                    provider,
+                    ep,
+                    provider_rt_id,
+                    session_name,
+                    job_id=f"ep-{ep.id}-rollback",
+                )
+                if stopped:
+                    await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="error",
+                        clear_runtime=True,
+                        last_error=f"bootstrap_failed_rolled_back: {exc}"[:500],
+                    )
+                else:
+                    # Fail closed: preserve provider_runtime_id & freeze account until confirmed
+                    await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="error",
+                        provider_runtime_id=provider_rt_id,
+                        session_name=session_name,
+                        last_error=(
+                            f"CLEANUP_UNKNOWN: wake failed ({exc}); "
+                            f"rollback failed ({stop_err})"
+                        )[:500],
+                    )
+                    await self.storage.update_account_status(
+                        ep.account_id, status=AccountStatus.FROZEN
+                    )
+            else:
+                # create_runtime itself failed/timed out; fail closed if we cannot
+                # positively confirm no remote runtime materialized.
+                confirmed_absent = False
+                stop_err: str | None = None
+                matched_rt_id: str | None = None
+                if caps.supports_session_list:
+                    try:
+                        sessions = await provider.list_sessions(ep.account_id)
+                        matched = next(
+                            (s for s in sessions if s.local_name == session_name),
+                            None,
+                        )
+                        if matched is None:
+                            confirmed_absent = True
+                        else:
+                            matched_rt_id = matched.endpoint_id
+                            ok, stop_err = await self._stop_and_verify_runtime(
+                                provider,
+                                ep,
+                                matched.endpoint_id,
+                                session_name,
+                                job_id=f"ep-{ep.id}-rollback",
+                            )
+                            confirmed_absent = ok
+                    except Exception as list_exc:
+                        stop_err = f"list_sessions verification failed: {list_exc}"
+                        logger.warning(
+                            "Could not verify remote sessions after create_runtime "
+                            "error for %s: %s",
+                            ep.id,
+                            list_exc,
+                        )
+                else:
+                    stop_err = "provider does not support session listing"
+
+                if confirmed_absent:
+                    await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="error",
+                        clear_runtime=True,
+                        last_error=str(exc)[:500],
+                    )
+                else:
+                    await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="error",
+                        provider_runtime_id=matched_rt_id,
+                        session_name=session_name,
+                        last_error=(
+                            f"CLEANUP_UNKNOWN: create failed ({exc}); "
+                            f"verification/rollback failed ({stop_err})"
+                        )[:500],
+                    )
+                    await self.storage.update_account_status(
+                        ep.account_id, status=AccountStatus.FROZEN
+                    )
+            if isinstance(exc, EndpointError):
+                raise
+            raise EndpointError(
+                "ENDPOINT_WAKE_FAILED",
+                f"Failed to warm endpoint '{ep.id}': {exc}",
+                status_code=502,
+            ) from exc
+
     async def wake(self, endpoint_id: str) -> ModelEndpointRecord:
         """Ensure endpoint runtime is warm (single-flight + atomic capacity reservation)."""
         async with self._lock_for(endpoint_id):
@@ -381,204 +586,7 @@ class EndpointManager:
                 raise EndpointError(
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
-            if ep.state == "warm" and ep.provider_runtime_id:
-                return ep
-
-            provider = await self._provider_for_endpoint(ep)
-            caps = provider.capabilities()
-            if not (caps.supports_endpoints and caps.supports_persistent_background_process):
-                raise EndpointError(
-                    "PROVIDER_ENDPOINTS_UNSUPPORTED",
-                    f"Provider '{caps.name}' does not support persistent Scale-to-Zero endpoints",
-                    status_code=400,
-                )
-
-            session_name = f"ep-{ep.id}-{secrets.token_hex(4)}"
-            req_job_id = f"ep-{ep.id}-boot-{uuid.uuid4().hex[:8]}"
-            status, reserved_ep = await self.storage.atomic_try_start_endpoint_wake(
-                ep.id,
-                session_name=session_name,
-                max_per_account=self.settings.max_warm_endpoints_per_account,
-                max_total=self.settings.max_total_warm_endpoints,
-            )
-            if status == "warm" and reserved_ep is not None:
-                return reserved_ep
-            if status == "not_found" or reserved_ep is None:
-                raise EndpointError(
-                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
-                )
-            if status == "cleanup_pending":
-                raise EndpointError(
-                    "ENDPOINT_CLEANUP_PENDING",
-                    f"Endpoint '{ep.id}' still has an unconfirmed remote runtime "
-                    f"('{reserved_ep.provider_runtime_id}'); sleep/cleanup it before waking again",
-                    status_code=409,
-                )
-            if status == "account_not_active":
-                raise EndpointError(
-                    "ACCOUNT_NOT_ACTIVE",
-                    f"Account '{ep.account_id}' is not active",
-                    status_code=409,
-                )
-            if status == "daily_budget":
-                raise EndpointError(
-                    "BUDGET_EXCEEDED",
-                    f"Endpoint '{ep.id}' reached daily CU cap ({ep.max_daily_cu:.2f})",
-                    status_code=422,
-                )
-            if status == "account_capacity":
-                raise EndpointError(
-                    "ENDPOINT_CAPACITY_EXCEEDED",
-                    f"Account '{ep.account_id}' reached max warm endpoints "
-                    f"({self.settings.max_warm_endpoints_per_account}). "
-                    "Sleep another endpoint first.",
-                    status_code=503,
-                    retry_after=30,
-                )
-            if status == "global_capacity":
-                raise EndpointError(
-                    "GLOBAL_ENDPOINT_CAPACITY_EXCEEDED",
-                    f"Control Plane reached max total warm endpoints "
-                    f"({self.settings.max_total_warm_endpoints}).",
-                    status_code=503,
-                    retry_after=30,
-                )
-
-            provider_rt_id: str | None = None
-            try:
-                provider_rt_id = await provider.create_runtime(
-                    ep.account_id,
-                    session_name,
-                    ep.accelerator,
-                    job_id=req_job_id,
-                )
-                # Persist provider_runtime_id IMMEDIATELY before bootstrap so crashes/failures
-                # can never lose track of a billed remote runtime.
-                await self.storage.update_endpoint_state(
-                    ep.id,
-                    state="warming",
-                    provider_runtime_id=provider_rt_id,
-                    session_name=session_name,
-                )
-                worker_token = secrets.token_urlsafe(32)
-                self._worker_tokens[ep.id] = worker_token
-
-                if caps.name != "mock":
-                    await self._bootstrap_remote_worker(
-                        provider, ep, session_name, worker_token, req_job_id
-                    )
-
-                now = now_ms()
-                updated = await self.storage.update_endpoint_state(
-                    ep.id,
-                    state="warm",
-                    provider_runtime_id=provider_rt_id,
-                    session_name=session_name,
-                    warmed_at=now,
-                    last_invoked_at=now,
-                    last_health_at=now,
-                    health_failures=0,
-                    clear_error=True,
-                )
-                rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
-                await self.storage.add_endpoint_daily_cu(ep.id, round(rate * (2.0 / 60.0), 4))
-                if updated is None:
-                    raise RuntimeError("Endpoint disappeared during wake")
-                return updated
-            except Exception as exc:
-                self._worker_tokens.pop(ep.id, None)
-                if provider_rt_id is not None:
-                    stopped, stop_err = await self._stop_and_verify_runtime(
-                        provider,
-                        ep,
-                        provider_rt_id,
-                        session_name,
-                        job_id=f"ep-{ep.id}-rollback",
-                    )
-                    if stopped:
-                        await self.storage.update_endpoint_state(
-                            ep.id,
-                            state="error",
-                            clear_runtime=True,
-                            last_error=f"bootstrap_failed_rolled_back: {exc}"[:500],
-                        )
-                    else:
-                        # Fail closed: preserve provider_runtime_id & freeze account until confirmed
-                        await self.storage.update_endpoint_state(
-                            ep.id,
-                            state="error",
-                            provider_runtime_id=provider_rt_id,
-                            session_name=session_name,
-                            last_error=(
-                                f"CLEANUP_UNKNOWN: wake failed ({exc}); "
-                                f"rollback failed ({stop_err})"
-                            )[:500],
-                        )
-                        await self.storage.update_account_status(
-                            ep.account_id, status=AccountStatus.FROZEN
-                        )
-                else:
-                    # create_runtime itself failed/timed out; fail closed if we cannot
-                    # positively confirm no remote runtime materialized.
-                    confirmed_absent = False
-                    stop_err: str | None = None
-                    matched_rt_id: str | None = None
-                    if caps.supports_session_list:
-                        try:
-                            sessions = await provider.list_sessions(ep.account_id)
-                            matched = next(
-                                (s for s in sessions if s.local_name == session_name),
-                                None,
-                            )
-                            if matched is None:
-                                confirmed_absent = True
-                            else:
-                                matched_rt_id = matched.endpoint_id
-                                ok, stop_err = await self._stop_and_verify_runtime(
-                                    provider,
-                                    ep,
-                                    matched.endpoint_id,
-                                    session_name,
-                                    job_id=f"ep-{ep.id}-rollback",
-                                )
-                                confirmed_absent = ok
-                        except Exception as list_exc:
-                            stop_err = f"list_sessions verification failed: {list_exc}"
-                            logger.warning(
-                                "Could not verify remote sessions after create_runtime "
-                                "error for %s: %s",
-                                ep.id,
-                                list_exc,
-                            )
-                    else:
-                        stop_err = "provider does not support session listing"
-
-                    if confirmed_absent:
-                        await self.storage.update_endpoint_state(
-                            ep.id,
-                            state="error",
-                            clear_runtime=True,
-                            last_error=str(exc)[:500],
-                        )
-                    else:
-                        await self.storage.update_endpoint_state(
-                            ep.id,
-                            state="error",
-                            provider_runtime_id=matched_rt_id,
-                            session_name=session_name,
-                            last_error=(
-                                f"CLEANUP_UNKNOWN: create failed ({exc}); "
-                                f"verification/rollback failed ({stop_err})"
-                            )[:500],
-                        )
-                        await self.storage.update_account_status(
-                            ep.account_id, status=AccountStatus.FROZEN
-                        )
-                raise EndpointError(
-                    "ENDPOINT_WAKE_FAILED",
-                    f"Failed to warm endpoint '{ep.id}': {exc}",
-                    status_code=502,
-                ) from exc
+            return await self._wake_unlocked(ep)
 
     async def _bootstrap_remote_worker(
         self,
@@ -840,34 +848,75 @@ class EndpointManager:
                 )
             return dict(json.loads(local_resp.read_text(encoding="utf-8")))
 
+    def _on_bg_wake_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("Background endpoint wake failed: %s", exc)
+
     async def _ensure_warm_for_invoke(
         self, endpoint_id: str, *, expected_cap: str, wait: bool
     ) -> ModelEndpointRecord:
-        ep = await self.storage.get_endpoint(endpoint_id)
-        if ep is None:
-            raise EndpointError(
-                "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
-            )
-        if ep.capability != expected_cap:
-            raise EndpointError(
-                "CAPABILITY_MISMATCH",
-                f"Endpoint '{ep.id}' has capability '{ep.capability}', expected '{expected_cap}'",
-                status_code=400,
-            )
-        if ep.state != "warm":
-            if not wait:
-                task = asyncio.create_task(self.wake(ep.id))
-                self._bg_tasks.add(task)
-                task.add_done_callback(self._bg_tasks.discard)
+        async with self._lock_for(endpoint_id):
+            ep = await self.storage.get_endpoint(endpoint_id)
+            if ep is None:
                 raise EndpointError(
-                    "ENDPOINT_WARMING",
-                    f"Endpoint '{ep.id}' is waking up; retry after 45s or pass wait=true",
-                    status_code=503,
-                    retry_after=45,
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
-            ep = await self.wake(ep.id)
-        await self.storage.update_endpoint_state(ep.id, state="warm", last_invoked_at=now_ms())
-        return ep
+            if ep.capability != expected_cap:
+                raise EndpointError(
+                    "CAPABILITY_MISMATCH",
+                    f"Endpoint '{ep.id}' has capability '{ep.capability}', "
+                    f"expected '{expected_cap}'",
+                    status_code=400,
+                )
+            provider = await self._provider_for_endpoint(ep)
+            needs_token_recycle = (
+                ep.state == "warm"
+                and provider.capabilities().name != "mock"
+                and ep.id not in self._worker_tokens
+            )
+            if ep.state != "warm" or not ep.provider_runtime_id or needs_token_recycle:
+                if not wait:
+                    task = asyncio.create_task(self.wake(ep.id))
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._on_bg_wake_done)
+                    raise EndpointError(
+                        "ENDPOINT_WARMING",
+                        f"Endpoint '{ep.id}' is waking up; retry after 45s or pass wait=true",
+                        status_code=503,
+                        retry_after=45,
+                    )
+                ep = await self._wake_unlocked(ep)
+
+            assert ep.provider_runtime_id is not None
+            rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+            min_req_cu = round(rate * (10.0 / 3600.0), 6)
+            meter_status, used_cu, cap_cu = (
+                await self.storage.atomic_touch_and_meter_warm_endpoint(
+                    ep.id,
+                    expected_runtime_id=ep.provider_runtime_id,
+                    rate_per_hr=rate,
+                    min_delta_cu=min_req_cu,
+                )
+            )
+            if meter_status == "budget_exceeded":
+                await self._sleep_unlocked(ep)
+                raise EndpointError(
+                    "BUDGET_EXCEEDED",
+                    f"Endpoint '{ep.id}' reached daily CU cap ({used_cu:.4f}/{cap_cu:.2f}); "
+                    "runtime has been put to sleep",
+                    status_code=422,
+                )
+            if meter_status != "ok":
+                raise EndpointError(
+                    "ENDPOINT_NOT_READY",
+                    f"Endpoint '{ep.id}' state changed concurrently; retry request",
+                    status_code=503,
+                    retry_after=5,
+                )
+            return ep
 
     async def invoke_embeddings(
         self, endpoint_id: str, req: EndpointEmbeddingsRequest
@@ -973,20 +1022,47 @@ class EndpointManager:
     async def reap_stale_endpoints(
         self, *, now: int | None = None, include_warming: bool = False
     ) -> int:
-        """Stop stale endpoints and retry cleanup on error/stopping (and startup warming) ones."""
-        stale = await self.storage.find_stale_endpoints(now=now)
+        """Accrue idle warm CU, stop stale/over-budget endpoints, and retry failed cleanup."""
+        ts = now if now is not None else now_ms()
+        stale = await self.storage.find_stale_endpoints(now=ts)
         needing_cleanup = await self.storage.find_endpoints_needing_cleanup(
             include_warming=include_warming
         )
+        warm_eps = await self.storage.list_warm_endpoints()
         seen: set[str] = set()
         reaped = 0
-        for ep in [*stale, *needing_cleanup]:
-            if ep.id in seen:
+        for cand in [*stale, *needing_cleanup, *warm_eps]:
+            if cand.id in seen:
                 continue
-            seen.add(ep.id)
+            seen.add(cand.id)
             try:
-                await self.sleep(ep.id)
-                reaped += 1
+                async with self._lock_for(cand.id):
+                    ep = await self.storage.get_endpoint(cand.id)
+                    if ep is None:
+                        continue
+                    should_sleep = False
+                    if ep.state == "warm":
+                        rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+                        exhausted, _used, _cap = await self.storage.atomic_accrue_idle_warm_cu(
+                            ep.id, rate_per_hr=rate, now_ts=ts
+                        )
+                        max_sess_expired = (
+                            ep.warmed_at is not None
+                            and ep.warmed_at + ep.max_session_seconds * 1000 < ts
+                        )
+                        idle_expired = (
+                            ep.last_invoked_at is not None
+                            and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ts
+                        )
+                        should_sleep = exhausted or max_sess_expired or idle_expired
+                    elif (
+                        ep.state in ("stopping", "error")
+                        or (include_warming and ep.state == "warming")
+                    ) and (ep.provider_runtime_id or ep.session_name):
+                        should_sleep = True
+                    if should_sleep:
+                        await self._sleep_unlocked(ep)
+                        reaped += 1
             except EndpointError as exc:
-                logger.warning("Reap/cleanup deferred for endpoint %s: %s", ep.id, exc.message)
+                logger.warning("Reap/cleanup deferred for endpoint %s: %s", cand.id, exc.message)
         return reaped

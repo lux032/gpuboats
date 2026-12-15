@@ -966,7 +966,7 @@ async def list_jobs(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     status: Annotated[str | None, Query(max_length=64)] = None,
     account_id: Annotated[str | None, Query(max_length=128)] = None,
     template_name: Annotated[str | None, Query(max_length=128)] = None,
@@ -1010,7 +1010,7 @@ async def get_job_logs(
     job_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
-    offset: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=1_000_000_000_000)] = 0,
     limit_bytes: Annotated[int, Query(ge=1, le=262_144)] = 65_536,
 ) -> dict[str, Any]:
     await services.get_job(job_id, principal=auth)
@@ -1076,9 +1076,9 @@ async def list_runtimes(
 async def stop_runtime(
     runtime_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
-    _auth: Annotated[AuthPrincipal, require_scope("jobs:write")],
+    auth: Annotated[AuthPrincipal, require_scope("jobs:write")],
 ) -> RuntimeRecord:
-    return await services.stop_runtime(runtime_id)
+    return await services.stop_runtime(runtime_id, principal=auth)
 
 
 # --- Webhooks ---

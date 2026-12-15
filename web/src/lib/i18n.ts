@@ -33,7 +33,9 @@ const JOB_STATUS_LABELS: Record<string, { zh: string; en: string }> = {
 
 const CLEANUP_STATE_LABELS: Record<string, { zh: string; en: string }> = {
   none: { zh: '未申请', en: 'None' },
+  active: { zh: '占用中', en: 'Active' },
   pending: { zh: '待释放', en: 'Pending' },
+  cleanup_pending: { zh: '待确认释放', en: 'Cleanup Pending' },
   released: { zh: '已确认释放', en: 'Released' },
   cleanup_unknown: { zh: '释放状态未知（需核查）', en: 'Cleanup Unknown' },
   failed: { zh: '释放失败', en: 'Cleanup Failed' },
@@ -51,6 +53,7 @@ const RUNTIME_STATE_LABELS: Record<string, { zh: string; en: string }> = {
   active: { zh: '运行中', en: 'Active' },
   stopping: { zh: '停止中', en: 'Stopping' },
   stopped: { zh: '已释放', en: 'Stopped' },
+  orphan: { zh: '孤儿实例（需核查）', en: 'Orphan' },
   unknown: { zh: '状态未知', en: 'Unknown' },
 };
 

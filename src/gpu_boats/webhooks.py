@@ -30,6 +30,8 @@ from gpu_boats.storage import Storage, now_ms
 WEBHOOK_VAULT_NAMESPACE = "webhook"
 _LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
 _LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+_ALIBABA_METADATA_V4 = ipaddress.ip_network("100.100.100.200/32")
+_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
 
 
 class WebhookValidationError(ValueError):
@@ -43,7 +45,9 @@ def _check_ip_allowed(ip_str: str, *, allow_private: bool) -> None:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     # Cloud metadata & link-local are ALWAYS blocked even when allow_private=True
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _LINK_LOCAL_V4:
+    if isinstance(ip, ipaddress.IPv4Address) and (
+        ip in _LINK_LOCAL_V4 or ip in _ALIBABA_METADATA_V4
+    ):
         raise WebhookValidationError(
             "Link-local / cloud metadata IP addresses are permanently blocked"
         )
@@ -51,8 +55,14 @@ def _check_ip_allowed(ip_str: str, *, allow_private: bool) -> None:
         raise WebhookValidationError("IPv6 link-local addresses are permanently blocked")
     if ip.is_multicast or ip.is_unspecified:
         raise WebhookValidationError(f"Webhook target IP {ip} is not allowed")
+    is_cgnat = isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_V4
     if not allow_private and (
-        ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local
+        not ip.is_global
+        or is_cgnat
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_reserved
+        or ip.is_link_local
     ):
         raise WebhookValidationError(
             f"Private/loopback webhook target ({ip}) blocked. "
@@ -62,7 +72,10 @@ def _check_ip_allowed(ip_str: str, *, allow_private: bool) -> None:
 
 def validate_webhook_url(url: str, *, allow_private: bool = False) -> tuple[str, list[str]]:
     """Validate webhook URL and return (normalized_url, resolved_ips)."""
-    parsed = urlsplit(url.strip())
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError as exc:
+        raise WebhookValidationError(f"Invalid webhook URL syntax: {exc}") from exc
     scheme = parsed.scheme.lower()
     if allow_private:
         if scheme not in {"http", "https"}:
@@ -78,7 +91,11 @@ def validate_webhook_url(url: str, *, allow_private: bool = False) -> tuple[str,
     host = parsed.hostname
     if not host:
         raise WebhookValidationError("Webhook URL is missing a valid hostname")
-    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise WebhookValidationError("Webhook URL port out of range") from exc
+    port = raw_port or (443 if scheme == "https" else 80)
     if not (1 <= port <= 65535):
         raise WebhookValidationError("Webhook URL port out of range")
 

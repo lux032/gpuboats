@@ -2014,12 +2014,27 @@ class ControlPlaneServices:
                 visible.append(rt)
         return visible
 
-    async def stop_runtime(self, runtime_id: str) -> RuntimeRecord:
+    async def stop_runtime(
+        self, runtime_id: str, *, principal: AuthPrincipal | None = None
+    ) -> RuntimeRecord:
         rt = await self.storage.get_runtime(runtime_id)
         if rt is None:
             raise ServiceError(
                 "RUNTIME_NOT_FOUND", f"Runtime '{runtime_id}' not found", status_code=404
             )
+        # Explicit fail-closed authorization (BUG-006 / Codex P1-4):
+        # Only admins or an authenticated user who owns the runtime's job may stop it.
+        if principal is not None and not principal.has_scope("admin"):
+            is_owner = False
+            if principal.user_id is not None and rt.job_id is not None:
+                job = await self.storage.get_job(rt.job_id)
+                is_owner = job is not None and job.owner_user_id == principal.user_id
+            if not is_owner:
+                raise ServiceError(
+                    "FORBIDDEN",
+                    "Stopping this runtime requires admin scope or ownership of the associated job",
+                    status_code=403,
+                )
         acc = await self.storage.get_account(rt.account_id)
         prov = self._resolve_provider(acc.provider if acc is not None else "colab")
         target = rt.provider_runtime_id or rt.attempt_token

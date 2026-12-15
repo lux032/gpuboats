@@ -39,4 +39,4 @@ ENV GPU_BOATS_PORT=8000
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:8000/healthz"]
-CMD ["uv", "run", "granian", "--interface", "asgi", "--workers", "1", "--host", "0.0.0.0", "--port", "8000", "gpu_boats.app:app"]
+CMD ["/app/.venv/bin/granian", "--interface", "asgi", "--workers", "1", "--host", "0.0.0.0", "--port", "8000", "gpu_boats.app:app"]

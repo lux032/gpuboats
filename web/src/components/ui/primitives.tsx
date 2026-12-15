@@ -21,10 +21,12 @@ export function statusToTone(status: string): Tone {
     case 'stopping':
     case 'cancel_requested':
     case 'pending':
+    case 'cleanup_pending':
       return 'warn';
     case 'failed':
     case 'frozen':
     case 'cleanup_unknown':
+    case 'orphan':
     case 'interrupted':
     case 'auth_expired':
     case 'unknown':

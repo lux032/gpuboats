@@ -2163,6 +2163,146 @@ class Storage:
             await conn.commit()
         return await self.get_endpoint(endpoint_id)
 
+    async def atomic_touch_and_meter_warm_endpoint(
+        self,
+        endpoint_id: str,
+        *,
+        expected_runtime_id: str,
+        rate_per_hr: float,
+        min_delta_cu: float,
+        now_ts: int | None = None,
+    ) -> tuple[str, float, float]:
+        """Atomically verify endpoint is still warm on expected_runtime_id, meter CU, and check cap.
+
+        Returns (status, used_today_cu, max_daily_cu) where status is one of:
+        - "ok": touched & metered under daily budget
+        - "budget_exceeded": daily_estimated_cu reached or exceeded max_daily_cu
+        - "not_warm": endpoint is no longer warm or runtime_id changed (prevents invoke/reap race)
+        """
+        ts = now_ts if now_ts is not None else now_ms()
+        today = time.strftime("%Y-%m-%d", time.gmtime(ts / 1000.0))
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                SELECT state, provider_runtime_id, daily_estimated_cu, daily_cu_date,
+                       max_daily_cu, last_health_at, warmed_at
+                FROM model_endpoints
+                WHERE id = ?
+                """,
+                (endpoint_id,),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            if row is None:
+                return ("not_warm", 0.0, 0.0)
+            state, rt_id, daily_cu, daily_date, max_cu, last_health, warmed_at = (
+                str(row[0]),
+                row[1],
+                float(row[2]),
+                str(row[3] or ""),
+                float(row[4]),
+                int(row[5]) if row[5] is not None else None,
+                int(row[6]) if row[6] is not None else None,
+            )
+            if state != "warm" or rt_id != expected_runtime_id:
+                return ("not_warm", daily_cu, max_cu)
+            used_today = daily_cu if daily_date == today else 0.0
+            last_meter_ms = last_health or warmed_at or ts
+            elapsed_cu = max(0.0, (ts - last_meter_ms) / 3_600_000.0) * rate_per_hr
+            delta = round(max(min_delta_cu, elapsed_cu), 6)
+            if used_today >= max_cu:
+                return ("budget_exceeded", used_today, max_cu)
+            new_used = round(used_today + delta, 6)
+            upd = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET daily_estimated_cu = ?,
+                    daily_cu_date = ?,
+                    last_invoked_at = ?,
+                    last_health_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND state = 'warm' AND provider_runtime_id = ?
+                """,
+                (new_used, today, ts, ts, ts, endpoint_id, expected_runtime_id),
+            )
+            changed = upd.rowcount
+            await upd.close()
+            await conn.commit()
+            if changed == 0:
+                return ("not_warm", used_today, max_cu)
+            if new_used > max_cu:
+                return ("budget_exceeded", new_used, max_cu)
+            return ("ok", new_used, max_cu)
+
+    async def atomic_accrue_idle_warm_cu(
+        self,
+        endpoint_id: str,
+        *,
+        rate_per_hr: float,
+        now_ts: int | None = None,
+    ) -> tuple[bool, float, float]:
+        """Accrue wall-clock CU for an idle warm endpoint; returns (exhausted, used, cap)."""
+        ts = now_ts if now_ts is not None else now_ms()
+        today = time.strftime("%Y-%m-%d", time.gmtime(ts / 1000.0))
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                SELECT state, daily_estimated_cu, daily_cu_date, max_daily_cu,
+                       last_health_at, warmed_at
+                FROM model_endpoints
+                WHERE id = ?
+                """,
+                (endpoint_id,),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            if row is None or str(row[0]) != "warm":
+                return (False, 0.0, 0.0)
+            daily_cu = float(row[1])
+            daily_date = str(row[2] or "")
+            max_cu = float(row[3])
+            last_health = int(row[4]) if row[4] is not None else None
+            warmed_at = int(row[5]) if row[5] is not None else None
+            used_today = daily_cu if daily_date == today else 0.0
+            last_meter_ms = last_health or warmed_at or ts
+            delta = round(max(0.0, (ts - last_meter_ms) / 3_600_000.0) * rate_per_hr, 6)
+            new_used = round(used_today + delta, 6)
+            if delta > 0.0 or daily_date != today:
+                upd = await conn.execute(
+                    """
+                    UPDATE model_endpoints
+                    SET daily_estimated_cu = ?,
+                        daily_cu_date = ?,
+                        last_health_at = ?,
+                        updated_at = ?
+                    WHERE id = ? AND state = 'warm'
+                    """,
+                    (new_used, today, ts, ts, endpoint_id),
+                )
+                await upd.close()
+                await conn.commit()
+            return (new_used >= max_cu, new_used, max_cu)
+
+    async def list_warm_endpoints(self) -> list[ModelEndpointRecord]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, name, capability, engine, account_id, model_name, model_revision,
+                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                   provider_runtime_id, session_name, worker_port, warmed_at,
+                   last_invoked_at, last_health_at, health_failures, last_error,
+                   created_at, updated_at
+            FROM model_endpoints
+            WHERE state = 'warm'
+            """
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
+
     async def add_endpoint_daily_cu(self, endpoint_id: str, delta_cu: float) -> float:
         """Atomically reset daily CU on UTC date rollover and add delta_cu."""
         today = time.strftime("%Y-%m-%d", time.gmtime())

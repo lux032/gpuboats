@@ -435,7 +435,7 @@ class Scheduler:
                             error_message or "Remote runtime release unconfirmed; account frozen"
                         )
 
-                    await self.storage.fenced_transition(
+                    transitioned = await self.storage.fenced_transition(
                         job.id,
                         worker_id=self.settings.worker_id,
                         lease_epoch=job.lease_epoch,
@@ -452,11 +452,16 @@ class Scheduler:
                         error_code=error_code,
                         error_message=error_message,
                     )
-                    if self.webhooks is not None and final_status in {
-                        JobStatus.SUCCEEDED,
-                        JobStatus.FAILED,
-                        JobStatus.CANCELLED,
-                    }:
+                    if (
+                        transitioned
+                        and self.webhooks is not None
+                        and final_status
+                        in {
+                            JobStatus.SUCCEEDED,
+                            JobStatus.FAILED,
+                            JobStatus.CANCELLED,
+                        }
+                    ):
                         updated = await self.storage.get_job(job.id)
                         if updated is not None:
                             self.webhooks.dispatch_job_event(
