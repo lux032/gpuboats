@@ -690,16 +690,21 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
     assert len(ssh_cmds) == 2 and ssh_cmds[0] != ssh_cmds[1]
     assert ".pgids/ep-sess-1/" in ssh_cmds[0] and ".pgids/ep-sess-1/" in ssh_cmds[1]
 
-    # Real Linux process lifecycle verification for stop_runtime script:
-    # 1) Stubborn SIGTERM-ignoring process + detached setsid grandchild under /sessions/abc
+    # Real Linux process lifecycle verification for stop_runtime script using a SYMLINKED + '/./'
+    # unnormalized session path (proving realpath canonicalization matches /proc/<pid>/cwd):
+    # 1) Stubborn SIGTERM-ignoring process + scrubbed-env setsid grandchild under /sessions/abc
     # 2) Sibling process under /sessions/abc2 (prefix collision & reused-PGID test)
-    sess_abc = tmp_path / "sessions" / "abc"
-    sess_abc2 = tmp_path / "sessions" / "abc2"
-    pgid_dir = tmp_path / "sessions" / ".pgids" / "abc"
-    pgid_legacy = tmp_path / "sessions" / ".pgids" / "abc.pgid"
+    real_sessions = tmp_path / "real_sessions"
+    sess_abc = real_sessions / "abc"
+    sess_abc2 = real_sessions / "abc2"
+    link_root = tmp_path / "sym_sessions"
+    pgid_dir = real_sessions / ".pgids" / "abc"
+    pgid_legacy = real_sessions / ".pgids" / "abc.pgid"
     await asyncio.to_thread(sess_abc.mkdir, parents=True, exist_ok=True)
     await asyncio.to_thread(sess_abc2.mkdir, parents=True, exist_ok=True)
     await asyncio.to_thread(pgid_dir.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(link_root.symlink_to, real_sessions)
+    unnormalized_abc = f"{link_root}/./abc"
 
     grandchild_pid_file = tmp_path / "gc.pid"
     gc_snippet = (
@@ -750,7 +755,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
             sys.executable,
             "-c",
             stop_script,
-            str(sess_abc),
+            unnormalized_abc,
             str(pgid_dir),
             str(pgid_legacy),
             stdout=asyncio.subprocess.PIPE,
@@ -815,7 +820,13 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
         assert w_cross.daily_estimated_cu == pytest.approx(0.98, abs=0.02)
 
         # 2) Post-commit cancellation inside atomic_finalize_endpoint_wake must NOT double-charge
+        #    (explicitly pin timestamp to a fresh UTC day so test is date-independent)
+        import gpu_boats.storage as st_mod
+
         await mgr.sleep("ep-utc")
+        day_cancel = 1798000000 * 1000  # Fixed UTC timestamp independent of wall clock
+        monkeypatch.setattr(ep_mod, "now_ms", lambda: day_cancel)
+        monkeypatch.setattr(st_mod, "now_ms", lambda: day_cancel)
         orig_get = storage.get_endpoint
         cancel_once = True
 
@@ -831,10 +842,12 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
         with pytest.raises(asyncio.CancelledError):
             await mgr.wake("ep-utc")
         monkeypatch.setattr(storage, "get_endpoint", orig_get)
+        monkeypatch.setattr(ep_mod, "now_ms", now_ms)
+        monkeypatch.setattr(st_mod, "now_ms", now_ms)
         ep_after_c = await storage.get_endpoint("ep-utc")
         assert ep_after_c is not None and ep_after_c.state == "error"
         assert ep_after_c.provider_runtime_id is None
-        # Exactly one T4 min startup fee (~0.0653 CU) recorded on current UTC day (no double-bill)
+        # Exactly one T4 min startup fee (~0.0653 CU) recorded on day_cancel (no double-bill)
         assert ep_after_c.daily_estimated_cu == pytest.approx(0.0653, abs=0.005)
 
         # 3) 2026-12-20 23:00:00 UTC -> 2026-12-21 01:00:00 UTC (2h total, ONLY 1h in new UTC day!)
