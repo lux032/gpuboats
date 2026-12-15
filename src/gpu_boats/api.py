@@ -416,7 +416,9 @@ def require_scope(scope: str | None = None, *, allow_multipart: bool = False) ->
             if (
                 not csrf_hdr
                 or not principal.csrf_token
-                or not hmac.compare_digest(csrf_hdr, principal.csrf_token)
+                or not hmac.compare_digest(
+                    csrf_hdr.encode("utf-8"), principal.csrf_token.encode("utf-8")
+                )
             ):
                 raise ServiceError(
                     "CSRF_FAILED", "Missing or invalid X-CSRF-Token header", status_code=403
@@ -477,7 +479,9 @@ def require_any_scope(*scopes: str, allow_multipart: bool = False) -> Any:
             if (
                 not csrf_hdr
                 or not principal.csrf_token
-                or not hmac.compare_digest(csrf_hdr, principal.csrf_token)
+                or not hmac.compare_digest(
+                    csrf_hdr.encode("utf-8"), principal.csrf_token.encode("utf-8")
+                )
             ):
                 raise ServiceError(
                     "CSRF_FAILED", "Missing or invalid X-CSRF-Token header", status_code=403
@@ -515,7 +519,9 @@ def require_web_session(*, verify_csrf: bool = False) -> Any:
             if (
                 not csrf_hdr
                 or not principal.csrf_token
-                or not hmac.compare_digest(csrf_hdr, principal.csrf_token)
+                or not hmac.compare_digest(
+                    csrf_hdr.encode("utf-8"), principal.csrf_token.encode("utf-8")
+                )
             ):
                 raise ServiceError(
                     "CSRF_FAILED", "Missing or invalid X-CSRF-Token header", status_code=403
@@ -569,7 +575,9 @@ def require_job_or_owner_action(
             if (
                 not csrf_hdr
                 or not principal.csrf_token
-                or not hmac.compare_digest(csrf_hdr, principal.csrf_token)
+                or not hmac.compare_digest(
+                    csrf_hdr.encode("utf-8"), principal.csrf_token.encode("utf-8")
+                )
             ):
                 raise ServiceError(
                     "CSRF_FAILED", "Missing or invalid X-CSRF-Token header", status_code=403

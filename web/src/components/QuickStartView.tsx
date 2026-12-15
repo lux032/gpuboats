@@ -2294,15 +2294,18 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     [modelId]
   );
 
+  const getDefaultMinutesForTemplate = (templateName: string): number => {
+    if (templateName === 'gpu-smoke-test') return 3;
+    const tplInfo = templates.find((t) => t.name === templateName);
+    return tplInfo
+      ? Math.max(2, Math.min(120, Math.round(tplInfo.default_timeout_seconds / 60)))
+      : 20;
+  };
+
   const selectRecipe = (rec: RecipeCard, advanceToStep2 = false) => {
     const tplInfo = templates.find((t) => t.name === rec.template);
     const preferredAcc = tplInfo?.recommended_accelerators[0] ?? 'T4';
-    const nextMinutes =
-      rec.template === 'gpu-smoke-test'
-        ? 3
-        : tplInfo
-          ? Math.max(2, Math.min(120, Math.round(tplInfo.default_timeout_seconds / 60)))
-          : 20;
+    const nextMinutes = getDefaultMinutesForTemplate(rec.template);
     onDraftChange({
       template: rec.template,
       modelId: rec.defaultModel,
@@ -2320,12 +2323,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
 
   const selectCatalogModel = (m: CatalogModelCard, advanceToStep2 = false) => {
     const isBurst = m.preferredGpu === 'A100' || m.preferredGpu === 'G4';
+    const nextMinutes = getDefaultMinutesForTemplate(m.template);
     onDraftChange({
       template: m.template,
       modelId: m.id,
       quant: m.defaultQuant,
       accelerator: m.preferredGpu,
       acceleratorTouched: false,
+      minutes: nextMinutes,
       ...(isBurst && maxCu < 5.0 ? { maxCu: 6.0 } : {}),
       ...(m.template === 'whisper-transcription' ? { whisperSize: 'large-v3' } : {}),
       ...(advanceToStep2 ? { step: 2 } : {}),
@@ -3291,8 +3296,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                   {!hasAdminScope ? (
                     <p className="text-sm text-secondary leading-relaxed">
                       {locale === 'zh'
-                        ? '当前 API Key 缺少 admin 作用域，请点击顶部连接状态以 Admin Key 重连后登记账号。'
-                        : 'Current API key lacks admin scope; reconnect with Admin Key to register an account.'}
+                        ? '当前成员账号无权登记算力平台，请联系工作区管理员完成配置。'
+                        : 'Member accounts cannot register compute platforms. Please contact a workspace administrator.'}
                     </p>
                   ) : (
                     <>

@@ -22,6 +22,7 @@ from gpu_boats.providers._exec import build_isolated_env, run_sanitized_subproce
 from gpu_boats.providers._ssh_transport import validate_session_name
 from gpu_boats.providers.base import (
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -477,10 +478,10 @@ class KaggleProvider:
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Cancelled before Kaggle kernel staging")
+            raise PreCreateValidationError("Cancelled before Kaggle kernel staging")
         acc_upper = accelerator.upper()
         if acc_upper not in KAGGLE_ACCELERATOR_MAP:
-            raise ValueError(f"Unsupported Kaggle accelerator: {accelerator}")
+            raise PreCreateValidationError(f"Unsupported Kaggle accelerator: {accelerator}")
 
         cfg = self._load_config(account_id)
         safe_session = validate_session_name(session_name)
@@ -833,6 +834,28 @@ class KaggleProvider:
                 capture_raw_stdout=True,
             )
             if st_res.returncode != 0:
+                # Reconcile non-existent/never-materialized remote kernel (e.g. push failure
+                # or out-of-band deletion) via full list_sessions before failing closed (P1-3).
+                try:
+                    sessions = await self.list_sessions(account_id)
+                except Exception:
+                    sessions = None
+                if sessions is not None:
+                    ref_lower = kernel_ref.lower()
+                    owned_slug = self._extract_owned_session(ref_lower.split("/", 1)[-1])
+                    still_present = any(
+                        s.endpoint_id.lower() == ref_lower
+                        or s.local_name == session_name
+                        or (owned_slug is not None and s.local_name == owned_slug)
+                        for s in sessions
+                    )
+                    if not still_present:
+                        await self.cleanup_local_staging(account_id, session_or_endpoint)
+                        return ExecResult(
+                            returncode=0,
+                            stdout=f"absent:{kernel_ref}",
+                            stderr="",
+                        )
                 return ExecResult(
                     returncode=1,
                     stdout="",

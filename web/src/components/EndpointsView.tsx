@@ -426,6 +426,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   // Async states
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Step 2 Playground & Integration Code states
   const [testInput, setTestInput] = useState('Linux kernel epoll event loop optimization');
@@ -540,6 +541,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       if (e.key === 'Escape') {
         setOpenPopover(null);
         setModelModalOpen(false);
+        setConfirmDeleteId(null);
         if (editingSlug) {
           setEditingSlug(false);
           setSlugDraft(epId);
@@ -760,6 +762,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
   const handleDelete = async (ep: ModelEndpointRecord) => {
     setBusyId(ep.id);
+    setConfirmDeleteId(null);
     try {
       await client.deleteEndpoint(ep.id);
       if (playgroundEpId === ep.id) {
@@ -2131,17 +2134,37 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           </Button>
                         )}
 
-                        {hasAdminScope && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busyId === ep.id}
-                            onClick={() => void handleDelete(ep)}
-                            aria-label={`Delete ${ep.id}`}
-                          >
-                            <Trash className="h-3.5 w-3.5 text-danger" />
-                          </Button>
-                        )}
+                        {hasAdminScope &&
+                          (confirmDeleteId === ep.id ? (
+                            <div className="inline-flex items-center gap-1 rounded-lg border border-danger-border bg-danger-soft/50 px-1.5 py-0.5">
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                disabled={busyId === ep.id}
+                                onClick={() => void handleDelete(ep)}
+                              >
+                                {locale === 'zh' ? '确认删除' : 'Confirm'}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={busyId === ep.id}
+                                onClick={() => setConfirmDeleteId(null)}
+                              >
+                                {locale === 'zh' ? '取消' : 'Cancel'}
+                              </Button>
+                            </div>
+                          ) : (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busyId === ep.id}
+                              onClick={() => setConfirmDeleteId(ep.id)}
+                              aria-label={`Delete ${ep.id}`}
+                            >
+                              <Trash className="h-3.5 w-3.5 text-danger" />
+                            </Button>
+                          ))}
                       </div>
                     </div>
                   );

@@ -879,7 +879,9 @@ class ControlPlaneServices:
             except ServiceError:
                 authorized = False
         elif self._setup_token is not None and req.setup_token is not None:
-            authorized = hmac.compare_digest(req.setup_token.strip(), self._setup_token)
+            authorized = hmac.compare_digest(
+                req.setup_token.strip().encode("utf-8"), self._setup_token.encode("utf-8")
+            )
 
         if not authorized:
             await self.storage.record_login_attempts(

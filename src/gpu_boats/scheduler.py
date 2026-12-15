@@ -207,19 +207,28 @@ class Scheduler:
                 await asyncio.sleep(self.settings.heartbeat_interval_seconds)
                 if hb_stop.is_set():
                     return
-                ok = await self.storage.heartbeat(
-                    job.id,
-                    self.settings.worker_id,
-                    job.lease_epoch,
-                    self.settings.lease_ttl_ms,
-                )
-                if not ok:
-                    lease_lost.set()
-                    cancel_ev.set()
-                    return
-                cur = await self.storage.get_job(job.id)
-                if cur is not None and cur.status == JobStatus.CANCEL_REQUESTED:
-                    cancel_ev.set()
+                try:
+                    ok = await self.storage.heartbeat(
+                        job.id,
+                        self.settings.worker_id,
+                        job.lease_epoch,
+                        self.settings.lease_ttl_ms,
+                    )
+                    if not ok:
+                        lease_lost.set()
+                        cancel_ev.set()
+                        return
+                    cur = await self.storage.get_job(job.id)
+                    if cur is not None and cur.status == JobStatus.CANCEL_REQUESTED:
+                        cancel_ev.set()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Transient heartbeat error for job %s (%s); will retry",
+                        job.id,
+                        type(exc).__name__,
+                    )
 
         hb_task = asyncio.create_task(_heartbeat_loop())
         attempt_token = f"boats-{secrets.token_hex(8)}"
@@ -489,6 +498,13 @@ class Scheduler:
                             owner_user_id=job.owner_user_id,
                         )
                 final_status = JobStatus.SUCCEEDED
+        except asyncio.CancelledError:
+            # Graceful Control Plane shutdown: mark INTERRUPTED with explicit error_code
+            # instead of falling through as unexplained FAILED (P2-B).
+            final_status = JobStatus.INTERRUPTED
+            error_code = "SHUTDOWN_INTERRUPTED"
+            error_message = "Job interrupted by Control Plane shutdown"
+            raise
         except LeaseLostError:
             lease_lost.set()
         except PreCreateValidationError as exc:
@@ -638,7 +654,7 @@ class Scheduler:
             finally:
                 hb_stop.set()
                 hb_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await hb_task
                 self._cancel_events.pop(job.id, None)
                 if (
@@ -752,6 +768,11 @@ class Scheduler:
                 stop_target = matched[0].endpoint_id
 
             for _ in range(3):
+                if rt_id is not None:
+                    cur_rt = await self.storage.get_runtime(rt_id)
+                    if cur_rt is not None and cur_rt.state == RuntimeState.STOPPED:
+                        confirmed_released = True
+                        return CleanupState.RELEASED
                 try:
                     res = await prov.stop_runtime(account_id, stop_target, job_id=job_id)
                 except Exception:
@@ -1038,13 +1059,17 @@ class Scheduler:
 
             if proven:
                 await self.storage.record_late_provider_runtime_id(rt.id, proven[0].endpoint_id)
+                rec_rel_owner = f"reconciler:{self.settings.worker_id}:{job.id[:8]}"
                 cleanup_state = await self._bounded_cleanup(
                     account_id=job.account_id,
                     job_id=job.id,
                     rt_id=rt.id,
                     attempt_token=rt.attempt_token,
                     endpoint_id=proven[0].endpoint_id,
+                    release_owner=rec_rel_owner,
                 )
+                if cleanup_state == CleanupState.CLEANUP_PENDING:
+                    continue
                 if cleanup_state != CleanupState.RELEASED:
                     await self.storage.update_account_status(
                         job.account_id,
@@ -1106,13 +1131,17 @@ class Scheduler:
                 )
             else:
                 # Known provider_runtime_id not in single list_sessions: explicitly stop + verify
+                rec_rel_owner = f"reconciler:{self.settings.worker_id}:{job.id[:8]}"
                 cleanup_state = await self._bounded_cleanup(
                     account_id=job.account_id,
                     job_id=job.id,
                     rt_id=rt.id,
                     attempt_token=rt.attempt_token,
                     endpoint_id=rt.provider_runtime_id,
+                    release_owner=rec_rel_owner,
                 )
+                if cleanup_state == CleanupState.CLEANUP_PENDING:
+                    continue
                 if cleanup_state != CleanupState.RELEASED:
                     await self.storage.update_account_status(
                         job.account_id,

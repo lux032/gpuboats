@@ -19,22 +19,35 @@ export class GpuBoatsClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly maxRetryMs: number;
+  private readonly timeoutMs: number;
 
-  constructor(baseUrl: string, apiKey: string, opts: { maxRetryMs?: number } = {}) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+  constructor(
+    baseUrl: string,
+    apiKey: string,
+    opts: { maxRetryMs?: number; timeoutMs?: number } = {}
+  ) {
+    const cleaned = baseUrl.replace(/\/+$/, '');
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`baseUrl must use http:// or https:// (got ${baseUrl})`);
+    }
+    this.baseUrl = cleaned;
     this.apiKey = apiKey;
     this.maxRetryMs = Math.max(0, opts.maxRetryMs ?? 180_000);
+    this.timeoutMs = Math.max(1, opts.timeoutMs ?? 180_000);
   }
 
   private async postJson<T>(path: string, body: unknown): Promise<T> {
     const hasBudget = this.maxRetryMs > 0;
-    const deadline = hasBudget ? performance.now() + this.maxRetryMs : Number.POSITIVE_INFINITY;
+    const deadline = hasBudget
+      ? performance.now() + this.maxRetryMs
+      : performance.now() + this.timeoutMs;
     while (true) {
-      const remainingBefore = hasBudget ? deadline - performance.now() : 180_000;
-      if (hasBudget && remainingBefore <= 0) {
+      const remainingBefore = deadline - performance.now();
+      if (remainingBefore <= 0) {
         throw new Error('GPU.Boats endpoint retry deadline exceeded');
       }
-      const reqTimeoutMs = hasBudget ? Math.max(1, Math.floor(remainingBefore)) : 180_000;
+      const reqTimeoutMs = Math.max(1, Math.floor(Math.min(this.timeoutMs, remainingBefore)));
       const resp = await fetch(`${this.baseUrl}${path}`, {
         method: 'POST',
         headers: {
@@ -42,6 +55,7 @@ export class GpuBoatsClient {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
+        redirect: 'error',
         signal: AbortSignal.timeout(reqTimeoutMs),
       });
       if (resp.status === 503) {

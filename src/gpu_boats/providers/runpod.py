@@ -500,10 +500,20 @@ class RunPodProvider:
         async with self.vault.unseal_secret_files(account_id, secret_files) as paths:
             argv = [
                 self.ssh_bin,
+                "-F",
+                "/dev/null",
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "IdentitiesOnly=yes",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "PermitLocalCommand=no",
+                "-o",
+                "ClearAllForwardings=yes",
                 "-o",
                 "ConnectTimeout=15",
                 *self._ssh_host_check_args(cfg, pod_id, paths.get("known_hosts")),
@@ -696,8 +706,18 @@ class RunPodProvider:
             argv = [
                 self.scp_bin,
                 "-B",
+                "-F",
+                "/dev/null",
                 "-o",
                 "IdentitiesOnly=yes",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "PermitLocalCommand=no",
+                "-o",
+                "ClearAllForwardings=yes",
                 "-o",
                 "ConnectTimeout=15",
                 *self._ssh_host_check_args(cfg, pod_id, paths.get("known_hosts")),
@@ -735,7 +755,13 @@ class RunPodProvider:
                 "in RunPod account credentials to execute scripts on RunPod pods"
             )
             self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with (self.log_dir / f"{job_id}.log").open("a", encoding="utf-8") as fp:
+            os.chmod(self.log_dir, 0o700)
+            fd = os.open(
+                self.log_dir / f"{job_id}.log",
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as fp:
                 fp.write(f"[stderr] {msg}\n")
             return ExecResult(returncode=1, stdout="", stderr=msg)
 
@@ -823,8 +849,18 @@ class RunPodProvider:
             argv = [
                 self.scp_bin,
                 "-B",
+                "-F",
+                "/dev/null",
                 "-o",
                 "IdentitiesOnly=yes",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "PermitLocalCommand=no",
+                "-o",
+                "ClearAllForwardings=yes",
                 "-o",
                 "ConnectTimeout=15",
                 *self._ssh_host_check_args(cfg, pod_id, paths.get("known_hosts")),
@@ -854,11 +890,26 @@ class RunPodProvider:
             (account_id, session_or_endpoint), session_or_endpoint
         )
         # Terminate first; preserve TOFU host-key pin and mappings until termination succeeds
-        await self._graphql(
-            account_id,
-            "mutation($input: PodTerminateInput!) { podTerminate(input: $input) }",
-            variables={"input": {"podId": pod_id}},
-        )
+        already_gone = False
+        try:
+            await self._graphql(
+                account_id,
+                "mutation($input: PodTerminateInput!) { podTerminate(input: $input) }",
+                variables={"input": {"podId": pod_id}},
+            )
+        except Exception:
+            # Verify via authoritative list_sessions whether pod was already terminated (P1-4)
+            try:
+                sessions = await self.list_sessions(account_id)
+            except Exception:
+                sessions = None
+            if sessions is not None and not any(
+                s.endpoint_id == pod_id or s.local_name == session_or_endpoint
+                for s in sessions
+            ):
+                already_gone = True
+            else:
+                raise
         for key in [
             k for k, v in self._session_pod_ids.items() if k[0] == account_id and v == pod_id
         ]:
@@ -872,4 +923,5 @@ class RunPodProvider:
                 kh = candidate
         if kh is not None:
             kh.unlink(missing_ok=True)
-        return ExecResult(returncode=0, stdout=f"terminated:{pod_id}", stderr="")
+        prefix = "already_terminated" if already_gone else "terminated"
+        return ExecResult(returncode=0, stdout=f"{prefix}:{pod_id}", stderr="")

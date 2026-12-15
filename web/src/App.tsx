@@ -1686,6 +1686,7 @@ export const App: React.FC = () => {
                         <input
                           ref={jobSearchRef}
                           value={jobSearch}
+                          maxLength={200}
                           onChange={(e) => setJobSearch(e.target.value)}
                           placeholder={
                             locale === 'zh'
@@ -1771,6 +1772,23 @@ export const App: React.FC = () => {
                         <div className="h-10 rounded bg-subtle animate-pulse" />
                         <div className="h-10 rounded bg-subtle animate-pulse" />
                       </div>
+                    ) : jobsPageQ.isError && !jobsPageQ.data ? (
+                      <EmptyState
+                        icon={<WarningCircle className="h-5 w-5 text-danger" />}
+                        title={
+                          locale === 'zh' ? '任务列表加载失败' : 'Failed to Load Compute Jobs'
+                        }
+                        description={
+                          jobsPageQ.error instanceof Error
+                            ? jobsPageQ.error.message
+                            : String(jobsPageQ.error)
+                        }
+                        action={
+                          <Button variant="secondary" onClick={() => void jobsPageQ.refetch()}>
+                            {locale === 'zh' ? '重试加载' : 'Retry'}
+                          </Button>
+                        }
+                      />
                     ) : pagedJobs.length === 0 ? (
                       <EmptyState
                         icon={<ListBullets className="h-5 w-5" />}
@@ -2005,7 +2023,10 @@ export const App: React.FC = () => {
                                       }
                                       await refreshAll();
                                     } catch (err) {
-                                      notify('danger', String(err));
+                                      notify(
+                                        'danger',
+                                        err instanceof Error ? err.message : String(err)
+                                      );
                                     }
                                   }}
                                 >

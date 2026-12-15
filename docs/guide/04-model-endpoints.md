@@ -64,7 +64,7 @@ print("向量维度:", len(res.data[0].embedding))
 
 ### 2. 使用仓库内置弹性客户端（支持 `503 ENDPOINT_WARMING` 自动重试）
 
-仓库在 `examples/integrations/python/gpu_boats_client.py` 与 `examples/integrations/typescript/gpuBoatsClient.ts` 提供了专门针对冷启动优化的轻量客户端，当端点返回 `503 ENDPOINT_WARMING` 或 `503 ENDPOINT_DRAINING` 并附带 `Retry-After` 头时，会按有界最大重试时长（默认 180 秒）自动退避等待就绪：
+仓库在 `examples/integrations/python/gpu_boats_client.py` 与 `examples/integrations/typescript/gpuBoatsClient.ts` 提供了专门针对冷启动优化的轻量客户端，当端点返回 `503 ENDPOINT_WARMING`、`503 ENDPOINT_DRAINING` 或 `503 ENDPOINT_NOT_READY` 时，会按有界最大重试时长（默认 180 秒）与 `Retry-After` 头（缺省默认退避 5 秒）自动等待就绪，并禁用 3xx 重定向以防 Bearer Token 泄露：
 
 ```python
 from examples.integrations.python.gpu_boats_client import GpuBoatsClient
@@ -86,7 +86,7 @@ with GpuBoatsClient(
 
 1. **单账号与全局同时热态端点上限（默认 `1` / `2`）**：
    - 默认环境变量 `GPU_BOATS_MAX_WARM_ENDPOINTS_PER_ACCOUNT=1`、`GPU_BOATS_MAX_TOTAL_WARM_ENDPOINTS=2`（可在 `.env` 中按你的平台并发配额调整）。
-   - 容量计数覆盖所有尚未确认释放资源的端点（含 `warming`、`warm`、`draining`、`stopping` 及仍持有远端 Runtime 的 `error` 状态）。如果同账号下已有 1 个端点占用槽位，唤醒第二个端点会返回 **`503 ENDPOINT_CAPACITY_EXCEEDED`**。
+   - 容量计数覆盖所有尚未确认释放资源的端点（含 `warming`、`warm`、`draining`、`stopping` 及仍持有远端 Runtime 的 `error` 状态）。如果同账号下已有 1 个端点占用槽位，唤醒第二个端点会返回 **`503 ENDPOINT_CAPACITY_EXCEEDED`**；若超过全局热态上限，则返回 **`503 GLOBAL_ENDPOINT_CAPACITY_EXCEEDED`**。
 2. **完整的每日 & 账号级滚动月度 CU 预算护栏 + 最大会话排空**：
    - 唤醒前原子预留：同时检查端点当日上限 `max_daily_cu` 与所属账号 30 天滚动月度上限 `max_monthly_cu`（统一汇总批处理与端点消耗），并在进入 `warming` 的同一事务内预留冷启动最低 2 分钟 CU（防止并发批任务与冷启动重复消耗同一余额）；超限时分别返回 `422 BUDGET_EXCEEDED` 或 `422 MONTHLY_BUDGET_EXCEEDED`，不会分配远端 GPU。
    - 墙钟计费与跨日完整记账：冷启动成功按 `max(2 分钟最低启动成本, 实际启动墙钟)` 结算（跨 UTC 午夜时当日上限按午夜后重置，账号 30 天月度账本保留完整墙钟区间）；热态期间严格按墙钟时长累加 CU（不对高频请求虚增最低费，也不把未执行请求写入账本）。到达 `max_session_seconds`、端点日上限或账号月度上限时，端点立即切换为 **`draining`** 拒绝新请求（返回 `503 ENDPOINT_DRAINING`），等待已有在途推理完成（或到达硬排空截止时间强制中止）后自动释放回 `0 CU`。

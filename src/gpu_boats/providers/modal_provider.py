@@ -24,6 +24,7 @@ from gpu_boats.providers._ssh_transport import (
 )
 from gpu_boats.providers.base import (
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -33,6 +34,7 @@ from gpu_boats.security import CredentialVault, LogSanitizer
 
 _SAFE_APP_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _SAFE_IMAGE_RE = re.compile(r"^[a-zA-Z0-9._:/@-]{2,200}$")
+_MAX_LOG_FILE_BYTES = 20 * 1024 * 1024  # 20 MB per-job log cap (P2-C)
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 MODAL_GPU_MAP: dict[str, str | None] = {
@@ -182,9 +184,11 @@ class ModalProvider:
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
         raise_on_timeout_or_cancel: bool = True,
+        extra_secrets: list[str] | None = None,
     ) -> tuple[dict[str, Any], ExecResult]:
         cfg = self._load_config(account_id)
-        sanitizer = LogSanitizer([cfg.token_id, cfg.token_secret])
+        all_secrets = [cfg.token_id, cfg.token_secret, *(extra_secrets or [])]
+        sanitizer = LogSanitizer(all_secrets)
         stdin_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         argv = [self.modal_python_bin, str(self.bridge_script)]
         with self._isolated_env(cfg) as env:
@@ -197,7 +201,7 @@ class ModalProvider:
                 cancel_event=cancel_event,
                 env=env,
                 stdin_bytes=stdin_bytes,
-                extra_secrets=[cfg.token_id, cfg.token_secret],
+                extra_secrets=all_secrets,
                 capture_raw_stdout=True,
             )
         if res.cancelled or res.timed_out:
@@ -229,13 +233,31 @@ class ModalProvider:
         if not job_id or not text:
             return
         self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.log_dir, 0o700)
         log_path = self.log_dir / f"{job_id}.log"
-        clean_lines = [
-            f"{prefix}{sanitizer.sanitize_line(line)}\n" for line in text.splitlines()
-        ]
+        existing_bytes = log_path.stat().st_size if log_path.exists() else 0
+        if existing_bytes >= _MAX_LOG_FILE_BYTES:
+            return
+        remaining = _MAX_LOG_FILE_BYTES - existing_bytes
+        chunks: list[bytes] = []
+        written = 0
+        truncated = False
+        for line in text.splitlines():
+            encoded = f"{prefix}{sanitizer.sanitize_line(line)}\n".encode(
+                "utf-8", errors="replace"
+            )
+            if written + len(encoded) > remaining:
+                truncated = True
+                break
+            chunks.append(encoded)
+            written += len(encoded)
+        if truncated:
+            chunks.append(b"[... log output truncated at 20MB limit ...]\n")
+        if not chunks:
+            return
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.write(fd, "".join(clean_lines).encode("utf-8", errors="replace"))
+            os.write(fd, b"".join(chunks))
         finally:
             os.close(fd)
 
@@ -309,10 +331,10 @@ class ModalProvider:
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Cancelled before Modal Sandbox creation")
+            raise PreCreateValidationError("Cancelled before Modal Sandbox creation")
         acc_upper = accelerator.upper()
         if acc_upper not in MODAL_GPU_MAP:
-            raise ValueError(f"Unsupported Modal accelerator: {accelerator}")
+            raise PreCreateValidationError(f"Unsupported Modal accelerator: {accelerator}")
 
         cfg = self._load_config(account_id)
         safe_session = validate_session_name(session_name)
@@ -419,6 +441,7 @@ class ModalProvider:
                 raise ValueError(f"Unsafe environment variable key for Modal: {k!r}")
             clean_env[k] = v
 
+        env_secrets = [v for v in clean_env.values() if len(v) >= 6]
         try:
             data, res = await self._call_bridge(
                 account_id,
@@ -435,6 +458,7 @@ class ModalProvider:
                 timeout_seconds=timeout_seconds + 30,
                 cancel_event=cancel_event,
                 raise_on_timeout_or_cancel=False,
+                extra_secrets=env_secrets,
             )
         except Exception as exc:
             return ExecResult(returncode=1, stdout="", stderr=str(exc)[:400])
@@ -458,7 +482,6 @@ class ModalProvider:
 
         raw_out = str(data.get("stdout") or "")
         raw_err = str(data.get("stderr") or "")
-        env_secrets = [v for v in clean_env.values() if len(v) >= 6]
         all_secrets = [cfg.token_id, cfg.token_secret, *env_secrets]
         out_san = LogSanitizer(all_secrets)
         err_san = LogSanitizer(all_secrets)
@@ -516,6 +539,7 @@ class ModalProvider:
         sb_id = self._session_sandbox_ids.get(
             (account_id, session_or_endpoint), session_or_endpoint
         )
+        already_gone = False
         try:
             await self._call_bridge(
                 account_id,
@@ -524,10 +548,22 @@ class ModalProvider:
                 timeout_seconds=60,
             )
         except Exception as exc:
-            return ExecResult(returncode=1, stdout="", stderr=str(exc)[:400])
+            # Verify via authoritative list_sessions whether sandbox already terminated (P1-4)
+            try:
+                sessions = await self.list_sessions(account_id)
+            except Exception:
+                sessions = None
+            if sessions is not None and not any(
+                s.endpoint_id == sb_id or s.local_name == session_or_endpoint
+                for s in sessions
+            ):
+                already_gone = True
+            else:
+                return ExecResult(returncode=1, stdout="", stderr=str(exc)[:400])
 
         for key in [
             k for k, v in self._session_sandbox_ids.items() if k[0] == account_id and v == sb_id
         ]:
             self._session_sandbox_ids.pop(key, None)
-        return ExecResult(returncode=0, stdout=f"terminated:{sb_id}", stderr="")
+        prefix = "already_terminated" if already_gone else "terminated"
+        return ExecResult(returncode=0, stdout=f"{prefix}:{sb_id}", stderr="")

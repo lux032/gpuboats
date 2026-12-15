@@ -41,7 +41,8 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?i)(refresh_token|access_token|client_secret|cookie|api_key|private_key|"
         r"x-worker-token|x-csrf-token|setup_token|admin_password|new_password|"
-        r"current_password|password)\s*[:=]\s*['\"]?[^\s'\",}]+"
+        r'current_password|password)["\']?\s*[:=]\s*'
+        r'(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[^\s\'",}]+)'
     ),
 )
 _RUN_DIR_PID_RE = re.compile(r"^[a-zA-Z0-9_-]+-(\d+)-[0-9a-f]+$")
@@ -84,7 +85,7 @@ class SingleInstanceLock:
 
 
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_MARKER_RE = re.compile(r"-----((?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY)-----")
 
 
 class LogSanitizer:
@@ -105,15 +106,15 @@ class LogSanitizer:
         self._in_pem_block = False
 
     def sanitize_line(self, line: str) -> str:
-        if self._in_pem_block:
-            if _PEM_END_RE.search(line):
-                self._in_pem_block = False
+        was_in_pem = self._in_pem_block
+        saw_marker = False
+        for m in _PEM_MARKER_RE.finditer(line):
+            saw_marker = True
+            self._in_pem_block = m.group(1).startswith("BEGIN")
+        if was_in_pem:
             suffix = "\n" if line.endswith("\n") else ""
             return f"[REDACTED_PEM_LINE]{suffix}"
-
-        if _PEM_BEGIN_RE.search(line):
-            if not _PEM_END_RE.search(line):
-                self._in_pem_block = True
+        if saw_marker:
             suffix = "\n" if line.endswith("\n") else ""
             return f"[REDACTED_PEM_BLOCK]{suffix}"
 
@@ -132,11 +133,9 @@ class LogSanitizer:
         return max((len(s) for s in self._extra), default=0)
 
     def observe_discarded_line_prefix(self, raw_text: str) -> None:
-        """Preserve stateful PEM redaction when an oversized line is discarded (N-09)."""
-        if _PEM_BEGIN_RE.search(raw_text) and not _PEM_END_RE.search(raw_text):
-            self._in_pem_block = True
-        elif self._in_pem_block and _PEM_END_RE.search(raw_text):
-            self._in_pem_block = False
+        """Preserve stateful PEM redaction when an oversized line is discarded (N-09, P2-C)."""
+        for m in _PEM_MARKER_RE.finditer(raw_text):
+            self._in_pem_block = m.group(1).startswith("BEGIN")
 
     def find_safe_raw_split(self, raw_text: str, proposed_cut: int) -> int:
         """Return safe raw prefix cut <= proposed_cut via fixed-point guard (R-10, N-09)."""
@@ -175,7 +174,7 @@ class LogSanitizer:
                 m_tail = re.search(
                     r"(?i)(?:bearer\s+|(?:refresh_token|access_token|client_secret|cookie|api_key|"
                     r"private_key|x-worker-token|x-csrf-token|setup_token|admin_password|"
-                    r"new_password|current_password|password)\s*[:=]\s*['\"]?|"
+                    r'new_password|current_password|password)["\']?\s*[:=]\s*[\'"]?|'
                     r"-----BEGIN[A-Z0-9 ]*)$",
                     prefix_tail,
                 )
@@ -628,7 +627,10 @@ class AuthCrypto:
 
     @staticmethod
     def verify_api_key(plaintext: str, expected_hash: str) -> bool:
-        return hmac.compare_digest(AuthCrypto.hash_api_key(plaintext), expected_hash)
+        return hmac.compare_digest(
+            AuthCrypto.hash_api_key(plaintext).encode("utf-8"),
+            expected_hash.encode("utf-8"),
+        )
 
     @staticmethod
     def generate_session_token() -> tuple[str, str]:
@@ -827,13 +829,15 @@ class AltchaCrypto:
             )
 
         expected_challenge = hashlib.sha256(f"{salt}{number}".encode()).hexdigest()
-        if not hmac.compare_digest(expected_challenge, challenge):
+        if not hmac.compare_digest(
+            expected_challenge.encode("utf-8"), challenge.encode("utf-8")
+        ):
             raise AltchaError("INVALID_CHALLENGE", "ALTCHA proof-of-work solution mismatch")
 
         expected_sig = hmac.new(
             hmac_key, expected_challenge.encode("ascii"), hashlib.sha256
         ).hexdigest()
-        if not hmac.compare_digest(expected_sig, signature):
+        if not hmac.compare_digest(expected_sig.encode("utf-8"), signature.encode("utf-8")):
             raise AltchaError("INVALID_CHALLENGE", "ALTCHA signature verification failed")
 
         challenge_hash = hashlib.sha256(expected_challenge.encode("ascii")).hexdigest()

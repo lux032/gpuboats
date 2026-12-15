@@ -121,3 +121,63 @@ await withServer(
     }
   );
 }
+
+// 5. HTTP 302 redirect MUST be rejected (redirect: 'error') so Authorization never leaks (P2-D)
+{
+  let targetHit = false;
+  await withServer(
+    (_req, res) => {
+      targetHit = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ index: 0, embedding: [9] }] }));
+    },
+    async (targetUrl) => {
+      await withServer(
+        (_req, res) => {
+          res.writeHead(302, { Location: `${targetUrl}/steal` });
+          res.end();
+        },
+        async (baseUrl) => {
+          const client = new GpuBoatsClient(baseUrl, 'gb_secret_tok', { maxRetryMs: 2000 });
+          await assert.rejects(() => client.embeddings('ep-1', ['hi']));
+          assert.equal(targetHit, false, 'Redirect target MUST NOT be contacted');
+          console.log('[PASS] TS SDK blocked HTTP 302 redirect (Authorization protected)');
+        }
+      );
+    }
+  );
+}
+
+// 6. maxRetryMs === 0 still honors timeoutMs on slow trickling body (P2-D)
+await withServer(
+  (_req, res, timers) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.write('{"data":');
+    const iv = setInterval(() => {
+      try {
+        res.write(' ');
+      } catch {
+        clearInterval(iv);
+      }
+    }, 35);
+    timers.push(iv);
+    timers.push(
+      setTimeout(() => {
+        clearInterval(iv);
+        try {
+          res.end('[{"index":0,"embedding":[1]}]}');
+        } catch {
+          // ignore closed socket
+        }
+      }, 2500)
+    );
+  },
+  async (baseUrl) => {
+    const client = new GpuBoatsClient(baseUrl, 'gb_test', { maxRetryMs: 0, timeoutMs: 220 });
+    const t0 = performance.now();
+    await assert.rejects(() => client.embeddings('ep-1', ['hi']));
+    const dt = performance.now() - t0;
+    assert.ok(dt < 900, `maxRetryMs=0 timeoutMs exceeded wall-clock bound: ${dt.toFixed(1)}ms`);
+    console.log(`[PASS] TS SDK maxRetryMs=0 timeoutMs bounded in ${dt.toFixed(1)}ms`);
+  }
+);

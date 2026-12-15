@@ -707,10 +707,14 @@ class AutoDLProvider:
         *,
         job_id: str | None = None,
     ) -> ExecResult:
-        """Fail-closed two-phase stop: power_off -> verify shutdown -> release."""
+        """Fail-closed idempotent two-phase stop: power_off -> verify shutdown -> release."""
         instance_uuid = self._session_instance_ids.get(
             (account_id, session_or_endpoint), session_or_endpoint
         )
+        terminal_statuses = {"released", "deleted", "terminated"}
+        off_statuses = {"shutdown", "stopped", "power_off"}
+        already_off = False
+
         # Phase 1: Power off GPU instance first (cannot release a running instance safely)
         try:
             await self._post_api(
@@ -719,23 +723,14 @@ class AutoDLProvider:
                 {"instance_uuid": instance_uuid},
             )
         except Exception as exc:
-            return ExecResult(
-                returncode=1,
-                stdout="",
-                stderr=f"AUTODL_POWER_OFF_FAILED: {exc}",
-            )
-
-        # Phase 1b: Confirm instance reached shutdown/stopped state before releasing
-        deadline = time.monotonic() + min(self.ready_timeout_seconds, 90)
-        confirmed_off = False
-        while True:
+            # Verify via authoritative list whether instance was already stopped/released (P1-4)
             try:
                 instances = await self._list_raw_instances(account_id)
-            except Exception as exc:
+            except Exception:
                 return ExecResult(
                     returncode=1,
                     stdout="",
-                    stderr=f"AUTODL_VERIFY_POWER_OFF_FAILED: {exc}",
+                    stderr=f"AUTODL_POWER_OFF_FAILED: {exc}",
                 )
             match = next(
                 (
@@ -746,18 +741,61 @@ class AutoDLProvider:
                 None,
             )
             if match is None:
-                confirmed_off = True
-                break
+                self._clear_local_state(account_id, instance_uuid)
+                return ExecResult(
+                    returncode=0, stdout=f"already_released:{instance_uuid}", stderr=""
+                )
             status = str(match.get("status") or "").lower()
-            if status in {"shutdown", "stopped", "power_off", "released", "deleted"}:
-                confirmed_off = True
-                if status in {"released", "deleted"}:
+            if status in terminal_statuses:
+                self._clear_local_state(account_id, instance_uuid)
+                return ExecResult(
+                    returncode=0, stdout=f"already_released:{instance_uuid}", stderr=""
+                )
+            if status in off_statuses:
+                already_off = True
+            else:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"AUTODL_POWER_OFF_FAILED: {exc}",
+                )
+
+        # Phase 1b: Confirm instance reached shutdown/stopped state before releasing
+        confirmed_off = already_off
+        if not confirmed_off:
+            deadline = time.monotonic() + min(self.ready_timeout_seconds, 90)
+            while True:
+                try:
+                    instances = await self._list_raw_instances(account_id)
+                except Exception as exc:
+                    return ExecResult(
+                        returncode=1,
+                        stdout="",
+                        stderr=f"AUTODL_VERIFY_POWER_OFF_FAILED: {exc}",
+                    )
+                match = next(
+                    (
+                        i
+                        for i in instances
+                        if str(i.get("uuid") or i.get("instance_uuid") or "") == instance_uuid
+                    ),
+                    None,
+                )
+                if match is None:
+                    self._clear_local_state(account_id, instance_uuid)
+                    return ExecResult(
+                        returncode=0, stdout=f"already_released:{instance_uuid}", stderr=""
+                    )
+                status = str(match.get("status") or "").lower()
+                if status in terminal_statuses:
                     self._clear_local_state(account_id, instance_uuid)
                     return ExecResult(returncode=0, stdout=f"released:{instance_uuid}", stderr="")
-                break
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(min(self.poll_interval_seconds, 1.0))
+                if status in off_statuses:
+                    confirmed_off = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(min(self.poll_interval_seconds, 1.0))
 
         if not confirmed_off:
             return ExecResult(
@@ -777,6 +815,31 @@ class AutoDLProvider:
                 {"instance_uuid": instance_uuid},
             )
         except Exception as exc:
+            # Verify via authoritative list whether release already completed out-of-band (P1-4)
+            try:
+                instances = await self._list_raw_instances(account_id)
+            except Exception:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"AUTODL_RELEASE_FAILED: {exc}",
+                )
+            match = next(
+                (
+                    i
+                    for i in instances
+                    if str(i.get("uuid") or i.get("instance_uuid") or "") == instance_uuid
+                ),
+                None,
+            )
+            if (
+                match is None
+                or str(match.get("status") or "").lower() in terminal_statuses
+            ):
+                self._clear_local_state(account_id, instance_uuid)
+                return ExecResult(
+                    returncode=0, stdout=f"already_released:{instance_uuid}", stderr=""
+                )
             return ExecResult(
                 returncode=1,
                 stdout="",

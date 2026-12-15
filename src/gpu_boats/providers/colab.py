@@ -11,6 +11,7 @@ from pathlib import Path
 from gpu_boats.providers._exec import run_sanitized_subprocess
 from gpu_boats.providers.base import (
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -25,6 +26,10 @@ from gpu_boats.providers.parsers import (
 from gpu_boats.security import CredentialVault, LogSanitizer
 
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SAFE_SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_COLAB_ALLOWED_ACCELERATORS = frozenset(
+    {"CPU", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"}
+)
 _BLOCKED_EXEC_ENV_KEYS = frozenset(
     {
         "GPUBOATS_WORKDIR",
@@ -117,8 +122,17 @@ class ColabProvider:
         job_id: str,
         cancel_event: asyncio.Event | None = None,
     ) -> str:
-        args = ["new", "--session", session_name]
+        # Pre-create validation/cancellation happens strictly before invoking `colab new`,
+        # so zero remote runtime can exist (P1-7); mid-create failure stays fail-closed.
+        if cancel_event is not None and cancel_event.is_set():
+            raise PreCreateValidationError("Cancelled before Colab runtime creation")
+        if not _SAFE_SESSION_NAME_RE.match(session_name):
+            raise PreCreateValidationError(f"Invalid Colab session name: {session_name!r}")
         acc = accelerator.upper()
+        if acc not in _COLAB_ALLOWED_ACCELERATORS:
+            raise PreCreateValidationError(f"Unsupported Colab accelerator: {accelerator}")
+
+        args = ["new", "--session", session_name]
         if acc in ("T4", "L4", "G4", "A100", "H100"):
             args.extend(["--gpu", acc])
         elif acc in ("V5E1", "V6E1"):
@@ -188,7 +202,7 @@ class ColabProvider:
             if k in _BLOCKED_EXEC_ENV_KEYS:
                 continue
             args.extend(["--env", f"{k}={v}"])
-            if len(v) >= 8:
+            if len(v) >= 6:
                 secret_vals.append(v)
         return await self._run_cli(
             account_id,

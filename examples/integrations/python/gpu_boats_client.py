@@ -18,6 +18,31 @@ from urllib import request
 _RETRYABLE_503_CODES = frozenset(
     {"ENDPOINT_WARMING", "ENDPOINT_DRAINING", "ENDPOINT_NOT_READY"}
 )
+_DEFAULT_URLOPEN = request.urlopen
+
+
+class _NoRedirectHandler(request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker preventing Authorization Bearer leakage across 3xx."""
+
+    def redirect_request(
+        self,
+        req: request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> request.Request | None:
+        raise urlerror.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP {code} redirect blocked to protect Authorization header",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = request.build_opener(_NoRedirectHandler)
 
 
 class GpuBoatsClient:
@@ -46,6 +71,13 @@ class GpuBoatsClient:
     def close(self) -> None:
         """Placeholder close hook for context-manager symmetry."""
         return None
+
+    @staticmethod
+    def _open(req: request.Request, *, timeout: float) -> Any:
+        """Open HTTP request without following redirects (preserves test monkeypatching)."""
+        if request.urlopen is not _DEFAULT_URLOPEN:
+            return request.urlopen(req, timeout=timeout)  # noqa: S310
+        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
 
     @staticmethod
     def _read_body_with_deadline(
@@ -99,15 +131,14 @@ class GpuBoatsClient:
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         has_budget = self.max_retry_seconds > 0
-        deadline: float | None = time.monotonic() + self.max_retry_seconds if has_budget else None
+        # Even with retries disabled (max_retry_seconds == 0), enforce a single-attempt
+        # wall-clock deadline so slow-trickling responses cannot stall indefinitely (P2-D).
+        deadline = time.monotonic() + (self.max_retry_seconds if has_budget else self.timeout)
         while True:
-            if deadline is not None:
-                remaining_before = deadline - time.monotonic()
-                if remaining_before <= 0:
-                    raise TimeoutError("GPU.Boats endpoint retry deadline exceeded")
-                req_timeout = min(self.timeout, remaining_before)
-            else:
-                req_timeout = self.timeout
+            remaining_before = deadline - time.monotonic()
+            if remaining_before <= 0:
+                raise TimeoutError("GPU.Boats endpoint retry deadline exceeded")
+            req_timeout = min(self.timeout, remaining_before)
             req = request.Request(  # noqa: S310
                 f"{self.base_url}{path}",
                 data=body,
@@ -118,7 +149,7 @@ class GpuBoatsClient:
                 method="POST",
             )
             try:
-                with request.urlopen(req, timeout=req_timeout) as resp:  # noqa: S310
+                with self._open(req, timeout=req_timeout) as resp:
                     raw = self._read_body_with_deadline(
                         resp, deadline, per_read_timeout=self.timeout
                     )
@@ -144,7 +175,7 @@ class GpuBoatsClient:
                     err_code = ""
                 if err_code not in _RETRYABLE_503_CODES:
                     raise
-                if deadline is None:
+                if not has_budget:
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -249,4 +280,4 @@ class GpuBoatsClient:
             f"{ts}.".encode() + raw_body,
             hashlib.sha256,
         ).hexdigest()
-        return hmac.compare_digest(expected, sig)
+        return hmac.compare_digest(expected.encode("utf-8"), sig.encode("utf-8"))

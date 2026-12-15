@@ -25,6 +25,7 @@ from gpu_boats.providers._ssh_transport import (
 )
 from gpu_boats.providers.base import (
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -333,10 +334,10 @@ class CompShareProvider:
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Cancelled before CompShare instance creation")
+            raise PreCreateValidationError("Cancelled before CompShare instance creation")
         gpu = COMPSHARE_GPU_MAP.get(accelerator.upper())
         if gpu is None:
-            raise ValueError(f"Unsupported CompShare accelerator: {accelerator}")
+            raise PreCreateValidationError(f"Unsupported CompShare accelerator: {accelerator}")
 
         cfg = self._load_config(account_id)
         safe_session = validate_session_name(session_name)
@@ -595,6 +596,22 @@ class CompShareProvider:
             capture_raw_stdout=True,
         )
         if del_res.returncode != 0:
+            # Verify via authoritative list_sessions whether instance was already deleted (P1-4)
+            try:
+                sessions = await self.list_sessions(account_id)
+            except Exception:
+                sessions = None
+            if sessions is not None and not any(
+                s.endpoint_id == inst_id or s.local_name == session_or_endpoint
+                for s in sessions
+            ):
+                for key in [
+                    k
+                    for k, v in self._session_instance_ids.items()
+                    if k[0] == account_id and v == inst_id
+                ]:
+                    self._session_instance_ids.pop(key, None)
+                return ExecResult(returncode=0, stdout=f"already_deleted:{inst_id}", stderr="")
             err = del_res.stderr or stop_res.stderr or f"delete rc={del_res.returncode}"
             return ExecResult(returncode=del_res.returncode, stdout="", stderr=err)
 

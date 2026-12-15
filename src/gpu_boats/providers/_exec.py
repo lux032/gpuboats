@@ -192,6 +192,8 @@ async def run_sanitized_subprocess(
 
     proc: asyncio.subprocess.Process | None = None
     io_tasks: asyncio.Future[list[Any]] | None = None
+    wait_task: asyncio.Task[int] | None = None
+    cancel_task: asyncio.Task[bool] | None = None
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
     raw_stdout_chunks: list[bytes] = []
@@ -307,8 +309,6 @@ async def run_sanitized_subprocess(
         if stdin_bytes is not None:
             coros.append(_feed_stdin(proc.stdin))
         io_tasks = asyncio.gather(*coros)
-        wait_task: asyncio.Task[int] | None = None
-        cancel_task: asyncio.Task[bool] | None = None
 
         wait_task = asyncio.create_task(proc.wait())
         if cancel_event is not None:
@@ -335,15 +335,36 @@ async def run_sanitized_subprocess(
                 timed_out = True
                 await _terminate_group()
         if io_tasks is not None:
-            try:
-                await asyncio.wait_for(
-                    io_tasks, timeout=2.0 if (timed_out or cancelled) else None
+            # Always bound pipe drain after process exit so detached grandchildren holding
+            # inherited stdio fds cannot hang the single worker forever (P1-5).
+            drain_timeout = 2.0 if (timed_out or cancelled) else 5.0
+            if cancel_event is not None and not (timed_out or cancelled):
+                drain_cancel = asyncio.create_task(cancel_event.wait())
+                cancel_task = drain_cancel
+                done_io, pending_io = await asyncio.wait(
+                    {io_tasks, drain_cancel},
+                    timeout=drain_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-            except TimeoutError:
-                await _terminate_group()
-                io_tasks.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await io_tasks
+                if drain_cancel in pending_io:
+                    drain_cancel.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await drain_cancel
+                if io_tasks not in done_io:
+                    if drain_cancel in done_io and cancel_event.is_set():
+                        cancelled = True
+                    await _terminate_group()
+                    io_tasks.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await io_tasks
+            else:
+                try:
+                    await asyncio.wait_for(io_tasks, timeout=drain_timeout)
+                except TimeoutError:
+                    await _terminate_group()
+                    io_tasks.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await io_tasks
     except BaseException:
         await _terminate_group()
         # Cancel & await wait_task and cancel_task cleanly so zero background tasks leak (P2-08)

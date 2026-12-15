@@ -419,7 +419,14 @@ export class ApiClient {
     init?: RequestInit
   ): Promise<{ data: T; headers: Headers }> {
     const resp = await this.rawFetch(path, init);
-    return { data: (await resp.json()) as T, headers: resp.headers };
+    try {
+      return { data: (await resp.json()) as T, headers: resp.headers };
+    } catch {
+      throw new ApiError('服务端返回非 JSON 响应', {
+        status: resp.status,
+        errorCode: 'INVALID_RESPONSE',
+      });
+    }
   }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -632,7 +639,9 @@ export class ApiClient {
     const { data, headers } = await this.requestWithResponse<JobRecord[]>(
       `/api/v1/jobs?${qs.toString()}`
     );
-    const headerTotal = Number(headers.get('X-Total-Count'));
+    const rawTotal = headers.get('X-Total-Count');
+    const headerTotal =
+      rawTotal !== null && rawTotal.trim() !== '' ? Number(rawTotal) : Number.NaN;
     const total = Number.isFinite(headerTotal) && headerTotal >= 0 ? headerTotal : data.length;
     return { items: data, total, limit, offset };
   }
