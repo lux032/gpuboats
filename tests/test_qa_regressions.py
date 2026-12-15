@@ -771,6 +771,43 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
         assert proc_abc2.returncode is None, "Sibling /sessions/abc2 must NOT be terminated!"
         assert not sess_abc.exists(), "/sessions/abc directory must be removed"
         assert sess_abc2.exists(), "/sessions/abc2 directory must remain intact"
+
+        # Also verify fallback path when pidfd_open returns ENOSYS (older kernel / seccomp sandbox)
+        sess_fb = real_sessions / "fb"
+        await asyncio.to_thread(sess_fb.mkdir, parents=True, exist_ok=True)
+        proc_fb = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            env={**os.environ, "GPUBOATS_WORKDIR": str(sess_fb)},
+            cwd=str(sess_fb),
+            start_new_session=True,
+        )
+        try:
+            enosys_wrapper = (
+                "import errno, os\n"
+                "def _deny(*_a, **_k):\n"
+                "    raise OSError(errno.ENOSYS, 'blocked')\n"
+                "os.pidfd_open = _deny\n" + stop_script
+            )
+            killer_fb = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                enosys_wrapper,
+                str(sess_fb),
+                str(real_sessions / ".pgids" / "fb"),
+                str(real_sessions / ".pgids" / "fb.pgid"),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _o2, err2 = await asyncio.wait_for(killer_fb.communicate(), timeout=15)
+            assert killer_fb.returncode == 0, err2.decode("utf-8", errors="replace")
+            assert await asyncio.wait_for(proc_fb.wait(), timeout=2) != 0
+            assert not sess_fb.exists()
+        finally:
+            if proc_fb.returncode is None:
+                proc_fb.kill()
+                await proc_fb.wait()
     finally:
         for p in (proc_abc, proc_abc2):
             if p.returncode is None:
@@ -820,34 +857,46 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
         assert w_cross.daily_estimated_cu == pytest.approx(0.98, abs=0.02)
 
         # 2) Post-commit cancellation inside atomic_finalize_endpoint_wake must NOT double-charge
-        #    (explicitly pin timestamp to a fresh UTC day so test is date-independent)
-        import gpu_boats.storage as st_mod
-
+        #    (uses a dedicated fresh endpoint so zero date coupling with step 1 or wall clock)
+        await storage.create_endpoint(
+            endpoint_id="ep-cancel-commit",
+            name="Cancel Commit",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-utc",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=900,
+            max_session_seconds=3600,
+            max_daily_cu=3.0,
+        )
         await mgr.sleep("ep-utc")
-        day_cancel = 1798000000 * 1000  # Fixed UTC timestamp independent of wall clock
-        monkeypatch.setattr(ep_mod, "now_ms", lambda: day_cancel)
-        monkeypatch.setattr(st_mod, "now_ms", lambda: day_cancel)
         orig_get = storage.get_endpoint
         cancel_once = True
 
         async def cancel_after_commit(eid: str) -> Any:
             nonlocal cancel_once
             res = await orig_get(eid)
-            if cancel_once and res is not None and res.state == "warm":
+            if (
+                cancel_once
+                and eid == "ep-cancel-commit"
+                and res is not None
+                and res.state == "warm"
+            ):
                 cancel_once = False
                 raise asyncio.CancelledError
             return res
 
         monkeypatch.setattr(storage, "get_endpoint", cancel_after_commit)
         with pytest.raises(asyncio.CancelledError):
-            await mgr.wake("ep-utc")
+            await mgr.wake("ep-cancel-commit")
         monkeypatch.setattr(storage, "get_endpoint", orig_get)
-        monkeypatch.setattr(ep_mod, "now_ms", now_ms)
-        monkeypatch.setattr(st_mod, "now_ms", now_ms)
-        ep_after_c = await storage.get_endpoint("ep-utc")
+        ep_after_c = await storage.get_endpoint("ep-cancel-commit")
         assert ep_after_c is not None and ep_after_c.state == "error"
         assert ep_after_c.provider_runtime_id is None
-        # Exactly one T4 min startup fee (~0.0653 CU) recorded on day_cancel (no double-bill)
+        # Exactly one T4 min startup fee (~0.0653 CU) recorded (no double-bill)
         assert ep_after_c.daily_estimated_cu == pytest.approx(0.0653, abs=0.005)
 
         # 3) 2026-12-20 23:00:00 UTC -> 2026-12-21 01:00:00 UTC (2h total, ONLY 1h in new UTC day!)
