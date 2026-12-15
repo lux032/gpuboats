@@ -35,6 +35,7 @@ async def test_full_job_lifecycle_mock(tmp_path: Path) -> None:
             account_id="acc-1",
             idempotency_key="job-001",
             payload={"accelerator": "CPU", "script_content": "print('hi')", "env_vars": {}},
+            provider_mode="mock",
         )
         assert created is True
         assert await scheduler.process_one_job() is True
@@ -61,6 +62,7 @@ async def test_cancel_during_execution_releases_runtime(tmp_path: Path) -> None:
             account_id="acc-1",
             idempotency_key="cancel-001",
             payload={"accelerator": "T4", "script_content": "import time; time.sleep(10)"},
+            provider_mode="mock",
         )
         run_task = asyncio.create_task(scheduler.process_one_job())
         await asyncio.sleep(0.08)
@@ -90,6 +92,7 @@ async def test_unconfirmed_stop_freezes_account(tmp_path: Path) -> None:
             account_id="acc-1",
             idempotency_key="stop-fail-001",
             payload={"accelerator": "T4", "script_content": "print(1)"},
+            provider_mode="mock",
         )
         await scheduler.process_one_job()
 
@@ -121,6 +124,7 @@ async def test_reconcile_ambiguous_remote_session_does_not_kill_and_freezes_acco
             account_id="acc-1",
             idempotency_key="crash-creating-001",
             payload={"accelerator": "T4", "script_content": "print(1)"},
+            provider_mode="mock",
         )
         claimed = await storage.claim_next_job("dead-worker", lease_ttl_ms=5_000)
         assert claimed is not None

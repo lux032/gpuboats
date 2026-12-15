@@ -61,6 +61,7 @@ const ENDPOINT_STATE_LABELS: Record<string, { zh: string; en: string }> = {
   sleeping: { zh: '休眠中 (0 CU)', en: 'Sleeping (0 CU)' },
   warming: { zh: '冷启动中', en: 'Warming' },
   warm: { zh: '热态就绪', en: 'Warm' },
+  draining: { zh: '排空释放中', en: 'Draining' },
   stopping: { zh: '释放中', en: 'Stopping' },
   error: { zh: '异常', en: 'Error' },
 };

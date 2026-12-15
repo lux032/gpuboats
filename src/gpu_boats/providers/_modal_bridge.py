@@ -152,24 +152,52 @@ _BLOCKED_EXEC_ENV_KEYS = frozenset(
 )
 
 
-_MAX_STREAM_CAPTURE_CHARS = 1_048_576  # 1 MiB per stream -> well under 4 MiB bridge JSON cap
+# Cap EACH stream by JSON-encoded UTF-8 byte budget (512 KiB each -> guaranteed well under
+# parent 4 MiB JSON capture cap even with 3-byte/4-byte Unicode & JSON escaping — §4.5).
+_MAX_STREAM_CAPTURE_BYTES = 512 * 1024
+
+
+def _json_encoded_bytes(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+
+
+def _truncate_to_json_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    if _json_encoded_bytes(text) <= max_bytes:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_encoded_bytes(text[:mid]) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
 
 
 def _drain_stream(stream: Any, dest: list[str], state: dict[str, Any]) -> None:
-    total = 0
-    for line in stream:
-        text = str(line)
-        if total < _MAX_STREAM_CAPTURE_CHARS:
-            remaining = _MAX_STREAM_CAPTURE_CHARS - total
-            if len(text) <= remaining:
-                dest.append(text)
-                total += len(text)
+    total_bytes = 0
+    try:
+        for line in stream:
+            text = str(line)
+            if total_bytes < _MAX_STREAM_CAPTURE_BYTES:
+                line_bytes = _json_encoded_bytes(text)
+                remaining = _MAX_STREAM_CAPTURE_BYTES - total_bytes
+                if line_bytes <= remaining:
+                    dest.append(text)
+                    total_bytes += line_bytes
+                else:
+                    piece = _truncate_to_json_bytes(text, remaining)
+                    if piece:
+                        dest.append(piece)
+                        total_bytes += _json_encoded_bytes(piece)
+                    total_bytes = _MAX_STREAM_CAPTURE_BYTES
+                    state["truncated"] = True
             else:
-                dest.append(text[:remaining])
-                total = _MAX_STREAM_CAPTURE_CHARS
                 state["truncated"] = True
-        else:
-            state["truncated"] = True
+    except Exception as exc:
+        state["error"] = f"{type(exc).__name__}: {exc}"
 
 
 def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
@@ -207,8 +235,8 @@ def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
         )
         out_chunks: list[str] = []
         err_chunks: list[str] = []
-        out_state: dict[str, Any] = {"truncated": False}
-        err_state: dict[str, Any] = {"truncated": False}
+        out_state: dict[str, Any] = {"truncated": False, "error": None}
+        err_state: dict[str, Any] = {"truncated": False, "error": None}
         t_out = threading.Thread(
             target=_drain_stream, args=(proc.stdout, out_chunks, out_state), daemon=True
         )
@@ -220,6 +248,12 @@ def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
         rc = int(proc.wait())
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
+        if t_out.is_alive():
+            out_state["truncated"] = True
+            out_state["error"] = out_state["error"] or "stdout reader thread timed out after wait()"
+        if t_err.is_alive():
+            err_state["truncated"] = True
+            err_state["error"] = err_state["error"] or "stderr reader thread timed out after wait()"
     finally:
         with contextlib.suppress(Exception):
             sb.filesystem.remove(remote_script)
@@ -229,6 +263,9 @@ def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
         stdout_text += "\n...[TRUNCATED BY GPU.BOATS MODAL BRIDGE]...\n"
     if err_state["truncated"]:
         stderr_text += "\n...[TRUNCATED BY GPU.BOATS MODAL BRIDGE]...\n"
+    stream_errors = [e for e in (out_state["error"], err_state["error"]) if e]
+    if stream_errors:
+        stderr_text += f"\n[BRIDGE_STREAM_WARNING: {'; '.join(stream_errors)}]\n"
     return {
         "ok": True,
         "returncode": rc,

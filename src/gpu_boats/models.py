@@ -64,6 +64,7 @@ class AccountRecord(BaseModel):
     label: str
     email: str | None = None
     status: AccountStatus = AccountStatus.ACTIVE
+    frozen_provider_mode: str | None = None
     cu_balance: float | None = None
     billing_unit: str | None = None
     voucher_balance: float | None = None
@@ -91,6 +92,7 @@ class JobRecord(BaseModel):
     max_cu_budget: float
     estimated_cu: float
     actual_cu: float | None = None
+    provider_mode: str = "live"
     error_code: str | None = None
     error_message: str | None = None
     created_at: int
@@ -210,7 +212,7 @@ class CreateApiKeyRequest(BaseModel):
             raise ValueError("scopes cannot be empty")
         invalid = [s for s in v if s not in VALID_API_SCOPES]
         if invalid:
-            raise ValueError(f"Unsupported scopes: {invalid}")
+            raise ValueError("One or more requested scopes are not supported")
         return list(dict.fromkeys(v))
 
 

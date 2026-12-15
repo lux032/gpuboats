@@ -88,8 +88,8 @@ with GpuBoatsClient(
    - 默认环境变量 `GPU_BOATS_MAX_WARM_ENDPOINTS_PER_ACCOUNT=1`、`GPU_BOATS_MAX_TOTAL_WARM_ENDPOINTS=2`（可在 `.env` 中按你的平台并发配额调整）。
    - 容量计数覆盖所有尚未确认释放资源的端点（含 `warming`、`warm`、`draining`、`stopping` 及仍持有远端 Runtime 的 `error` 状态）。如果同账号下已有 1 个端点占用槽位，唤醒第二个端点会返回 **`503 ENDPOINT_CAPACITY_EXCEEDED`**。
 2. **完整的每日 & 账号级滚动月度 CU 预算护栏 + 最大会话排空**：
-   - 唤醒前预检：同时检查端点当日上限 `max_daily_cu` 与所属账号 30 天滚动月度上限 `max_monthly_cu`（统一汇总批处理与端点消耗）；超限时分别返回 `422 BUDGET_EXCEEDED` 或 `422 MONTHLY_BUDGET_EXCEEDED`，不会分配远端 GPU。
-   - 纯墙钟计费与预算分离：控制平面严格按热态墙钟时长持续累加 CU（不会对高频请求虚增最低费，也不会把被拒绝的未执行请求预留写入账本）。到达 `max_session_seconds` 或预算上限时，端点立即切换为 **`draining`** 拒绝新请求（返回 `503 ENDPOINT_DRAINING`），等待已有在途推理完成后自动释放回 `0 CU`。
+   - 唤醒前原子预留：同时检查端点当日上限 `max_daily_cu` 与所属账号 30 天滚动月度上限 `max_monthly_cu`（统一汇总批处理与端点消耗），并在进入 `warming` 的同一事务内预留冷启动最低 2 分钟 CU（防止并发批任务与冷启动重复消耗同一余额）；超限时分别返回 `422 BUDGET_EXCEEDED` 或 `422 MONTHLY_BUDGET_EXCEEDED`，不会分配远端 GPU。
+   - 墙钟计费与跨日完整记账：冷启动成功按 `max(2 分钟最低启动成本, 实际启动墙钟)` 结算（跨 UTC 午夜时当日上限按午夜后重置，账号 30 天月度账本保留完整墙钟区间）；热态期间严格按墙钟时长累加 CU（不对高频请求虚增最低费，也不把未执行请求写入账本）。到达 `max_session_seconds`、端点日上限或账号月度上限时，端点立即切换为 **`draining`** 拒绝新请求（返回 `503 ENDPOINT_DRAINING`），等待已有在途推理完成（或到达硬排空截止时间强制中止）后自动释放回 `0 CU`。
 3. **控制平面重启后的自愈回收**：
    - 远端推理 Worker 使用受 `0600` 权限保护的随机 Token 认证（不硬编码进调用脚本）；如果控制平面容器发生重启导致内存 Token 丢失，下次唤醒或调用会自动以 Fail-Closed 方式先确认停止旧远端实例、再拉起全新实例，绝不重复计费。
 4. **全局紧急熔断开关（`GPU_BOATS_GPU_KILL_SWITCH`）**：

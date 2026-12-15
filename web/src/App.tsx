@@ -429,6 +429,9 @@ export const App: React.FC = () => {
   const sessionKey = authUser?.id ?? '';
   const hasAdminScope = authScopes.includes('admin');
   const canWriteJobs = hasAdminScope || authScopes.includes('jobs:write');
+  // Members can stop their OWN job-associated runtimes (backend enforces ownership — P2-06)
+  const canStopVisibleRuntime =
+    canWriteJobs || authScopes.includes('templates:run') || Boolean(authUser);
   const enabled = authPhase === 'authenticated' && Boolean(authUser);
 
   // Proactively wipe any legacy browser API key and un-namespaced draft left from older builds
@@ -1970,7 +1973,7 @@ export const App: React.FC = () => {
                               <Badge tone={statusToTone(rt.state)} mono={false}>
                                 {formatRuntimeState(rt.state, locale)}
                               </Badge>
-                              {rt.state !== 'stopped' && canWriteJobs && (
+                              {rt.state !== 'stopped' && canStopVisibleRuntime && (
                                 <Button
                                   variant="danger"
                                   size="sm"

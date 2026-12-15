@@ -71,8 +71,45 @@ class RunPodConfig:
     python_bin: str = "python3"
 
 
+def _derive_openssh_pubkey(priv_pem: str) -> str:
+    """Parse an unencrypted OpenSSH/PEM private key and derive its canonical OpenSSH public key."""
+    priv_bytes = priv_pem.encode("utf-8")
+    try:
+        loaded: Any = serialization.load_ssh_private_key(priv_bytes, password=None)
+    except Exception:
+        try:
+            loaded = serialization.load_pem_private_key(priv_bytes, password=None)
+        except Exception as exc:
+            raise ValueError(
+                "Invalid or passphrase-encrypted RunPod ssh_private_key_pem; "
+                "provide an unencrypted OpenSSH/PEM ed25519, RSA, or ECDSA private key"
+            ) from exc
+    if not isinstance(
+        loaded,
+        (ed25519.Ed25519PrivateKey, rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey),
+    ):
+        raise ValueError("Unsupported RunPod SSH private key type; use ed25519, RSA, or ECDSA")
+    return (
+        loaded.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.OpenSSH,
+            format=serialization.PublicFormat.OpenSSH,
+        )
+        .decode("utf-8")
+    )
+
+
+def _verify_ssh_keypair_match(priv_pem: str, pub_key: str) -> None:
+    """Cryptographically verify that ssh_public_key matches ssh_private_key_pem (R-12)."""
+    derived = _derive_openssh_pubkey(priv_pem)
+    derived_parts = derived.strip().split()
+    provided_parts = pub_key.strip().split()
+    if len(provided_parts) < 2 or provided_parts[:2] != derived_parts[:2]:
+        raise ValueError("RunPod ssh_public_key does not match ssh_private_key_pem")
+
+
 def ensure_runpod_ssh_keypair(raw: dict[str, Any]) -> dict[str, Any]:
-    """Ensure RunPod credentials include an SSH keypair (auto-generating ed25519 if omitted)."""
+    """Ensure RunPod credentials include a cryptographically matched SSH keypair (P1-16/R-12)."""
     merged = dict(raw)
     raw_priv = merged.get("ssh_private_key_pem")
     raw_pub = merged.get("ssh_public_key")
@@ -96,33 +133,11 @@ def ensure_runpod_ssh_keypair(raw: dict[str, Any]) -> dict[str, Any]:
             + " gpu-boats-runpod"
         )
     elif priv_str is not None and pub_str is None:
-        priv_bytes = priv_str.encode("utf-8")
-        try:
-            loaded: Any = serialization.load_ssh_private_key(priv_bytes, password=None)
-        except Exception:
-            try:
-                loaded = serialization.load_pem_private_key(priv_bytes, password=None)
-            except Exception as exc:
-                raise ValueError(
-                    "Unable to derive ssh_public_key from ssh_private_key_pem; "
-                    "provide both keys or an unencrypted OpenSSH/PEM private key"
-                ) from exc
-        if not isinstance(
-            loaded,
-            (ed25519.Ed25519PrivateKey, rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey),
-        ):
-            raise ValueError("Unsupported RunPod SSH private key type; use ed25519, RSA, or ECDSA")
-        merged["ssh_public_key"] = (
-            loaded.public_key()
-            .public_bytes(
-                encoding=serialization.Encoding.OpenSSH,
-                format=serialization.PublicFormat.OpenSSH,
-            )
-            .decode("utf-8")
-            + " gpu-boats-runpod"
-        )
+        merged["ssh_public_key"] = _derive_openssh_pubkey(priv_str) + " gpu-boats-runpod"
     elif priv_str is None and pub_str is not None:
         raise ValueError("RunPod ssh_private_key_pem is required when ssh_public_key is specified")
+    elif priv_str is not None and pub_str is not None:
+        _verify_ssh_keypair_match(priv_str, pub_str)
     return merged
 
 
@@ -159,6 +174,10 @@ def validate_runpod_credentials(raw: dict[str, Any]) -> RunPodConfig:
         or not ssh_public_key.startswith(_SSH_PUBKEY_PREFIXES)
     ):
         raise ValueError("RunPod ssh_public_key must be a single-line OpenSSH public key")
+    if ssh_private_key_pem is not None and ssh_public_key is not None:
+        _verify_ssh_keypair_match(ssh_private_key_pem, ssh_public_key)
+    elif ssh_private_key_pem is not None:
+        _derive_openssh_pubkey(ssh_private_key_pem)
 
     ssh_user = str(raw.get("ssh_user", "root")).strip()
     if not _SAFE_USER_RE.match(ssh_user):
@@ -521,11 +540,14 @@ class RunPodProvider:
                 raise RuntimeError("RunPod list_sessions entry is not an object")
             if str(pod.get("desiredStatus", "")).upper() == "TERMINATED":
                 continue
+            raw_id = pod.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise RuntimeError(f"RunPod non-terminal pod missing valid string id: {raw_id!r}")
             gpu_name = str((pod.get("machine") or {}).get("gpuDisplayName") or "GPU")
             sessions.append(
                 RemoteSession(
                     local_name=pod.get("name"),
-                    endpoint_id=str(pod["id"]),
+                    endpoint_id=raw_id.strip(),
                     hardware=gpu_name,
                     shape=str(pod.get("desiredStatus") or "RUNNING"),
                 )

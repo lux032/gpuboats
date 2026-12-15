@@ -607,14 +607,35 @@ def launch_local(
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
-    try:
-        rc = proc.wait()
-    except KeyboardInterrupt:
+    def _forward_terminate() -> None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
             proc.terminate()
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        _forward_terminate()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
         rc = proc.wait()
+    except KeyboardInterrupt:
+        _forward_terminate()
+        try:
+            rc = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            rc = proc.wait()
+    finally:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
     raise typer.Exit(code=rc)
 
 

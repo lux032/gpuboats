@@ -386,14 +386,20 @@ async def test_p1_02_p2_06_cancel_job_and_stop_runtime_rbac(tmp_path: Path) -> N
             assert r_deny.status_code == 403
             assert r_deny.json()["error_code"] == "FORBIDDEN"
 
-            # jobs:write-only API key CAN cancel, but response MUST redact script_content
+            # jobs:write-only API key CAN cancel, and response MUST be minimal-redacted (P1-02)
             r_cancel = await adm_c.post(
                 f"/api/v1/jobs/{adm_job_id}/cancel",
                 headers={"Authorization": f"Bearer {jw_only_key}"},
             )
             assert r_cancel.status_code == 200
+            cancel_body = r_cancel.json()
             assert "SUPER_PRIVATE_SCRIPT_BODY" not in r_cancel.text
-            assert r_cancel.json()["payload"]["script_content"] == "[REDACTED]"
+            assert "adm-secret-job" not in r_cancel.text
+            assert cancel_body["idempotency_key"] == "[REDACTED]"
+            assert cancel_body["payload_hash"] == "[REDACTED]"
+            assert cancel_body["payload"] == {"script_content": "[REDACTED]"}
+            assert cancel_body["lease_owner"] is None
+            assert cancel_body["error_message"] is None
 
             # P2-06: member CAN stop their OWN runtime, but CANNOT stop admin's runtime
             r_adm_job2 = await adm_c.post(
@@ -408,7 +414,9 @@ async def test_p1_02_p2_06_cancel_job_and_stop_runtime_rbac(tmp_path: Path) -> N
             )
             assert r_adm_job2.status_code == 202
             adm_job2_id = r_adm_job2.json()["id"]
-            claimed_adm = await app.state.storage.claim_next_job("w1", lease_ttl_ms=60_000)
+            claimed_adm = await app.state.storage.claim_next_job(
+                "w1", lease_ttl_ms=60_000, provider_mode="mock"
+            )
             assert claimed_adm is not None and claimed_adm.id == adm_job2_id
             rt_adm = await app.state.storage.write_ahead_runtime(
                 account_id="acc-rbac",
@@ -425,6 +433,7 @@ async def test_p1_02_p2_06_cancel_job_and_stop_runtime_rbac(tmp_path: Path) -> N
             )
             assert r_stop_adm.status_code == 403
 
+            # Member stops their OWN active bound runtime -> state='stopped'
             r_mem_job = await mem_c.post(
                 "/api/v1/templates/gpu-smoke-test/run",
                 headers={"X-CSRF-Token": mem_csrf},
@@ -438,7 +447,9 @@ async def test_p1_02_p2_06_cancel_job_and_stop_runtime_rbac(tmp_path: Path) -> N
             assert r_mem_job.status_code == 202
             mem_job_id = r_mem_job.json()["id"]
 
-            claimed = await app.state.storage.claim_next_job("w1", lease_ttl_ms=60_000)
+            claimed = await app.state.storage.claim_next_job(
+                "w1", lease_ttl_ms=60_000, provider_mode="mock"
+            )
             assert claimed is not None and claimed.id == mem_job_id
             rt_mem = await app.state.storage.write_ahead_runtime(
                 account_id="acc-rbac",
@@ -449,12 +460,61 @@ async def test_p1_02_p2_06_cancel_job_and_stop_runtime_rbac(tmp_path: Path) -> N
                 accelerator="CPU",
                 provider_mode="mock",
             )
+            prov_rt_id = await app.state.services.providers.get("mock").create_runtime(
+                "acc-rbac", "boats-mem-rt-1", "CPU", job_id=mem_job_id
+            )
+            await app.state.storage.bind_provider_runtime_id(
+                rt_mem.id, prov_rt_id, worker_id="w1", lease_epoch=claimed.lease_epoch
+            )
             r_stop_own = await mem_c.post(
                 f"/api/v1/runtimes/{rt_mem.id}/stop",
                 headers={"X-CSRF-Token": mem_csrf},
             )
             assert r_stop_own.status_code == 200
             assert r_stop_own.json()["state"] == "stopped"
+
+            # R-06: Stopping a 'creating' runtime with active lease marks 'stopping' (NOT 'stopped')
+            # and fences out late bind_provider_runtime_id!
+            r_mem_job2 = await mem_c.post(
+                "/api/v1/templates/gpu-smoke-test/run",
+                headers={"X-CSRF-Token": mem_csrf},
+                json={
+                    "account_id": "acc-rbac",
+                    "idempotency_key": "mem-own-creating-rt",
+                    "accelerator": "CPU",
+                    "params": {},
+                },
+            )
+            assert r_mem_job2.status_code == 202
+            mem_job2_id = r_mem_job2.json()["id"]
+            claimed2 = await app.state.storage.claim_next_job(
+                "w1", lease_ttl_ms=60_000, provider_mode="mock"
+            )
+            assert claimed2 is not None and claimed2.id == mem_job2_id
+            rt_creating = await app.state.storage.write_ahead_runtime(
+                account_id="acc-rbac",
+                job_id=mem_job2_id,
+                attempt_token="boats-mem-creating-1",
+                worker_id="w1",
+                lease_epoch=claimed2.lease_epoch,
+                accelerator="CPU",
+                provider_mode="mock",
+            )
+            r_stop_creating = await mem_c.post(
+                f"/api/v1/runtimes/{rt_creating.id}/stop",
+                headers={"X-CSRF-Token": mem_csrf},
+            )
+            assert r_stop_creating.status_code == 200
+            assert r_stop_creating.json()["state"] == "stopping"
+            from gpu_boats.storage import LeaseLostError
+
+            with pytest.raises(LeaseLostError):
+                await app.state.storage.bind_provider_runtime_id(
+                    rt_creating.id,
+                    "mock-late-id",
+                    worker_id="w1",
+                    lease_epoch=claimed2.lease_epoch,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -537,12 +597,14 @@ async def test_p1_04_kill_switch_stops_preexisting_queued_gpu_jobs(tmp_path: Pat
             idempotency_key="ks-gpu-1",
             payload={"accelerator": "T4", "script_content": "print(1)"},
             estimated_cu=0.5,
+            provider_mode="mock",
         )
         cpu_job, _ = await storage.submit_job(
             account_id="acc-ks",
             idempotency_key="ks-cpu-1",
             payload={"accelerator": "CPU", "script_content": "print(2)"},
             estimated_cu=0.01,
+            provider_mode="mock",
         )
 
         # Restart with GPU kill switch enabled
@@ -615,8 +677,9 @@ async def test_p1_05_mock_mode_isolates_real_providers_and_cross_mode_release(
             idempotency_key="live-rt-check",
             payload={"accelerator": "CPU", "script_content": "print(1)"},
             estimated_cu=0.01,
+            provider_mode="live",
         )
-        claimed = await storage.claim_next_job("w-live", lease_ttl_ms=60_000)
+        claimed = await storage.claim_next_job("w-live", lease_ttl_ms=60_000, provider_mode="live")
         assert claimed is not None
         live_rt = await storage.write_ahead_runtime(
             account_id="acc-live",
@@ -975,9 +1038,10 @@ async def test_p1_10_p1_11_p1_12_capacity_draining_and_utc_monotonicity(tmp_path
         ep_b_done = await storage.get_endpoint("ep-b")
         assert ep_b_done is not None and ep_b_done.state == "sleeping"
 
-        # P1-12: Stale pre-midnight timestamp MUST NOT roll back newer UTC date/metering
-        day2 = 1797901200 * 1000  # 2026-12-22T01:00:00Z
-        day1_late = day2 - 7_200_000  # 2026-12-21T23:00:00Z
+        # P1-12: Stale pre-midnight timestamp MUST NOT roll back newer UTC date/metering (§7.2 ④)
+        day2 = ((now_ms() // 86_400_000) + 1) * 86_400_000 + 3_600_000  # Tomorrow 01:00:00Z
+        expected_day2 = time.strftime("%Y-%m-%d", time.gmtime(day2 / 1000.0))
+        day1_late = day2 - 7_200_000  # Today 23:00:00Z
         await storage.atomic_finalize_endpoint_wake(
             "ep-a",
             provider_runtime_id="mock-mono-1",
@@ -990,7 +1054,7 @@ async def test_p1_10_p1_11_p1_12_capacity_draining_and_utc_monotonicity(tmp_path
         )
         ep_a_after = await storage.get_endpoint("ep-a")
         assert ep_a_after is not None
-        assert ep_a_after.daily_cu_date == "2026-12-22"
+        assert ep_a_after.daily_cu_date == expected_day2
         assert used_after_stale == pytest.approx(1.25, abs=1e-4)
     finally:
         await storage.close()
@@ -1097,9 +1161,9 @@ async def test_p1_15_p1_17_p2_13_streaming_overlap_env_and_kaggle_staging(
         "import os, sys\n"
         "leaked_env = os.environ.get('GPU_BOATS_BOOTSTRAP_API_KEY', 'ABSENT')\n"
         "sys.stdout.write('ENV_CHECK=' + leaked_env + '\\n')\n"
-        # Place secret directly across the 65536 - 512 boundary AND at 65530..65570
-        f"sys.stdout.write('A' * 65010 + {fake_secret!r} + 'B' * 500 "
-        f"+ {fake_secret!r} + 'C' * 200)\n"
+        # Place secret directly across the 65536-byte newline-less buffer boundary
+        f"sys.stdout.write('A ' * 32505 + {fake_secret!r} + ' ' + 'B ' * 250 "
+        f"+ {fake_secret!r} + ' C' * 100)\n"
         "sys.stdout.flush()\n",
         encoding="utf-8",
     )
@@ -1342,12 +1406,12 @@ async def test_pi_second_opinion_hardening_regressions(tmp_path: Path) -> None:
     assert '"PYTHONSAFEPATH"' not in runner
     assert runner.index("run_env.update(") < runner.index("run_env['PYTHONSAFEPATH'] = '1'")
 
-    # 3. Modal _drain_stream caps > 1 MiB output safely
+    # 3. Modal _drain_stream caps per-stream JSON-encoded UTF-8 bytes at 512 KiB (§4.5)
     chunks: list[str] = []
-    st: dict[str, Any] = {"truncated": False}
-    _drain_stream(["X" * 600_000, "Y" * 600_000], chunks, st)
+    st: dict[str, Any] = {"truncated": False, "error": None}
+    _drain_stream(["X" * 300_000, "Y" * 300_000], chunks, st)
     assert st["truncated"] is True
-    assert len("".join(chunks)) == 1_048_576
+    assert len("".join(chunks).encode("utf-8")) == 512 * 1024
 
     # 4. AutoDL short empty page while total=100 fails closed
     vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "run")
@@ -1408,3 +1472,1210 @@ async def test_pi_second_opinion_hardening_regressions(tmp_path: Path) -> None:
             )
             assert "_staged/exp.txt" in pruned
             assert await app.state.storage.get_staged_upload(rec.id) is None
+
+
+# ---------------------------------------------------------------------------
+# Astra Recheck Remediation: R-01..R-12, P2-14, §4.1/4.3/4.5/4.6, §6.2/6.3, §7.2
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r01_r02_cu_accounting_warming_reserve_idle_fuse_midnight_and_uncapped_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gpu_boats.scheduler as sched_mod
+    from gpu_boats.models import AccountStatus
+
+    admin_key = "gb_r01r02_admin_secret_key_for_tests"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    wake_entered = asyncio.Event()
+    allow_wake = asyncio.Event()
+
+    class _PausingCreateMock(MockProvider):
+        async def create_runtime(
+            self,
+            account_id: str,
+            session_name: str,
+            accelerator: str,
+            *,
+            job_id: str,
+            cancel_event: asyncio.Event | None = None,
+        ) -> str:
+            if session_name.startswith("ep-"):
+                wake_entered.set()
+                await allow_wake.wait()
+            return await super().create_runtime(
+                account_id,
+                session_name,
+                accelerator,
+                job_id=job_id,
+                cancel_event=cancel_event,
+            )
+
+    prov = _PausingCreateMock(cfg.log_dir, create_delay=0.0, exec_delay=0.0)
+    app = create_app(cfg, provider=prov, start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        storage = app.state.storage
+        mgr = app.state.services.endpoints
+        transport = ASGITransport(app=app)
+        adm_h = {"Authorization": f"Bearer {admin_key}"}
+        async with AsyncClient(transport=transport, base_url=_LOCAL_URL) as client:
+            # R-01a: Warming endpoint MUST reserve startup CU in monthly ledger BEFORE wake finishes
+            assert (
+                await client.post(
+                    "/api/v1/accounts",
+                    headers=adm_h,
+                    json={
+                        "id": "acc-r01",
+                        "label": "R01 Budget",
+                        "provider": "mock",
+                        "max_monthly_cu": 0.10,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    "/api/v1/endpoints",
+                    headers=adm_h,
+                    json={
+                        "id": "ep-r01",
+                        "name": "R01 Endpoint",
+                        "capability": "embedding",
+                        "account_id": "acc-r01",
+                        "model_name": "google/embeddinggemma-2",
+                        "accelerator": "T4",
+                        "max_daily_cu": 5.0,
+                    },
+                )
+            ).status_code == 201
+
+            wake_task = asyncio.create_task(mgr.wake("ep-r01"))
+            await asyncio.wait_for(wake_entered.wait(), timeout=5.0)
+            # While warming (reserved ~0.0653 CU of 0.10 cap), a 120s T4 job (~0.0653) MUST fail!
+            r_concurrent = await client.post(
+                "/api/v1/jobs",
+                headers=adm_h,
+                json={
+                    "account_id": "acc-r01",
+                    "idempotency_key": "r01-conc-job",
+                    "accelerator": "T4",
+                    "script_content": "print(1)",
+                    "timeout_seconds": 120,
+                    "max_cu_budget": 1.0,
+                },
+            )
+            assert r_concurrent.status_code == 422
+            assert r_concurrent.json()["error_code"] == "MONTHLY_BUDGET_EXCEEDED"
+
+            allow_wake.set()
+            w_ep = await wake_task
+            assert w_ep.state == "warm"
+            # Settling the reservation in-place must NOT double-count startup CU
+            monthly_after_wake = await storage.sum_account_monthly_estimated_cu("acc-r01")
+            assert monthly_after_wake == pytest.approx(0.0653, abs=0.005)
+
+            # R-01b: Idle warm endpoint crossing monthly cap MUST be fused & slept by reaper!
+            assert w_ep.warmed_at is not None
+            await mgr.reap_stale_endpoints(now=w_ep.warmed_at + 180_000)  # +3m (~0.098 CU > 0.10)
+            ep_after_fuse = await storage.get_endpoint("ep-r01")
+            assert ep_after_fuse is not None and ep_after_fuse.state == "sleeping"
+
+            # R-01c: Cross-UTC-midnight metering records FULL 2h in monthly ledger while
+            # resetting daily CU to post-midnight window only
+            assert (
+                await client.post(
+                    "/api/v1/accounts",
+                    headers=adm_h,
+                    json={
+                        "id": "acc-mid",
+                        "label": "Midnight",
+                        "provider": "mock",
+                        "max_monthly_cu": 50.0,
+                    },
+                )
+            ).status_code == 201
+            await storage.create_endpoint(
+                endpoint_id="ep-mid",
+                name="Mid",
+                capability="embedding",
+                engine="auto",
+                account_id="acc-mid",
+                model_name="google/embeddinggemma-2",
+                model_revision=None,
+                quantization="fp16",
+                accelerator="T4",
+                idle_ttl_seconds=900,
+                max_session_seconds=7200,
+                max_daily_cu=10.0,
+            )
+            day1_23h = ((now_ms() // 86_400_000) + 1) * 86_400_000 - 3_600_000  # Today 23:00 UTC
+            day2_01h = day1_23h + 7_200_000  # Tomorrow 01:00 UTC (+2h total, +1h in new day)
+            await storage.atomic_finalize_endpoint_wake(
+                "ep-mid",
+                provider_runtime_id="mock-mid-1",
+                session_name="ep-mid-sess",
+                startup_cu=0.0,
+                monthly_startup_cu=0.0,
+                now_ts=day1_23h,
+            )
+            _exh, daily_used, _cap = await storage.atomic_accrue_idle_warm_cu(
+                "ep-mid", rate_per_hr=1.96, now_ts=day2_01h
+            )
+            # Daily cap resets to 1h (~1.96), while monthly ledger has FULL 2h (~3.92)
+            assert daily_used == pytest.approx(1.96, abs=0.02)
+            monthly_mid = await storage.sum_account_monthly_estimated_cu("acc-mid")
+            assert monthly_mid == pytest.approx(3.92, abs=0.02)
+
+            # R-02a: Batch job actual_cu MUST NOT be capped by estimated_cu
+            assert (
+                await client.post(
+                    "/api/v1/accounts",
+                    headers=adm_h,
+                    json={
+                        "id": "acc-r02",
+                        "label": "Uncapped",
+                        "provider": "mock",
+                        "max_monthly_cu": 10.0,
+                    },
+                )
+            ).status_code == 201
+            r_short = await client.post(
+                "/api/v1/jobs",
+                headers=adm_h,
+                json={
+                    "account_id": "acc-r02",
+                    "idempotency_key": "r02-uncapped",
+                    "accelerator": "T4",
+                    "script_content": "print('long')",
+                    "timeout_seconds": 10,
+                    "max_cu_budget": 1.0,
+                },
+            )
+            assert r_short.status_code == 202
+            short_job_id = r_short.json()["id"]
+            est_cu = float(r_short.json()["estimated_cu"])
+            assert est_cu < 0.01
+
+            # Simulate 60s of real execution time (> 10s estimate) via deterministic clock advance
+            base_now = now_ms()
+            monkeypatch.setattr(sched_mod, "now_ms", lambda: base_now + 60_000)
+            try:
+                assert await app.state.scheduler.process_one_job() is True
+            finally:
+                monkeypatch.setattr(sched_mod, "now_ms", now_ms)
+
+            done_job = await storage.get_job(short_job_id)
+            assert done_job is not None and done_job.status == JobStatus.SUCCEEDED
+            assert done_job.actual_cu is not None
+            assert done_job.actual_cu > est_cu
+            assert done_job.actual_cu == pytest.approx(1.96 * (60.0 / 3600.0), abs=0.005)
+
+            # R-02b: Job created >30 days ago that finished today MUST count in monthly CU!
+            old_created = now_ms() - 40 * 86_400 * 1000
+            conn = storage._require_conn()
+            await conn.execute(
+                "UPDATE jobs SET created_at = ? WHERE id = ?",
+                (old_created, short_job_id),
+            )
+            await conn.commit()
+            acc_monthly = await storage.sum_account_monthly_estimated_cu("acc-r02")
+            assert acc_monthly == pytest.approx(done_job.actual_cu, abs=1e-5)
+            acc_obj = await storage.get_account("acc-r02")
+            assert acc_obj is not None and acc_obj.status == AccountStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_r03_r05_r06_fail_closed_unknown_create_cross_mode_and_creating_stop_race(
+    tmp_path: Path,
+) -> None:
+    from gpu_boats.models import AccountStatus, EndpointEmbeddingsRequest
+
+    admin_key = "gb_r03r05r06_admin_secret_key_for_tests"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="colab",
+        bootstrap_api_key=admin_key,
+    )
+    storage = Storage(cfg.db_path)
+    await storage.open()
+    try:
+        # R-03a: create_runtime timeout + list_sessions returns [] on ALL retries -> fail closed!
+        class _NeverVisibleCreateProvider:
+            def __init__(self) -> None:
+                self.list_calls = 0
+                self.stop_calls: list[str] = []
+
+            def capabilities(self) -> ProviderCapabilities:
+                return ProviderCapabilities(
+                    name="colab",
+                    supports_endpoints=True,
+                    supports_persistent_background_process=True,
+                    supports_session_list=True,
+                    supports_named_sessions=True,
+                )
+
+            async def whoami(self, account_id: str) -> WhoamiInfo:
+                return WhoamiInfo("colab", None, None, "")
+
+            async def get_usage(self, account_id: str) -> UsageInfo:
+                return UsageInfo(100.0, 1.0, 0, "")
+
+            async def create_runtime(
+                self,
+                account_id: str,
+                session_name: str,
+                accelerator: str,
+                *,
+                job_id: str,
+                cancel_event: asyncio.Event | None = None,
+            ) -> str:
+                raise TimeoutError("remote accepted after local timeout")
+
+            async def list_sessions(self, account_id: str) -> list[RemoteSession]:
+                self.list_calls += 1
+                return []
+
+            async def upload(self, *args: Any, **kwargs: Any) -> ExecResult:
+                return ExecResult(0, "", "")
+
+            async def execute_script(self, *args: Any, **kwargs: Any) -> ExecResult:
+                return ExecResult(0, "", "")
+
+            async def download(self, *args: Any, **kwargs: Any) -> ExecResult:
+                return ExecResult(0, "", "")
+
+            async def stop_runtime(
+                self, account_id: str, session_or_endpoint: str, *, job_id: str | None = None
+            ) -> ExecResult:
+                self.stop_calls.append(session_or_endpoint)
+                return ExecResult(0, "stopped", "")
+
+        nv_prov = _NeverVisibleCreateProvider()
+        await storage.create_account(account_id="acc-r03", provider="colab", label="NeverVis")
+        await storage.create_endpoint(
+            endpoint_id="ep-r03",
+            name="R03",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-r03",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=300,
+            max_session_seconds=1800,
+            max_daily_cu=5.0,
+        )
+        mgr = EndpointManager(
+            cfg,
+            storage,
+            ProviderRegistry({"colab": nv_prov}),
+            absence_verify_attempts=3,
+            absence_verify_delay=0.01,
+        )
+        with pytest.raises(EndpointError):
+            await mgr.wake("ep-r03")
+        assert nv_prov.list_calls >= 3
+        ep_after = await storage.get_endpoint("ep-r03")
+        assert ep_after is not None
+        assert ep_after.state == "error"
+        assert ep_after.session_name is not None, "R-03: session_name must stay preserved!"
+        assert ep_after.last_error is not None and "CLEANUP_UNKNOWN" in ep_after.last_error
+        acc_r03 = await storage.get_account("acc-r03")
+        assert acc_r03 is not None and acc_r03.status == AccountStatus.FROZEN
+        assert acc_r03.frozen_provider_mode == "live"
+
+        # R-03b: Scheduler _bounded_cleanup with KNOWN endpoint_id MUST ALWAYS call stop_runtime
+        # even when list_sessions initially returns []!
+        await storage.create_account(account_id="acc-r03b", provider="colab", label="KnownID")
+        sched_r03 = Scheduler(cfg, storage, ProviderRegistry({"colab": nv_prov}))
+        job_k, _ = await storage.submit_job(
+            account_id="acc-r03b",
+            idempotency_key="r03-known-id",
+            payload={"accelerator": "T4", "script_content": "print(1)"},
+            provider_mode="live",
+        )
+        claimed_k = await storage.claim_next_job("w-r03", lease_ttl_ms=60_000, provider_mode="live")
+        assert claimed_k is not None
+        rt_k = await storage.write_ahead_runtime(
+            account_id="acc-r03b",
+            job_id=job_k.id,
+            attempt_token="boats-r03-k",
+            worker_id="w-r03",
+            lease_epoch=claimed_k.lease_epoch,
+            accelerator="T4",
+            provider_mode="live",
+        )
+        nv_prov.stop_calls.clear()
+        cleanup_res = await sched_r03._bounded_cleanup(
+            account_id="acc-r03b",
+            job_id=job_k.id,
+            rt_id=rt_k.id,
+            attempt_token="boats-r03-k",
+            endpoint_id="m-s-known-999",
+        )
+        assert cleanup_res == CleanupState.RELEASED
+        assert "m-s-known-999" in nv_prov.stop_calls
+    finally:
+        await storage.close()
+
+    # R-05 (a/b/c) + R-06 real scheduler create_runtime vs stop_runtime race
+    cfg_mock = Settings(
+        data_dir=tmp_path / "data2",
+        run_root=tmp_path / "run2",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    create_entered = asyncio.Event()
+    allow_create_finish = asyncio.Event()
+    stopped_ids: list[str] = []
+
+    class _RaceMockProvider(MockProvider):
+        async def create_runtime(
+            self,
+            account_id: str,
+            session_name: str,
+            accelerator: str,
+            *,
+            job_id: str,
+            cancel_event: asyncio.Event | None = None,
+        ) -> str:
+            create_entered.set()
+            await allow_create_finish.wait()
+            return await super().create_runtime(
+                account_id, session_name, accelerator, job_id=job_id, cancel_event=cancel_event
+            )
+
+        async def stop_runtime(
+            self, account_id: str, session_or_endpoint: str, *, job_id: str | None = None
+        ) -> ExecResult:
+            stopped_ids.append(session_or_endpoint)
+            return await super().stop_runtime(account_id, session_or_endpoint, job_id=job_id)
+
+    race_prov = _RaceMockProvider(cfg_mock.log_dir, create_delay=0.0, exec_delay=0.0)
+    app = create_app(cfg_mock, provider=race_prov, start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        st2 = app.state.storage
+        adm_h = {"Authorization": f"Bearer {admin_key}"}
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url=_LOCAL_URL) as client:
+            assert (
+                await client.post(
+                    "/api/v1/accounts",
+                    headers=adm_h,
+                    json={"id": "acc-r05", "label": "R05", "provider": "mock"},
+                )
+            ).status_code == 201
+
+            # R-05a: Job queued in 'mock' mode is NOT claimed in 'live' mode
+            await st2.submit_job(
+                account_id="acc-r05",
+                idempotency_key="r05-mock-only",
+                payload={"accelerator": "CPU", "script_content": "print(1)"},
+                provider_mode="mock",
+            )
+            assert (
+                await st2.claim_next_job("w-live-test", lease_ttl_ms=5_000, provider_mode="live")
+                is None
+            )
+
+            # R-05b: Account frozen in 'live' mode CANNOT be unfrozen in 'mock' mode!
+            await st2.update_account_status(
+                "acc-r05", status=AccountStatus.FROZEN, frozen_provider_mode="live"
+            )
+            r_unfreeze = await client.post("/api/v1/accounts/acc-r05/unfreeze", headers=adm_h)
+            assert r_unfreeze.status_code == 502
+            assert r_unfreeze.json()["error_code"] == "CROSS_MODE_UNFREEZE_BLOCKED"
+
+            # Unfreeze properly after restoring matching frozen_provider_mode='mock'
+            await st2.update_account_status(
+                "acc-r05", status=AccountStatus.FROZEN, frozen_provider_mode="mock"
+            )
+            assert (
+                await client.post("/api/v1/accounts/acc-r05/unfreeze", headers=adm_h)
+            ).status_code == 200
+
+            # R-05c: Endpoint warm in 'live' mode is rejected when invoked in 'mock' mode!
+            await st2.create_endpoint(
+                endpoint_id="ep-r05-live",
+                name="Live Warm",
+                capability="embedding",
+                engine="auto",
+                account_id="acc-r05",
+                model_name="google/embeddinggemma-2",
+                model_revision=None,
+                quantization="fp16",
+                accelerator="T4",
+                idle_ttl_seconds=300,
+                max_session_seconds=1800,
+                max_daily_cu=5.0,
+            )
+            await st2.update_endpoint_state(
+                "ep-r05-live",
+                state="warm",
+                provider_runtime_id="m-s-live-999",
+                session_name="ep-live-sess",
+                warmed_at=now_ms(),
+                last_health_at=now_ms(),
+            )
+            ep_live_check = await st2.get_endpoint("ep-r05-live")
+            assert ep_live_check is not None and ep_live_check.provider_mode == "live"
+            with pytest.raises(EndpointError) as cm_err:
+                await app.state.services.endpoints.invoke_embeddings(
+                    "ep-r05-live", EndpointEmbeddingsRequest(input="hello")
+                )
+            assert cm_err.value.error_code == "CROSS_MODE_ENDPOINT_MISMATCH"
+            assert cm_err.value.status_code == 409
+
+            # R-06: Real scheduler create_runtime() vs user stop_runtime() concurrency race!
+            sched_task = asyncio.create_task(app.state.scheduler.process_one_job())
+            await asyncio.wait_for(create_entered.wait(), timeout=5.0)
+            runtimes = await st2.list_runtimes()
+            assert len(runtimes) == 1 and runtimes[0].state == "creating"
+            r_stop = await client.post(
+                f"/api/v1/runtimes/{runtimes[0].id}/stop", headers=adm_h
+            )
+            assert r_stop.status_code == 200
+            assert r_stop.json()["state"] == "stopping"
+
+            # Now provider returns late runtime ID -> scheduler MUST catch LeaseLostError & stop it!
+            allow_create_finish.set()
+            await sched_task
+            assert len(stopped_ids) >= 1, "Late created runtime must be immediately stopped!"
+            assert await race_prov.list_sessions("acc-r05") == []
+
+
+@pytest.mark.asyncio
+async def test_r04_provider_strict_pagination_and_malformed_entry_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpu_boats.providers.compshare import CompShareProvider
+    from gpu_boats.providers.kaggle import _parse_kaggle_status
+    from gpu_boats.providers.modal_provider import ModalProvider
+
+    vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "run")
+
+    # 1. AutoDL: duplicate pagination loop + non-terminal missing uuid -> RuntimeError
+    ad_secret = {
+        "api_token": "ad_token_1234567890",
+        "ssh_private_key_pem": ensure_runpod_ssh_keypair({})["ssh_private_key_pem"],
+    }
+    vault.save_account_secret_json("acc-ad-dup", "autodl", ad_secret)
+    dup_page = [{"uuid": f"inst-{i}", "status": "running"} for i in range(50)]
+    ad_dup = AutoDLProvider(
+        vault,
+        tmp_path / "logs",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"code": "Success", "data": {"list": dup_page, "total": 100}},
+            )
+        ),
+    )
+    with pytest.raises(RuntimeError, match=r"pagination truncated.*50 unique items"):
+        await ad_dup.list_sessions("acc-ad-dup")
+
+    ad_noid = AutoDLProvider(
+        vault,
+        tmp_path / "logs",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "code": "Success",
+                    "data": {"list": [{"status": "running"}], "total": 1},
+                },
+            )
+        ),
+    )
+    with pytest.raises(RuntimeError, match="missing uuid"):
+        await ad_noid.list_sessions("acc-ad-dup")
+
+    # 2. CompShare: non-terminal instance missing ID -> RuntimeError
+    vault.save_account_secret_json(
+        "acc-cs-bad",
+        "compshare",
+        {
+            "api_key": "cs_secret_key_1234567890",
+            "ssh_private_key_pem": ad_secret["ssh_private_key_pem"],
+        },
+    )
+    cs = CompShareProvider(vault, tmp_path / "logs")
+
+    async def _fake_cs_cli(*_args: Any, **_kwargs: Any) -> ExecResult:
+        return ExecResult(0, json.dumps({"items": [{"status": "running"}]}), "")
+
+    monkeypatch.setattr(cs, "_run_cli", _fake_cs_cli)
+    with pytest.raises(RuntimeError, match="missing UHostId/id"):
+        await cs.list_sessions("acc-cs-bad")
+
+    # 3. RunPod: pod with id=None -> RuntimeError
+    vault.save_account_secret_json(
+        "acc-rp-noid", "runpod", ensure_runpod_ssh_keypair({"api_key": "rpa_1234567890abcd"})
+    )
+    rp_noid = RunPodProvider(
+        vault,
+        tmp_path / "logs",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, json={"data": {"myself": {"pods": [{"id": None, "desiredStatus": "RUNNING"}]}}}
+            )
+        ),
+    )
+    with pytest.raises(RuntimeError, match="missing valid string id"):
+        await rp_noid.list_sessions("acc-rp-noid")
+
+    # 4. Modal: missing 'sessions' key or empty endpoint_id -> RuntimeError
+    vault.save_account_secret_json(
+        "acc-mod-bad", "modal", {"token_id": "ak-test123456", "token_secret": "as-test123456"}
+    )
+    mp = ModalProvider(vault, tmp_path / "logs", installation_id="inst1")
+
+    async def _fake_modal_missing(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], ExecResult]:
+        return ({"ok": True}, ExecResult(0, "{}", ""))
+
+    monkeypatch.setattr(mp, "_call_bridge", _fake_modal_missing)
+    with pytest.raises(RuntimeError, match="missing 'sessions' array"):
+        await mp.list_sessions("acc-mod-bad")
+
+    async def _fake_modal_bad_entry(
+        *_args: Any, **_kwargs: Any
+    ) -> tuple[dict[str, Any], ExecResult]:
+        return ({"ok": True, "sessions": [{"endpoint_id": ""}]}, ExecResult(0, "{}", ""))
+
+    monkeypatch.setattr(mp, "_call_bridge", _fake_modal_bad_entry)
+    with pytest.raises(RuntimeError, match="missing valid endpoint_id"):
+        await mp.list_sessions("acc-mod-bad")
+
+    # 5. Kaggle: 'incomplete' MUST NOT match 'complete'; empty page 2 & missing CSV ref fail closed
+    assert _parse_kaggle_status("KernelStatus.INCOMPLETE") == "unknown"
+    assert _parse_kaggle_status("status: complete") == "complete"
+    vault.save_account_secret_json(
+        "acc-kg-bad", "kaggle", {"username": "alice", "api_key": "kg_secret_123456"}
+    )
+    kg = KaggleProvider(vault, tmp_path / "logs", tmp_path / "staging", installation_id="inst1")
+    page_counter = {"n": 0}
+
+    async def _fake_kg_empty_p2(*_args: Any, **_kwargs: Any) -> ExecResult:
+        page_counter["n"] += 1
+        if page_counter["n"] == 1:
+            rows = ["ref,title,author,lastRunTime,totalVotes"] + [
+                f"alice/k-{i},Title,alice,2026-12-15,0" for i in range(100)
+            ]
+            return ExecResult(0, "\n".join(rows) + "\n", "")
+        return ExecResult(0, "", "")
+
+    monkeypatch.setattr(kg, "_run_cli", _fake_kg_empty_p2)
+    with pytest.raises(RuntimeError, match="page 2 returned empty output"):
+        await kg.list_sessions("acc-kg-bad")
+
+    async def _fake_kg_no_ref(*_args: Any, **_kwargs: Any) -> ExecResult:
+        return ExecResult(0, "title,author\nDemo,alice\n", "")
+
+    monkeypatch.setattr(kg, "_run_cli", _fake_kg_no_ref)
+    with pytest.raises(RuntimeError, match="missing 'ref'"):
+        await kg.list_sessions("acc-kg-bad")
+
+
+@pytest.mark.asyncio
+async def test_r07_r08_staged_upload_ref_protection_and_atomic_concurrent_quota(
+    tmp_path: Path,
+) -> None:
+    admin_key = "gb_r07r08_admin_secret_key_for_tests"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        storage = app.state.storage
+        tok = app.state.services.active_setup_token
+        assert tok is not None
+        transport = ASGITransport(app=app)
+        async with (
+            AsyncClient(transport=transport, base_url=_LOCAL_URL) as adm_c,
+            AsyncClient(transport=transport, base_url=_LOCAL_URL) as mem_c,
+        ):
+            admin_csrf, mem_csrf = await _setup_admin_and_member(adm_c, mem_c, tok)
+            assert (
+                await adm_c.post(
+                    "/api/v1/accounts",
+                    headers={"X-CSRF-Token": admin_csrf},
+                    json={"id": "acc-r07", "label": "R07", "provider": "mock"},
+                )
+            ).status_code == 201
+
+            # R-07: Upload staged file -> bind to queued template job -> advance past expires_at
+            r_up = await mem_c.post(
+                "/api/v1/uploads",
+                headers={"X-CSRF-Token": mem_csrf},
+                files={"file": ("input.jsonl", b'{"text":"keep me"}\n')},
+            )
+            assert r_up.status_code == 201
+            bound_id = r_up.json()["id"]
+
+            r_unb = await mem_c.post(
+                "/api/v1/uploads",
+                headers={"X-CSRF-Token": mem_csrf},
+                files={"file": ("orphan.jsonl", b'{"text":"expire me"}\n')},
+            )
+            assert r_unb.status_code == 201
+            unbound_id = r_unb.json()["id"]
+
+            r_job = await mem_c.post(
+                "/api/v1/templates/embedding-batch/run",
+                headers={"X-CSRF-Token": mem_csrf},
+                json={
+                    "account_id": "acc-r07",
+                    "idempotency_key": "r07-bound-job",
+                    "accelerator": "CPU",
+                    "params": {"model_name": "google/embeddinggemma-2"},
+                    "input_artifact_ids": [bound_id],
+                },
+            )
+            assert r_job.status_code == 202
+
+            # Advance clock past 24h TTL: ONLY unbound upload is eligible; bound upload SURVIVES!
+            future_ms = now_ms() + 48 * 3600 * 1000
+            candidates = await storage.list_expired_unreferenced_staged_uploads(now=future_ms)
+            cand_ids = [uid for uid, _ in candidates]
+            assert unbound_id in cand_ids
+            assert bound_id not in cand_ids
+
+            # Even after pruning expired unreferenced rows, bound upload's file & row survive!
+            await storage.delete_staged_uploads_by_ids([unbound_id])
+            assert await storage.get_staged_upload(unbound_id) is None
+            # Verify get_staged_upload also rejects an unpruned expired upload
+            r_exp = await mem_c.post(
+                "/api/v1/uploads",
+                headers={"X-CSRF-Token": mem_csrf},
+                files={"file": ("stale.jsonl", b'{"text":"stale"}\n')},
+            )
+            exp_id = r_exp.json()["id"]
+            conn = storage._require_conn()
+            await conn.execute("UPDATE staged_uploads SET expires_at = 1 WHERE id = ?", (exp_id,))
+            await conn.commit()
+            assert await storage.get_staged_upload(exp_id) is None
+
+            # R-08: Pre-fill member uploads to 49/50, fire 2 concurrent uploads -> 1x201, 1x413
+            alice_auth = await storage.get_user_auth_by_username("alice")
+            assert alice_auth is not None
+            me_user = alice_auth[0]
+            cur_cnt, _ = await storage.get_staged_upload_usage(owner_user_id=me_user.id)
+            for idx in range(50 - 1 - cur_cnt):
+                await storage.create_staged_upload(
+                    filename=f"pad-{idx}.txt",
+                    rel_path=f"_staged/pad-{idx}.txt",
+                    size_bytes=8,
+                    sha256="a" * 64,
+                    owner_user_id=me_user.id,
+                )
+            cnt_before, _ = await storage.get_staged_upload_usage(owner_user_id=me_user.id)
+            assert cnt_before == 49
+
+            res1, res2 = await asyncio.gather(
+                mem_c.post(
+                    "/api/v1/uploads",
+                    headers={"X-CSRF-Token": mem_csrf},
+                    files={"file": ("race-1.txt", b"payload-1")},
+                ),
+                mem_c.post(
+                    "/api/v1/uploads",
+                    headers={"X-CSRF-Token": mem_csrf},
+                    files={"file": ("race-2.txt", b"payload-2")},
+                ),
+            )
+            codes = sorted([res1.status_code, res2.status_code])
+            assert codes == [201, 413], f"Expected atomic [201, 413], got {codes}"
+            cnt_after, _ = await storage.get_staged_upload_usage(owner_user_id=me_user.id)
+            assert cnt_after == 50
+
+
+@pytest.mark.asyncio
+async def test_r09_r10_r11_r12_draining_deadline_raw_stream_pump_kaggle_and_runpod_keypair(
+    tmp_path: Path,
+) -> None:
+    from gpu_boats.models import EndpointEmbeddingsRequest
+    from gpu_boats.providers._exec import StreamSanitizerPump
+    from gpu_boats.providers.runpod import validate_runpod_credentials
+
+    # R-09: Real stuck invoke inside EndpointManager MUST be cancelled after max_drain_seconds
+    cfg = Settings(data_dir=tmp_path / "data", run_root=tmp_path / "run", provider_mode="colab")
+    storage = Storage(cfg.db_path)
+    await storage.open()
+    try:
+        await storage.create_account(account_id="acc-r09", provider="colab", label="R09")
+        await storage.create_endpoint(
+            endpoint_id="ep-r09",
+            name="Stuck Drain",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-r09",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=300,
+            max_session_seconds=300,
+            max_daily_cu=5.0,
+        )
+        invoke_stuck = asyncio.Event()
+        never_release = asyncio.Event()
+
+        class _StuckInvokeProvider(MockProvider):
+            def capabilities(self) -> ProviderCapabilities:
+                return ProviderCapabilities(
+                    name="colab",
+                    supports_endpoints=True,
+                    supports_persistent_background_process=True,
+                    supports_session_list=True,
+                    supports_named_sessions=True,
+                )
+
+            async def execute_script(
+                self,
+                account_id: str,
+                session_name: str,
+                local_script: Path,
+                *,
+                job_id: str,
+                env_vars: dict[str, str] | None = None,
+                timeout_seconds: int = 300,
+                cancel_event: asyncio.Event | None = None,
+            ) -> ExecResult:
+                if "-boot-" in job_id or "-clean-" in job_id:
+                    return ExecResult(0, "WORKER_READY\n", "")
+                invoke_stuck.set()
+                await never_release.wait()
+                return ExecResult(0, "", "")
+
+        stuck_prov = _StuckInvokeProvider(cfg.log_dir, create_delay=0.0, exec_delay=0.0)
+        mgr = EndpointManager(
+            cfg,
+            storage,
+            ProviderRegistry({"colab": stuck_prov}),
+            max_drain_seconds=0.15,
+        )
+        w = await mgr.wake("ep-r09")
+        assert w.warmed_at is not None
+
+        # Launch a REAL remote invoke that blocks inside execute_script (no _inflight tampering!)
+        inv_task = asyncio.create_task(
+            mgr.invoke_embeddings("ep-r09", EndpointEmbeddingsRequest(input="stuck"))
+        )
+        await asyncio.wait_for(invoke_stuck.wait(), timeout=5.0)
+        await mgr.reap_stale_endpoints(now=w.warmed_at + 360_000)
+
+        ep_mid = await storage.get_endpoint("ep-r09")
+        assert ep_mid is not None and ep_mid.state == "draining"
+
+        # Wait past max_drain_seconds=0.15 -> stuck invoke cancelled & endpoint forced sleeping!
+        with pytest.raises((asyncio.CancelledError, EndpointError)):
+            await asyncio.wait_for(inv_task, timeout=3.0)
+        for _ in range(30):
+            ep_done = await storage.get_endpoint("ep-r09")
+            if ep_done is not None and ep_done.state == "sleeping":
+                break
+            await asyncio.sleep(0.05)
+        ep_final = await storage.get_endpoint("ep-r09")
+        assert ep_final is not None and ep_final.state == "sleeping"
+        await mgr.shutdown()
+    finally:
+        await storage.close()
+
+    # R-10: Deterministic StreamSanitizerPump tests across adversarial exact chunk splits
+    # (a) Regex Bearer token straddling buffer flush boundary
+    pump_a = StreamSanitizerPump(LogSanitizer(), max_line_buffer=300, min_overlap_chars=64)
+    secret_tok = "tok_split_across_raw_window_9876543210"
+    payload_a = ("x " * 145 + "Bearer " + secret_tok + " tail\n").encode("utf-8")
+    out_a: list[str] = []
+    for i in range(0, len(payload_a), 53):
+        out_a.extend(pump_a.feed(payload_a[i : i + 53]))
+    out_a.extend(pump_a.finish())
+    joined_a = "".join(out_a)
+    assert secret_tok not in joined_a
+    assert "tok_split_" not in joined_a and "9876543210" not in joined_a
+    assert "[REDACTED]" in joined_a
+
+    # (b) 1500-char custom extra secret (> old 512 overlap) split across multiple chunks
+    long_secret = "S" * 750 + "MIDDLE_TOKEN_MARKER" + "Z" * 750
+    pump_b = StreamSanitizerPump(LogSanitizer([long_secret]), max_line_buffer=4096)
+    payload_b = ("log_prefix " * 250 + long_secret + " log_suffix\n").encode("utf-8")
+    out_b: list[str] = []
+    for i in range(0, len(payload_b), 199):
+        out_b.extend(pump_b.feed(payload_b[i : i + 199]))
+    out_b.extend(pump_b.finish())
+    joined_b = "".join(out_b)
+    assert "MIDDLE_TOKEN_MARKER" not in joined_b
+    assert "[REDACTED]" in joined_b
+
+    # (c) UTF-8 multi-byte Chinese characters + Bearer token straddling raw split
+    pump_c = StreamSanitizerPump(LogSanitizer(), max_line_buffer=600, min_overlap_chars=64)
+    cn_tok = "cn_secret_token_alpha_beta_gamma_777"
+    payload_c = ("中文日志前缀 " * 32 + f"Bearer {cn_tok} 结束\n").encode("utf-8")
+    out_c: list[str] = []
+    for i in range(0, len(payload_c), 37):  # Odd byte chunk splits 3-byte UTF-8 chars!
+        out_c.extend(pump_c.feed(payload_c[i : i + 37]))
+    out_c.extend(pump_c.finish())
+    joined_c = "".join(out_c)
+    assert cn_tok not in joined_c and "alpha_beta" not in joined_c
+    assert "[REDACTED]" in joined_c
+
+    # (d) Unbroken line exceeding buffer with NO whitespace -> fail-closed [LONG_LINE_TRUNCATED]\n
+    pump_d = StreamSanitizerPump(LogSanitizer(), max_line_buffer=1024, min_overlap_chars=128)
+    unbroken_secret = "UNBROKEN_SECRET_TAIL_999"
+    out_d = pump_d.feed(("A" * 1500).encode("utf-8"))
+    out_d.extend(pump_d.feed((unbroken_secret + "B" * 500 + "\nafter\n").encode("utf-8")))
+    out_d.extend(pump_d.finish())
+    joined_d = "".join(out_d)
+    assert "[LONG_LINE_TRUNCATED]\n" in joined_d
+    assert unbroken_secret not in joined_d
+    assert "after\n" in joined_d
+
+    # (e) Interleaved stdout / stderr PEM blocks stay isolated across independent pumps
+    pump_out = StreamSanitizerPump(LogSanitizer())
+    pump_err = StreamSanitizerPump(LogSanitizer())
+    o1 = "".join(pump_out.feed(b"-----BEGIN PRIVATE KEY-----\nSECRET_OUT_1\n"))
+    e1 = "".join(pump_err.feed(b"normal stderr line\n"))
+    o2 = "".join(pump_out.feed(b"-----END PRIVATE KEY-----\nok_out\n"))
+    assert "SECRET_OUT_1" not in o1
+    assert "normal stderr line" in e1
+    assert "ok_out" in o2
+
+    # R-11: Kaggle runner fallback uses WORKDIR directly (never WORKDIR / 'content') AND
+    # scheduler _bounded_cleanup still cleans local staging even if list_sessions() fails!
+    runner_src = _build_runner_script("print('ok')", "", {})
+    assert "CONTENT_DIR = WORKDIR" in runner_src
+    assert "WORKDIR / 'content'" not in runner_src
+
+    vault = CredentialVault(tmp_path / "v11", tmp_path / "m11.key", tmp_path / "r11")
+    vault.save_account_secret_json(
+        "acc-kg11", "kaggle", {"username": "alice", "api_key": "kg_12345678"}
+    )
+    kg11 = KaggleProvider(vault, tmp_path / "logs11", tmp_path / "stg11", installation_id="i11")
+    ref11 = await kg11.create_runtime("acc-kg11", "sess-kg-11", "CPU", job_id="j-kg-11")
+    stage_dir = Path(kg11._session_meta[("acc-kg11", "sess-kg-11")]["stage_dir"])
+    assert await asyncio.to_thread(stage_dir.exists)
+
+    async def _boom_list(account_id: str) -> list[RemoteSession]:
+        raise RuntimeError(f"kaggle_api_down:{account_id}")
+
+    kg11.list_sessions = _boom_list  # type: ignore[method-assign]
+    st11 = Storage(tmp_path / "st11.db")
+    await st11.open()
+    try:
+        cfg11 = Settings(data_dir=tmp_path / "d11", run_root=tmp_path / "r11", provider_mode="live")
+        await st11.create_account(account_id="acc-kg11", provider="kaggle", label="KG11")
+        j11, _ = await st11.submit_job(
+            account_id="acc-kg11",
+            idempotency_key="kg11-job",
+            payload={"accelerator": "CPU", "script_content": "print(1)"},
+            provider_mode="live",
+        )
+        claimed11 = await st11.claim_next_job("w11", lease_ttl_ms=60_000, provider_mode="live")
+        assert claimed11 is not None
+        rt11 = await st11.write_ahead_runtime(
+            account_id="acc-kg11",
+            job_id=j11.id,
+            attempt_token="sess-kg-11",
+            worker_id="w11",
+            lease_epoch=claimed11.lease_epoch,
+            accelerator="CPU",
+            provider_mode="live",
+        )
+        sched11 = Scheduler(cfg11, st11, ProviderRegistry({"kaggle": kg11}))
+        res11 = await sched11._bounded_cleanup(
+            account_id="acc-kg11",
+            job_id=j11.id,
+            rt_id=rt11.id,
+            attempt_token="sess-kg-11",
+            endpoint_id=ref11,
+        )
+        assert res11 == CleanupState.CLEANUP_UNKNOWN
+        assert not await asyncio.to_thread(stage_dir.exists), (
+            "R-11: local Kaggle staging must be cleaned in finally!"
+        )
+    finally:
+        await st11.close()
+
+    # R-12: Mismatched RunPod SSH keypair MUST be rejected before provisioning!
+    kp1 = ensure_runpod_ssh_keypair({"api_key": "rpa_1234567890abcd"})
+    kp2 = ensure_runpod_ssh_keypair({"api_key": "rpa_1234567890abcd"})
+    mismatched = {
+        "api_key": "rpa_1234567890abcd",
+        "ssh_private_key_pem": kp1["ssh_private_key_pem"],
+        "ssh_public_key": kp2["ssh_public_key"],
+    }
+    with pytest.raises(ValueError, match="does not match"):
+        ensure_runpod_ssh_keypair(mismatched)
+    with pytest.raises(ValueError, match="does not match"):
+        validate_runpod_credentials(mismatched)
+
+
+@pytest.mark.asyncio
+async def test_p2_14_and_stage2_vault_env_modal_bytes_chunked_413_webhook_queue_and_sdk_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from gpu_boats.providers._modal_bridge import _handle_exec
+    from gpu_boats.webhooks import WebhookDispatcher
+
+    admin_key = "gb_p214_stage2_admin_secret_key_for_tests"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    captured_env: dict[str, str] = {}
+
+    class _EnvCaptureMock(MockProvider):
+        async def execute_script(
+            self,
+            account_id: str,
+            session_name: str,
+            local_script: Path,
+            *,
+            job_id: str,
+            env_vars: dict[str, str] | None = None,
+            timeout_seconds: int = 300,
+            cancel_event: asyncio.Event | None = None,
+        ) -> ExecResult:
+            if env_vars:
+                captured_env.update(env_vars)
+            return await super().execute_script(
+                account_id,
+                session_name,
+                local_script,
+                job_id=job_id,
+                env_vars=env_vars,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            )
+
+    prov = _EnvCaptureMock(cfg.log_dir, create_delay=0.0, exec_delay=0.0)
+    app = create_app(cfg, provider=prov, start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        storage = app.state.storage
+        vault = app.state.services.vault
+        adm_h = {"Authorization": f"Bearer {admin_key}"}
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url=_LOCAL_URL) as client:
+            assert (
+                await client.post(
+                    "/api/v1/accounts",
+                    headers=adm_h,
+                    json={"id": "acc-p214", "label": "P214", "provider": "mock"},
+                )
+            ).status_code == 201
+
+            # P2-14: Raw job env_vars stored encrypted in Vault, NEVER plaintext in SQLite!
+            secret_val = "tok_super_secret_p214_value_xyz"
+            job_req = {
+                "account_id": "acc-p214",
+                "idempotency_key": "p214-env-job",
+                "accelerator": "CPU",
+                "script_content": "print('env')",
+                "env_vars": {"MY_API_TOKEN": secret_val},
+            }
+            r1 = await client.post("/api/v1/jobs", headers=adm_h, json=job_req)
+            assert r1.status_code == 202
+            job_id = r1.json()["id"]
+            assert secret_val not in r1.text
+            assert r1.json()["payload"]["env_vars"]["MY_API_TOKEN"] == "[REDACTED]"
+
+            # Idempotent retry returns exact same job ID
+            r1_dup = await client.post("/api/v1/jobs", headers=adm_h, json=job_req)
+            assert r1_dup.status_code == 202 and r1_dup.json()["id"] == job_id
+
+            # Inspect raw SQLite jobs.payload_json -> ZERO plaintext secret!
+            conn = storage._require_read_conn()
+            cur = await conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (job_id,))
+            row = await cur.fetchone()
+            await cur.close()
+            assert row is not None
+            raw_payload_json = str(row[0])
+            assert secret_val not in raw_payload_json
+            parsed_raw = json.loads(raw_payload_json)
+            vault_ref = parsed_raw["env_vault_ref"]
+            assert vault.load_account_secret_json(vault_ref, "job_env") == {
+                "MY_API_TOKEN": secret_val
+            }
+
+            # Scheduler decrypts vault_ref for execution and deletes it in finally!
+            assert await app.state.scheduler.process_one_job() is True
+            assert captured_env.get("MY_API_TOKEN") == secret_val
+            with pytest.raises(FileNotFoundError):
+                vault.load_account_secret_json(vault_ref, "job_env")
+
+            # P2-05: Custom validator 422 MUST NOT echo untrusted input values
+            r_bad_scope = await client.post(
+                "/api/v1/api-keys",
+                headers=adm_h,
+                json={"name": "bad", "scopes": ["UNTRUSTED_ECHO_PROBE_999"]},
+            )
+            assert r_bad_scope.status_code == 422
+            assert "UNTRUSTED_ECHO_PROBE_999" not in r_bad_scope.text
+
+            # §4.3: Streaming chunked body WITHOUT Content-Length exceeding 2 MiB -> 413!
+            async def _chunk_gen() -> Any:
+                yield b'{"x":"'
+                for _ in range(40):
+                    yield b"A" * 64_000
+                yield b'"}'
+
+            r_chunked = await client.post(
+                "/api/v1/jobs",
+                headers={**adm_h, "Content-Type": "application/json"},
+                content=_chunk_gen(),
+            )
+            assert r_chunked.status_code == 413
+            assert r_chunked.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+
+    # §4.1: Failed rollback quarantines & closes write connection so poisoned tx cannot leak
+    st_q = Storage(tmp_path / "quarantine.db")
+    await st_q.open()
+
+    class _BadRollbackConn:
+        in_transaction = True
+
+        async def rollback(self) -> None:
+            raise RuntimeError("disk I/O rollback failure")
+
+        async def close(self) -> None:
+            return None
+
+    real_c = st_q._require_conn()
+    st_q._conn = cast(Any, _BadRollbackConn())
+    await st_q._rollback_uninterruptible(st_q._conn)
+    assert st_q._conn is None, "§4.1: Failed rollback must quarantine & clear write connection!"
+    await real_c.close()
+    await st_q.close()
+
+    # §4.5: Modal _handle_exec with concurrent Barrier-synchronized Chinese UTF-8 dual streams
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _blocking_chinese_stream() -> Any:
+        barrier.wait()  # Would DEADLOCK if stdout & stderr were not drained concurrently!
+        for _ in range(100):
+            yield "中" * 4_000  # 12 KB UTF-8 per chunk -> 1.2 MB per stream (> 512 KiB cap)
+
+    class _FakeProc:
+        stdout = _blocking_chinese_stream()
+        stderr = _blocking_chinese_stream()
+
+        def wait(self) -> int:
+            return 0
+
+    class _FakeFS:
+        def make_directory(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def copy_from_local(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def remove(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeSB:
+        filesystem = _FakeFS()
+
+        def exec(self, *_a: Any, **_kw: Any) -> _FakeProc:
+            return _FakeProc()
+
+    class _FakeModal:
+        class Sandbox:
+            @staticmethod
+            def from_id(_sid: str) -> _FakeSB:
+                return _FakeSB()
+
+    res_modal = _handle_exec(
+        _FakeModal,
+        {
+            "sandbox_id": "sb-1",
+            "session_dir": str(tmp_path / "s1"),
+            "local_script": str(tmp_path / "x.py"),
+        },
+    )
+    assert res_modal["ok"] is True and res_modal["truncated"] is True
+    encoded_len = len(json.dumps(res_modal, ensure_ascii=False).encode("utf-8"))
+    assert encoded_len < 1_500_000, f"JSON payload {encoded_len} must stay well under 4 MiB cap!"
+
+    # §4.6: WebhookDispatcher bounded queue drops gracefully under flood without unbounded tasks
+    st_wh = Storage(tmp_path / "wh_q.db")
+    await st_wh.open()
+    try:
+        wh_vault = CredentialVault(tmp_path / "wh_v", tmp_path / "wh_m.key", tmp_path / "wh_r")
+        wh_disp = WebhookDispatcher(cfg, st_wh, wh_vault)
+        for idx in range(300):
+            wh_disp._enqueue_event("job.succeeded", {"event_id": f"e-{idx}"})
+        assert len(wh_disp._workers) == 4
+        assert wh_disp._dropped_events > 0
+        await wh_disp.shutdown()
+        assert wh_disp._workers == []
+    finally:
+        await st_wh.close()
+
+    # §6.3: Python SDK bounds per-attempt HTTP timeout by remaining total deadline
+    client_path = REPO_ROOT / "examples" / "integrations" / "python" / "gpu_boats_client.py"
+    spec = importlib.util.spec_from_file_location("gpu_boats_sdk_deadline", client_path)
+    assert spec is not None and spec.loader is not None
+    sdk_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sdk_mod)
+
+    observed_timeouts: list[float] = []
+    fake_clock = {"t": 1000.0}
+
+    def _fake_monotonic() -> float:
+        return fake_clock["t"]
+
+    def _fake_sleep(sec: float) -> None:
+        fake_clock["t"] += sec
+
+    class _OkResp:
+        def __enter__(self) -> _OkResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b'{"data":[{"index":0,"embedding":[1.0]}]}'
+
+    def _deadline_urlopen(req: Any, timeout: float = 120.0) -> _OkResp:
+        observed_timeouts.append(timeout)
+        if len(observed_timeouts) == 1:
+            fake_clock["t"] += 8.0
+            hdrs = Message()
+            hdrs["Retry-After"] = "1"
+            raise urlerror.HTTPError(
+                req.full_url,
+                503,
+                "Service Unavailable",
+                hdrs,
+                io.BytesIO(b'{"error_code":"ENDPOINT_WARMING"}'),
+            )
+        return _OkResp()
+
+    monkeypatch.setattr(sdk_mod.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(sdk_mod.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(sdk_mod.request, "urlopen", _deadline_urlopen)
+    with sdk_mod.GpuBoatsClient(
+        "https://gpu.example.com", "gb_key", timeout=120.0, max_retry_seconds=10.0
+    ) as gb:
+        out_vecs = gb.embeddings("ep-1", ["hi"])
+    assert out_vecs == [[1.0]]
+    assert len(observed_timeouts) == 2
+    assert observed_timeouts[0] <= 10.0
+    assert observed_timeouts[1] <= 1.01, (
+        f"Per-attempt timeout must shrink to remaining: {observed_timeouts}"
+    )

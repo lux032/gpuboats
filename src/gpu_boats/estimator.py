@@ -768,7 +768,10 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         num_kv_heads=8,
         head_dim=128,
         recommended_template="image-design-gen",
-        notes="Black Forest Labs 32.2B FLUX.2 dev; FP8 ~34GB on A100/G4, BF16 ~62GB on G4 96GB.",
+        notes=(
+            "Black Forest Labs 32.2B FLUX.2 dev; native FP8 ~34GB on G4/H100, "
+            "BF16 ~62GB on G4 96GB (use 4-bit on A100)."
+        ),
         tiered_vram_gb=(
             ("fp8", 34.0),
             ("bf16", 62.0),

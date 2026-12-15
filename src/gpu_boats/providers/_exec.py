@@ -13,11 +13,90 @@ from gpu_boats.providers.base import ExecResult
 from gpu_boats.security import LogSanitizer
 
 _MAX_LINE_BUFFER = 65_536
-_OVERLAP_CHARS = 512
+_OVERLAP_CHARS = 1024
 _MAX_CAPTURE_CHARS = 262_144
 _MAX_RAW_CAPTURE_CHARS = 4 * 1024 * 1024  # 4 MB cap for structured machine JSON channels
 _MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
 _BASE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR")
+
+
+class StreamSanitizerPump:
+    """Deterministic raw-overlap streaming sanitizer (never re-buffers redacted text, R-10)."""
+
+    def __init__(
+        self,
+        sanitizer: LogSanitizer,
+        *,
+        max_line_buffer: int = _MAX_LINE_BUFFER,
+        min_overlap_chars: int = _OVERLAP_CHARS,
+    ) -> None:
+        self._sanitizer = sanitizer
+        self._max_line_buffer = max(256, max_line_buffer)
+        self._overlap_chars = max(min_overlap_chars, sanitizer.max_extra_secret_len + 128)
+        self._buf = bytearray()
+        self._discarding_long_line = False
+
+    def feed(self, chunk: bytes) -> list[str]:
+        if not chunk:
+            return []
+        emitted: list[str] = []
+        data = chunk
+        if self._discarding_long_line:
+            nl_pos = data.find(b"\n")
+            if nl_pos == -1:
+                return []
+            self._discarding_long_line = False
+            data = data[nl_pos + 1 :]
+            if not data:
+                return []
+
+        self._buf.extend(data)
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                raw_line = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                emitted.append(
+                    self._sanitizer.sanitize_line(raw_line.decode("utf-8", errors="replace"))
+                )
+            elif len(self._buf) >= self._max_line_buffer:
+                complete_bytes, utf8_tail = _split_complete_utf8(self._buf)
+                raw_text = complete_bytes.decode("utf-8", errors="replace")
+                proposed_cut = len(raw_text) - self._overlap_chars
+                safe_cut = (
+                    self._sanitizer.find_safe_raw_split(raw_text, proposed_cut)
+                    if proposed_cut > 0
+                    else 0
+                )
+                if safe_cut > 0:
+                    # Emit sanitized safe prefix; keep UN-SANITIZED RAW tail so cross-boundary
+                    # regex tokens & long custom secrets retain full match context.
+                    emitted.append(self._sanitizer.sanitize_line(raw_text[:safe_cut]))
+                    retained_raw = raw_text[safe_cut:].encode("utf-8", errors="replace")
+                    self._buf = bytearray(retained_raw) + utf8_tail
+                    if len(self._buf) >= self._max_line_buffer:
+                        # Retained raw token still fills buffer -> fail-closed discard until \n
+                        emitted.append("[LONG_LINE_TRUNCATED]\n")
+                        self._buf.clear()
+                        self._discarding_long_line = True
+                        break
+                else:
+                    # Unbroken secret/PEM/token spans entire buffer -> discard fail-closed
+                    emitted.append("[LONG_LINE_TRUNCATED]\n")
+                    self._buf.clear()
+                    self._discarding_long_line = True
+                    break
+            else:
+                break
+        return emitted
+
+    def finish(self) -> list[str]:
+        if self._discarding_long_line or not self._buf:
+            self._buf.clear()
+            return []
+        raw_tail = bytes(self._buf).decode("utf-8", errors="replace")
+        self._buf.clear()
+        return [self._sanitizer.sanitize_line(raw_tail)]
 
 
 def _split_complete_utf8(data: bytearray) -> tuple[bytes, bytearray]:
@@ -135,10 +214,6 @@ async def run_sanitized_subprocess(
                 log_fp.flush()
                 log_written += encoded_len
 
-    def _emit_line(line: str, bucket: list[str], prefix: str, key: str) -> None:
-        clean = stream_sanitizers[key].sanitize_line(line)
-        _emit_clean(clean, bucket, prefix, key)
-
     async def _pump(
         stream: asyncio.StreamReader | None, bucket: list[str], prefix: str, key: str
     ) -> None:
@@ -157,45 +232,15 @@ async def run_sanitized_subprocess(
                     raw_stdout_bytes += len(piece)
             return
 
-        buf = bytearray()
+        pump = StreamSanitizerPump(stream_sanitizers[key])
         while True:
             chunk = await stream.read(8192)
             if not chunk:
                 break
-            buf.extend(chunk)
-            while True:
-                nl = buf.find(b"\n")
-                if nl != -1:
-                    raw_line = bytes(buf[: nl + 1])
-                    del buf[: nl + 1]
-                    _emit_line(raw_line.decode("utf-8", errors="replace"), bucket, prefix, key)
-                elif len(buf) >= _MAX_LINE_BUFFER:
-                    # Sanitize the entire window FIRST, then emit only the confirmed-safe
-                    # prefix while retaining the trailing _OVERLAP_CHARS so secrets spanning
-                    # chunk boundaries are NEVER split unredacted (P1-15).
-                    complete_bytes, utf8_tail = _split_complete_utf8(buf)
-                    window_text = complete_bytes.decode("utf-8", errors="replace")
-                    sanitized_window = stream_sanitizers[key].sanitize_line(window_text)
-                    if len(sanitized_window) > _OVERLAP_CHARS:
-                        emit_len = len(sanitized_window) - _OVERLAP_CHARS
-                        # Avoid splitting right inside a "[REDACTED]" marker
-                        marker = "[REDACTED]"
-                        win_start = max(0, emit_len - len(marker))
-                        m_idx = sanitized_window.find(marker, win_start, emit_len + len(marker))
-                        if m_idx != -1 and m_idx < emit_len < m_idx + len(marker):
-                            emit_len = m_idx
-                        if emit_len > 0:
-                            _emit_clean(sanitized_window[:emit_len], bucket, prefix, key)
-                        retained = sanitized_window[emit_len:].encode("utf-8", errors="replace")
-                        buf = bytearray(retained) + utf8_tail
-                    else:
-                        buf = bytearray(sanitized_window.encode("utf-8", errors="replace"))
-                        buf.extend(utf8_tail)
-                        break
-                else:
-                    break
-        if buf:
-            _emit_line(bytes(buf).decode("utf-8", errors="replace"), bucket, prefix, key)
+            for clean_piece in pump.feed(chunk):
+                _emit_clean(clean_piece, bucket, prefix, key)
+        for clean_piece in pump.finish():
+            _emit_clean(clean_piece, bucket, prefix, key)
 
     async def _feed_stdin(writer: asyncio.StreamWriter | None) -> None:
         if writer is None:

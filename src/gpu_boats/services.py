@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -98,6 +99,8 @@ from gpu_boats.storage import (
     LastAdminProtectedError,
     MonthlyBudgetExceededError,
     SetupAlreadyCompletedError,
+    StagedUploadExpiredError,
+    StagedUploadQuotaError,
     Storage,
     UserAlreadyExistsError,
     UserNotFoundError,
@@ -111,6 +114,7 @@ from gpu_boats.templates import (
 from gpu_boats.webhooks import WebhookDispatcher, WebhookValidationError
 
 logger = logging.getLogger(__name__)
+JOB_ENV_VAULT_NAMESPACE = "job_env"
 
 _CREDENTIAL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {"ssh", "runpod", "autodl", "compshare", "kaggle", "modal"}
@@ -607,26 +611,32 @@ class ControlPlaneServices:
         return revoked
 
     @staticmethod
-    def _redact_job(job: JobRecord, *, strip_script: bool = False) -> JobRecord:
+    def _redact_job(
+        job: JobRecord, *, strip_script: bool = False, minimal: bool = False
+    ) -> JobRecord:
+        if minimal:
+            # Minimal redacted JobRecord for jobs:write-only callers lacking jobs:read (P1-02)
+            return job.model_copy(
+                update={
+                    "idempotency_key": "[REDACTED]",
+                    "payload_hash": "[REDACTED]",
+                    "payload": {"script_content": "[REDACTED]"},
+                    "lease_owner": None,
+                    "error_message": None,
+                }
+            )
         payload = dict(job.payload)
         raw_env = payload.get("env_vars")
         if isinstance(raw_env, dict) and raw_env:
             payload["env_vars"] = {str(k): "[REDACTED]" for k in raw_env}
+        elif isinstance(payload.get("env_var_keys"), list) and payload["env_var_keys"]:
+            payload["env_vars"] = {str(k): "[REDACTED]" for k in payload["env_var_keys"]}
+        payload.pop("env_vault_ref", None)
+        payload.pop("env_var_keys", None)
+        payload.pop("env_vars_digest", None)
         if strip_script and "script_content" in payload:
             payload["script_content"] = "[REDACTED]"
         return job.model_copy(update={"payload": payload})
-
-    async def _check_monthly_budget(self, acc: AccountRecord, estimated_cu: float) -> None:
-        if acc.max_monthly_cu is None:
-            return
-        used = await self.storage.sum_account_monthly_estimated_cu(acc.id)
-        if used + estimated_cu > acc.max_monthly_cu:
-            raise ServiceError(
-                "MONTHLY_BUDGET_EXCEEDED",
-                f"Account '{acc.id}' monthly estimated CU ({used:.2f} + {estimated_cu:.2f}) "
-                f"exceeds max_monthly_cu ({acc.max_monthly_cu:.2f})",
-                status_code=422,
-            )
 
     async def authenticate_api_key(
         self, plaintext: str, required_scope: str | None = None
@@ -1420,7 +1430,43 @@ class ControlPlaneServices:
             raise ServiceError(
                 "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
             )
+        current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
+        # Block cross-mode unfreeze so Mock mode can NEVER unfreeze a live-frozen account (R-05)
+        if acc.frozen_provider_mode is not None and acc.frozen_provider_mode != current_mode:
+            raise ServiceError(
+                "CROSS_MODE_UNFREEZE_BLOCKED",
+                f"Account '{account_id}' was frozen in '{acc.frozen_provider_mode}' mode; "
+                f"refusing to unfreeze in '{current_mode}' mode",
+                status_code=502,
+            )
+        active_rts = await self.storage.list_runtimes(active_only=True)
+        for rt in active_rts:
+            if rt.account_id == account_id and rt.provider_mode != current_mode:
+                raise ServiceError(
+                    "CROSS_MODE_UNFREEZE_BLOCKED",
+                    f"Account '{account_id}' has unreleased '{rt.provider_mode}' runtime "
+                    f"'{rt.id}'; refusing to unfreeze in '{current_mode}' mode",
+                    status_code=502,
+                )
+        for ep in await self.storage.list_endpoints():
+            if (
+                ep.account_id == account_id
+                and (ep.provider_runtime_id or ep.session_name)
+                and ep.provider_mode != current_mode
+            ):
+                raise ServiceError(
+                    "CROSS_MODE_UNFREEZE_BLOCKED",
+                    f"Account '{account_id}' has unreleased '{ep.provider_mode}' endpoint "
+                    f"'{ep.id}'; refusing to unfreeze in '{current_mode}' mode",
+                    status_code=502,
+                )
         prov = self._resolve_provider(acc.provider)
+        if not prov.capabilities().supports_session_list:
+            raise ServiceError(
+                "PROVIDER_CHECK_FAILED",
+                f"Provider '{acc.provider}' cannot verify remote session absence before unfreeze",
+                status_code=502,
+            )
         try:
             remote_sessions = await prov.list_sessions(account_id)
         except Exception as exc:
@@ -1539,15 +1585,20 @@ class ControlPlaneServices:
             str(e["filename"]): str(e["remote_path"]) for e in expected_inputs
         }
         input_bindings: list[dict[str, str]] = []
+        staged_ids: list[str] = []
         matched_expected_names: set[str] = set()
         for art_id in req.input_artifact_ids:
             art = await self.storage.get_artifact(art_id)
+            from_staged = False
             if art is None:
                 art = await self.storage.get_staged_upload(art_id)
+                from_staged = art is not None
             if art is None:
                 raise ServiceError(
                     "ARTIFACT_NOT_FOUND", f"Input artifact '{art_id}' not found", status_code=404
                 )
+            if from_staged:
+                staged_ids.append(art_id)
             await self._assert_artifact_access(art, principal)
             if art.filename in expected_by_name:
                 if art.filename in matched_expected_names:
@@ -1598,6 +1649,7 @@ class ControlPlaneServices:
             "input_artifacts": input_bindings,
             "expected_outputs": tpl.info.expected_outputs,
         }
+        current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
         try:
             job, created = await self.storage.submit_job(
                 account_id=req.account_id,
@@ -1609,11 +1661,15 @@ class ControlPlaneServices:
                 estimated_cu=estimated_cu,
                 owner_user_id=principal.user_id if principal is not None else None,
                 idempotency_namespace=self._idempotency_namespace(principal),
+                provider_mode=current_mode,
+                staged_upload_ids=staged_ids,
             )
         except IdempotencyConflictError as exc:
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
         except MonthlyBudgetExceededError as exc:
             raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
+        except StagedUploadExpiredError as exc:
+            raise ServiceError("STAGED_UPLOAD_EXPIRED", str(exc), status_code=422) from exc
 
         if not created:
             self._assert_job_access(job, principal)
@@ -1651,40 +1707,48 @@ class ControlPlaneServices:
             or "\n" in filename
         ):
             raise ServiceError("INVALID_FILENAME", "Invalid upload filename", status_code=400)
-        # Enforce bounded staged upload quotas so members cannot exhaust disk (Shard 1 P1-2)
+        # Atomically reserve quota slot in SQLite BEFORE writing bytes (R-08)
         owner_id = principal.user_id if principal is not None else None
         max_user_bytes = self.settings.max_artifact_bytes * 10
         max_global_bytes = self.settings.max_artifact_bytes * 40
-        if owner_id is not None:
-            u_cnt, u_bytes = await self.storage.get_staged_upload_usage(owner_user_id=owner_id)
-            if u_cnt >= 50 or u_bytes + len(data) > max_user_bytes:
-                raise ServiceError(
-                    "UPLOAD_QUOTA_EXCEEDED",
-                    "User staged upload quota exceeded; wait for expired uploads to clear",
-                    status_code=413,
-                )
-        g_cnt, g_bytes = await self.storage.get_staged_upload_usage()
-        if g_cnt >= 200 or g_bytes + len(data) > max_global_bytes:
-            raise ServiceError(
-                "UPLOAD_QUOTA_EXCEEDED",
-                "Global staged upload storage quota exceeded",
-                status_code=413,
-            )
         rel_path = f"_staged/{secrets.token_hex(12)}_{filename}"
         try:
-            size_bytes, digest = await self.artifact_store.put_bytes(rel_path, data)
-        except ValueError as exc:
-            raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
-        try:
-            return await self.storage.create_staged_upload(
+            up_id = await self.storage.reserve_staged_upload(
                 filename=filename,
                 rel_path=rel_path,
-                size_bytes=size_bytes,
-                sha256=digest,
-                owner_user_id=principal.user_id if principal is not None else None,
+                size_bytes=len(data),
+                owner_user_id=owner_id,
+                max_user_count=50,
+                max_user_bytes=max_user_bytes,
+                max_global_count=200,
+                max_global_bytes=max_global_bytes,
             )
-        except Exception:
-            await self.artifact_store.delete(rel_path)
+        except StagedUploadQuotaError as exc:
+            raise ServiceError("UPLOAD_QUOTA_EXCEEDED", str(exc), status_code=413) from exc
+
+        wrote_object = False
+        try:
+            try:
+                size_bytes, digest = await self.artifact_store.put_bytes(rel_path, data)
+            except ValueError as exc:
+                raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
+            wrote_object = True
+            return await self.storage.confirm_staged_upload(
+                up_id, size_bytes=size_bytes, sha256=digest
+            )
+        except BaseException:
+            # Clean up BOTH backing object and pending DB row even on CancelledError (R-08)
+            if wrote_object:
+                try:
+                    await asyncio.shield(self.artifact_store.delete(rel_path))
+                except BaseException as del_exc:
+                    logger.warning(
+                        "Failed to clean staged upload object %s: %r", rel_path, del_exc
+                    )
+            try:
+                await asyncio.shield(self.storage.delete_staged_upload(up_id))
+            except BaseException as db_exc:
+                logger.warning("Failed to delete pending upload row %s: %r", up_id, db_exc)
             raise
 
     async def upload_job_artifact(
@@ -1939,11 +2003,52 @@ class ControlPlaneServices:
                 status_code=422,
             )
 
-        payload = {
-            "accelerator": req.accelerator,
-            "script_content": req.script_content,
-            "env_vars": req.env_vars,
-        }
+        # Encrypt raw job env_vars in AES-256-GCM Vault instead of plaintext SQLite (P2-14)
+        ns = self._idempotency_namespace(principal)
+        current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
+        env_vault_ref: str | None = None
+        wrote_vault = False
+        if req.env_vars:
+            if self.vault is None:
+                raise ServiceError(
+                    "VAULT_UNAVAILABLE",
+                    "Credential vault is required to submit encrypted job env_vars",
+                    status_code=503,
+                )
+            env_digest = hashlib.sha256(
+                json.dumps(req.env_vars, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            script_digest = hashlib.sha256(req.script_content.encode("utf-8")).hexdigest()[:16]
+            env_vault_ref = (
+                "je_"
+                + hashlib.sha256(
+                    f"{req.account_id}:{ns}:{req.idempotency_key}:{req.accelerator}:"
+                    f"{script_digest}:{env_digest}".encode()
+                ).hexdigest()[:24]
+            )
+            try:
+                self.vault.save_account_secret_json(
+                    env_vault_ref,
+                    JOB_ENV_VAULT_NAMESPACE,
+                    dict(req.env_vars),
+                    overwrite=False,
+                )
+                wrote_vault = True
+            except FileExistsError:
+                wrote_vault = False
+            payload: dict[str, Any] = {
+                "accelerator": req.accelerator,
+                "script_content": req.script_content,
+                "env_var_keys": sorted(req.env_vars.keys()),
+                "env_vars_digest": env_digest,
+                "env_vault_ref": env_vault_ref,
+            }
+        else:
+            payload = {
+                "accelerator": req.accelerator,
+                "script_content": req.script_content,
+                "env_vars": {},
+            }
         try:
             job, created = await self.storage.submit_job(
                 account_id=req.account_id,
@@ -1954,14 +2059,36 @@ class ControlPlaneServices:
                 max_cu_budget=req.max_cu_budget,
                 estimated_cu=estimated_cu,
                 owner_user_id=principal.user_id if principal is not None else None,
-                idempotency_namespace=self._idempotency_namespace(principal),
+                idempotency_namespace=ns,
+                provider_mode=current_mode,
             )
         except IdempotencyConflictError as exc:
+            if wrote_vault and env_vault_ref is not None and self.vault is not None:
+                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
         except MonthlyBudgetExceededError as exc:
+            if wrote_vault and env_vault_ref is not None and self.vault is not None:
+                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
             raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
+        except BaseException:
+            if wrote_vault and env_vault_ref is not None and self.vault is not None:
+                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
+            raise
 
         if not created:
+            if (
+                wrote_vault
+                and env_vault_ref is not None
+                and self.vault is not None
+                and job.status
+                in {
+                    JobStatus.SUCCEEDED,
+                    JobStatus.FAILED,
+                    JobStatus.CANCELLED,
+                    JobStatus.INTERRUPTED,
+                }
+            ):
+                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
             self._assert_job_access(job, principal)
 
         if created:
@@ -2052,16 +2179,20 @@ class ControlPlaneServices:
         self, job_id: str, *, principal: AuthPrincipal | None = None
     ) -> JobRecord:
         existing = await self.get_job(job_id, principal=principal)
-        strip_script = principal is not None and not principal.has_scope("jobs:read")
+        minimal = principal is not None and not principal.has_scope("jobs:read")
         updated = await self.storage.request_cancel(job_id)
         if updated is None:
-            return self._redact_job(existing, strip_script=strip_script)
+            return self._redact_job(existing, minimal=minimal)
         self.scheduler.notify_cancel(job_id)
         await self.storage.append_event(job_id, "cancel_requested", {})
-        # Emit job.cancelled immediately for queued jobs that transition synchronously
-        if updated.status == JobStatus.CANCELLED and self.webhooks is not None:
-            self.webhooks.dispatch_job_event(updated, "job.cancelled")
-        return self._redact_job(updated, strip_script=strip_script)
+        # Emit job.cancelled and delete vault-stored env_vars immediately on queued cancel
+        if updated.status == JobStatus.CANCELLED:
+            env_ref = updated.payload.get("env_vault_ref")
+            if isinstance(env_ref, str) and env_ref and self.vault is not None:
+                self.vault.delete_account_secret_json(env_ref, JOB_ENV_VAULT_NAMESPACE)
+            if self.webhooks is not None:
+                self.webhooks.dispatch_job_event(updated, "job.cancelled")
+        return self._redact_job(updated, minimal=minimal)
 
     def read_job_logs(
         self, job_id: str, offset: int = 0, limit_bytes: int = 65_536
@@ -2124,6 +2255,27 @@ class ControlPlaneServices:
                 f"'{current_mode}' mode",
                 status_code=502,
             )
+        # Unify manual stop with scheduler job cancellation & creation fencing (R-06)
+        assoc_job: JobRecord | None = None
+        if rt.job_id is not None:
+            assoc_job = await self.storage.get_job(rt.job_id)
+            await self.storage.request_cancel(rt.job_id)
+            self.scheduler.notify_cancel(rt.job_id)
+        if rt.state == RuntimeState.CREATING and rt.provider_runtime_id is None:
+            # Transition to STOPPING so scheduler's bind_provider_runtime_id MUST fail with
+            # LeaseLostError and execute fail-closed cleanup if create_runtime() returns later.
+            await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPING)
+            lease_active = (
+                assoc_job is not None
+                and assoc_job.status in (JobStatus.PROVISIONING, JobStatus.CANCEL_REQUESTED)
+                and assoc_job.lease_expires_at is not None
+                and assoc_job.lease_expires_at > now_ms()
+            )
+            if lease_active:
+                updated_pending = await self.storage.get_runtime(runtime_id)
+                assert updated_pending is not None
+                return updated_pending
+
         acc = await self.storage.get_account(rt.account_id)
         prov = self._resolve_provider(acc.provider if acc is not None else "colab")
         target = rt.provider_runtime_id or rt.attempt_token

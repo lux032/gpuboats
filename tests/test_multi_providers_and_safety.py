@@ -971,13 +971,16 @@ async def test_codex_p1_and_p2_regression_guards(tmp_path: Path) -> None:
             await mgr2.wake("ep-p2-stranded")
         assert exc2.value.error_code == "ENDPOINT_CLEANUP_PENDING"
 
-        # Startup reap_stale_endpoints(include_warming=True) reconciles BOTH ep-p1-unverified
-        # (now confirmed absent via healthy p2) and ep-p2-stranded (stops rt-stranded).
+        # Startup reap_stale_endpoints(include_warming=True) reaps ep-p2-stranded (stops
+        # observed rt-stranded), while ep-p1-unverified stays fail-closed in 'error' with
+        # session_name preserved because its create outcome was never observed (R-03).
         reaped = await mgr2.reap_stale_endpoints(include_warming=True)
-        assert reaped == 2
+        assert reaped == 1
         assert "rt-stranded" in p2.stop_calls
-        ep1_clean = await storage.get_endpoint("ep-p1-unverified")
-        assert ep1_clean is not None and ep1_clean.state == "sleeping"
+        ep1_still_guarded = await storage.get_endpoint("ep-p1-unverified")
+        assert ep1_still_guarded is not None
+        assert ep1_still_guarded.state == "error"
+        assert ep1_still_guarded.session_name is not None
         ep2_clean = await storage.get_endpoint("ep-p2-stranded")
         assert ep2_clean is not None and ep2_clean.state == "sleeping"
 

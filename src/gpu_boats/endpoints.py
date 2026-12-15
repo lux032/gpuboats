@@ -322,6 +322,7 @@ class EndpointManager:
         *,
         absence_verify_attempts: int = 3,
         absence_verify_delay: float = 0.25,
+        max_drain_seconds: float = 160.0,
         on_state_change: Callable[[ModelEndpointRecord], None] | None = None,
     ) -> None:
         self.settings = settings
@@ -329,6 +330,7 @@ class EndpointManager:
         self.providers = providers
         self._absence_verify_attempts = max(1, absence_verify_attempts)
         self._absence_verify_delay = max(0.0, absence_verify_delay)
+        self._max_drain_seconds = max(0.05, max_drain_seconds)
         self._on_state_change = on_state_change
         self._locks: dict[str, asyncio.Lock] = {}
         self._worker_tokens: dict[str, str] = {}
@@ -336,6 +338,22 @@ class EndpointManager:
         self._drain_tasks: dict[str, asyncio.Task[Any]] = {}
         self._inflight: dict[str, int] = {}
         self._inflight_zero: dict[str, asyncio.Event] = {}
+        self._inflight_tasks: dict[str, set[asyncio.Task[Any]]] = {}
+
+    async def shutdown(self) -> None:
+        """Cancel and await all background wake/drain/in-flight tasks before storage closes."""
+        tasks = list(self._bg_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task_set in list(self._inflight_tasks.values()):
+            for t in list(task_set):
+                if not t.done():
+                    t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg_tasks.clear()
+        self._drain_tasks.clear()
 
     def _emit_state_change(self, ep: ModelEndpointRecord | None) -> None:
         if ep is not None and self._on_state_change is not None:
@@ -392,7 +410,14 @@ class EndpointManager:
                 )
             if attempt + 1 < self._absence_verify_attempts and self._absence_verify_delay > 0:
                 await asyncio.sleep(self._absence_verify_delay)
-        return True, None, None
+        # Fail closed (R-03): never confirm absence on empty lists when create_runtime outcome
+        # was unknown — keep session_name persisted and freeze account for operator/reconcile.
+        return (
+            False,
+            None,
+            f"creation outcome unknown; session '{session_name}' not observed in "
+            f"{self._absence_verify_attempts} verification round(s); preserving tracking ID",
+        )
 
     def _lock_for(self, endpoint_id: str) -> asyncio.Lock:
         lock = self._locks.get(endpoint_id)
@@ -473,9 +498,22 @@ class EndpointManager:
 
     async def _wake_unlocked(self, ep: ModelEndpointRecord) -> ModelEndpointRecord:
         """Internal wake helper — caller MUST hold self._lock_for(ep.id)."""
+        if self.settings.gpu_kill_switch and ep.accelerator.upper() != "CPU":
+            raise EndpointError(
+                "GPU_KILL_SWITCH_ACTIVE",
+                "Global GPU kill switch is active; refusing to wake GPU endpoint",
+                status_code=503,
+            )
         provider = await self._provider_for_endpoint(ep)
         caps = provider.capabilities()
         if ep.state == "warm" and ep.provider_runtime_id:
+            if ep.provider_mode != self._current_provider_mode():
+                raise EndpointError(
+                    "CROSS_MODE_ENDPOINT_MISMATCH",
+                    f"Endpoint '{ep.id}' is warm in '{ep.provider_mode}' mode; "
+                    f"cannot reuse in '{self._current_provider_mode()}' mode",
+                    status_code=409,
+                )
             if caps.name == "mock" or ep.id in self._worker_tokens:
                 return ep
             # BUG-008: Control Plane restarted and lost the in-memory worker token for a
@@ -550,6 +588,7 @@ class EndpointManager:
                 retry_after=30,
             )
 
+        self._emit_state_change(reserved_ep)
         provider_rt_id: str | None = None
         wake_started_ms = now_ms()
         try:
@@ -576,17 +615,20 @@ class EndpointManager:
                 )
 
             now = now_ms()
+            elapsed_startup_cu = max(0.0, (now - wake_started_ms) / 3_600_000.0) * rate
+            monthly_startup_cu = round(max(min_startup_cu, elapsed_startup_cu), 6)
             day_start_ms = (now // 86_400_000) * 86_400_000
             if wake_started_ms < day_start_ms:
                 startup_cu = round(max(0.0, (now - day_start_ms) / 3_600_000.0) * rate, 6)
             else:
-                elapsed_startup_cu = max(0.0, (now - wake_started_ms) / 3_600_000.0) * rate
-                startup_cu = round(max(min_startup_cu, elapsed_startup_cu), 6)
+                startup_cu = monthly_startup_cu
             updated = await self.storage.atomic_finalize_endpoint_wake(
                 ep.id,
                 provider_runtime_id=provider_rt_id,
                 session_name=session_name,
                 startup_cu=startup_cu,
+                monthly_startup_cu=monthly_startup_cu,
+                lease_epoch=reserved_ep.lease_epoch,
                 now_ts=now,
             )
             if updated is None:
@@ -603,22 +645,28 @@ class EndpointManager:
                     session_name,
                     job_id=f"ep-{ep.id}-rollback",
                 )
-                # Meter full wall-clock duration including rollback stop & verification.
+                # Settle warming reservation before wall-clock accrual so ledger is exact (R-01)
+                await self.storage.settle_endpoint_wake_reservation(
+                    ep.id,
+                    lease_epoch=reserved_ep.lease_epoch,
+                    actual_cu=0.0 if stopped else min_startup_cu,
+                )
                 await self.storage.atomic_accrue_idle_warm_cu(
                     ep.id,
                     rate_per_hr=rate,
                     include_lifecycle_states=True,
                 )
                 if stopped:
-                    await self.storage.update_endpoint_state(
+                    err_ep = await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         clear_runtime=True,
                         last_error=f"bootstrap_failed_rolled_back: {exc!r}"[:500],
                     )
+                    self._emit_state_change(err_ep)
                 else:
                     # Fail closed: preserve provider_runtime_id & freeze account until confirmed
-                    await self.storage.update_endpoint_state(
+                    err_ep = await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         provider_runtime_id=provider_rt_id,
@@ -628,13 +676,15 @@ class EndpointManager:
                             f"rollback failed ({stop_err})"
                         )[:500],
                     )
+                    self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
-                        ep.account_id, status=AccountStatus.FROZEN
+                        ep.account_id,
+                        status=AccountStatus.FROZEN,
+                        frozen_provider_mode=self._current_provider_mode(),
                     )
             else:
-                # create_runtime itself failed/cancelled; perform bounded multi-round
-                # verification (never single-shot empty assumption) and fail closed on
-                # cancellation or untracked sessions (P1-08).
+                # create_runtime itself failed/cancelled; perform bounded verification and
+                # fail closed (never assume absence on empty lists — R-03).
                 if isinstance(exc, asyncio.CancelledError):
                     confirmed_absent = False
                     matched_rt_id = None
@@ -649,20 +699,26 @@ class EndpointManager:
                         )
                     )
 
+                await self.storage.settle_endpoint_wake_reservation(
+                    ep.id,
+                    lease_epoch=reserved_ep.lease_epoch,
+                    actual_cu=0.0 if confirmed_absent else min_startup_cu,
+                )
                 await self.storage.atomic_accrue_idle_warm_cu(
                     ep.id,
                     rate_per_hr=rate,
                     include_lifecycle_states=True,
                 )
                 if confirmed_absent:
-                    await self.storage.update_endpoint_state(
+                    err_ep = await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         clear_runtime=True,
                         last_error=repr(exc)[:500],
                     )
+                    self._emit_state_change(err_ep)
                 else:
-                    await self.storage.update_endpoint_state(
+                    err_ep = await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         provider_runtime_id=matched_rt_id,
@@ -672,8 +728,11 @@ class EndpointManager:
                             f"verification/rollback failed ({stop_err})"
                         )[:500],
                     )
+                    self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
-                        ep.account_id, status=AccountStatus.FROZEN
+                        ep.account_id,
+                        status=AccountStatus.FROZEN,
+                        frozen_provider_mode=self._current_provider_mode(),
                     )
             if not isinstance(exc, Exception):
                 raise
@@ -774,10 +833,15 @@ class EndpointManager:
                 raise RuntimeError(f"Remote worker bootstrap exited {res.returncode}")
 
     async def _sleep_unlocked(
-        self, ep: ModelEndpointRecord, *, now_ts: int | None = None
+        self,
+        ep: ModelEndpointRecord,
+        *,
+        now_ts: int | None = None,
+        force_drain: bool = False,
     ) -> ModelEndpointRecord:
         """Internal fail-closed stop executed while caller holds `_lock_for(ep.id)`."""
-        await self._wait_inflight_drain(ep.id)
+        if not force_drain:
+            await self._wait_inflight_drain(ep.id, max_wait_seconds=self._max_drain_seconds)
         rate = _rate_for_accelerator(ep.accelerator)
         has_runtime = bool(ep.provider_runtime_id or ep.session_name)
         if ep.state in ("warm", "warming", "draining", "stopping") or (
@@ -792,7 +856,7 @@ class EndpointManager:
         target = ep.provider_runtime_id or ep.session_name
         if target:
             if ep.provider_mode != self._current_provider_mode():
-                await self.storage.update_endpoint_state(
+                err_ep = await self.storage.update_endpoint_state(
                     ep.id,
                     state="error",
                     last_error=(
@@ -800,21 +864,24 @@ class EndpointManager:
                         f"'{ep.provider_mode}' runtime in '{self._current_provider_mode()}' mode"
                     )[:500],
                 )
+                self._emit_state_change(err_ep)
                 raise EndpointError(
                     "ENDPOINT_CLEANUP_UNKNOWN",
                     f"Cannot confirm release of '{ep.provider_mode}' endpoint '{ep.id}' "
                     f"while Control Plane is running in '{self._current_provider_mode()}' mode",
                     status_code=502,
                 )
-            await self.storage.update_endpoint_state(ep.id, state="stopping")
+            stopping_ep = await self.storage.update_endpoint_state(ep.id, state="stopping")
+            self._emit_state_change(stopping_ep)
             try:
                 provider = await self._provider_for_endpoint(ep)
             except EndpointError as exc:
-                await self.storage.update_endpoint_state(
+                err_ep = await self.storage.update_endpoint_state(
                     ep.id,
                     state="error",
                     last_error=f"CLEANUP_UNKNOWN: {exc.message}"[:500],
                 )
+                self._emit_state_change(err_ep)
                 raise EndpointError(
                     "ENDPOINT_CLEANUP_UNKNOWN",
                     f"Cannot confirm release of endpoint '{ep.id}': {exc.message}",
@@ -822,16 +889,17 @@ class EndpointManager:
                 ) from exc
 
             # When provider_runtime_id is missing (failed create_runtime), run bounded
-            # multi-round verification before assuming absence (P1-08).
+            # verification and fail closed if session cannot be verified/stopped (R-03).
             already_absent = False
             resolved_target = target
             if ep.provider_runtime_id is None:
                 if ep.session_name is None:
-                    await self.storage.update_endpoint_state(
+                    err_ep = await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         last_error="CLEANUP_UNKNOWN: missing runtime ID and session name",
                     )
+                    self._emit_state_change(err_ep)
                     raise EndpointError(
                         "ENDPOINT_CLEANUP_UNKNOWN",
                         f"Cannot verify absence of endpoint '{ep.id}' without runtime/session ID",
@@ -848,15 +916,18 @@ class EndpointManager:
                 if confirmed:
                     already_absent = True
                 else:
-                    await self.storage.update_endpoint_state(
+                    err_ep = await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         provider_runtime_id=matched_rt,
                         session_name=ep.session_name,
                         last_error=f"CLEANUP_UNKNOWN: {verify_err}"[:500],
                     )
+                    self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
-                        ep.account_id, status=AccountStatus.FROZEN
+                        ep.account_id,
+                        status=AccountStatus.FROZEN,
+                        frozen_provider_mode=self._current_provider_mode(),
                     )
                     raise EndpointError(
                         "ENDPOINT_CLEANUP_UNKNOWN",
@@ -880,15 +951,18 @@ class EndpointManager:
                     include_lifecycle_states=True,
                 )
                 if not stopped:
-                    await self.storage.update_endpoint_state(
+                    err_ep = await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         provider_runtime_id=ep.provider_runtime_id or resolved_target,
                         session_name=ep.session_name,
                         last_error=f"CLEANUP_UNKNOWN: {stop_err}"[:500],
                     )
+                    self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
-                        ep.account_id, status=AccountStatus.FROZEN
+                        ep.account_id,
+                        status=AccountStatus.FROZEN,
+                        frozen_provider_mode=self._current_provider_mode(),
                     )
                     raise EndpointError(
                         "ENDPOINT_CLEANUP_UNKNOWN",
@@ -911,6 +985,8 @@ class EndpointManager:
 
     async def sleep(self, endpoint_id: str) -> ModelEndpointRecord:
         """Fail-closed stop of remote runtime; only marks sleeping once release is confirmed."""
+        orig_epoch: int | None = None
+        orig_rt_id: str | None = None
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -919,11 +995,13 @@ class EndpointManager:
                 )
             if self._inflight.get(endpoint_id, 0) <= 0:
                 return await self._sleep_unlocked(ep)
+            orig_epoch = ep.lease_epoch
+            orig_rt_id = ep.provider_runtime_id
             if ep.state == "warm":
                 draining_ep = await self.storage.update_endpoint_state(ep.id, state="draining")
                 self._emit_state_change(draining_ep)
         # Wait for in-flight requests OUTSIDE _lock_for so concurrent invokes fail fast (503)
-        await self._wait_inflight_drain(endpoint_id)
+        await self._wait_inflight_drain(endpoint_id, max_wait_seconds=self._max_drain_seconds)
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -932,11 +1010,16 @@ class EndpointManager:
                 )
             if ep.state == "sleeping" and not ep.provider_runtime_id and not ep.session_name:
                 return ep
+            # Lease-epoch CAS guard (R-09): do not stop a freshly re-woken runtime
+            if ep.lease_epoch != orig_epoch or ep.provider_runtime_id != orig_rt_id:
+                return ep
             return await self._sleep_unlocked(ep)
 
     async def delete_endpoint(self, endpoint_id: str) -> None:
         """Atomically stop any active/unverified runtime and delete endpoint under one lock."""
         needs_drain = False
+        orig_epoch: int | None = None
+        orig_rt_id: str | None = None
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -945,18 +1028,28 @@ class EndpointManager:
                 )
             if self._inflight.get(endpoint_id, 0) > 0:
                 needs_drain = True
+                orig_epoch = ep.lease_epoch
+                orig_rt_id = ep.provider_runtime_id
                 if ep.state == "warm":
                     draining_ep = await self.storage.update_endpoint_state(
                         ep.id, state="draining"
                     )
                     self._emit_state_change(draining_ep)
         if needs_drain:
-            await self._wait_inflight_drain(endpoint_id)
+            await self._wait_inflight_drain(endpoint_id, max_wait_seconds=self._max_drain_seconds)
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
                 raise EndpointError(
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+            if needs_drain and (
+                ep.lease_epoch != orig_epoch or ep.provider_runtime_id != orig_rt_id
+            ):
+                raise EndpointError(
+                    "ENDPOINT_BUSY",
+                    f"Endpoint '{endpoint_id}' lease changed concurrently during drain",
+                    status_code=409,
                 )
             needs_stop = ep.state in ("warm", "warming", "draining", "stopping") or bool(
                 ep.provider_runtime_id or ep.session_name
@@ -1062,27 +1155,54 @@ class EndpointManager:
                     )
                 return dict(json.loads(local_resp.read_text(encoding="utf-8")))
             finally:
-                # Best-effort cleanup of remote request/response JSON files (P2-12)
+                # Best-effort cleanup of remote request/response JSON files + stale sweep (P2-12)
                 cleaner = tmp_dir / "clean.py"
                 cleaner.write_text(
-                    "import os, pathlib\n"
+                    "import os, pathlib, time\n"
                     "base = pathlib.Path(\n"
                     f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                     ")\n"
+                    "now = time.time()\n"
                     f"for name in ({req_name!r}, {resp_name!r}):\n"
-                    "    (base / name).unlink(missing_ok=True)\n",
+                    "    (base / name).unlink(missing_ok=True)\n"
+                    "for stale in base.glob('gpuboats_ep_*_*.json'):\n"
+                    "    try:\n"
+                    "        if (now - stale.stat().st_mtime) > 600:\n"
+                    "            stale.unlink(missing_ok=True)\n"
+                    "    except OSError:\n"
+                    "        pass\n",
                     encoding="utf-8",
                 )
-                try:
-                    await provider.execute_script(
-                        ep.account_id,
-                        session,
-                        cleaner,
-                        job_id=f"{job_id}-clean",
-                        timeout_seconds=30,
-                    )
-                except Exception:
-                    logger.debug("Best-effort remote cleanup skipped for %s", job_id)
+                for attempt in range(2):
+                    try:
+                        clean_res = await asyncio.shield(
+                            provider.execute_script(
+                                ep.account_id,
+                                session,
+                                cleaner,
+                                job_id=f"{job_id}-clean-{attempt}",
+                                timeout_seconds=30,
+                            )
+                        )
+                        if clean_res.returncode == 0:
+                            break
+                        logger.warning(
+                            "Remote JSON cleanup for %s exited rc=%d (attempt %d/2)",
+                            job_id,
+                            clean_res.returncode,
+                            attempt + 1,
+                        )
+                    except BaseException as clean_exc:
+                        logger.warning(
+                            "Remote JSON cleanup for %s failed (attempt %d/2): %r",
+                            job_id,
+                            attempt + 1,
+                            clean_exc,
+                        )
+                        if isinstance(clean_exc, asyncio.CancelledError):
+                            break
+                    if attempt == 0:
+                        await asyncio.sleep(0.2)
 
     def _on_bg_wake_done(self, task: asyncio.Task[Any]) -> None:
         self._bg_tasks.discard(task)
@@ -1097,17 +1217,37 @@ class EndpointManager:
             return
 
         async def _drain() -> None:
+            force_stop = False
             try:
-                # Wait OUTSIDE _lock_for so concurrent invokes fail fast with 503
-                # ENDPOINT_DRAINING instead of blocking on the per-endpoint lock.
-                await self._inflight_event(endpoint_id).wait()
+                # Hard-bounded drain wait OUTSIDE _lock_for so stuck invokes cannot hold
+                # billed GPU forever (R-09).
+                try:
+                    async with asyncio.timeout(self._max_drain_seconds):
+                        await self._inflight_event(endpoint_id).wait()
+                except TimeoutError:
+                    logger.warning(
+                        "Endpoint %s drain exceeded %.1fs deadline; "
+                        "cancelling %d in-flight call(s)",
+                        endpoint_id,
+                        self._max_drain_seconds,
+                        self._inflight.get(endpoint_id, 0),
+                    )
+                    force_stop = True
+                    for stuck in list(self._inflight_tasks.get(endpoint_id, ())):
+                        if not stuck.done():
+                            stuck.cancel()
+                    try:
+                        async with asyncio.timeout(5.0):
+                            await self._inflight_event(endpoint_id).wait()
+                    except TimeoutError:
+                        pass
                 async with self._lock_for(endpoint_id):
                     ep = await self.storage.get_endpoint(endpoint_id)
                     if ep is None or ep.state != "draining":
                         return
-                    if self._inflight.get(endpoint_id, 0) > 0:
+                    if not force_stop and self._inflight.get(endpoint_id, 0) > 0:
                         return
-                    await self._sleep_unlocked(ep)
+                    await self._sleep_unlocked(ep, force_drain=force_stop)
             finally:
                 if self._drain_tasks.get(endpoint_id) is asyncio.current_task():
                     self._drain_tasks.pop(endpoint_id, None)
@@ -1175,14 +1315,22 @@ class EndpointManager:
                     retry_after=15,
                 )
 
-            # Enforce max_session_seconds BEFORE admitting new requests (P1-11)
+            if ep.state == "warm" and ep.provider_mode != self._current_provider_mode():
+                raise EndpointError(
+                    "CROSS_MODE_ENDPOINT_MISMATCH",
+                    f"Endpoint '{ep.id}' is warm in '{ep.provider_mode}' mode; "
+                    f"cannot invoke in '{self._current_provider_mode()}' mode",
+                    status_code=409,
+                )
+
+            # Enforce max_session_seconds BEFORE admitting new requests (P1-11 / R-09)
             now_invoke_ms = now_ms()
             if (
                 ep.state == "warm"
                 and ep.warmed_at is not None
                 and ep.warmed_at + ep.max_session_seconds * 1000 <= now_invoke_ms
             ):
-                if self._inflight.get(ep.id, 0) > 0:
+                if self._inflight.get(ep.id, 0) > 0 or not wait:
                     draining_ep = await self.storage.update_endpoint_state(
                         ep.id, state="draining"
                     )
@@ -1190,8 +1338,8 @@ class EndpointManager:
                     self._schedule_drain_sleep(ep.id)
                     raise EndpointError(
                         "ENDPOINT_DRAINING",
-                        f"Endpoint '{ep.id}' reached max_session_seconds and is draining "
-                        "in-flight requests before releasing GPU",
+                        f"Endpoint '{ep.id}' reached max_session_seconds and is releasing GPU; "
+                        "retry shortly",
                         status_code=503,
                         retry_after=15,
                     )
@@ -1257,10 +1405,20 @@ class EndpointManager:
                 )
             self._inflight[endpoint_id] = self._inflight.get(endpoint_id, 0) + 1
             self._inflight_event(endpoint_id).clear()
+            cur_task = asyncio.current_task()
+            if cur_task is not None:
+                self._inflight_tasks.setdefault(endpoint_id, set()).add(cur_task)
 
         try:
             yield ep
         finally:
+            cur_task = asyncio.current_task()
+            if cur_task is not None:
+                tset = self._inflight_tasks.get(endpoint_id)
+                if tset is not None:
+                    tset.discard(cur_task)
+                    if not tset:
+                        self._inflight_tasks.pop(endpoint_id, None)
             rem = max(0, self._inflight.get(endpoint_id, 0) - 1)
             self._inflight[endpoint_id] = rem
             if rem == 0:

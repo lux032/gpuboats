@@ -273,13 +273,16 @@ class ModalProvider:
             },
             timeout_seconds=45,
         )
+        if "sessions" not in data or not isinstance(data["sessions"], list):
+            raise RuntimeError("Modal list_sessions bridge response missing 'sessions' array")
         sessions: list[RemoteSession] = []
-        for item in data.get("sessions") or []:
+        for item in data["sessions"]:
             if not isinstance(item, dict):
-                continue
-            eid = str(item.get("endpoint_id") or "").strip()
-            if not eid:
-                continue
+                raise RuntimeError("Modal list_sessions entry is not an object")
+            raw_eid = item.get("endpoint_id")
+            if not isinstance(raw_eid, str) or not raw_eid.strip():
+                raise RuntimeError(f"Modal list_sessions entry missing valid endpoint_id: {item!r}")
+            eid = raw_eid.strip()
             sessions.append(
                 RemoteSession(
                     local_name=str(item["local_name"]) if item.get("local_name") else None,

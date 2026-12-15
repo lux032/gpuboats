@@ -303,7 +303,9 @@ class CompShareProvider:
                 item.get("UHostId") or item.get("id") or item.get("instance_id") or ""
             ).strip()
             if not inst_id:
-                continue
+                raise RuntimeError(
+                    f"CompShare non-terminal instance (state={state!r}) missing UHostId/id"
+                )
             raw_name = str(item.get("Name") or item.get("name") or "").strip() or None
             owned = self._extract_owned_session_name(raw_name)
             gpu = str(item.get("GpuType") or item.get("gpu") or item.get("gpu_type") or "GPU")

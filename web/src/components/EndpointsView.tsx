@@ -217,7 +217,7 @@ function estWakeSeconds(accelerator: string, engine: EngineKind): number {
 
 function endpointTone(state: string) {
   if (state === 'warm') return 'ok' as const;
-  if (state === 'warming' || state === 'stopping') return 'warn' as const;
+  if (state === 'warming' || state === 'draining' || state === 'stopping') return 'warn' as const;
   if (state === 'error') return 'danger' as const;
   return 'neutral' as const;
 }
@@ -2057,11 +2057,11 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           {locale === 'zh' ? '试跑 & 代码' : 'Test & Code'}
                         </Button>
 
-                        {ep.state !== 'warm' ? (
+                        {ep.state !== 'warm' && ep.state !== 'draining' ? (
                           <Button
                             variant="secondary"
                             size="sm"
-                            disabled={busyId === ep.id}
+                            disabled={busyId === ep.id || ep.state === 'stopping'}
                             onClick={() => void handleWake(ep)}
                           >
                             <Play className="h-3.5 w-3.5 text-brand" />
@@ -2071,11 +2071,17 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           <Button
                             variant="secondary"
                             size="sm"
-                            disabled={busyId === ep.id || !hasAdminScope}
+                            disabled={busyId === ep.id || !hasAdminScope || ep.state === 'draining'}
                             onClick={() => void handleSleep(ep)}
                           >
                             <MoonStars className="h-3.5 w-3.5" />
-                            {locale === 'zh' ? '休眠释放' : 'Sleep'}
+                            {ep.state === 'draining'
+                              ? locale === 'zh'
+                                ? '排空中…'
+                                : 'Draining…'
+                              : locale === 'zh'
+                                ? '休眠释放'
+                                : 'Sleep'}
                           </Button>
                         )}
 

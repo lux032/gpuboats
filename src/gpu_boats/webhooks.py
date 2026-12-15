@@ -40,6 +40,8 @@ _AWS_IMDS_V6 = ipaddress.ip_network("fd00:ec2::254/128")
 _CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
 _DNS_TIMEOUT_SECONDS = 5.0
 _MAX_CONCURRENT_WEBHOOKS = 8
+_MAX_WEBHOOK_QUEUE_SIZE = 256
+_WEBHOOK_WORKER_COUNT = 4
 # Dedicated small DNS executor so slow/blackhole webhook domains never starve default to_thread
 _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gb-webhook-dns")
 logger = logging.getLogger(__name__)
@@ -230,6 +232,42 @@ class WebhookDispatcher:
         self.vault = vault
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._delivery_sem = asyncio.Semaphore(_MAX_CONCURRENT_WEBHOOKS)
+        self._event_queue: asyncio.Queue[tuple[str, dict[str, Any]]] | None = None
+        self._workers: list[asyncio.Task[None]] = []
+        self._dropped_events: int = 0
+
+    def _ensure_workers(self) -> asyncio.Queue[tuple[str, dict[str, Any]]]:
+        if self._event_queue is None:
+            self._event_queue = asyncio.Queue(maxsize=_MAX_WEBHOOK_QUEUE_SIZE)
+        live_workers = [w for w in self._workers if not w.done()]
+        self._workers = live_workers
+        while len(self._workers) < _WEBHOOK_WORKER_COUNT:
+            worker = asyncio.create_task(self._worker_loop(), name="gb-webhook-worker")
+            self._workers.append(worker)
+            self._bg_tasks.add(worker)
+            worker.add_done_callback(self._on_bg_task_done)
+        return self._event_queue
+
+    async def _worker_loop(self) -> None:
+        assert self._event_queue is not None
+        while True:
+            event_type, payload = await self._event_queue.get()
+            try:
+                await self._fanout(event_type, payload)
+            finally:
+                self._event_queue.task_done()
+
+    async def shutdown(self) -> None:
+        """Cancel and await bounded webhook worker pool before closing storage (§4.6)."""
+        workers = list(self._workers)
+        for w in workers:
+            if not w.done():
+                w.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        self._workers.clear()
+        self._bg_tasks.clear()
+        self._event_queue = None
 
     async def create_webhook(
         self, *, name: str, url: str, events: list[str]
@@ -385,21 +423,34 @@ class WebhookDispatcher:
             if exc is not None:
                 logger.warning("Webhook background fanout failed: %s", exc)
 
+    def _enqueue_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Enqueue event onto bounded backlog queue; drop explicitly when saturated (§4.6)."""
+        try:
+            q = self._ensure_workers()
+            q.put_nowait((event_type, payload))
+        except asyncio.QueueFull:
+            self._dropped_events += 1
+            logger.warning(
+                "Webhook event queue saturated (%d); dropped %s (total dropped=%d)",
+                _MAX_WEBHOOK_QUEUE_SIZE,
+                event_type,
+                self._dropped_events,
+            )
+        except RuntimeError:
+            # No running event loop (e.g. synchronous unit test)
+            logger.debug("Skipping async webhook enqueue without active event loop")
+
     def dispatch_job_event(self, job: JobRecord, event_type: str) -> None:
-        """Schedule non-blocking webhook fan-out for a terminal job event."""
+        """Schedule bounded non-blocking webhook fan-out for a terminal job event."""
         payload = build_job_event_payload(job, event_type)
-        task = asyncio.create_task(self._fanout(event_type, payload))
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._on_bg_task_done)
+        self._enqueue_event(event_type, payload)
 
     def dispatch_endpoint_event(
         self, ep: ModelEndpointRecord, event_type: str = "endpoint.state_changed"
     ) -> None:
-        """Schedule non-blocking webhook fan-out for an endpoint state change."""
+        """Schedule bounded non-blocking webhook fan-out for an endpoint state change."""
         payload = build_endpoint_event_payload(ep, event_type)
-        task = asyncio.create_task(self._fanout(event_type, payload))
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._on_bg_task_done)
+        self._enqueue_event(event_type, payload)
 
     async def _deliver_and_record(
         self, wh: WebhookRecord, event_type: str, payload: dict[str, Any], payload_json: str

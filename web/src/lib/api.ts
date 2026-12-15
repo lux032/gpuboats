@@ -204,7 +204,7 @@ export interface ModelEndpointRecord {
   max_daily_cu: number;
   daily_estimated_cu: number;
   daily_cu_date: string;
-  state: 'sleeping' | 'warming' | 'warm' | 'stopping' | 'error';
+  state: 'sleeping' | 'warming' | 'warm' | 'draining' | 'stopping' | 'error';
   lease_epoch: number;
   provider_runtime_id: string | null;
   session_name: string | null;

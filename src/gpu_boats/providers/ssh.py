@@ -115,7 +115,7 @@ def _map_remote_path(
 
 
 class SSHProvider:
-    """ComputeProvider executing isolated jobs on remote Linux/macOS GPU/CPU hosts via SSH."""
+    """ComputeProvider executing isolated jobs on remote Linux GPU/CPU hosts via SSH."""
 
     def __init__(
         self,

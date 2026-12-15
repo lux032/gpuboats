@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -83,29 +83,34 @@ class _BodySizeLimitMiddleware:
                     break
 
         received = 0
+        too_large = False
         response_started = False
 
         async def _limited_receive() -> dict[str, Any]:
-            nonlocal received
+            nonlocal received, too_large
             msg: dict[str, Any] = await receive()
             if msg.get("type") == "http.request":
                 chunk = msg.get("body") or b""
                 received += len(chunk)
                 if received > limit:
+                    too_large = True
                     raise _BodyTooLargeError
             return msg
 
         async def _tracking_send(message: dict[str, Any]) -> None:
             nonlocal response_started
+            if too_large:
+                # Downstream parsers (FastAPI/Starlette/multipart) may catch _BodyTooLargeError
+                # and emit a generic 400/500; suppress it so we always emit an exact 413 (§4.3).
+                return
             if message.get("type") == "http.response.start":
                 response_started = True
             await send(message)
 
-        try:
+        with suppress(_BodyTooLargeError):
             await self.app(scope, _limited_receive, _tracking_send)
-        except _BodyTooLargeError:
-            if not response_started:
-                await self._send_413(send, limit)
+        if too_large and not response_started:
+            await self._send_413(send, limit)
 
     @staticmethod
     async def _send_413(send: Any, limit: int) -> None:
@@ -145,6 +150,8 @@ def create_app(
         storage = Storage(cfg.db_path)
         services: ControlPlaneServices | None = None
         scheduler: Scheduler | None = None
+        endpoints: EndpointManager | None = None
+        webhooks: WebhookDispatcher | None = None
         scheduler_started = False
         try:
             vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
@@ -258,6 +265,7 @@ def create_app(
                 artifact_store=artifact_store,
                 webhooks=webhooks,
                 endpoints=endpoints,
+                vault=vault,
             )
             services = ControlPlaneServices(
                 cfg,
@@ -285,6 +293,10 @@ def create_app(
         finally:
             if scheduler_started and scheduler is not None:
                 await scheduler.stop()
+            if endpoints is not None:
+                await endpoints.shutdown()
+            if webhooks is not None:
+                await webhooks.shutdown()
             if services is not None:
                 services.shutdown_auth_resources()
             await storage.close()

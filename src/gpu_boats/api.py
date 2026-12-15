@@ -603,14 +603,18 @@ async def request_validation_error_handler(
 ) -> JSONResponse:
     """Return sanitized 422 JSON that never echoes sensitive input values (passwords/keys)."""
     assert isinstance(exc, RequestValidationError)
-    safe_details = [
-        {
-            "loc": list(err.get("loc", ())),
-            "type": str(err.get("type", "invalid")),
-            "msg": str(err.get("msg", "Invalid value")),
-        }
-        for err in exc.errors()
-    ]
+    safe_details = []
+    for err in exc.errors():
+        err_type = str(err.get("type", "invalid"))
+        loc = list(err.get("loc", ()))
+        # Never reflect custom validator messages verbatim in case a future validator interpolates
+        # untrusted or secret input; expose only field location and error type (P2-05).
+        safe_msg = (
+            "Invalid field value"
+            if err_type in ("value_error", "assertion_error")
+            else str(err.get("msg", "Invalid value"))
+        )
+        safe_details.append({"loc": loc, "type": err_type, "msg": safe_msg})
     return JSONResponse(
         status_code=422,
         content={

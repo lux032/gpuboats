@@ -125,8 +125,8 @@ def _build_runner_script(
         "try:",
         "    CONTENT_DIR.mkdir(parents=True, exist_ok=True)",
         "except OSError:",
-        "    CONTENT_DIR = WORKDIR / 'content'",
-        "    CONTENT_DIR.mkdir(parents=True, exist_ok=True)",
+        "    # Fallback directly to WORKDIR (never a child dir of WORKDIR to prevent recursion)",
+        "    CONTENT_DIR = WORKDIR",
         "",
         f"BUNDLE_B64 = {json.dumps(input_bundle_b64)}",
         "MAX_FILES = 64",
@@ -208,7 +208,8 @@ def _parse_kaggle_status(output: str) -> str:
         "running",
         "queued",
     ):
-        if token in low:
+        # Word-boundary match so e.g. 'incomplete' NEVER matches 'complete' (R-04)
+        if re.search(rf"\b{token}\b", low):
             return token
     return "unknown"
 
@@ -370,12 +371,9 @@ class KaggleProvider:
                 completed = True
                 break
             if not raw_csv:
-                if page == 1:
-                    raise RuntimeError(
-                        "Kaggle kernels list returned empty output without CSV header"
-                    )
-                completed = True
-                break
+                raise RuntimeError(
+                    f"Kaggle kernels list page {page} returned empty output without CSV header"
+                )
             csv_reader = csv.DictReader(io.StringIO(raw_csv))
             fieldnames = [f.strip() for f in (csv_reader.fieldnames or []) if f]
             if "ref" not in fieldnames:
@@ -400,7 +398,9 @@ class KaggleProvider:
         seen_refs: set[str] = set()
         for row in rows:
             ref = str(row.get("ref") or "").strip()
-            if not ref or ref in seen_refs:
+            if not ref:
+                raise RuntimeError(f"Kaggle kernels list CSV row missing 'ref': {row!r}")
+            if ref in seen_refs:
                 continue
             slug = ref.split("/", 1)[-1].lower()
             owned = self._extract_owned_session(slug)

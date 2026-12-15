@@ -307,17 +307,12 @@ def test_multi_provider_rest_routing_and_vault_encryption(tmp_path: Path) -> Non
 @pytest.mark.asyncio
 async def test_runpod_pod_ssh_execution_tofu_and_cleanup(tmp_path: Path) -> None:
     vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "shm")
-    pub_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRunPodKey user@host"
-    vault.save_account_secret_json(
-        "acc-rp-ssh",
-        "runpod",
-        {
-            "api_key": "rpa_runpodsshsecret99999",
-            "cloud_type": "COMMUNITY",
-            "ssh_private_key_pem": FAKE_PEM,
-            "ssh_public_key": pub_key,
-        },
+    rp_creds = ensure_runpod_ssh_keypair(
+        {"api_key": "rpa_runpodsshsecret99999", "cloud_type": "COMMUNITY"}
     )
+    pub_key = str(rp_creds["ssh_public_key"])
+    key_secret_line = str(rp_creds["ssh_private_key_pem"]).splitlines()[1]
+    vault.save_account_secret_json("acc-rp-ssh", "runpod", rp_creds)
     pods: dict[str, dict[str, object]] = {}
     poll_count = 0
     captured_env: list[dict[str, str]] = []
@@ -369,7 +364,7 @@ async def test_runpod_pod_ssh_execution_tofu_and_cleanup(tmp_path: Path) -> None
     fake_ssh = tmp_path / "fake_rp_ssh.sh"
     fake_ssh.write_text(
         f"#!/bin/sh\necho \"$@\" >> {args_log}\n"
-        "echo \"ran ok leak=rpa_runpodsshsecret99999 FAKEKEYDATA1234567890\"\n",
+        f"echo \"ran ok leak=rpa_runpodsshsecret99999 {key_secret_line}\"\n",
         encoding="utf-8",
     )
     fake_scp = tmp_path / "fake_rp_scp.sh"
@@ -426,7 +421,7 @@ async def test_runpod_pod_ssh_execution_tofu_and_cleanup(tmp_path: Path) -> None
 
     disk_log = (tmp_path / "logs" / "job-rp-ssh.log").read_text(encoding="utf-8")
     assert "rpa_runpodsshsecret99999" not in disk_log
-    assert "FAKEKEYDATA1234567890" not in disk_log
+    assert key_secret_line not in disk_log
 
     # Stop by endpoint_id must also clear session mapping & wipe TOFU known_hosts + tmpfs dirs
     stop_res = await rp.stop_runtime("acc-rp-ssh", pod_id, job_id="job-rp-ssh")

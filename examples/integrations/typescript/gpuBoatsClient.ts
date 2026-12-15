@@ -30,10 +30,13 @@ export class GpuBoatsClient {
     const deadline = Date.now() + this.maxRetryMs;
     let firstAttempt = true;
     while (true) {
-      if (!firstAttempt && Date.now() >= deadline) {
+      const remainingBefore = deadline - Date.now();
+      if (!firstAttempt && remainingBefore <= 0) {
         throw new Error('GPU.Boats endpoint retry deadline exceeded');
       }
       firstAttempt = false;
+      const reqTimeoutMs =
+        this.maxRetryMs > 0 ? Math.max(100, remainingBefore) : 180_000;
       const resp = await fetch(`${this.baseUrl}${path}`, {
         method: 'POST',
         headers: {
@@ -41,6 +44,7 @@ export class GpuBoatsClient {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(reqTimeoutMs),
       });
       if (resp.status === 503) {
         const errText = await resp.text();

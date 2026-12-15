@@ -295,6 +295,7 @@ class AutoDLProvider:
     async def _list_raw_instances(self, account_id: str) -> list[dict[str, Any]]:
         """Paginate through ALL AutoDL instances; raise on malformed or truncated payloads."""
         all_items: list[dict[str, Any]] = []
+        seen_uuids: set[str] = set()
         page_size = 50
         max_pages = 50
         completed = False
@@ -312,10 +313,20 @@ class AutoDLProvider:
                 raise RuntimeError("AutoDL instance list payload missing 'list'/'items' array")
             if not isinstance(page_items, list):
                 raise RuntimeError("AutoDL instance list payload 'list'/'items' is not an array")
+            new_unique_on_page = 0
             for item in page_items:
                 if not isinstance(item, dict):
                     raise RuntimeError("AutoDL instance list entry is not an object")
-                all_items.append(item)
+                uid = str(item.get("uuid") or item.get("instance_uuid") or "").strip()
+                if uid:
+                    if uid not in seen_uuids:
+                        seen_uuids.add(uid)
+                        new_unique_on_page += 1
+                        all_items.append(item)
+                else:
+                    # Preserve entry so list_sessions can fail closed on non-terminal missing uuid
+                    all_items.append(item)
+                    new_unique_on_page += 1
             total_raw = data.get("total")
             if total_raw is not None:
                 try:
@@ -327,16 +338,19 @@ class AutoDLProvider:
                 if len(all_items) >= total_count:
                     completed = True
                     break
-                if not page_items:
-                    # Short/empty page while total_count reports more items -> fail closed!
+                if not page_items or new_unique_on_page == 0:
+                    # Short/empty/duplicate-only page while total_count reports more -> fail closed
                     break
             elif len(page_items) < page_size:
                 completed = True
                 break
+            elif new_unique_on_page == 0:
+                # Stalled duplicate pagination without total -> fail closed
+                break
         if not completed:
             raise RuntimeError(
-                f"AutoDL instance list pagination truncated after {max_pages} pages "
-                f"({len(all_items)} items fetched)"
+                f"AutoDL instance list pagination truncated after {page_index} page(s) "
+                f"({len(all_items)} unique items fetched)"
             )
         return all_items
 
@@ -382,7 +396,9 @@ class AutoDLProvider:
                 continue
             inst_id = str(inst.get("uuid") or inst.get("instance_uuid") or "").strip()
             if not inst_id:
-                continue
+                raise RuntimeError(
+                    f"AutoDL non-terminal instance (status={status!r}) missing uuid"
+                )
             raw_name = str(inst.get("name") or inst.get("instance_name") or "").strip() or None
             owned_session = self._extract_owned_session_name(raw_name)
             gpu = str(inst.get("gpu_name") or inst.get("snapshot_gpu_alias_name") or "GPU")

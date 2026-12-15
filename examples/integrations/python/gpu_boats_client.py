@@ -52,8 +52,14 @@ class GpuBoatsClient:
         deadline = time.monotonic() + self.max_retry_seconds
         first_attempt = True
         while True:
-            if not first_attempt and time.monotonic() >= deadline:
+            remaining_before = deadline - time.monotonic()
+            if not first_attempt and remaining_before <= 0:
                 raise TimeoutError("GPU.Boats endpoint retry deadline exceeded")
+            req_timeout = (
+                self.timeout
+                if self.max_retry_seconds <= 0
+                else max(0.1, min(self.timeout, remaining_before))
+            )
             first_attempt = False
             req = request.Request(  # noqa: S310
                 f"{self.base_url}{path}",
@@ -65,7 +71,7 @@ class GpuBoatsClient:
                 method="POST",
             )
             try:
-                with request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
+                with request.urlopen(req, timeout=req_timeout) as resp:  # noqa: S310
                     return dict(json.loads(resp.read().decode("utf-8")))
             except urlerror.HTTPError as exc:
                 if exc.code != 503:

@@ -87,7 +87,10 @@ GPU.Boats 严禁通过 `verify=False` 降级 TLS 校验。若控制平面使用�
 - `job.succeeded`（任务成功）
 - `job.failed`（任务失败）
 - `job.cancelled`（任务取消）
-- `endpoint.state_changed`（按需端点状态变化）
+- `endpoint.state_changed`（按需端点状态变化，覆盖 `warming` / `warm` / `draining` / `stopping` / `sleeping` / `error`）
+
+> [!NOTE]
+> Webhook 采用内存有界队列（最大积压 256 条，固定 4 个异步工作协程 + 独立 DNS 线程池）做尽力投递（Best-Effort Delivery，单条最多重试 3 次），不会拖垮控制平面；队列饱和或进程异常重启期间可能丢弃待发通知，强一致审计请以控制平面 REST API/SQLite 为最终事实源。
 
 ### 接收端 HMAC-SHA256 验签示例（Python）
 

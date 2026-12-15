@@ -175,6 +175,7 @@ async def test_creating_lease_expiry_freezes_account_and_fences_bind(tmp_path: P
             timeout_seconds=60,
             max_cu_budget=1.0,
             estimated_cu=0.1,
+            provider_mode="mock",
         )
         claimed = await storage.claim_next_job("w1", lease_ttl_ms=1)
         assert claimed is not None

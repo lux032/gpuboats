@@ -9,7 +9,7 @@ import secrets
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN (
         'active','frozen','auth_expired','disabled'
     )),
+    frozen_provider_mode TEXT,
     cu_balance REAL,
     max_monthly_cu REAL,
     created_at INTEGER NOT NULL
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     max_cu_budget REAL NOT NULL,
     estimated_cu REAL NOT NULL DEFAULT 0.0,
     actual_cu REAL,
+    provider_mode TEXT NOT NULL DEFAULT 'live',
     error_code TEXT,
     error_message TEXT,
     created_at INTEGER NOT NULL,
@@ -162,8 +164,18 @@ CREATE TABLE IF NOT EXISTS staged_uploads (
     sha256 TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     owner_user_id TEXT,
-    expires_at INTEGER
+    expires_at INTEGER,
+    status TEXT NOT NULL DEFAULT 'ready'
 );
+
+CREATE TABLE IF NOT EXISTS job_staged_refs (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    staged_upload_id TEXT NOT NULL,
+    PRIMARY KEY (job_id, staged_upload_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_staged_refs_upload
+    ON job_staged_refs(staged_upload_id);
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
@@ -344,6 +356,14 @@ class CredentialStaleError(Exception):
     """Raised when a user's credential_version or session changed mid-operation."""
 
 
+class StagedUploadExpiredError(ValueError):
+    """Raised when a staged upload referenced at job submission is missing or expired."""
+
+
+class StagedUploadQuotaError(ValueError):
+    """Raised atomically when per-user or global staged upload quota would be exceeded."""
+
+
 class Storage:
     """Single-writer async SQLite store with explicit cursor close before commit."""
 
@@ -363,17 +383,25 @@ class Storage:
             return self._read_conn
         return self._require_conn()
 
-    @staticmethod
-    async def _rollback_uninterruptible(conn: aiosqlite.Connection) -> None:
-        """Complete SQLite ROLLBACK before releasing _write_lock even under cancellation."""
+    async def _rollback_uninterruptible(self, conn: aiosqlite.Connection) -> None:
+        """Complete SQLite ROLLBACK before releasing _write_lock; quarantine poisoned conn."""
         task = asyncio.ensure_future(conn.rollback())
+        rollback_failed = False
         while not task.done():
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 continue
             except Exception:
+                rollback_failed = True
                 break
+        if rollback_failed or conn.in_transaction:
+            # Quarantine connection with indeterminate transaction state (§4.1)
+            if self._read_conn is self._conn:
+                self._read_conn = None
+            self._conn = None
+            with suppress(Exception):
+                await conn.close()
 
     @asynccontextmanager
     async def _write_tx(self) -> AsyncGenerator[aiosqlite.Connection]:
@@ -422,6 +450,8 @@ class Storage:
             await conn.execute("ALTER TABLE accounts ADD COLUMN billing_unit TEXT")
         if "voucher_balance" not in acc_cols:
             await conn.execute("ALTER TABLE accounts ADD COLUMN voucher_balance REAL")
+        if "frozen_provider_mode" not in acc_cols:
+            await conn.execute("ALTER TABLE accounts ADD COLUMN frozen_provider_mode TEXT")
         cur_art = await conn.execute("PRAGMA table_info(artifacts)")
         art_cols = {str(r[1]) for r in await cur_art.fetchall()}
         await cur_art.close()
@@ -434,6 +464,10 @@ class Storage:
             await conn.execute("ALTER TABLE staged_uploads ADD COLUMN owner_user_id TEXT")
         if "expires_at" not in stg_cols:
             await conn.execute("ALTER TABLE staged_uploads ADD COLUMN expires_at INTEGER")
+        if "status" not in stg_cols:
+            await conn.execute(
+                "ALTER TABLE staged_uploads ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'"
+            )
         cur_u = await conn.execute("PRAGMA table_info(users)")
         user_cols = {str(r[1]) for r in await cur_u.fetchall()}
         await cur_u.close()
@@ -525,6 +559,10 @@ class Storage:
         await cur_j2.close()
         if "actual_cu" not in job_cols2:
             await conn.execute("ALTER TABLE jobs ADD COLUMN actual_cu REAL")
+        if "provider_mode" not in job_cols2:
+            await conn.execute(
+                "ALTER TABLE jobs ADD COLUMN provider_mode TEXT NOT NULL DEFAULT 'live'"
+            )
         cur_rt = await conn.execute("PRAGMA table_info(runtimes)")
         rt_cols = {str(r[1]) for r in await cur_rt.fetchall()}
         await cur_rt.close()
@@ -694,7 +732,7 @@ class Storage:
         cur = await conn.execute(
             """
             SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at,
-                   billing_unit, voucher_balance
+                   billing_unit, voucher_balance, frozen_provider_mode
             FROM accounts WHERE id = ?
             """,
             (account_id,),
@@ -708,7 +746,7 @@ class Storage:
         cur = await conn.execute(
             """
             SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at,
-                   billing_unit, voucher_balance
+                   billing_unit, voucher_balance, frozen_provider_mode
             FROM accounts ORDER BY created_at ASC
             """
         )
@@ -724,7 +762,9 @@ class Storage:
         email: str | None = None,
         cu_balance: float | None = None,
         billing_unit: str | None = None,
+        frozen_provider_mode: str | None = None,
     ) -> bool:
+        clear_freeze = 1 if status == AccountStatus.ACTIVE else 0
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
@@ -732,7 +772,12 @@ class Storage:
                 SET status = COALESCE(?, status),
                     email = COALESCE(?, email),
                     cu_balance = COALESCE(?, cu_balance),
-                    billing_unit = COALESCE(?, billing_unit)
+                    billing_unit = COALESCE(?, billing_unit),
+                    frozen_provider_mode = CASE
+                        WHEN ? = 1 THEN NULL
+                        WHEN ? IS NOT NULL THEN ?
+                        ELSE frozen_provider_mode
+                    END
                 WHERE id = ?
                 RETURNING id
                 """,
@@ -741,6 +786,9 @@ class Storage:
                     email,
                     cu_balance,
                     billing_unit,
+                    clear_freeze,
+                    frozen_provider_mode,
+                    frozen_provider_mode,
                     account_id,
                 ),
             )
@@ -846,6 +894,8 @@ class Storage:
         estimated_cu: float = 0.0,
         owner_user_id: str | None = None,
         idempotency_namespace: str = "",
+        provider_mode: str = "live",
+        staged_upload_ids: list[str] | None = None,
     ) -> tuple[JobRecord, bool]:
         ts = now_ms()
         job_id = new_uuid()
@@ -879,6 +929,25 @@ class Storage:
                 assert existing_job is not None
                 return existing_job, False
 
+            # Atomically verify referenced staged uploads are still ready and unexpired (R-07)
+            valid_staged_ids: list[str] = []
+            for stg_id in staged_upload_ids or []:
+                stg_cur = await conn.execute(
+                    """
+                    SELECT id FROM staged_uploads
+                    WHERE id = ? AND status = 'ready'
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (stg_id, ts),
+                )
+                stg_row = await stg_cur.fetchone()
+                await stg_cur.close()
+                if stg_row is None:
+                    raise StagedUploadExpiredError(
+                        f"Staged upload '{stg_id}' is missing or expired"
+                    )
+                valid_staged_ids.append(stg_id)
+
             acc_cur = await conn.execute(
                 "SELECT max_monthly_cu FROM accounts WHERE id = ?",
                 (account_id,),
@@ -900,9 +969,10 @@ class Storage:
                 INSERT INTO jobs (
                     id, account_id, idempotency_key, payload_hash, template_name,
                     payload_json, status, timeout_seconds, max_cu_budget, estimated_cu,
-                    created_at, updated_at, owner_user_id, idempotency_namespace
+                    created_at, updated_at, owner_user_id, idempotency_namespace,
+                    provider_mode
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id, idempotency_namespace, idempotency_key) DO NOTHING
                 RETURNING id
                 """,
@@ -920,13 +990,23 @@ class Storage:
                     ts,
                     owner_user_id,
                     idempotency_namespace,
+                    provider_mode,
                 ),
             )
             row = await cur.fetchone()
             await cur.close()
             if row is not None:
+                created_id = str(row[0])
+                for stg_id in valid_staged_ids:
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO job_staged_refs (job_id, staged_upload_id)
+                        VALUES (?, ?)
+                        """,
+                        (created_id, stg_id),
+                    )
                 await conn.commit()
-                created_job = await self.get_job(str(row[0]))
+                created_job = await self.get_job(created_id)
                 assert created_job is not None
                 return created_job, True
 
@@ -957,6 +1037,7 @@ class Storage:
         lease_ttl_ms: int = 30_000,
         *,
         allow_gpu: bool = True,
+        provider_mode: str | None = None,
     ) -> JobRecord | None:
         ts = now_ms()
         exp = ts + lease_ttl_ms
@@ -966,10 +1047,13 @@ class Storage:
                     """
                     SELECT j.id FROM jobs j
                     JOIN accounts a ON a.id = j.account_id
-                    WHERE j.status = 'queued' AND a.status = 'active'
+                    WHERE j.status = 'queued'
+                      AND a.status = 'active'
+                      AND (? IS NULL OR j.provider_mode = ?)
                     ORDER BY j.created_at ASC
                     LIMIT 1
-                    """
+                    """,
+                    (provider_mode, provider_mode),
                 )
             else:
                 cur = await conn.execute(
@@ -978,10 +1062,12 @@ class Storage:
                     JOIN accounts a ON a.id = j.account_id
                     WHERE j.status = 'queued'
                       AND a.status = 'active'
+                      AND (? IS NULL OR j.provider_mode = ?)
                       AND COALESCE(json_extract(j.payload_json, '$.accelerator'), 'CPU') = 'CPU'
                     ORDER BY j.created_at ASC
                     LIMIT 1
-                    """
+                    """,
+                    (provider_mode, provider_mode),
                 )
             picked = await cur.fetchone()
             await cur.close()
@@ -1005,7 +1091,7 @@ class Storage:
                           attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                           timeout_seconds, max_cu_budget, estimated_cu,
                           error_code, error_message, created_at, updated_at,
-                          started_at, finished_at, owner_user_id, actual_cu
+                          started_at, finished_at, owner_user_id, actual_cu, provider_mode
                 """,
                 (worker_id, exp, ts, ts, picked_id, ts),
             )
@@ -1195,7 +1281,7 @@ class Storage:
                    attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                    timeout_seconds, max_cu_budget, estimated_cu,
                    error_code, error_message, created_at, updated_at,
-                   started_at, finished_at, owner_user_id, actual_cu
+                   started_at, finished_at, owner_user_id, actual_cu, provider_mode
             FROM jobs WHERE id = ?
             """,
             (job_id,),
@@ -1234,7 +1320,7 @@ class Storage:
                    attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                    timeout_seconds, max_cu_budget, estimated_cu,
                    error_code, error_message, created_at, updated_at,
-                   started_at, finished_at, owner_user_id, actual_cu
+                   started_at, finished_at, owner_user_id, actual_cu, provider_mode
             FROM jobs
             WHERE (? IS NULL OR status = ?)
               AND (? IS NULL OR account_id = ?)
@@ -1388,13 +1474,16 @@ class Storage:
                     """
                     UPDATE runtimes
                     SET provider_runtime_id = ?, state = 'active', last_seen_at = ?
-                    WHERE id = ? AND lease_epoch = ?
+                    WHERE id = ? AND state = 'creating' AND lease_epoch = ?
                       AND EXISTS (
                           SELECT 1 FROM jobs
                           WHERE jobs.id = runtimes.job_id
                             AND jobs.lease_owner = ?
                             AND jobs.lease_epoch = ?
                             AND jobs.lease_expires_at > ?
+                            AND jobs.status NOT IN (
+                                'cancel_requested', 'cancelled', 'failed', 'succeeded'
+                            )
                       )
                     RETURNING id
                     """,
@@ -1476,7 +1565,7 @@ class Storage:
                    attempt, max_attempts, lease_owner, lease_epoch, lease_expires_at,
                    timeout_seconds, max_cu_budget, estimated_cu,
                    error_code, error_message, created_at, updated_at,
-                   started_at, finished_at, owner_user_id, actual_cu
+                   started_at, finished_at, owner_user_id, actual_cu, provider_mode
             FROM jobs
             WHERE status IN (
                 'provisioning','uploading','running',
@@ -1777,7 +1866,7 @@ class Storage:
                 SELECT COALESCE(SUM(COALESCE(actual_cu, estimated_cu)), 0.0)
                 FROM jobs
                 WHERE account_id = ?
-                  AND created_at >= ?
+                  AND COALESCE(finished_at, started_at, created_at) >= ?
                   AND (
                       status != 'cancelled'
                       OR runtime_id IS NOT NULL
@@ -1856,6 +1945,103 @@ class Storage:
             return 0, 0
         return int(row[0] or 0), int(row[1] or 0)
 
+    async def reserve_staged_upload(
+        self,
+        *,
+        filename: str,
+        rel_path: str,
+        size_bytes: int,
+        owner_user_id: str | None = None,
+        max_user_count: int = 50,
+        max_user_bytes: int = 500 * 1024 * 1024,
+        max_global_count: int = 200,
+        max_global_bytes: int = 2000 * 1024 * 1024,
+        ttl_seconds: int = 86_400,
+    ) -> str:
+        """Atomically check per-user/global quotas and insert a pending reservation (R-08)."""
+        ts = now_ms()
+        expires_at = ts + max(60, ttl_seconds) * 1000
+        up_id = new_uuid()
+        async with self._write_tx() as conn:
+            if owner_user_id is not None:
+                cur_u = await conn.execute(
+                    """
+                    SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                    FROM staged_uploads
+                    WHERE owner_user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (owner_user_id, ts),
+                )
+                u_row = await cur_u.fetchone()
+                await cur_u.close()
+                u_cnt = int(u_row[0] or 0) if u_row else 0
+                u_bytes = int(u_row[1] or 0) if u_row else 0
+                if u_cnt >= max_user_count or u_bytes + size_bytes > max_user_bytes:
+                    raise StagedUploadQuotaError(
+                        "User staged upload quota exceeded; wait for expired uploads to clear"
+                    )
+            cur_g = await conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                FROM staged_uploads
+                WHERE expires_at IS NULL OR expires_at > ?
+                """,
+                (ts,),
+            )
+            g_row = await cur_g.fetchone()
+            await cur_g.close()
+            g_cnt = int(g_row[0] or 0) if g_row else 0
+            g_bytes = int(g_row[1] or 0) if g_row else 0
+            if g_cnt >= max_global_count or g_bytes + size_bytes > max_global_bytes:
+                raise StagedUploadQuotaError("Global staged upload storage quota exceeded")
+            await conn.execute(
+                """
+                INSERT INTO staged_uploads (
+                    id, filename, rel_path, size_bytes, sha256, created_at,
+                    owner_user_id, expires_at, status
+                )
+                VALUES (?, ?, ?, ?, '', ?, ?, ?, 'pending')
+                """,
+                (up_id, filename, rel_path, size_bytes, ts, owner_user_id, expires_at),
+            )
+            await conn.commit()
+        return up_id
+
+    async def confirm_staged_upload(
+        self, upload_id: str, *, size_bytes: int, sha256: str
+    ) -> ArtifactRecord:
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE staged_uploads
+                SET size_bytes = ?, sha256 = ?, status = 'ready'
+                WHERE id = ? AND status = 'pending'
+                RETURNING id, filename, rel_path, size_bytes, sha256, created_at, owner_user_id
+                """,
+                (size_bytes, sha256, upload_id),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            await conn.commit()
+        if row is None:
+            raise RuntimeError(f"Staged upload reservation '{upload_id}' not found")
+        return ArtifactRecord(
+            id=str(row[0]),
+            job_id="staged",
+            owner_user_id=str(row[6]) if row[6] is not None else None,
+            direction="input",
+            filename=str(row[1]),
+            rel_path=str(row[2]),
+            size_bytes=int(row[3]),
+            sha256=str(row[4]),
+            created_at=int(row[5]),
+        )
+
+    async def delete_staged_upload(self, upload_id: str) -> None:
+        async with self._write_tx() as conn:
+            await conn.execute("DELETE FROM staged_uploads WHERE id = ?", (upload_id,))
+            await conn.commit()
+
     async def create_staged_upload(
         self,
         *,
@@ -1874,9 +2060,9 @@ class Storage:
                 """
                 INSERT INTO staged_uploads (
                     id, filename, rel_path, size_bytes, sha256, created_at,
-                    owner_user_id, expires_at
+                    owner_user_id, expires_at, status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ready')
                 """,
                 (up_id, filename, rel_path, size_bytes, sha256, ts, owner_user_id, expires_at),
             )
@@ -1893,39 +2079,85 @@ class Storage:
             created_at=ts,
         )
 
-    async def prune_expired_staged_uploads(self, *, now: int | None = None) -> list[str]:
-        """Delete expired staged upload rows and return their rel_paths for object cleanup."""
+    async def list_expired_unreferenced_staged_uploads(
+        self, *, now: int | None = None
+    ) -> list[tuple[str, str]]:
+        """List (id, rel_path) for expired staged uploads NOT referenced by any active job."""
         cutoff = now if now is not None else now_ms()
         legacy_cutoff = cutoff - 86_400 * 1000
-        async with self._write_tx() as conn:
-            cur = await conn.execute(
-                """
-                SELECT id, rel_path FROM staged_uploads
-                WHERE (expires_at IS NOT NULL AND expires_at <= ?)
-                   OR (expires_at IS NULL AND created_at <= ?)
-                LIMIT 200
-                """,
-                (cutoff, legacy_cutoff),
-            )
-            rows = list(await cur.fetchall())
-            await cur.close()
-            if not rows:
-                return []
-            rel_paths: list[str] = []
-            for row in rows:
-                await conn.execute("DELETE FROM staged_uploads WHERE id = ?", (str(row[0]),))
-                rel_paths.append(str(row[1]))
-            await conn.commit()
-            return rel_paths
-
-    async def get_staged_upload(self, upload_id: str) -> ArtifactRecord | None:
+        pending_cutoff = cutoff - 600 * 1000
         conn = self._require_read_conn()
         cur = await conn.execute(
             """
-            SELECT id, filename, rel_path, size_bytes, sha256, created_at, owner_user_id
-            FROM staged_uploads WHERE id = ?
+            SELECT s.id, s.rel_path FROM staged_uploads s
+            WHERE (
+                (s.status = 'pending' AND s.created_at <= ?)
+                OR (s.expires_at IS NOT NULL AND s.expires_at <= ?)
+                OR (s.expires_at IS NULL AND s.created_at <= ?)
+            )
+              AND NOT EXISTS (
+                  SELECT 1 FROM job_staged_refs r
+                  JOIN jobs j ON j.id = r.job_id
+                  WHERE r.staged_upload_id = s.id
+                    AND j.status IN (
+                        'queued','provisioning','uploading','running',
+                        'downloading','stopping','cancel_requested'
+                    )
+              )
+            LIMIT 200
             """,
-            (upload_id,),
+            (pending_cutoff, cutoff, legacy_cutoff),
+        )
+        rows = list(await cur.fetchall())
+        await cur.close()
+        return [(str(r[0]), str(r[1])) for r in rows]
+
+    async def delete_staged_uploads_by_ids(self, upload_ids: list[str]) -> int:
+        if not upload_ids:
+            return 0
+        deleted = 0
+        async with self._write_tx() as conn:
+            for uid in upload_ids:
+                cur = await conn.execute(
+                    """
+                    DELETE FROM staged_uploads
+                    WHERE id = ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM job_staged_refs r
+                          JOIN jobs j ON j.id = r.job_id
+                          WHERE r.staged_upload_id = staged_uploads.id
+                            AND j.status IN (
+                                'queued','provisioning','uploading','running',
+                                'downloading','stopping','cancel_requested'
+                            )
+                      )
+                    """,
+                    (uid,),
+                )
+                deleted += cur.rowcount
+                await cur.close()
+            await conn.commit()
+        return deleted
+
+    async def prune_expired_staged_uploads(self, *, now: int | None = None) -> list[str]:
+        """Delete expired UNREFERENCED staged upload rows and return their rel_paths (R-07)."""
+        candidates = await self.list_expired_unreferenced_staged_uploads(now=now)
+        if not candidates:
+            return []
+        ids = [cid for cid, _ in candidates]
+        await self.delete_staged_uploads_by_ids(ids)
+        return [rp for _, rp in candidates]
+
+    async def get_staged_upload(self, upload_id: str) -> ArtifactRecord | None:
+        conn = self._require_read_conn()
+        ts = now_ms()
+        cur = await conn.execute(
+            """
+            SELECT id, filename, rel_path, size_bytes, sha256, created_at, owner_user_id
+            FROM staged_uploads
+            WHERE id = ? AND status = 'ready' AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            (upload_id, ts),
         )
         row = await cur.fetchone()
         await cur.close()
@@ -2517,16 +2749,22 @@ class Storage:
             if daily_date and today < daily_date:
                 today = daily_date
             used_today = daily_cu if daily_date == today else 0.0
-            last_meter_ms = last_health or warmed_at or effective_ts
+            raw_last_meter_ms = last_health or warmed_at or effective_ts
+            # Monthly ledger records FULL wall-clock elapsed CU (never drops pre-midnight time);
+            # daily_estimated_cu resets cleanly at UTC midnight (R-01 Problem 3).
+            full_elapsed_cu = round(
+                max(0.0, (effective_ts - raw_last_meter_ms) / 3_600_000.0) * rate_per_hr, 6
+            )
+            daily_meter_start = raw_last_meter_ms
             if daily_date != today:
                 day_start_ms = (effective_ts // 86_400_000) * 86_400_000
-                last_meter_ms = max(last_meter_ms, day_start_ms)
-            elapsed_cu = round(
-                max(0.0, (effective_ts - last_meter_ms) / 3_600_000.0) * rate_per_hr, 6
+                daily_meter_start = max(daily_meter_start, day_start_ms)
+            daily_elapsed_cu = round(
+                max(0.0, (effective_ts - daily_meter_start) / 3_600_000.0) * rate_per_hr, 6
             )
-            used_after_wall = round(used_today + elapsed_cu, 6)
+            used_after_wall = round(used_today + daily_elapsed_cu, 6)
 
-            # Check account-level 30-day rolling monthly budget (P1-07)
+            # Check account-level 30-day rolling monthly budget (P1-07 / R-01)
             acc_cur = await conn.execute(
                 "SELECT max_monthly_cu FROM accounts WHERE id = ?",
                 (account_id,),
@@ -2541,14 +2779,14 @@ class Storage:
                     conn, account_id, since_ms
                 )
 
-            # Commit ONLY real wall-clock elapsed CU (never add unexecuted min_delta_cu)
-            if elapsed_cu > 0.0 or daily_date != today:
+            # Commit ONLY real wall-clock full elapsed CU to monthly ledger
+            if full_elapsed_cu > 0.0:
                 await self._record_cu_ledger(
                     conn,
                     account_id=account_id,
                     source_type="endpoint_meter",
                     source_id=endpoint_id,
-                    delta_cu=elapsed_cu,
+                    delta_cu=full_elapsed_cu,
                     recorded_at=effective_ts,
                 )
 
@@ -2556,8 +2794,8 @@ class Storage:
             monthly_over = (
                 acc_cap is not None
                 and (
-                    (acc_monthly_used + elapsed_cu) >= acc_cap
-                    or (acc_monthly_used + elapsed_cu + min_delta_cu) > acc_cap
+                    (acc_monthly_used + full_elapsed_cu) >= acc_cap
+                    or (acc_monthly_used + full_elapsed_cu + min_delta_cu) > acc_cap
                 )
             )
             if daily_over or monthly_over:
@@ -2580,7 +2818,7 @@ class Storage:
                 if monthly_over and acc_cap is not None:
                     return (
                         "monthly_budget_exceeded",
-                        round(acc_monthly_used + elapsed_cu, 6),
+                        round(acc_monthly_used + full_elapsed_cu, 6),
                         acc_cap,
                     )
                 return ("budget_exceeded", used_after_wall, max_cu)
@@ -2662,19 +2900,26 @@ class Storage:
 
             today = req_today
             used_today = daily_cu if daily_date == today else 0.0
-            last_meter_ms = last_health or warmed_at or ts
+            raw_last_meter_ms = last_health or warmed_at or ts
+            # Monthly ledger captures FULL wall-clock delta across UTC midnight (R-01 Problem 3)
+            full_delta = round(
+                max(0.0, (ts - raw_last_meter_ms) / 3_600_000.0) * rate_per_hr, 6
+            )
+            daily_meter_start = raw_last_meter_ms
             if daily_date != today:
                 day_start_ms = (ts // 86_400_000) * 86_400_000
-                last_meter_ms = max(last_meter_ms, day_start_ms)
-            delta = round(max(0.0, (ts - last_meter_ms) / 3_600_000.0) * rate_per_hr, 6)
-            new_used = round(used_today + delta, 6)
-            if delta > 0.0 or daily_date != today:
+                daily_meter_start = max(daily_meter_start, day_start_ms)
+            daily_delta = round(
+                max(0.0, (ts - daily_meter_start) / 3_600_000.0) * rate_per_hr, 6
+            )
+            new_used = round(used_today + daily_delta, 6)
+            if full_delta > 0.0 or daily_date != today:
                 await self._record_cu_ledger(
                     conn,
                     account_id=account_id,
                     source_type="endpoint_idle",
                     source_id=endpoint_id,
-                    delta_cu=delta,
+                    delta_cu=full_delta,
                     recorded_at=ts,
                 )
                 if include_lifecycle_states:
@@ -2704,7 +2949,24 @@ class Storage:
                     )
                 await upd.close()
                 await conn.commit()
-            return (new_used >= max_cu, new_used, max_cu)
+
+            # Check account-level 30-day rolling monthly budget for idle fuse (R-01 Problem 2)
+            monthly_exhausted = False
+            acc_cur = await conn.execute(
+                "SELECT max_monthly_cu FROM accounts WHERE id = ?",
+                (account_id,),
+            )
+            acc_row = await acc_cur.fetchone()
+            await acc_cur.close()
+            if acc_row is not None and acc_row[0] is not None:
+                monthly_cap = float(acc_row[0])
+                since_ms = ts - 30 * 86_400 * 1000
+                monthly_used = await self._sum_account_monthly_cu_in_tx(
+                    conn, account_id, since_ms
+                )
+                if monthly_used >= monthly_cap:
+                    monthly_exhausted = True
+            return (new_used >= max_cu or monthly_exhausted, new_used, max_cu)
 
     async def list_warm_endpoints(self) -> list[ModelEndpointRecord]:
         conn = self._require_read_conn()
@@ -2732,12 +2994,17 @@ class Storage:
         session_name: str,
         startup_cu: float,
         now_ts: int,
+        lease_epoch: int | None = None,
+        monthly_startup_cu: float | None = None,
     ) -> ModelEndpointRecord | None:
-        """Atomically mark endpoint warm and record startup CU + account ledger in one commit."""
+        """Atomically mark endpoint warm and settle startup reservation + ledger in one commit."""
         today = time.strftime("%Y-%m-%d", time.gmtime(now_ts / 1000.0))
+        ledger_cu = round(
+            monthly_startup_cu if monthly_startup_cu is not None else startup_cu, 6
+        )
         async with self._write_tx() as conn:
             cur_acc = await conn.execute(
-                "SELECT account_id, daily_cu_date FROM model_endpoints WHERE id = ?",
+                "SELECT account_id, daily_cu_date, lease_epoch FROM model_endpoints WHERE id = ?",
                 (endpoint_id,),
             )
             acc_row = await cur_acc.fetchone()
@@ -2746,15 +3013,29 @@ class Storage:
                 return None
             account_id = str(acc_row[0])
             existing_date = str(acc_row[1] or "")
+            eff_epoch = lease_epoch if lease_epoch is not None else int(acc_row[2])
             effective_date = existing_date if existing_date and today < existing_date else today
-            await self._record_cu_ledger(
-                conn,
-                account_id=account_id,
-                source_type="endpoint_wake",
-                source_id=endpoint_id,
-                delta_cu=startup_cu,
-                recorded_at=now_ts,
+            reserve_key = f"{endpoint_id}:{eff_epoch}"
+            # Settle existing warming reservation in-place so total monthly CU is exact (R-01)
+            upd_res = await conn.execute(
+                """
+                UPDATE account_cu_ledger
+                SET source_type = 'endpoint_wake', delta_cu = ?, recorded_at = ?
+                WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
+                """,
+                (ledger_cu, now_ts, reserve_key),
             )
+            settled = upd_res.rowcount
+            await upd_res.close()
+            if settled == 0:
+                await self._record_cu_ledger(
+                    conn,
+                    account_id=account_id,
+                    source_type="endpoint_wake",
+                    source_id=reserve_key,
+                    delta_cu=ledger_cu,
+                    recorded_at=now_ts,
+                )
             cur = await conn.execute(
                 """
                 UPDATE model_endpoints
@@ -2795,6 +3076,39 @@ class Storage:
             await cur.close()
             await conn.commit()
         return await self.get_endpoint(endpoint_id)
+
+    async def settle_endpoint_wake_reservation(
+        self,
+        endpoint_id: str,
+        *,
+        lease_epoch: int,
+        actual_cu: float,
+        now_ts: int | None = None,
+    ) -> None:
+        """Settle or release a warming budget reservation on failed/cancelled wake (R-01)."""
+        ts = now_ts if now_ts is not None else now_ms()
+        reserve_key = f"{endpoint_id}:{lease_epoch}"
+        async with self._write_tx() as conn:
+            if actual_cu <= 0.0:
+                cur = await conn.execute(
+                    """
+                    DELETE FROM account_cu_ledger
+                    WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
+                    """,
+                    (reserve_key,),
+                )
+                await cur.close()
+            else:
+                cur = await conn.execute(
+                    """
+                    UPDATE account_cu_ledger
+                    SET source_type = 'endpoint_wake_failed', delta_cu = ?, recorded_at = ?
+                    WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
+                    """,
+                    (round(actual_cu, 6), ts, reserve_key),
+                )
+                await cur.close()
+            await conn.commit()
 
     async def add_endpoint_daily_cu(self, endpoint_id: str, delta_cu: float) -> float:
         """Atomically reset daily CU on UTC rollover, add delta_cu, and record account ledger."""
@@ -2936,11 +3250,12 @@ class Storage:
             if total_active >= max_total:
                 return ("global_capacity", ep)
 
+            new_lease_epoch = ep.lease_epoch + 1
             upd = await conn.execute(
                 """
                 UPDATE model_endpoints
                 SET state = 'warming',
-                    lease_epoch = lease_epoch + 1,
+                    lease_epoch = ?,
                     session_name = ?,
                     provider_mode = ?,
                     last_health_at = ?,
@@ -2948,9 +3263,20 @@ class Storage:
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (session_name, provider_mode, now, now, endpoint_id),
+                (new_lease_epoch, session_name, provider_mode, now, now, endpoint_id),
             )
             await upd.close()
+            # Atomically reserve min_startup_cu in account_cu_ledger in the SAME tx so concurrent
+            # batch jobs or endpoint wakes immediately see this warming reservation (R-01).
+            if min_startup_cu > 0.0:
+                await self._record_cu_ledger(
+                    conn,
+                    account_id=ep.account_id,
+                    source_type="endpoint_wake_reserve",
+                    source_id=f"{endpoint_id}:{new_lease_epoch}",
+                    delta_cu=min_startup_cu,
+                    recorded_at=now,
+                )
             await conn.commit()
 
         refreshed = await self.get_endpoint(endpoint_id)
@@ -3066,6 +3392,9 @@ class Storage:
             created_at=int(row[7]),
             billing_unit=str(row[8]) if len(row) > 8 and row[8] is not None else None,
             voucher_balance=float(row[9]) if len(row) > 9 and row[9] is not None else None,
+            frozen_provider_mode=(
+                str(row[10]) if len(row) > 10 and row[10] is not None else None
+            ),
         )
 
     @staticmethod
@@ -3089,6 +3418,7 @@ class Storage:
             max_cu_budget=float(row[15]),
             estimated_cu=float(row[16]),
             actual_cu=float(row[24]) if len(row) > 24 and row[24] is not None else None,
+            provider_mode=str(row[25]) if len(row) > 25 and row[25] is not None else "live",
             error_code=str(row[17]) if row[17] is not None else None,
             error_message=str(row[18]) if row[18] is not None else None,
             created_at=int(row[19]),
