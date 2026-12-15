@@ -2132,7 +2132,10 @@ class Storage:
                         ELSE COALESCE(?, warmed_at)
                     END,
                     last_invoked_at = COALESCE(?, last_invoked_at),
-                    last_health_at = COALESCE(?, last_health_at),
+                    last_health_at = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, last_health_at)
+                    END,
                     health_failures = COALESCE(?, health_failures),
                     last_error = CASE
                         WHEN ? THEN NULL
@@ -2151,6 +2154,7 @@ class Storage:
                     1 if clear_runtime else 0,
                     warmed_at,
                     last_invoked_at,
+                    1 if clear_runtime else 0,
                     last_health_at,
                     health_failures,
                     1 if clear_error else 0,
@@ -2241,10 +2245,12 @@ class Storage:
         *,
         rate_per_hr: float,
         now_ts: int | None = None,
+        include_lifecycle_states: bool = False,
     ) -> tuple[bool, float, float]:
-        """Accrue wall-clock CU for an idle warm endpoint; returns (exhausted, used, cap)."""
+        """Accrue wall-clock CU for an active endpoint; returns (exhausted, used, cap)."""
         ts = now_ts if now_ts is not None else now_ms()
         today = time.strftime("%Y-%m-%d", time.gmtime(ts / 1000.0))
+        allowed_states = ("warm", "warming", "stopping") if include_lifecycle_states else ("warm",)
         async with self._write_lock:
             conn = self._require_conn()
             cur = await conn.execute(
@@ -2258,7 +2264,7 @@ class Storage:
             )
             row = await cur.fetchone()
             await cur.close()
-            if row is None or str(row[0]) != "warm":
+            if row is None or str(row[0]) not in allowed_states:
                 return (False, 0.0, 0.0)
             daily_cu = float(row[1])
             daily_date = str(row[2] or "")
@@ -2270,17 +2276,30 @@ class Storage:
             delta = round(max(0.0, (ts - last_meter_ms) / 3_600_000.0) * rate_per_hr, 6)
             new_used = round(used_today + delta, 6)
             if delta > 0.0 or daily_date != today:
-                upd = await conn.execute(
-                    """
-                    UPDATE model_endpoints
-                    SET daily_estimated_cu = ?,
-                        daily_cu_date = ?,
-                        last_health_at = ?,
-                        updated_at = ?
-                    WHERE id = ? AND state = 'warm'
-                    """,
-                    (new_used, today, ts, ts, endpoint_id),
-                )
+                if include_lifecycle_states:
+                    upd = await conn.execute(
+                        """
+                        UPDATE model_endpoints
+                        SET daily_estimated_cu = ?,
+                            daily_cu_date = ?,
+                            last_health_at = ?,
+                            updated_at = ?
+                        WHERE id = ? AND state IN ('warm', 'warming', 'stopping')
+                        """,
+                        (new_used, today, ts, ts, endpoint_id),
+                    )
+                else:
+                    upd = await conn.execute(
+                        """
+                        UPDATE model_endpoints
+                        SET daily_estimated_cu = ?,
+                            daily_cu_date = ?,
+                            last_health_at = ?,
+                            updated_at = ?
+                        WHERE id = ? AND state = 'warm'
+                        """,
+                        (new_used, today, ts, ts, endpoint_id),
+                    )
                 await upd.close()
                 await conn.commit()
             return (new_used >= max_cu, new_used, max_cu)
@@ -2335,6 +2354,7 @@ class Storage:
         session_name: str,
         max_per_account: int,
         max_total: int,
+        min_startup_cu: float = 0.0,
     ) -> tuple[str, ModelEndpointRecord | None]:
         """Atomically verify account/global capacity & reserve a warming slot in SQLite.
 
@@ -2376,7 +2396,7 @@ class Storage:
                 return ("cleanup_pending", ep)
             today = time.strftime("%Y-%m-%d", time.gmtime())
             used_today = ep.daily_estimated_cu if ep.daily_cu_date == today else 0.0
-            if used_today >= ep.max_daily_cu:
+            if used_today >= ep.max_daily_cu or (used_today + min_startup_cu) > ep.max_daily_cu:
                 return ("daily_budget", ep)
 
             acc_cur = await conn.execute(
@@ -2418,11 +2438,12 @@ class Storage:
                 SET state = 'warming',
                     lease_epoch = lease_epoch + 1,
                     session_name = ?,
+                    last_health_at = ?,
                     last_error = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (session_name, now, endpoint_id),
+                (session_name, now, now, endpoint_id),
             )
             await upd.close()
             await conn.commit()

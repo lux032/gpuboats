@@ -399,7 +399,7 @@ class ControlPlaneServices:
 
         today = _time.strftime("%Y-%m-%d", _time.gmtime())
         used_today = ep.daily_estimated_cu if ep.daily_cu_date == today else 0.0
-        if used_today >= ep.max_daily_cu:
+        if ep.state != "warm" and used_today >= ep.max_daily_cu:
             raise ServiceError(
                 "BUDGET_EXCEEDED",
                 f"Endpoint '{ep.id}' reached daily CU cap "

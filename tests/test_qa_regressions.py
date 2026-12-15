@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
 from pathlib import Path
@@ -12,7 +14,14 @@ from httpx import ASGITransport, AsyncClient
 
 from gpu_boats.app import create_app
 from gpu_boats.config import Settings
-from gpu_boats.models import AccountStatus, CleanupState, JobStatus, RuntimeState
+from gpu_boats.endpoints import EndpointError
+from gpu_boats.models import (
+    AccountStatus,
+    CleanupState,
+    EndpointEmbeddingsRequest,
+    JobStatus,
+    RuntimeState,
+)
 from gpu_boats.object_store import _resolve_s3_tls_verify
 from gpu_boats.providers import MockProvider
 from gpu_boats.providers.base import ExecResult, ProviderCapabilities, RemoteSession, UsageInfo
@@ -125,6 +134,7 @@ async def test_bug003_bug006_bug009_metering_stop_runtime_auth_and_offset_bound(
             w = await client.post("/api/v1/endpoints/ep-cap-1/wake", headers=adm_h)
             assert w.status_code == 200
             cu0 = w.json()["daily_estimated_cu"]
+            assert cu0 >= 0.065, "Wake response must include startup CU immediately"
             r1 = await client.post(
                 "/api/v1/endpoints/ep-cap-1/embeddings",
                 headers=adm_h,
@@ -311,3 +321,193 @@ def test_ssh_provider_uses_vault_reference(tmp_path: Path) -> None:
     assert JobStatus.SUCCEEDED.value == "succeeded"
     assert AccountStatus.ACTIVE.value == "active"
     assert os.name == "posix"
+
+
+class _SlowInvokeRemoteProvider(_FakeRemoteProvider):
+    """Remote provider that pauses during inference to test invoke vs sleep/reap races."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inference_entered = asyncio.Event()
+        self.allow_inference_finish = asyncio.Event()
+
+    async def execute_script(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult:
+        if "boot" not in job_id:
+            self.inference_entered.set()
+            await self.allow_inference_finish.wait()
+        return ExecResult(returncode=0, stdout="WORKER_READY\n", stderr="")
+
+    async def download(
+        self,
+        account_id: str,
+        session_name: str,
+        remote_path: str,
+        local_path: Path,
+        *,
+        job_id: str,
+    ) -> ExecResult:
+        payload = json.dumps(
+            {
+                "model": "google/embeddinggemma-2",
+                "data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            }
+        )
+        await asyncio.to_thread(local_path.write_text, payload, "utf-8")
+        return ExecResult(returncode=0, stdout="", stderr="")
+
+
+@pytest.mark.asyncio
+async def test_codex_budget_sleep_accrual_wake_cap_and_inflight_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gpu_boats.endpoints as ep_mod
+
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+    )
+    prov = _SlowInvokeRemoteProvider()
+    app = create_app(cfg, provider=prov, start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        storage = app.state.services.storage
+        mgr = app.state.services.endpoints
+        await storage.create_account(account_id="acc-c2", provider="colab", label="Remote")
+
+        # 1a) Pre-wake rejects when min startup CU (T4 ~0.0653) exceeds max_daily_cu=0.05
+        await storage.create_endpoint(
+            endpoint_id="ep-tiny",
+            name="Tiny Cap",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-c2",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=600,
+            max_session_seconds=3600,
+            max_daily_cu=0.05,
+        )
+        with pytest.raises(EndpointError) as exc_tiny:
+            await mgr.wake("ep-tiny")
+        assert exc_tiny.value.error_code == "BUDGET_EXCEEDED"
+        assert prov.created == [], "Over-cap wake must never allocate a remote runtime"
+
+        # 1b) Wall-clock slow startup exceeding cap immediately auto-sleeps runtime
+        await storage.create_endpoint(
+            endpoint_id="ep-slow-boot",
+            name="Slow Boot",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-c2",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=600,
+            max_session_seconds=3600,
+            max_daily_cu=0.10,
+        )
+        base_now = now_ms()
+        ticks = iter([base_now, base_now + 600_000])  # +10 min startup -> ~0.3267 CU > 0.10
+        monkeypatch.setattr(ep_mod, "now_ms", lambda: next(ticks, base_now + 600_000))
+        with pytest.raises(EndpointError) as exc_slow:
+            await mgr.wake("ep-slow-boot")
+        monkeypatch.setattr(ep_mod, "now_ms", now_ms)
+        assert exc_slow.value.error_code == "BUDGET_EXCEEDED"
+        slow_ep = await storage.get_endpoint("ep-slow-boot")
+        assert slow_ep is not None and slow_ep.state == "sleeping"
+        assert slow_ep.daily_estimated_cu > 0.30
+        assert len(prov.created) == 1 and prov.stopped == [prov.created[0]]
+
+        # 2) Manual sleep accrues elapsed wall-clock CU since last_health_at and blocks re-wake
+        await storage.create_endpoint(
+            endpoint_id="ep-sleep-bill",
+            name="Sleep Bill",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-c2",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=600,
+            max_session_seconds=3600,
+            max_daily_cu=0.5,
+        )
+        warm_ep = await mgr.wake("ep-sleep-bill")
+        assert warm_ep.daily_estimated_cu >= 0.065
+        # Simulate 30 minutes of warm runtime (~0.98 CU on T4) before manual sleep
+        thirty_min_ago = now_ms() - 1_800_000
+        await storage.update_endpoint_state(
+            "ep-sleep-bill",
+            state="warm",
+            warmed_at=thirty_min_ago,
+            last_health_at=thirty_min_ago,
+        )
+        slept_ep = await mgr.sleep("ep-sleep-bill")
+        assert slept_ep.state == "sleeping"
+        assert slept_ep.daily_estimated_cu >= 1.0, (
+            "Manual sleep must accrue elapsed warm wall-clock CU"
+        )
+        with pytest.raises(EndpointError) as exc_rewake:
+            await mgr.wake("ep-sleep-bill")
+        assert exc_rewake.value.error_code == "BUDGET_EXCEEDED"
+
+        # 3) Concurrent inference vs reap_stale_endpoints and manual sleep never kills in-flight
+        await storage.create_endpoint(
+            endpoint_id="ep-race",
+            name="Race Test",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-c2",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=60,
+            max_session_seconds=1800,
+            max_daily_cu=10.0,
+        )
+        w_race = await mgr.wake("ep-race")
+        race_rt = w_race.provider_runtime_id
+        assert race_rt is not None
+
+        invoke_task = asyncio.create_task(
+            mgr.invoke_embeddings(
+                "ep-race",
+                EndpointEmbeddingsRequest(input=["concurrent check"], wait=True),
+            )
+        )
+        await asyncio.wait_for(prov.inference_entered.wait(), timeout=5.0)
+
+        # Reaper running mid-inference MUST NOT stop the active runtime
+        reaped = await mgr.reap_stale_endpoints(now=now_ms() + 7_200_000)
+        assert reaped == 0
+        assert race_rt not in prov.stopped
+
+        # Manual sleep started mid-inference MUST wait until inference drains
+        sleep_task = asyncio.create_task(mgr.sleep("ep-race"))
+        await asyncio.sleep(0.05)
+        assert not sleep_task.done()
+        assert race_rt not in prov.stopped
+
+        # Release inference -> inference succeeds cleanly AND sleep completes right after
+        prov.allow_inference_finish.set()
+        emb_resp = await asyncio.wait_for(invoke_task, timeout=5.0)
+        assert len(emb_resp.data) == 1
+        slept_race = await asyncio.wait_for(sleep_task, timeout=5.0)
+        assert slept_race.state == "sleeping"
+        assert race_rt in prov.stopped

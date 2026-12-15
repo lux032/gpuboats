@@ -12,6 +12,8 @@ import secrets
 import tempfile
 import time
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -320,6 +322,8 @@ class EndpointManager:
         self._locks: dict[str, asyncio.Lock] = {}
         self._worker_tokens: dict[str, str] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._inflight: dict[str, int] = {}
+        self._inflight_zero: dict[str, asyncio.Event] = {}
 
     def _lock_for(self, endpoint_id: str) -> asyncio.Lock:
         lock = self._locks.get(endpoint_id)
@@ -327,6 +331,31 @@ class EndpointManager:
             lock = asyncio.Lock()
             self._locks[endpoint_id] = lock
         return lock
+
+    def _inflight_event(self, endpoint_id: str) -> asyncio.Event:
+        ev = self._inflight_zero.get(endpoint_id)
+        if ev is None:
+            ev = asyncio.Event()
+            ev.set()
+            self._inflight_zero[endpoint_id] = ev
+        return ev
+
+    async def _wait_inflight_drain(
+        self, endpoint_id: str, *, max_wait_seconds: float = 160.0
+    ) -> None:
+        """Drain active inference calls before stopping runtime (caller holds _lock_for)."""
+        if self._inflight.get(endpoint_id, 0) <= 0:
+            return
+        ev = self._inflight_event(endpoint_id)
+        try:
+            async with asyncio.timeout(max_wait_seconds):
+                await ev.wait()
+        except TimeoutError as exc:
+            raise EndpointError(
+                "ENDPOINT_BUSY",
+                f"Endpoint '{endpoint_id}' still has active inference requests",
+                status_code=409,
+            ) from exc
 
     async def _provider_for_endpoint(self, ep: ModelEndpointRecord) -> ComputeProvider:
         acc = await self.storage.get_account(ep.account_id)
@@ -393,11 +422,14 @@ class EndpointManager:
 
         session_name = f"ep-{ep.id}-{secrets.token_hex(4)}"
         req_job_id = f"ep-{ep.id}-boot-{uuid.uuid4().hex[:8]}"
+        rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+        min_startup_cu = round(rate * (2.0 / 60.0), 4)
         status, reserved_ep = await self.storage.atomic_try_start_endpoint_wake(
             ep.id,
             session_name=session_name,
             max_per_account=self.settings.max_warm_endpoints_per_account,
             max_total=self.settings.max_total_warm_endpoints,
+            min_startup_cu=min_startup_cu,
         )
         if status == "warm" and reserved_ep is not None:
             return reserved_ep
@@ -441,6 +473,7 @@ class EndpointManager:
             )
 
         provider_rt_id: str | None = None
+        wake_started_ms = now_ms()
         try:
             provider_rt_id = await provider.create_runtime(
                 ep.account_id,
@@ -465,6 +498,9 @@ class EndpointManager:
                 )
 
             now = now_ms()
+            elapsed_startup_cu = max(0.0, (now - wake_started_ms) / 3_600_000.0) * rate
+            startup_cu = round(max(min_startup_cu, elapsed_startup_cu), 6)
+            new_used = await self.storage.add_endpoint_daily_cu(ep.id, startup_cu)
             updated = await self.storage.update_endpoint_state(
                 ep.id,
                 state="warm",
@@ -476,14 +512,16 @@ class EndpointManager:
                 health_failures=0,
                 clear_error=True,
             )
-            rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
-            await self.storage.add_endpoint_daily_cu(ep.id, round(rate * (2.0 / 60.0), 4))
             if updated is None:
                 raise RuntimeError("Endpoint disappeared during wake")
-            return updated
         except Exception as exc:
             self._worker_tokens.pop(ep.id, None)
             if provider_rt_id is not None:
+                elapsed_fail_cu = round(
+                    max(0.0, (now_ms() - wake_started_ms) / 3_600_000.0) * rate, 6
+                )
+                if elapsed_fail_cu > 0.0:
+                    await self.storage.add_endpoint_daily_cu(ep.id, elapsed_fail_cu)
                 stopped, stop_err = await self._stop_and_verify_runtime(
                     provider,
                     ep,
@@ -578,6 +616,16 @@ class EndpointManager:
                 status_code=502,
             ) from exc
 
+        if new_used > updated.max_daily_cu:
+            await self._sleep_unlocked(updated, now_ts=now)
+            raise EndpointError(
+                "BUDGET_EXCEEDED",
+                f"Endpoint '{ep.id}' startup exceeded daily CU cap "
+                f"({new_used:.4f}/{updated.max_daily_cu:.2f}); runtime has been put to sleep",
+                status_code=422,
+            )
+        return updated
+
     async def wake(self, endpoint_id: str) -> ModelEndpointRecord:
         """Ensure endpoint runtime is warm (single-flight + atomic capacity reservation)."""
         async with self._lock_for(endpoint_id):
@@ -650,8 +698,19 @@ class EndpointManager:
             if res.returncode != 0:
                 raise RuntimeError(f"Remote worker bootstrap exited {res.returncode}")
 
-    async def _sleep_unlocked(self, ep: ModelEndpointRecord) -> ModelEndpointRecord:
+    async def _sleep_unlocked(
+        self, ep: ModelEndpointRecord, *, now_ts: int | None = None
+    ) -> ModelEndpointRecord:
         """Internal fail-closed stop executed while caller holds `_lock_for(ep.id)`."""
+        await self._wait_inflight_drain(ep.id)
+        if ep.state in ("warm", "warming", "stopping"):
+            rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+            await self.storage.atomic_accrue_idle_warm_cu(
+                ep.id,
+                rate_per_hr=rate,
+                now_ts=now_ts,
+                include_lifecycle_states=True,
+            )
         target = ep.provider_runtime_id or ep.session_name
         if target:
             await self.storage.update_endpoint_state(ep.id, state="stopping")
@@ -767,6 +826,8 @@ class EndpointManager:
                     status_code=409,
                 )
             self._worker_tokens.pop(endpoint_id, None)
+            self._inflight.pop(endpoint_id, None)
+            self._inflight_zero.pop(endpoint_id, None)
 
     async def _invoke_remote_json(
         self,
@@ -855,9 +916,11 @@ class EndpointManager:
             if exc is not None:
                 logger.warning("Background endpoint wake failed: %s", exc)
 
-    async def _ensure_warm_for_invoke(
+    @asynccontextmanager
+    async def _acquire_invoke_lease(
         self, endpoint_id: str, *, expected_cap: str, wait: bool
-    ) -> ModelEndpointRecord:
+    ) -> AsyncGenerator[ModelEndpointRecord]:
+        """Hold an in-flight lease while invoking so sleep/reap cannot tear down active GPU."""
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -916,108 +979,119 @@ class EndpointManager:
                     status_code=503,
                     retry_after=5,
                 )
-            return ep
+            self._inflight[endpoint_id] = self._inflight.get(endpoint_id, 0) + 1
+            self._inflight_event(endpoint_id).clear()
+
+        try:
+            yield ep
+        finally:
+            rem = max(0, self._inflight.get(endpoint_id, 0) - 1)
+            self._inflight[endpoint_id] = rem
+            if rem == 0:
+                self._inflight_event(endpoint_id).set()
 
     async def invoke_embeddings(
         self, endpoint_id: str, req: EndpointEmbeddingsRequest
     ) -> EndpointEmbeddingsResponse:
-        ep = await self._ensure_warm_for_invoke(
+        async with self._acquire_invoke_lease(
             endpoint_id, expected_cap="embedding", wait=req.wait
-        )
-        provider = await self._provider_for_endpoint(ep)
-        texts = [req.input] if isinstance(req.input, str) else list(req.input)
-        if provider.capabilities().name == "mock":
-            items = [
-                EndpointEmbeddingItem(index=i, embedding=_deterministic_mock_embedding(t))
-                for i, t in enumerate(texts)
-            ]
-            pt = sum(len(t.split()) for t in texts)
-            return EndpointEmbeddingsResponse(
-                model=ep.model_name,
-                data=items,
-                usage={"prompt_tokens": pt, "total_tokens": len(texts)},
+        ) as ep:
+            provider = await self._provider_for_endpoint(ep)
+            texts = [req.input] if isinstance(req.input, str) else list(req.input)
+            if provider.capabilities().name == "mock":
+                items = [
+                    EndpointEmbeddingItem(index=i, embedding=_deterministic_mock_embedding(t))
+                    for i, t in enumerate(texts)
+                ]
+                pt = sum(len(t.split()) for t in texts)
+                return EndpointEmbeddingsResponse(
+                    model=ep.model_name,
+                    data=items,
+                    usage={"prompt_tokens": pt, "total_tokens": len(texts)},
+                )
+            raw = await self._invoke_remote_json(
+                ep, "/embeddings", {"input": texts, "normalize": req.normalize}
             )
-        raw = await self._invoke_remote_json(
-            ep, "/embeddings", {"input": texts, "normalize": req.normalize}
-        )
-        return EndpointEmbeddingsResponse.model_validate(raw)
+            return EndpointEmbeddingsResponse.model_validate(raw)
 
     async def invoke_rerank(
         self, endpoint_id: str, req: EndpointRerankRequest
     ) -> EndpointRerankResponse:
-        ep = await self._ensure_warm_for_invoke(
+        async with self._acquire_invoke_lease(
             endpoint_id, expected_cap="rerank", wait=req.wait
-        )
-        provider = await self._provider_for_endpoint(ep)
-        if provider.capabilities().name == "mock":
-            q_terms = set(req.query.lower().split())
-            scored: list[tuple[int, float]] = []
-            for idx, doc in enumerate(req.documents):
-                d_terms = set(doc.lower().split())
-                overlap = len(q_terms & d_terms)
-                score = round((overlap + 0.1) / (len(q_terms) + 1.0), 6)
-                scored.append((idx, score))
-            scored.sort(key=lambda x: x[1], reverse=True)
-            top_n = req.top_n or len(scored)
-            results = [
-                EndpointRerankResult(
-                    index=idx,
-                    relevance_score=sc,
-                    document={"text": req.documents[idx]} if req.return_documents else None,
-                )
-                for idx, sc in scored[:top_n]
-            ]
-            return EndpointRerankResponse(model=ep.model_name, results=results)
-        raw = await self._invoke_remote_json(
-            ep,
-            "/rerank",
-            {
-                "query": req.query,
-                "documents": req.documents,
-                "top_n": req.top_n,
-                "return_documents": req.return_documents,
-            },
-        )
-        return EndpointRerankResponse.model_validate(raw)
+        ) as ep:
+            provider = await self._provider_for_endpoint(ep)
+            if provider.capabilities().name == "mock":
+                q_terms = set(req.query.lower().split())
+                scored: list[tuple[int, float]] = []
+                for idx, doc in enumerate(req.documents):
+                    d_terms = set(doc.lower().split())
+                    overlap = len(q_terms & d_terms)
+                    score = round((overlap + 0.1) / (len(q_terms) + 1.0), 6)
+                    scored.append((idx, score))
+                scored.sort(key=lambda x: x[1], reverse=True)
+                top_n = req.top_n or len(scored)
+                results = [
+                    EndpointRerankResult(
+                        index=idx,
+                        relevance_score=sc,
+                        document={"text": req.documents[idx]} if req.return_documents else None,
+                    )
+                    for idx, sc in scored[:top_n]
+                ]
+                return EndpointRerankResponse(model=ep.model_name, results=results)
+            raw = await self._invoke_remote_json(
+                ep,
+                "/rerank",
+                {
+                    "query": req.query,
+                    "documents": req.documents,
+                    "top_n": req.top_n,
+                    "return_documents": req.return_documents,
+                },
+            )
+            return EndpointRerankResponse.model_validate(raw)
 
     async def invoke_chat(
         self, endpoint_id: str, req: EndpointChatRequest
     ) -> EndpointChatResponse:
-        ep = await self._ensure_warm_for_invoke(endpoint_id, expected_cap="llm", wait=req.wait)
-        provider = await self._provider_for_endpoint(ep)
-        if provider.capabilities().name == "mock":
-            last_user = next(
-                (m.content for m in reversed(req.messages) if m.role == "user"),
-                req.messages[-1].content,
-            )
-            reply = f"[mock {ep.model_name}] Received: {last_user[:160]}"
-            return EndpointChatResponse(
-                id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
-                created=int(time.time()),
-                model=ep.model_name,
-                choices=[
-                    EndpointChatChoice(
-                        index=0,
-                        message=ChatMessage(role="assistant", content=reply),
-                        finish_reason="stop",
-                    )
-                ],
-                usage={
-                    "prompt_tokens": len(last_user.split()),
-                    "completion_tokens": len(reply.split()),
-                    "total_tokens": len(last_user.split()) + len(reply.split()),
+        async with self._acquire_invoke_lease(
+            endpoint_id, expected_cap="llm", wait=req.wait
+        ) as ep:
+            provider = await self._provider_for_endpoint(ep)
+            if provider.capabilities().name == "mock":
+                last_user = next(
+                    (m.content for m in reversed(req.messages) if m.role == "user"),
+                    req.messages[-1].content,
+                )
+                reply = f"[mock {ep.model_name}] Received: {last_user[:160]}"
+                return EndpointChatResponse(
+                    id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                    created=int(time.time()),
+                    model=ep.model_name,
+                    choices=[
+                        EndpointChatChoice(
+                            index=0,
+                            message=ChatMessage(role="assistant", content=reply),
+                            finish_reason="stop",
+                        )
+                    ],
+                    usage={
+                        "prompt_tokens": len(last_user.split()),
+                        "completion_tokens": len(reply.split()),
+                        "total_tokens": len(last_user.split()) + len(reply.split()),
+                    },
+                )
+            raw = await self._invoke_remote_json(
+                ep,
+                "/chat/completions",
+                {
+                    "messages": [m.model_dump() for m in req.messages],
+                    "max_tokens": req.max_tokens,
+                    "temperature": req.temperature,
                 },
             )
-        raw = await self._invoke_remote_json(
-            ep,
-            "/chat/completions",
-            {
-                "messages": [m.model_dump() for m in req.messages],
-                "max_tokens": req.max_tokens,
-                "temperature": req.temperature,
-            },
-        )
-        return EndpointChatResponse.model_validate(raw)
+            return EndpointChatResponse.model_validate(raw)
 
     async def reap_stale_endpoints(
         self, *, now: int | None = None, include_warming: bool = False
@@ -1046,6 +1120,8 @@ class EndpointManager:
                         exhausted, _used, _cap = await self.storage.atomic_accrue_idle_warm_cu(
                             ep.id, rate_per_hr=rate, now_ts=ts
                         )
+                        if self._inflight.get(cand.id, 0) > 0:
+                            continue
                         max_sess_expired = (
                             ep.warmed_at is not None
                             and ep.warmed_at + ep.max_session_seconds * 1000 < ts
@@ -1059,9 +1135,11 @@ class EndpointManager:
                         ep.state in ("stopping", "error")
                         or (include_warming and ep.state == "warming")
                     ) and (ep.provider_runtime_id or ep.session_name):
+                        if self._inflight.get(cand.id, 0) > 0:
+                            continue
                         should_sleep = True
                     if should_sleep:
-                        await self._sleep_unlocked(ep)
+                        await self._sleep_unlocked(ep, now_ts=ts)
                         reaped += 1
             except EndpointError as exc:
                 logger.warning("Reap/cleanup deferred for endpoint %s: %s", cand.id, exc.message)
