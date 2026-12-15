@@ -804,6 +804,65 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
             assert killer_fb.returncode == 0, err2.decode("utf-8", errors="replace")
             assert await asyncio.wait_for(proc_fb.wait(), timeout=2) != 0
             assert not sess_fb.exists()
+
+            # Verify unexpected pidfd_open probe error (e.g. EMFILE) fails closed (rc=1)
+            emfile_wrapper = (
+                "import errno, os\n"
+                "def _fail_emfile(*_a, **_k):\n"
+                "    raise OSError(errno.EMFILE, 'too many open files')\n"
+                "os.pidfd_open = _fail_emfile\n" + stop_script
+            )
+            killer_em = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                emfile_wrapper,
+                str(sess_fb),
+                str(real_sessions / ".pgids" / "fb"),
+                str(real_sessions / ".pgids" / "fb.pgid"),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _o3, err3 = await asyncio.wait_for(killer_em.communicate(), timeout=10)
+            assert killer_em.returncode == 1
+            assert b"PIDFD_PROBE_FAILED" in err3
+
+            # Verify EPERM when signalling a matched process fails closed (never reports success)
+            sess_eperm = real_sessions / "eperm"
+            await asyncio.to_thread(sess_eperm.mkdir, parents=True, exist_ok=True)
+            proc_ep = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import time; time.sleep(60)",
+                env={**os.environ, "GPUBOATS_WORKDIR": str(sess_eperm)},
+                cwd=str(sess_eperm),
+                start_new_session=True,
+            )
+            try:
+                eperm_wrapper = (
+                    "import errno, os, signal\n"
+                    "def _deny_sig(*_a, **_k):\n"
+                    "    raise OSError(errno.EPERM, 'denied')\n"
+                    "signal.pidfd_send_signal = _deny_sig\n"
+                    "os.kill = _deny_sig\n" + stop_script
+                )
+                killer_ep = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    eperm_wrapper,
+                    str(sess_eperm),
+                    str(real_sessions / ".pgids" / "eperm"),
+                    str(real_sessions / ".pgids" / "eperm.pgid"),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _o4, err4 = await asyncio.wait_for(killer_ep.communicate(), timeout=10)
+                assert killer_ep.returncode == 1
+                assert b"SIGNAL_FAILED" in err4
+                assert sess_eperm.exists(), "Must not delete session_dir when signalling fails"
+            finally:
+                if proc_ep.returncode is None:
+                    proc_ep.kill()
+                    await proc_ep.wait()
         finally:
             if proc_fb.returncode is None:
                 proc_fb.kill()
