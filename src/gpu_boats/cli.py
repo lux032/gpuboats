@@ -607,36 +607,49 @@ def launch_local(
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
-    def _forward_terminate() -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            proc.terminate()
+    rc = _wait_child_with_signal_escalation(proc, kill_timeout_seconds=10.0)
+    raise typer.Exit(code=rc)
 
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+class _SigtermInterrupt(BaseException):
+    """Internal signal exception unifying SIGTERM and KeyboardInterrupt handling (N-11)."""
+
+
+def _wait_child_with_signal_escalation(
+    proc: subprocess.Popen[Any], *, kill_timeout_seconds: float = 10.0
+) -> int:
+    """Wait on a start_new_session child; forward SIGINT/SIGTERM and escalate to SIGKILL (N-11)."""
+
+    def _signal_group(sig: signal.Signals) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main else None
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
-        _forward_terminate()
+        raise _SigtermInterrupt
 
-    if threading.current_thread() is threading.main_thread():
+    if is_main:
         signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
-        rc = proc.wait()
-    except KeyboardInterrupt:
-        _forward_terminate()
+        return proc.wait()
+    except (KeyboardInterrupt, _SigtermInterrupt):
+        _signal_group(signal.SIGTERM)
         try:
-            rc = proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            rc = proc.wait()
+            return proc.wait(timeout=kill_timeout_seconds)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, _SigtermInterrupt):
+            _signal_group(signal.SIGKILL)
+            return proc.wait()
     finally:
-        if threading.current_thread() is threading.main_thread():
+        if is_main and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
-    raise typer.Exit(code=rc)
 
 
 def _read_password_input(*, password_stdin: bool, prompt: str, confirm: bool) -> str:

@@ -699,7 +699,17 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       setTestOutput(preview);
       await onRefresh();
     } catch (err) {
-      setTestError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('ENDPOINT_DRAINING')) {
+        setTestError(
+          locale === 'zh'
+            ? `端点正在排空释放 GPU，请等待 15 秒后重试（${msg}）`
+            : `Endpoint is draining and releasing GPU; retry after ~15s (${msg})`
+        );
+      } else {
+        setTestError(msg);
+      }
+      await onRefresh();
     } finally {
       setTesting(false);
     }
@@ -1675,11 +1685,26 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {activePlaygroundEp.state !== 'warm' ? (
+                {activePlaygroundEp.state === 'draining' ||
+                activePlaygroundEp.state === 'stopping' ? (
+                  <Button variant="secondary" size="sm" disabled>
+                    <MoonStars className="h-3.5 w-3.5" />
+                    {activePlaygroundEp.state === 'draining'
+                      ? locale === 'zh'
+                        ? '排空释放中…'
+                        : 'Draining…'
+                      : locale === 'zh'
+                        ? '正在释放…'
+                        : 'Stopping…'}
+                  </Button>
+                ) : activePlaygroundEp.state !== 'warm' ? (
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={busyId === activePlaygroundEp.id}
+                    disabled={
+                      busyId === activePlaygroundEp.id ||
+                      activePlaygroundEp.state === 'warming'
+                    }
                     onClick={() => void handleWake(activePlaygroundEp)}
                   >
                     <Play className="h-3.5 w-3.5 text-brand" />
@@ -1769,18 +1794,30 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               <Button
                 variant="primary"
                 data-testid="playground-send-btn"
-                disabled={testing}
+                disabled={
+                  testing ||
+                  activePlaygroundEp.state === 'draining' ||
+                  activePlaygroundEp.state === 'stopping'
+                }
                 onClick={() => void handleRunPlayground()}
                 className="w-full"
               >
                 <Play className="h-4 w-4" />
-                {testing
+                {activePlaygroundEp.state === 'draining'
                   ? locale === 'zh'
-                    ? '正在发送请求（如处于休眠将自动拉起）…'
-                    : 'Sending (auto-waking if sleeping)…'
-                  : locale === 'zh'
-                    ? '发一条测试请求'
-                    : 'Send Test Request'}
+                    ? '端点正在排空释放 GPU，请稍后再试…'
+                    : 'Endpoint draining GPU; retry shortly…'
+                  : activePlaygroundEp.state === 'stopping'
+                    ? locale === 'zh'
+                      ? '端点正在停止释放…'
+                      : 'Endpoint stopping…'
+                    : testing
+                      ? locale === 'zh'
+                        ? '正在发送请求（如处于休眠将自动拉起）…'
+                        : 'Sending (auto-waking if sleeping)…'
+                      : locale === 'zh'
+                        ? '发一条测试请求'
+                        : 'Send Test Request'}
               </Button>
 
               {testError && (

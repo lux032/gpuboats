@@ -249,6 +249,8 @@ def create_app(
             templates.reload()
 
             artifact_store = build_artifact_store(cfg)
+            # Encrypt any legacy plaintext job env_vars from pre-P2-14 databases into Vault
+            await storage.migrate_legacy_plaintext_job_envs(vault)
             webhooks = WebhookDispatcher(cfg, storage, vault)
             endpoints = EndpointManager(
                 cfg,

@@ -27,16 +27,14 @@ export class GpuBoatsClient {
   }
 
   private async postJson<T>(path: string, body: unknown): Promise<T> {
-    const deadline = Date.now() + this.maxRetryMs;
-    let firstAttempt = true;
+    const hasBudget = this.maxRetryMs > 0;
+    const deadline = hasBudget ? performance.now() + this.maxRetryMs : Number.POSITIVE_INFINITY;
     while (true) {
-      const remainingBefore = deadline - Date.now();
-      if (!firstAttempt && remainingBefore <= 0) {
+      const remainingBefore = hasBudget ? deadline - performance.now() : 180_000;
+      if (hasBudget && remainingBefore <= 0) {
         throw new Error('GPU.Boats endpoint retry deadline exceeded');
       }
-      firstAttempt = false;
-      const reqTimeoutMs =
-        this.maxRetryMs > 0 ? Math.max(100, remainingBefore) : 180_000;
+      const reqTimeoutMs = hasBudget ? Math.max(1, Math.floor(remainingBefore)) : 180_000;
       const resp = await fetch(`${this.baseUrl}${path}`, {
         method: 'POST',
         headers: {
@@ -57,15 +55,15 @@ export class GpuBoatsClient {
         } catch {
           errCode = '';
         }
-        const remaining = deadline - Date.now();
-        if (RETRYABLE_503_CODES.has(errCode) && remaining > 0) {
+        const remaining = deadline - performance.now();
+        if (hasBudget && RETRYABLE_503_CODES.has(errCode) && remaining > 0) {
           const retryHdr = resp.headers.get('retry-after');
           const parsedRetry = retryHdr !== null ? Number(retryHdr) : 5;
           const waitSec = Number.isFinite(parsedRetry) && parsedRetry >= 0 ? parsedRetry : 5;
           const sleepMs = Math.min(Math.max(1000, waitSec * 1000), remaining);
           if (sleepMs > 0) {
             await new Promise((r) => setTimeout(r, sleepMs));
-            if (Date.now() < deadline) {
+            if (performance.now() < deadline) {
               continue;
             }
           }

@@ -75,13 +75,15 @@ class StreamSanitizerPump:
                     retained_raw = raw_text[safe_cut:].encode("utf-8", errors="replace")
                     self._buf = bytearray(retained_raw) + utf8_tail
                     if len(self._buf) >= self._max_line_buffer:
-                        # Retained raw token still fills buffer -> fail-closed discard until \n
+                        # Retained raw token still fills buffer -> preserve PEM state & fail closed
+                        self._sanitizer.observe_discarded_line_prefix(raw_text[safe_cut:])
                         emitted.append("[LONG_LINE_TRUNCATED]\n")
                         self._buf.clear()
                         self._discarding_long_line = True
                         break
                 else:
-                    # Unbroken secret/PEM/token spans entire buffer -> discard fail-closed
+                    # Unbroken secret/PEM/token spans entire buffer -> preserve PEM state & discard
+                    self._sanitizer.observe_discarded_line_prefix(raw_text)
                     emitted.append("[LONG_LINE_TRUNCATED]\n")
                     self._buf.clear()
                     self._discarding_long_line = True

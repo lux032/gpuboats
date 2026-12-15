@@ -46,6 +46,7 @@ from gpu_boats.models import (
     ErrorResponse,
     EstimateFitRequest,
     EstimateFitResponse,
+    JobCancelResponse,
     JobRecord,
     ModelEndpointRecord,
     ModelPresetInfo,
@@ -584,12 +585,30 @@ def require_job_or_owner_action(
     return Depends(_dep)
 
 
+_DYNAMIC_MAP_FIELDS = frozenset({"params", "env_vars", "credentials", "headers"})
+
+
+def _sanitize_error_loc(raw_loc: Any) -> list[str | int]:
+    """Truncate dynamic dict keys under params/env_vars/credentials to prevent echo."""
+    out: list[str | int] = []
+    for item in raw_loc or ():
+        s = str(item)
+        out.append(item if isinstance(item, int) else s)
+        if s in _DYNAMIC_MAP_FIELDS:
+            break
+    return out
+
+
 def _format_safe_validation_error(exc: Exception) -> str:
     """Format validation errors with field names and types only (never echo input)."""
     if isinstance(exc, (ValidationError, RequestValidationError)):
         parts: list[str] = []
         for err in exc.errors():
-            loc_items = [str(item) for item in err.get("loc", ()) if str(item) != "body"]
+            loc_items = [
+                str(item)
+                for item in _sanitize_error_loc(err.get("loc", ()))
+                if str(item) != "body"
+            ]
             field = ".".join(loc_items) or "payload"
             err_type = str(err.get("type", "invalid"))
             parts.append(f"{field} ({err_type})")
@@ -606,7 +625,7 @@ async def request_validation_error_handler(
     safe_details = []
     for err in exc.errors():
         err_type = str(err.get("type", "invalid"))
-        loc = list(err.get("loc", ()))
+        loc = _sanitize_error_loc(err.get("loc", ()))
         # Never reflect custom validator messages verbatim in case a future validator interpolates
         # untrusted or secret input; expose only field location and error type (P2-05).
         safe_msg = (
@@ -1173,7 +1192,9 @@ async def get_job(
     return await services.get_job(job_id, principal=auth)
 
 
-@router.post("/api/v1/jobs/{job_id}/cancel", response_model=JobRecord)
+@router.post(
+    "/api/v1/jobs/{job_id}/cancel", response_model=JobRecord | JobCancelResponse
+)
 async def cancel_job(
     job_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
@@ -1183,8 +1204,15 @@ async def cancel_job(
             api_key_scope="jobs:write", member_session_scope="templates:run"
         ),
     ],
-) -> JobRecord:
-    return await services.cancel_job(job_id, principal=auth)
+) -> JobRecord | JobCancelResponse:
+    job = await services.cancel_job(job_id, principal=auth)
+    if not auth.has_scope("jobs:read"):
+        return JobCancelResponse(
+            id=job.id,
+            status=job.status,
+            runtime_cleanup_state=job.runtime_cleanup_state,
+        )
+    return job
 
 
 @router.get("/api/v1/jobs/{job_id}/logs")

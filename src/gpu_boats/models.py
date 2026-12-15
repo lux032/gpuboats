@@ -101,6 +101,14 @@ class JobRecord(BaseModel):
     finished_at: int | None = None
 
 
+class JobCancelResponse(BaseModel):
+    """Minimal cancel response for jobs:write-only callers lacking jobs:read (P1-02)."""
+
+    id: str
+    status: JobStatus
+    runtime_cleanup_state: CleanupState
+
+
 class RuntimeRecord(BaseModel):
     id: str
     account_id: str

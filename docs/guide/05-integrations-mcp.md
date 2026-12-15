@@ -14,7 +14,7 @@ GPU.Boats 将“网页控制台登录态（Cookie + CSRF + ALTCHA）”与“程
 | :--- | :--- | :--- |
 | `endpoints:invoke` | 调用已发布模型端点的 `/embeddings`、`/rerank`、`/chat/completions` | 外部网站、RAG 服务、Dify、独立站后端 |
 | `jobs:read` | 查看任务状态、脱敏日志与下载输出产物 | 只读监控看板、外部状态查询 |
-| `jobs:write` | 提交原始自定义 Python 脚本或取消工作区任务（**注意**：原始脚本与普通 `env_vars` 会持久化存储在 SQLite 中，请勿通过普通 `env_vars` 传递第三方敏感密钥） | 受信任 CI/CD 流水线 |
+| `jobs:write` | 提交原始自定义 Python 脚本或取消工作区任务（**安全边界说明**：`env_vars` 会使用 AES-256-GCM 独立加密存入 Vault 并在任务结束/取消后销毁，不在 SQLite 落盘明文，但远端执行脚本本身仍会读取这些环境变量；原始脚本正文会持久化存储在 SQLite 中，请勿在脚本正文内硬编码密钥；仅拥有 `jobs:write` 而无 `jobs:read` 的密钥在取消任务时仅返回最小三字段 `{id, status, runtime_cleanup_state}`） | 受信任 CI/CD 流水线 |
 | `templates:run` | 上传声明数据文件并按预设模板运行任务（不能提交自定义脚本，也不能越权取消他人任务） | 批处理数据管道、MCP 自动化调度 |
 | `endpoints:manage` | 创建/删除/手动唤醒/手动休眠模型端点 | 运维脚本 |
 | `webhooks:manage` | 创建/测试/删除 Webhook 订阅 | 自动化通知编排 |

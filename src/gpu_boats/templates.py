@@ -38,7 +38,12 @@ class LoadedTemplate:
         try:
             jsonschema.validate(instance=params, schema=self.info.parameters_schema)
         except jsonschema.ValidationError as exc:
-            raise TemplateValidationError(f"Invalid template parameters: {exc.message}") from exc
+            # Never echo raw user parameter values from exc.message (P2-05)
+            path_str = ".".join(str(p) for p in exc.absolute_path) or "params"
+            rule = str(exc.validator or "schema")
+            raise TemplateValidationError(
+                f"Invalid template parameter at '{path_str}' ({rule})"
+            ) from exc
         return params
 
     def estimate_cu(self, accelerator: str, timeout_seconds: int, max_cu_budget: float) -> float:

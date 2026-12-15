@@ -23,7 +23,7 @@ from gpu_boats.models import (
 from gpu_boats.object_store import ArtifactObjectStore, LocalArtifactStore
 from gpu_boats.providers.base import ComputeProvider
 from gpu_boats.providers.registry import ProviderRegistry
-from gpu_boats.security import CredentialVault, safe_resolve_under
+from gpu_boats.security import CredentialVault, LogSanitizer, safe_resolve_under
 from gpu_boats.storage import LeaseLostError, Storage, now_ms
 from gpu_boats.webhooks import WebhookDispatcher
 
@@ -124,9 +124,8 @@ class Scheduler:
                 now_mono = time.monotonic()
                 if now_mono - self._last_auth_prune_monotonic >= 300.0:
                     await self.storage.prune_auth_tables()
-                    # 2-phase safe pruning: only delete DB row AFTER object deletion succeeds
-                    # and NEVER delete staged uploads referenced by active jobs (R-07).
-                    candidates = await self.storage.list_expired_unreferenced_staged_uploads()
+                    # Atomic 'deleting' claim eliminates check-vs-delete race (R-07 P1-B).
+                    candidates = await self.storage.claim_expired_unreferenced_staged_uploads()
                     deleted_ids: list[str] = []
                     for uid, rel_path in candidates:
                         try:
@@ -136,6 +135,7 @@ class Scheduler:
                             logger.debug("Deferred pruning expired staged upload %s", rel_path)
                     if deleted_ids:
                         await self.storage.delete_staged_uploads_by_ids(deleted_ids)
+                    await self._sweep_orphan_env_vault_refs()
                     self._last_auth_prune_monotonic = now_mono
             except asyncio.CancelledError:
                 raise
@@ -217,26 +217,6 @@ class Scheduler:
         script_content = str(job.payload.get("script_content", ""))
         env_vault_ref = job.payload.get("env_vault_ref")
         env_vars = {str(k): str(v) for k, v in dict(job.payload.get("env_vars", {})).items()}
-        if isinstance(env_vault_ref, str) and env_vault_ref and self.vault is not None:
-            try:
-                loaded_env = self.vault.load_account_secret_json(
-                    env_vault_ref, JOB_ENV_VAULT_NAMESPACE
-                )
-                env_vars.update({str(k): str(v) for k, v in loaded_env.items()})
-            except Exception as exc:
-                logger.warning("Failed to decrypt job env vault ref for %s: %s", job.id, exc)
-                await self.storage.fenced_transition(
-                    job.id,
-                    worker_id=self.settings.worker_id,
-                    lease_epoch=job.lease_epoch,
-                    expected_statuses=(JobStatus.PROVISIONING,),
-                    new_status=JobStatus.FAILED,
-                    runtime_cleanup_state=CleanupState.RELEASED,
-                    error_code="JOB_ENV_VAULT_ERROR",
-                    error_message="Encrypted job environment variables could not be decrypted",
-                    actual_cu=0.0,
-                )
-                return
 
         rt_id: str | None = None
         endpoint_id: str | None = None
@@ -246,6 +226,24 @@ class Scheduler:
         requeued_for_kill_switch = False
 
         try:
+            # Decrypt job env_vars INSIDE lifecycle try/finally so errors cleanly stop heartbeat,
+            # pop _cancel_events, delete vault ref, handle cancel race, and emit webhook (N-07).
+            if isinstance(env_vault_ref, str) and env_vault_ref:
+                if self.vault is None:
+                    error_code = "JOB_ENV_VAULT_ERROR"
+                    error_message = "Credential vault unavailable for encrypted job env_vars"
+                    return
+                try:
+                    loaded_env = self.vault.load_account_secret_json(
+                        env_vault_ref, JOB_ENV_VAULT_NAMESPACE
+                    )
+                    env_vars.update({str(k): str(v) for k, v in loaded_env.items()})
+                except Exception as exc:
+                    logger.warning("Failed to decrypt job env vault ref for %s: %s", job.id, exc)
+                    error_code = "JOB_ENV_VAULT_ERROR"
+                    error_message = "Encrypted job environment variables could not be decrypted"
+                    return
+
             # Double-check global GPU kill switch right before provisioning any remote GPU (P1-04)
             if self.settings.gpu_kill_switch and accelerator != "CPU":
                 requeued_for_kill_switch = await self.storage.requeue_job_for_kill_switch(
@@ -285,6 +283,11 @@ class Scheduler:
                     lease_epoch=job.lease_epoch,
                 )
             except LeaseLostError:
+                # Durably record late-returned provider_runtime_id WITHOUT activating runtime so
+                # even if subsequent stop/crash fails, reconciler knows exact remote ID (R-06 P1-B).
+                if rt_id is not None and endpoint_id is not None:
+                    with contextlib.suppress(Exception):
+                        await self.storage.record_late_provider_runtime_id(rt_id, endpoint_id)
                 # Distinguish cooperative stop/cancel while create_runtime() was in flight
                 # (worker STILL holds lease) from genuine lease expiration (R-06).
                 cur_j = await self.storage.get_job(job.id)
@@ -486,19 +489,27 @@ class Scheduler:
         finally:
             try:
                 if not lease_lost.is_set() and not requeued_for_kill_switch:
-                    # Keep heartbeat alive during cleanup so reconciler does not race us
-                    cleanup_state = await self._bounded_cleanup(
-                        account_id=job.account_id,
-                        job_id=job.id,
-                        rt_id=rt_id,
-                        attempt_token=attempt_token,
-                        endpoint_id=endpoint_id,
-                    )
+                    if rt_id is None and endpoint_id is None:
+                        # Failed before write_ahead_runtime / create_runtime was ever attempted:
+                        # no remote GPU was allocated, so do not freeze the account (N-07 / G-09).
+                        cleanup_state = CleanupState.NONE
+                    else:
+                        # Keep heartbeat alive during cleanup so reconciler does not race us
+                        cleanup_state = await self._bounded_cleanup(
+                            account_id=job.account_id,
+                            job_id=job.id,
+                            rt_id=rt_id,
+                            attempt_token=attempt_token,
+                            endpoint_id=endpoint_id,
+                        )
                     cur_after = await self.storage.get_job(job.id)
                     if cur_after is not None and cur_after.status == JobStatus.CANCEL_REQUESTED:
                         final_status = JobStatus.CANCELLED
 
-                    if cleanup_state != CleanupState.RELEASED:
+                    if (
+                        (rt_id is not None or endpoint_id is not None)
+                        and cleanup_state != CleanupState.RELEASED
+                    ):
                         await self.storage.update_account_status(
                             job.account_id,
                             status=AccountStatus.FROZEN,
@@ -520,21 +531,24 @@ class Scheduler:
                         )
 
                     # Compute UNCAPPED actual consumed CU for started/allocated jobs (R-02).
-                    # Unreleased/unknown runtimes preserve at least estimated_cu until reconciled.
+                    # Pre-provisioning failure bills 0.0; unreleased preserves estimated_cu.
                     actual_cu: float | None = None
-                    if rt_id is not None or job.started_at is not None:
-                        try:
-                            rate = get_cu_rate_per_hour(accelerator)
-                        except ValueError:
-                            rate = 0.0
-                        start_ts = job.started_at or job.created_at
-                        elapsed_s = max(1.0, (now_ms() - start_ts) / 1000.0)
-                        raw_spent = rate * (elapsed_s / 3600.0)
-                        min_spent = rate * (1.0 / 3600.0)
-                        spent = max(raw_spent, min_spent)
-                        if cleanup_state != CleanupState.RELEASED:
-                            spent = max(spent, job.estimated_cu)
-                        actual_cu = round(spent, 6)
+                    if rt_id is None and endpoint_id is None:
+                        actual_cu = 0.0
+                    elif rt_id is not None or job.started_at is not None:
+                        actual_cu = self._compute_elapsed_cu(
+                            accelerator=accelerator,
+                            start_ts=job.started_at or job.created_at,
+                            estimated_cu=job.estimated_cu,
+                            cleanup_state=cleanup_state,
+                        )
+
+                    # Sanitize error_message against task env secrets before persisting (P2-14)
+                    if error_message is not None:
+                        env_secrets = [v for v in env_vars.values() if len(v) >= 6]
+                        error_message = LogSanitizer(env_secrets).sanitize_line(error_message)[
+                            :500
+                        ]
 
                     transitioned = await self.storage.fenced_transition(
                         job.id,
@@ -696,13 +710,130 @@ class Scheduler:
             # Always clean up local plaintext staging (e.g. Kaggle) even on provider errors (R-11)
             await _cleanup_local()
 
+    @staticmethod
+    def _compute_elapsed_cu(
+        *,
+        accelerator: str,
+        start_ts: int,
+        estimated_cu: float,
+        cleanup_state: CleanupState,
+    ) -> float:
+        """Compute uncapped wall-clock CU; preserve at least estimated_cu while unconfirmed."""
+        try:
+            rate = get_cu_rate_per_hour(accelerator)
+        except ValueError:
+            rate = 0.0
+        elapsed_s = max(1.0, (now_ms() - start_ts) / 1000.0)
+        raw_spent = rate * (elapsed_s / 3600.0)
+        min_spent = rate * (1.0 / 3600.0)
+        spent = max(raw_spent, min_spent)
+        if cleanup_state != CleanupState.RELEASED:
+            spent = max(spent, estimated_cu)
+        return round(spent, 6)
+
+    def _delete_job_env_vault_ref(self, job: JobRecord) -> None:
+        if self.vault is None:
+            return
+        env_ref = job.payload.get("env_vault_ref")
+        if isinstance(env_ref, str) and env_ref:
+            with contextlib.suppress(Exception):
+                self.vault.delete_account_secret_json(env_ref, JOB_ENV_VAULT_NAMESPACE)
+
+    async def _sweep_orphan_env_vault_refs(self) -> int:
+        """Remove orphan job_env vault files unreferenced by any active job (P2-14)."""
+        if self.vault is None:
+            return 0
+        active_refs = await self.storage.list_active_env_vault_refs()
+        vault_dir = self.vault.vault_dir
+        cutoff = time.time() - 300.0
+
+        def _scan_and_delete() -> int:
+            if not vault_dir.exists():
+                return 0
+            suffix = f".{JOB_ENV_VAULT_NAMESPACE}.enc"
+            removed = 0
+            for path in list(vault_dir.iterdir()):
+                if not path.name.endswith(suffix):
+                    continue
+                ref_id = path.name[: -len(suffix)]
+                if ref_id in active_refs:
+                    continue
+                try:
+                    if path.stat().st_mtime > cutoff:
+                        continue
+                except OSError:
+                    continue
+                with contextlib.suppress(Exception):
+                    assert self.vault is not None
+                    self.vault.delete_account_secret_json(ref_id, JOB_ENV_VAULT_NAMESPACE)
+                    removed += 1
+            return removed
+
+        return await asyncio.to_thread(_scan_and_delete)
+
+    async def _reconcile_unconfirmed_runtimes(self) -> list[str]:
+        """Independently track & release UNKNOWN/STOPPING runtimes post-terminal Job (R-03)."""
+        current_mode = self._current_provider_mode()
+        unconfirmed = await self.storage.find_unconfirmed_runtimes(provider_mode=current_mode)
+        resolved_rt_ids: list[str] = []
+        for rt in unconfirmed:
+            try:
+                prov = await self._provider_for_account(rt.account_id)
+                remote_sessions = await prov.list_sessions(rt.account_id)
+            except Exception as exc:
+                logger.debug(
+                    "Deferred unconfirmed runtime check for %s: %s", rt.id, type(exc).__name__
+                )
+                continue
+            proven = [
+                s
+                for s in remote_sessions
+                if (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
+                or s.local_name == rt.attempt_token
+            ]
+            target_ep_id: str | None = None
+            if proven:
+                target_ep_id = proven[0].endpoint_id
+                await self.storage.record_late_provider_runtime_id(rt.id, target_ep_id)
+            elif rt.provider_runtime_id is not None:
+                target_ep_id = rt.provider_runtime_id
+            else:
+                # Creation outcome unknown and still not observed remotely: stay UNKNOWN fail-closed
+                continue
+
+            cleanup_state = await self._bounded_cleanup(
+                account_id=rt.account_id,
+                job_id=rt.job_id or rt.id,
+                rt_id=rt.id,
+                attempt_token=rt.attempt_token,
+                endpoint_id=target_ep_id,
+            )
+            if cleanup_state == CleanupState.RELEASED:
+                resolved_rt_ids.append(rt.id)
+                if rt.job_id is not None:
+                    job = await self.storage.get_job(rt.job_id)
+                    settled_cu = (
+                        self._compute_elapsed_cu(
+                            accelerator=rt.accelerator,
+                            start_ts=job.started_at or job.created_at,
+                            estimated_cu=job.estimated_cu,
+                            cleanup_state=CleanupState.RELEASED,
+                        )
+                        if job is not None
+                        else None
+                    )
+                    await self.storage.mark_job_cleanup_released(rt.job_id, actual_cu=settled_cu)
+        return resolved_rt_ids
+
     async def reconcile_once(self, *, startup: bool = False) -> list[str]:
-        """Atomically CAS expired leases before inspecting/stopping proven-ownership runtimes."""
+        """Atomically CAS expired leases & reconcile unconfirmed runtimes in current mode."""
         reconciled_ids: list[str] = []
         if self.endpoints is not None:
             await self.endpoints.reap_stale_endpoints(include_warming=startup)
         reconciler_id = f"reconciler-{self.settings.worker_id}"
-        expired = await self.storage.find_expired_in_flight_jobs()
+        current_mode = self._current_provider_mode()
+        # Filter expired in-flight jobs strictly by current provider_mode (R-05 P1-B)
+        expired = await self.storage.find_expired_in_flight_jobs(provider_mode=current_mode)
         for job in expired:
             new_epoch = await self.storage.claim_expired_job_for_reconcile(
                 job.id,
@@ -713,8 +844,10 @@ class Scheduler:
             if new_epoch is None:
                 continue
 
+            job_accel = str(job.payload.get("accelerator", "CPU"))
             rt = await self.storage.get_runtime(job.runtime_id) if job.runtime_id else None
             if rt is None:
+                self._delete_job_env_vault_ref(job)
                 await self.storage.mark_job_reconciled(
                     job.id,
                     reconciler_id=reconciler_id,
@@ -723,17 +856,19 @@ class Scheduler:
                     cleanup_state=CleanupState.RELEASED,
                     error_code="LEASE_EXPIRED_NO_RUNTIME",
                     error_message="Worker lease expired before runtime creation",
+                    actual_cu=0.0,
                 )
                 reconciled_ids.append(job.id)
                 continue
 
-            if rt.provider_mode != self._current_provider_mode():
+            if rt.provider_mode != current_mode:
                 await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
                 await self.storage.update_account_status(
                     job.account_id,
                     status=AccountStatus.FROZEN,
                     frozen_provider_mode=rt.provider_mode,
                 )
+                self._delete_job_env_vault_ref(job)
                 await self.storage.mark_job_reconciled(
                     job.id,
                     reconciler_id=reconciler_id,
@@ -743,7 +878,13 @@ class Scheduler:
                     error_code="CROSS_MODE_RECONCILE_BLOCKED",
                     error_message=(
                         f"Refusing to verify '{rt.provider_mode}' runtime while running "
-                        f"in '{self._current_provider_mode()}' mode; account frozen"
+                        f"in '{current_mode}' mode; account frozen"
+                    ),
+                    actual_cu=self._compute_elapsed_cu(
+                        accelerator=job_accel,
+                        start_ts=job.started_at or job.created_at,
+                        estimated_cu=job.estimated_cu,
+                        cleanup_state=CleanupState.CLEANUP_UNKNOWN,
                     ),
                 )
                 reconciled_ids.append(job.id)
@@ -753,11 +894,13 @@ class Scheduler:
                 prov = await self._provider_for_account(job.account_id)
                 remote_sessions = await prov.list_sessions(job.account_id)
             except Exception:
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
                 await self.storage.update_account_status(
                     job.account_id,
                     status=AccountStatus.FROZEN,
-                    frozen_provider_mode=self._current_provider_mode(),
+                    frozen_provider_mode=current_mode,
                 )
+                self._delete_job_env_vault_ref(job)
                 await self.storage.mark_job_reconciled(
                     job.id,
                     reconciler_id=reconciler_id,
@@ -766,6 +909,12 @@ class Scheduler:
                     cleanup_state=CleanupState.CLEANUP_UNKNOWN,
                     error_code="RECONCILE_PROVIDER_ERROR",
                     error_message="Unable to inspect remote sessions; account frozen",
+                    actual_cu=self._compute_elapsed_cu(
+                        accelerator=job_accel,
+                        start_ts=job.started_at or job.created_at,
+                        estimated_cu=job.estimated_cu,
+                        cleanup_state=CleanupState.CLEANUP_UNKNOWN,
+                    ),
                 )
                 reconciled_ids.append(job.id)
                 continue
@@ -779,6 +928,7 @@ class Scheduler:
             untracked = [s for s in remote_sessions if s.local_name is None]
 
             if proven:
+                await self.storage.record_late_provider_runtime_id(rt.id, proven[0].endpoint_id)
                 cleanup_state = await self._bounded_cleanup(
                     account_id=job.account_id,
                     job_id=job.id,
@@ -790,8 +940,9 @@ class Scheduler:
                     await self.storage.update_account_status(
                         job.account_id,
                         status=AccountStatus.FROZEN,
-                        frozen_provider_mode=self._current_provider_mode(),
+                        frozen_provider_mode=current_mode,
                     )
+                self._delete_job_env_vault_ref(job)
                 await self.storage.mark_job_reconciled(
                     job.id,
                     reconciler_id=reconciler_id,
@@ -800,6 +951,12 @@ class Scheduler:
                     cleanup_state=cleanup_state,
                     error_code="LEASE_EXPIRED_RECONCILED",
                     error_message="Worker crashed; proven runtime reconciled",
+                    actual_cu=self._compute_elapsed_cu(
+                        accelerator=job_accel,
+                        start_ts=job.started_at or job.created_at,
+                        estimated_cu=job.estimated_cu,
+                        cleanup_state=cleanup_state,
+                    ),
                 )
             elif rt.provider_runtime_id is None:
                 # In-flight creation could still materialize remotely after lease expiry;
@@ -808,7 +965,7 @@ class Scheduler:
                 await self.storage.update_account_status(
                     job.account_id,
                     status=AccountStatus.FROZEN,
-                    frozen_provider_mode=self._current_provider_mode(),
+                    frozen_provider_mode=current_mode,
                 )
                 err_code = (
                     "AMBIGUOUS_REMOTE_OWNERSHIP"
@@ -822,6 +979,7 @@ class Scheduler:
                     else "Worker lease expired during runtime creation; in-flight provisioning "
                     "outcome unconfirmed; account frozen for safety"
                 )
+                self._delete_job_env_vault_ref(job)
                 await self.storage.mark_job_reconciled(
                     job.id,
                     reconciler_id=reconciler_id,
@@ -830,6 +988,12 @@ class Scheduler:
                     cleanup_state=CleanupState.CLEANUP_UNKNOWN,
                     error_code=err_code,
                     error_message=err_msg,
+                    actual_cu=self._compute_elapsed_cu(
+                        accelerator=job_accel,
+                        start_ts=job.started_at or job.created_at,
+                        estimated_cu=job.estimated_cu,
+                        cleanup_state=CleanupState.CLEANUP_UNKNOWN,
+                    ),
                 )
             else:
                 # Known provider_runtime_id not in single list_sessions: explicitly stop + verify
@@ -844,8 +1008,9 @@ class Scheduler:
                     await self.storage.update_account_status(
                         job.account_id,
                         status=AccountStatus.FROZEN,
-                        frozen_provider_mode=self._current_provider_mode(),
+                        frozen_provider_mode=current_mode,
                     )
+                self._delete_job_env_vault_ref(job)
                 await self.storage.mark_job_reconciled(
                     job.id,
                     reconciler_id=reconciler_id,
@@ -858,6 +1023,14 @@ class Scheduler:
                     error_message="Worker crashed; remote runtime stop confirmed"
                     if cleanup_state == CleanupState.RELEASED
                     else "Worker crashed; remote runtime release unconfirmed; account frozen",
+                    actual_cu=self._compute_elapsed_cu(
+                        accelerator=job_accel,
+                        start_ts=job.started_at or job.created_at,
+                        estimated_cu=job.estimated_cu,
+                        cleanup_state=cleanup_state,
+                    ),
                 )
             reconciled_ids.append(job.id)
+        # Independently pursue UNKNOWN/STOPPING runtimes whose jobs are already terminal (R-03)
+        await self._reconcile_unconfirmed_runtimes()
         return reconciled_ids

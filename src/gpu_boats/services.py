@@ -1440,26 +1440,40 @@ class ControlPlaneServices:
                 status_code=502,
             )
         active_rts = await self.storage.list_runtimes(active_only=True)
+        unconfirmed_rts: list[str] = []
         for rt in active_rts:
-            if rt.account_id == account_id and rt.provider_mode != current_mode:
+            if rt.account_id != account_id:
+                continue
+            if rt.provider_mode != current_mode:
                 raise ServiceError(
                     "CROSS_MODE_UNFREEZE_BLOCKED",
                     f"Account '{account_id}' has unreleased '{rt.provider_mode}' runtime "
                     f"'{rt.id}'; refusing to unfreeze in '{current_mode}' mode",
                     status_code=502,
                 )
+            if rt.state in (RuntimeState.UNKNOWN, RuntimeState.STOPPING, RuntimeState.ORPHAN):
+                unconfirmed_rts.append(rt.id)
+        unconfirmed_eps: list[str] = []
         for ep in await self.storage.list_endpoints():
-            if (
-                ep.account_id == account_id
-                and (ep.provider_runtime_id or ep.session_name)
-                and ep.provider_mode != current_mode
-            ):
+            if ep.account_id != account_id or not (ep.provider_runtime_id or ep.session_name):
+                continue
+            if ep.provider_mode != current_mode:
                 raise ServiceError(
                     "CROSS_MODE_UNFREEZE_BLOCKED",
                     f"Account '{account_id}' has unreleased '{ep.provider_mode}' endpoint "
                     f"'{ep.id}'; refusing to unfreeze in '{current_mode}' mode",
                     status_code=502,
                 )
+            if ep.state in ("error", "stopping"):
+                unconfirmed_eps.append(ep.id)
+        if unconfirmed_rts or unconfirmed_eps:
+            raise ServiceError(
+                "UNCONFIRMED_RUNTIMES_PENDING",
+                f"Account '{account_id}' still has unconfirmed release tracking "
+                f"(runtimes={len(unconfirmed_rts)}, endpoints={len(unconfirmed_eps)}); "
+                "reconcile/confirm remote release before unfreezing",
+                status_code=409,
+            )
         prov = self._resolve_provider(acc.provider)
         if not prov.capabilities().supports_session_list:
             raise ServiceError(
@@ -1726,29 +1740,41 @@ class ControlPlaneServices:
         except StagedUploadQuotaError as exc:
             raise ServiceError("UPLOAD_QUOTA_EXCEEDED", str(exc), status_code=413) from exc
 
-        wrote_object = False
+        put_task: asyncio.Task[tuple[int, str]] | None = None
         try:
+            put_task = asyncio.create_task(self.artifact_store.put_bytes(rel_path, data))
             try:
-                size_bytes, digest = await self.artifact_store.put_bytes(rel_path, data)
+                size_bytes, digest = await put_task
             except ValueError as exc:
                 raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
-            wrote_object = True
             return await self.storage.confirm_staged_upload(
                 up_id, size_bytes=size_bytes, sha256=digest
             )
         except BaseException:
-            # Clean up BOTH backing object and pending DB row even on CancelledError (R-08)
-            if wrote_object:
+            # Wait for any in-flight to_thread write to settle before deleting backing object so
+            # CancelledError mid-write never leaves an untracked orphan object (R-08 P1-B, G-10).
+            if put_task is not None and not put_task.done():
                 try:
-                    await asyncio.shield(self.artifact_store.delete(rel_path))
-                except BaseException as del_exc:
-                    logger.warning(
-                        "Failed to clean staged upload object %s: %r", rel_path, del_exc
-                    )
+                    await asyncio.shield(put_task)
+                except BaseException:
+                    logger.debug("In-flight upload task aborted for %s", rel_path)
+            object_deleted = False
             try:
-                await asyncio.shield(self.storage.delete_staged_upload(up_id))
+                await asyncio.shield(self.artifact_store.delete(rel_path))
+                object_deleted = True
+            except BaseException as del_exc:
+                logger.warning(
+                    "Failed to clean staged upload object %s (retaining deleting row): %r",
+                    rel_path,
+                    del_exc,
+                )
+            try:
+                if object_deleted:
+                    await asyncio.shield(self.storage.delete_staged_upload(up_id))
+                else:
+                    await asyncio.shield(self.storage.mark_staged_upload_deleting(up_id))
             except BaseException as db_exc:
-                logger.warning("Failed to delete pending upload row %s: %r", up_id, db_exc)
+                logger.warning("Failed to reconcile pending upload row %s: %r", up_id, db_exc)
             raise
 
     async def upload_job_artifact(
@@ -2071,8 +2097,19 @@ class ControlPlaneServices:
                 self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
             raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
         except BaseException:
+            # Verify SQLite does NOT already contain a committed reference (e.g. post-commit
+            # cancellation or concurrent idempotent submit) before deleting Vault secret (N-06).
             if wrote_vault and env_vault_ref is not None and self.vault is not None:
-                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
+                try:
+                    still_referenced = await asyncio.shield(
+                        self.storage.has_job_referencing_env_vault(env_vault_ref)
+                    )
+                except BaseException:
+                    still_referenced = True
+                if not still_referenced:
+                    self.vault.delete_account_secret_json(
+                        env_vault_ref, JOB_ENV_VAULT_NAMESPACE
+                    )
             raise
 
         if not created:
@@ -2255,30 +2292,78 @@ class ControlPlaneServices:
                 f"'{current_mode}' mode",
                 status_code=502,
             )
-        # Unify manual stop with scheduler job cancellation & creation fencing (R-06)
+        if rt.state == RuntimeState.STOPPED:
+            return rt
+
+        # Unify manual stop with scheduler job cancellation & single release ownership (R-06/N-04)
         assoc_job: JobRecord | None = None
         if rt.job_id is not None:
             assoc_job = await self.storage.get_job(rt.job_id)
             await self.storage.request_cancel(rt.job_id)
             self.scheduler.notify_cancel(rt.job_id)
-        if rt.state == RuntimeState.CREATING and rt.provider_runtime_id is None:
-            # Transition to STOPPING so scheduler's bind_provider_runtime_id MUST fail with
-            # LeaseLostError and execute fail-closed cleanup if create_runtime() returns later.
-            await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPING)
-            lease_active = (
-                assoc_job is not None
-                and assoc_job.status in (JobStatus.PROVISIONING, JobStatus.CANCEL_REQUESTED)
-                and assoc_job.lease_expires_at is not None
-                and assoc_job.lease_expires_at > now_ms()
-            )
-            if lease_active:
-                updated_pending = await self.storage.get_runtime(runtime_id)
-                assert updated_pending is not None
-                return updated_pending
+
+        active_job_statuses = (
+            JobStatus.PROVISIONING,
+            JobStatus.UPLOADING,
+            JobStatus.RUNNING,
+            JobStatus.DOWNLOADING,
+            JobStatus.STOPPING,
+            JobStatus.CANCEL_REQUESTED,
+        )
+        lease_active = (
+            assoc_job is not None
+            and assoc_job.status in active_job_statuses
+            and assoc_job.lease_expires_at is not None
+            and assoc_job.lease_expires_at > now_ms()
+        )
+        if lease_active:
+            # Single release owner: while the scheduler worker holds an active lease, NEVER
+            # issue a racing provider stop_runtime or return premature 'stopped' on repeated
+            # stop requests (N-04, R-06 P1-A/C). Record stopping intent idempotently.
+            if rt.state in (RuntimeState.CREATING, RuntimeState.ACTIVE):
+                await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPING)
+            updated_pending = await self.storage.get_runtime(runtime_id)
+            assert updated_pending is not None
+            return updated_pending
 
         acc = await self.storage.get_account(rt.account_id)
         prov = self._resolve_provider(acc.provider if acc is not None else "colab")
-        target = rt.provider_runtime_id or rt.attempt_token
+
+        # Fail closed when creation outcome is unknown (no provider_runtime_id & no active lease):
+        # never mark 'stopped' solely because list_sessions() returned empty (R-03/R-06).
+        if rt.provider_runtime_id is None:
+            if not prov.capabilities().supports_session_list:
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                raise ServiceError(
+                    "RUNTIME_RELEASE_UNCONFIRMED",
+                    f"Creation outcome unknown for '{rt.attempt_token}' and provider cannot list",
+                    status_code=502,
+                    retryable=True,
+                )
+            try:
+                sessions = await prov.list_sessions(rt.account_id)
+            except Exception as exc:
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                raise ServiceError(
+                    "RUNTIME_RELEASE_UNCONFIRMED",
+                    f"Unable to inspect remote sessions for '{rt.attempt_token}': {exc}",
+                    status_code=502,
+                    retryable=True,
+                ) from exc
+            matched = [s for s in sessions if s.local_name == rt.attempt_token]
+            if not matched:
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                raise ServiceError(
+                    "RUNTIME_RELEASE_UNCONFIRMED",
+                    f"Creation outcome unknown; session '{rt.attempt_token}' not observed remotely",
+                    status_code=502,
+                    retryable=True,
+                )
+            target = matched[0].endpoint_id
+            await self.storage.record_late_provider_runtime_id(rt.id, target)
+        else:
+            target = rt.provider_runtime_id
+
         try:
             res = await prov.stop_runtime(rt.account_id, target, job_id=rt.job_id)
         except Exception as exc:

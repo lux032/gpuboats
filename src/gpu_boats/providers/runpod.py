@@ -141,7 +141,9 @@ def ensure_runpod_ssh_keypair(raw: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def validate_runpod_credentials(raw: dict[str, Any]) -> RunPodConfig:
+def validate_runpod_credentials(
+    raw: dict[str, Any], *, require_ssh_keypair: bool = True
+) -> RunPodConfig:
     """Validate RunPod credentials, enforce allowlisted HTTPS endpoint and optional SSH params."""
     api_key = str(raw.get("api_key", "")).strip()
     endpoint_url = str(raw.get("endpoint_url", DEFAULT_RUNPOD_ENDPOINT)).strip()
@@ -174,10 +176,11 @@ def validate_runpod_credentials(raw: dict[str, Any]) -> RunPodConfig:
         or not ssh_public_key.startswith(_SSH_PUBKEY_PREFIXES)
     ):
         raise ValueError("RunPod ssh_public_key must be a single-line OpenSSH public key")
-    if ssh_private_key_pem is not None and ssh_public_key is not None:
-        _verify_ssh_keypair_match(ssh_private_key_pem, ssh_public_key)
-    elif ssh_private_key_pem is not None:
-        _derive_openssh_pubkey(ssh_private_key_pem)
+    if require_ssh_keypair:
+        if ssh_private_key_pem is not None and ssh_public_key is not None:
+            _verify_ssh_keypair_match(ssh_private_key_pem, ssh_public_key)
+        elif ssh_private_key_pem is not None:
+            _derive_openssh_pubkey(ssh_private_key_pem)
 
     ssh_user = str(raw.get("ssh_user", "root")).strip()
     if not _SAFE_USER_RE.match(ssh_user):
@@ -294,9 +297,11 @@ class RunPodProvider:
             accelerators=tuple(RUNPOD_GPU_TYPE_IDS.keys()),
         )
 
-    def _load_config(self, account_id: str) -> RunPodConfig:
+    def _load_config(
+        self, account_id: str, *, require_ssh_keypair: bool = True
+    ) -> RunPodConfig:
         raw = self.vault.load_account_secret_json(account_id, "runpod")
-        return validate_runpod_credentials(raw)
+        return validate_runpod_credentials(raw, require_ssh_keypair=require_ssh_keypair)
 
     async def _graphql(
         self,
@@ -304,7 +309,9 @@ class RunPodProvider:
         query: str,
         variables: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        cfg = self._load_config(account_id)
+        # Management GraphQL (whoami/list_sessions/stop_runtime) must NOT fail on historical
+        # mismatched SSH keypair config so billed Pods can always be inspected & stopped (N-08).
+        cfg = self._load_config(account_id, require_ssh_keypair=False)
         sanitizer = LogSanitizer([cfg.api_key])
         headers = {
             "Authorization": f"Bearer {cfg.api_key}",
@@ -448,6 +455,7 @@ class RunPodProvider:
         job_id: str | None = None,
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
+        extra_secrets: list[str] | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         if not cfg.ssh_private_key_pem:
@@ -467,7 +475,8 @@ class RunPodProvider:
             cancel_event=cancel_event,
         )
         rem_timeout = max(1, int(deadline - time.monotonic()))
-        sanitizer = LogSanitizer([cfg.api_key, cfg.ssh_private_key_pem])
+        secrets_list = [cfg.api_key, cfg.ssh_private_key_pem, *(extra_secrets or [])]
+        sanitizer = LogSanitizer(secrets_list)
         secret_files: dict[str, bytes] = {"id_key": cfg.ssh_private_key_pem.encode("utf-8")}
         if cfg.ssh_known_hosts is not None:
             secret_files["known_hosts"] = (cfg.ssh_known_hosts + "\n").encode("utf-8")
@@ -757,6 +766,7 @@ class RunPodProvider:
             job_id=job_id,
             timeout_seconds=max(1, int(deadline - time.monotonic())),
             cancel_event=cancel_event,
+            extra_secrets=[v for v in (env_vars or {}).values() if len(v) >= 6],
         )
 
     async def download(

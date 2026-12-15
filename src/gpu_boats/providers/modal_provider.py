@@ -453,15 +453,15 @@ class ModalProvider:
 
         raw_out = str(data.get("stdout") or "")
         raw_err = str(data.get("stderr") or "")
-        out_san = LogSanitizer([cfg.token_id, cfg.token_secret])
-        err_san = LogSanitizer([cfg.token_id, cfg.token_secret])
+        env_secrets = [v for v in clean_env.values() if len(v) >= 6]
+        all_secrets = [cfg.token_id, cfg.token_secret, *env_secrets]
+        out_san = LogSanitizer(all_secrets)
+        err_san = LogSanitizer(all_secrets)
         out_text = "\n".join(out_san.sanitize_line(ln) for ln in raw_out.splitlines())
         err_text = "\n".join(err_san.sanitize_line(ln) for ln in raw_err.splitlines())
+        self._append_sanitized_job_log(job_id, raw_out, LogSanitizer(all_secrets))
         self._append_sanitized_job_log(
-            job_id, raw_out, LogSanitizer([cfg.token_id, cfg.token_secret])
-        )
-        self._append_sanitized_job_log(
-            job_id, raw_err, LogSanitizer([cfg.token_id, cfg.token_secret]), prefix="[stderr] "
+            job_id, raw_err, LogSanitizer(all_secrets), prefix="[stderr] "
         )
         return ExecResult(
             returncode=int(data.get("returncode", 1)),

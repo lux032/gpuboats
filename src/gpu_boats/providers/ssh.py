@@ -213,9 +213,10 @@ class SSHProvider:
         job_id: str | None = None,
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
+        extra_secrets: list[str] | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
-        sanitizer = LogSanitizer([cfg.private_key_pem])
+        sanitizer = LogSanitizer([cfg.private_key_pem, *(extra_secrets or [])])
         secret_files = {
             "id_key": cfg.private_key_pem.encode("utf-8"),
             "known_hosts": (cfg.known_hosts + "\n").encode("utf-8"),
@@ -392,6 +393,7 @@ class SSHProvider:
             job_id=job_id,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
+            extra_secrets=[v for v in (env_vars or {}).values() if len(v) >= 6],
         )
 
     async def download(

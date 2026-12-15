@@ -415,4 +415,5 @@ async def ssh_execute_script(
             job_id=job_id,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
+            extra_secrets=[v for v in (env_vars or {}).values() if len(v) >= 6],
         )

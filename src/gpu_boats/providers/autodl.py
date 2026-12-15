@@ -298,6 +298,7 @@ class AutoDLProvider:
         seen_uuids: set[str] = set()
         page_size = 50
         max_pages = 50
+        expected_total: int | None = None
         completed = False
         for page_index in range(1, max_pages + 1):
             data = await self._post_api(
@@ -318,15 +319,18 @@ class AutoDLProvider:
                 if not isinstance(item, dict):
                     raise RuntimeError("AutoDL instance list entry is not an object")
                 uid = str(item.get("uuid") or item.get("instance_uuid") or "").strip()
-                if uid:
-                    if uid not in seen_uuids:
-                        seen_uuids.add(uid)
-                        new_unique_on_page += 1
-                        all_items.append(item)
-                else:
-                    # Preserve entry so list_sessions can fail closed on non-terminal missing uuid
-                    all_items.append(item)
+                status = str(item.get("status") or "").lower()
+                if not uid:
+                    if status not in {"released", "deleted", "terminated"}:
+                        raise RuntimeError(
+                            f"AutoDL non-terminal instance (status={status!r}) missing uuid"
+                        )
+                    # Do NOT count malformed/unidentifiable terminal entries toward pagination total
+                    continue
+                if uid not in seen_uuids:
+                    seen_uuids.add(uid)
                     new_unique_on_page += 1
+                    all_items.append(item)
             total_raw = data.get("total")
             if total_raw is not None:
                 try:
@@ -335,22 +339,30 @@ class AutoDLProvider:
                     raise RuntimeError(
                         f"AutoDL instance list payload has non-integer 'total': {total_raw!r}"
                     ) from exc
-                if len(all_items) >= total_count:
+                if expected_total is None:
+                    expected_total = total_count
+                elif total_count != expected_total:
+                    raise RuntimeError(
+                        f"AutoDL instance list 'total' drifted across pages "
+                        f"({expected_total} -> {total_count})"
+                    )
+                if len(seen_uuids) >= total_count:
                     completed = True
                     break
                 if not page_items or new_unique_on_page == 0:
                     # Short/empty/duplicate-only page while total_count reports more -> fail closed
                     break
-            elif len(page_items) < page_size:
-                completed = True
-                break
-            elif new_unique_on_page == 0:
-                # Stalled duplicate pagination without total -> fail closed
-                break
+            else:
+                if page_items and new_unique_on_page == 0:
+                    # Stalled duplicate pagination without total -> fail closed BEFORE short-page
+                    break
+                if len(page_items) < page_size:
+                    completed = True
+                    break
         if not completed:
             raise RuntimeError(
                 f"AutoDL instance list pagination truncated after {page_index} page(s) "
-                f"({len(all_items)} unique items fetched)"
+                f"({len(seen_uuids)} unique items fetched)"
             )
         return all_items
 

@@ -1977,17 +1977,43 @@ export const App: React.FC = () => {
                                 <Button
                                   variant="danger"
                                   size="sm"
+                                  disabled={rt.state === 'stopping'}
                                   onClick={async () => {
                                     try {
-                                      await client.stopRuntime(rt.id);
-                                      notify('ok', `Stopped ${rt.attempt_token}`);
+                                      const updatedRt = await client.stopRuntime(rt.id);
+                                      if (updatedRt.state === 'stopped') {
+                                        notify(
+                                          'ok',
+                                          locale === 'zh'
+                                            ? `已确认释放 ${rt.attempt_token}`
+                                            : `Stopped ${rt.attempt_token}`
+                                        );
+                                      } else if (updatedRt.state === 'stopping') {
+                                        notify(
+                                          'ok',
+                                          locale === 'zh'
+                                            ? `已提交停止指令，等待远端确认释放 ${rt.attempt_token}`
+                                            : `Stop requested for ${rt.attempt_token}; awaiting confirmed release`
+                                        );
+                                      } else {
+                                        notify(
+                                          'danger',
+                                          locale === 'zh'
+                                            ? `远端释放尚未确认 (${updatedRt.state})：${rt.attempt_token}`
+                                            : `Release unconfirmed (${updatedRt.state}): ${rt.attempt_token}`
+                                        );
+                                      }
                                       await refreshAll();
                                     } catch (err) {
                                       notify('danger', String(err));
                                     }
                                   }}
                                 >
-                                  {t.actions.stop}
+                                  {rt.state === 'stopping'
+                                    ? locale === 'zh'
+                                      ? '停止中…'
+                                      : 'Stopping…'
+                                    : t.actions.stop}
                                 </Button>
                               )}
                             </div>

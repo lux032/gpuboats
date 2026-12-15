@@ -212,10 +212,20 @@ async def test_bug003_bug006_bug009_metering_stop_runtime_auth_and_offset_bound(
             deny_stop = await client.post(f"/api/v1/runtimes/{rt.id}/stop", headers=jw_h)
             assert deny_stop.status_code == 403
 
-            # Admin CAN stop it
+            # Admin CAN stop it: while worker holds active lease, transitions to stopping
+            # (single release owner, R-06/N-04); once lease expires, force-stops to stopped.
             ok_stop = await client.post(f"/api/v1/runtimes/{rt.id}/stop", headers=adm_h)
             assert ok_stop.status_code == 200
-            assert ok_stop.json()["state"] == RuntimeState.STOPPED.value
+            assert ok_stop.json()["state"] == RuntimeState.STOPPING.value
+            conn = app.state.services.storage._require_conn()
+            await conn.execute(
+                "UPDATE jobs SET lease_expires_at = ? WHERE id = ?",
+                (now_ms() - 60_000, job_id),
+            )
+            await conn.commit()
+            ok_stop2 = await client.post(f"/api/v1/runtimes/{rt.id}/stop", headers=adm_h)
+            assert ok_stop2.status_code == 200
+            assert ok_stop2.json()["state"] == RuntimeState.STOPPED.value
 
             # BUG-009: huge offset (>INT64_MAX) returns 422 validation error, NEVER 500
             r_ovf = await client.get("/api/v1/jobs?offset=9223372036854775808", headers=adm_h)
@@ -685,6 +695,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
         job_id: str | None = None,
         timeout_seconds: int = 300,
         cancel_event: asyncio.Event | None = None,
+        extra_secrets: Any = None,
     ) -> ExecResult:
         ssh_cmds.append(remote_cmd)
         return ExecResult(returncode=0, stdout="", stderr="")

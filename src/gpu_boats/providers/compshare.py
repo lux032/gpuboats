@@ -240,9 +240,10 @@ class CompShareProvider:
         cancel_event: asyncio.Event | None = None,
         capture_raw_stdout: bool = True,
         json_mode: bool = True,
+        extra_secrets: list[str] | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
-        sanitizer = LogSanitizer([cfg.public_key, cfg.private_key])
+        sanitizer = LogSanitizer([cfg.public_key, cfg.private_key, *(extra_secrets or [])])
         argv = (
             [self.compshare_bin, "--json", *args]
             if json_mode
@@ -537,6 +538,7 @@ class CompShareProvider:
             cancel_event=cancel_event,
             capture_raw_stdout=False,
             json_mode=False,
+            extra_secrets=[v for v in merged_env.values() if len(v) >= 6],
         )
 
     async def download(

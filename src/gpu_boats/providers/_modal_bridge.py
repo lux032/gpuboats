@@ -50,9 +50,10 @@ def _handle_list_sessions(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
 
     sessions: list[dict[str, Any]] = []
     for sb in modal.Sandbox.list(**kwargs):
-        sb_id = str(getattr(sb, "object_id", "") or "")
+        sb_id = str(getattr(sb, "object_id", "") or "").strip()
         if not sb_id:
-            continue
+            # Fail closed: never silently drop a Sandbox missing object_id (R-04 P1-A, G-13)
+            raise RuntimeError("Modal Sandbox.list() returned a sandbox without object_id")
         poll = None
         if hasattr(sb, "poll"):
             try:
@@ -219,53 +220,81 @@ def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
             sb.terminate(wait=True)
         raise SystemExit(143)
 
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    prev_sigterm = None
+    install_signal = threading.current_thread() is threading.main_thread()
+    if install_signal:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
 
-    sb.filesystem.make_directory(session_dir, create_parents=True)
-    sb.filesystem.make_directory(exec_dir, create_parents=True)
-    sb.filesystem.copy_from_local(local_script, remote_script)
     try:
-        proc = sb.exec(
-            python_bin,
-            "-u",
-            remote_script,
-            env=env_vars,
-            workdir=session_dir,
-            timeout=timeout,
-        )
-        out_chunks: list[str] = []
-        err_chunks: list[str] = []
-        out_state: dict[str, Any] = {"truncated": False, "error": None}
-        err_state: dict[str, Any] = {"truncated": False, "error": None}
-        t_out = threading.Thread(
-            target=_drain_stream, args=(proc.stdout, out_chunks, out_state), daemon=True
-        )
-        t_err = threading.Thread(
-            target=_drain_stream, args=(proc.stderr, err_chunks, err_state), daemon=True
-        )
-        t_out.start()
-        t_err.start()
-        rc = int(proc.wait())
-        t_out.join(timeout=5.0)
-        t_err.join(timeout=5.0)
-        if t_out.is_alive():
-            out_state["truncated"] = True
-            out_state["error"] = out_state["error"] or "stdout reader thread timed out after wait()"
-        if t_err.is_alive():
-            err_state["truncated"] = True
-            err_state["error"] = err_state["error"] or "stderr reader thread timed out after wait()"
+        sb.filesystem.make_directory(session_dir, create_parents=True)
+        sb.filesystem.make_directory(exec_dir, create_parents=True)
+        sb.filesystem.copy_from_local(local_script, remote_script)
+        try:
+            proc = sb.exec(
+                python_bin,
+                "-u",
+                remote_script,
+                env=env_vars,
+                workdir=session_dir,
+                timeout=timeout,
+            )
+            out_chunks: list[str] = []
+            err_chunks: list[str] = []
+            out_state: dict[str, Any] = {"truncated": False, "error": None}
+            err_state: dict[str, Any] = {"truncated": False, "error": None}
+            t_out = threading.Thread(
+                target=_drain_stream, args=(proc.stdout, out_chunks, out_state), daemon=True
+            )
+            t_err = threading.Thread(
+                target=_drain_stream, args=(proc.stderr, err_chunks, err_state), daemon=True
+            )
+            t_out.start()
+            t_err.start()
+            rc = int(proc.wait())
+            t_out.join(timeout=5.0)
+            t_err.join(timeout=5.0)
+            if t_out.is_alive():
+                out_state["truncated"] = True
+                out_state["error"] = (
+                    out_state["error"] or "stdout reader thread timed out after wait()"
+                )
+            if t_err.is_alive():
+                err_state["truncated"] = True
+                err_state["error"] = (
+                    err_state["error"] or "stderr reader thread timed out after wait()"
+                )
+        finally:
+            with contextlib.suppress(Exception):
+                sb.filesystem.remove(remote_script)
     finally:
-        with contextlib.suppress(Exception):
-            sb.filesystem.remove(remote_script)
+        if install_signal and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
     stdout_text = "".join(out_chunks)
     stderr_text = "".join(err_chunks)
     if out_state["truncated"]:
         stdout_text += "\n...[TRUNCATED BY GPU.BOATS MODAL BRIDGE]...\n"
     if err_state["truncated"]:
         stderr_text += "\n...[TRUNCATED BY GPU.BOATS MODAL BRIDGE]...\n"
-    stream_errors = [e for e in (out_state["error"], err_state["error"]) if e]
+    stream_errors = [
+        _truncate_to_json_bytes(str(e), 512)
+        for e in (out_state["error"], err_state["error"])
+        if e
+    ]
     if stream_errors:
-        stderr_text += f"\n[BRIDGE_STREAM_WARNING: {'; '.join(stream_errors)}]\n"
+        err_summary = "; ".join(stream_errors)
+        stderr_text += f"\n[BRIDGE_STREAM_ERROR: {err_summary}]\n"
+        # Reader crash/timeout means captured output is incomplete: return ok=False (§4.5)
+        return {
+            "ok": False,
+            "error": f"Stream reader failed: {err_summary}",
+            "returncode": rc if rc != 0 else 1,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "truncated": bool(out_state["truncated"] or err_state["truncated"]),
+            "stream_error": True,
+        }
     return {
         "ok": True,
         "returncode": rc,

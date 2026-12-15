@@ -127,46 +127,57 @@ class LogSanitizer:
     def max_extra_secret_len(self) -> int:
         return max((len(s) for s in self._extra), default=0)
 
+    def observe_discarded_line_prefix(self, raw_text: str) -> None:
+        """Preserve stateful PEM redaction when an oversized line is discarded (N-09)."""
+        if _PEM_BEGIN_RE.search(raw_text) and not _PEM_END_RE.search(raw_text):
+            self._in_pem_block = True
+        elif self._in_pem_block and _PEM_END_RE.search(raw_text):
+            self._in_pem_block = False
+
     def find_safe_raw_split(self, raw_text: str, proposed_cut: int) -> int:
-        """Return safe raw prefix cut <= proposed_cut without splitting any secret/regex (R-10)."""
+        """Return safe raw prefix cut <= proposed_cut via fixed-point guard (R-10, N-09)."""
         if self._in_pem_block or _PEM_BEGIN_RE.search(raw_text):
             return 0
         cut = min(max(0, proposed_cut), len(raw_text))
         if cut <= 0:
             return 0
-        # 1. Never cut inside any active regex secret match
-        for pat in _SECRET_PATTERNS:
-            for match in pat.finditer(raw_text):
-                if match.start() < cut <= match.end():
-                    cut = min(cut, match.start())
-        # 2. Never cut inside any known extra secret
-        for secret in self._extra:
-            s_len = len(secret)
-            search_start = max(0, cut - s_len)
-            search_end = min(len(raw_text), cut + s_len)
-            idx = raw_text.find(secret, search_start, search_end)
-            while idx != -1:
-                if idx < cut < idx + s_len:
-                    cut = min(cut, idx)
-                    break
-                idx = raw_text.find(secret, idx + 1, search_end)
-        # 3. Snap cut back to a whitespace boundary so we NEVER split inside an unbroken
-        #    token (JWT, API key, hex/base64 secret, URL). If the entire buffer is one
-        #    unbroken non-whitespace token, returns 0 -> fail-closed [LONG_LINE_TRUNCATED].
-        while cut > 0 and not raw_text[cut - 1].isspace():
-            cut -= 1
-        # 4. Never cut right after an introducing keyword prefix (e.g. 'Bearer ' or 'api_key=')
-        if cut > 0:
-            prefix_tail = raw_text[max(0, cut - 64) : cut]
-            m_tail = re.search(
-                r"(?i)(?:bearer\s+|(?:refresh_token|access_token|client_secret|cookie|api_key|"
-                r"private_key|x-worker-token|x-csrf-token|setup_token|admin_password|"
-                r"new_password|current_password|password)\s*[:=]\s*['\"]?|"
-                r"-----BEGIN[A-Z0-9 ]*)$",
-                prefix_tail,
-            )
-            if m_tail is not None:
-                cut -= len(prefix_tail) - m_tail.start()
+        # Fixed-point loop ensures whitespace snapping NEVER moves cut back inside a
+        # space-containing custom secret or regex match (N-09, G-12).
+        for _ in range(32):
+            prev = cut
+            # 1. Never cut inside any active regex secret match
+            for pat in _SECRET_PATTERNS:
+                for match in pat.finditer(raw_text):
+                    if match.start() < cut <= match.end():
+                        cut = min(cut, match.start())
+            # 2. Never cut inside any known extra secret (including space-containing ones)
+            for secret in self._extra:
+                s_len = len(secret)
+                search_start = max(0, cut - s_len)
+                search_end = min(len(raw_text), cut + s_len)
+                idx = raw_text.find(secret, search_start, search_end)
+                while idx != -1:
+                    if idx < cut < idx + s_len:
+                        cut = min(cut, idx)
+                        break
+                    idx = raw_text.find(secret, idx + 1, search_end)
+            # 3. Snap cut back to a whitespace boundary so we NEVER split an unbroken token
+            while cut > 0 and not raw_text[cut - 1].isspace():
+                cut -= 1
+            # 4. Never cut right after an introducing keyword prefix (e.g. 'Bearer ')
+            if cut > 0:
+                prefix_tail = raw_text[max(0, cut - 64) : cut]
+                m_tail = re.search(
+                    r"(?i)(?:bearer\s+|(?:refresh_token|access_token|client_secret|cookie|api_key|"
+                    r"private_key|x-worker-token|x-csrf-token|setup_token|admin_password|"
+                    r"new_password|current_password|password)\s*[:=]\s*['\"]?|"
+                    r"-----BEGIN[A-Z0-9 ]*)$",
+                    prefix_tail,
+                )
+                if m_tail is not None:
+                    cut -= len(prefix_tail) - m_tail.start()
+            if cut <= 0 or cut == prev:
+                break
         return max(0, cut)
 
 

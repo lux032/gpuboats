@@ -47,20 +47,47 @@ class GpuBoatsClient:
         """Placeholder close hook for context-manager symmetry."""
         return None
 
+    @staticmethod
+    def _read_body_with_deadline(resp: Any, deadline: float | None) -> bytes:
+        """Read full response body while strictly enforcing a monotonic wall-clock deadline."""
+        chunks: list[bytes] = []
+        raw_fp = getattr(resp, "fp", None)
+        raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+        while True:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("GPU.Boats response read exceeded total deadline")
+                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                    raw_sock.settimeout(rem)
+            try:
+                chunk = resp.read(65_536)
+            except TypeError:
+                chunk = resp.read()
+                if chunk:
+                    chunks.append(chunk)
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("GPU.Boats response read exceeded total deadline") from None
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("GPU.Boats response read exceeded total deadline")
+        return b"".join(chunks)
+
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        deadline = time.monotonic() + self.max_retry_seconds
-        first_attempt = True
+        has_budget = self.max_retry_seconds > 0
+        deadline: float | None = time.monotonic() + self.max_retry_seconds if has_budget else None
         while True:
-            remaining_before = deadline - time.monotonic()
-            if not first_attempt and remaining_before <= 0:
-                raise TimeoutError("GPU.Boats endpoint retry deadline exceeded")
-            req_timeout = (
-                self.timeout
-                if self.max_retry_seconds <= 0
-                else max(0.1, min(self.timeout, remaining_before))
-            )
-            first_attempt = False
+            if deadline is not None:
+                remaining_before = deadline - time.monotonic()
+                if remaining_before <= 0:
+                    raise TimeoutError("GPU.Boats endpoint retry deadline exceeded")
+                req_timeout = min(self.timeout, remaining_before)
+            else:
+                req_timeout = self.timeout
             req = request.Request(  # noqa: S310
                 f"{self.base_url}{path}",
                 data=body,
@@ -72,19 +99,26 @@ class GpuBoatsClient:
             )
             try:
                 with request.urlopen(req, timeout=req_timeout) as resp:  # noqa: S310
-                    return dict(json.loads(resp.read().decode("utf-8")))
+                    raw = self._read_body_with_deadline(resp, deadline)
+                    return dict(json.loads(raw.decode("utf-8")))
             except urlerror.HTTPError as exc:
                 if exc.code != 503:
                     raise
                 err_code = ""
                 try:
-                    raw_body = exc.read() if exc.fp is not None else b""
+                    raw_body = (
+                        self._read_body_with_deadline(exc, deadline) if exc.fp is not None else b""
+                    )
                     parsed_err = json.loads(raw_body.decode("utf-8", errors="replace"))
                     if isinstance(parsed_err, dict):
                         err_code = str(parsed_err.get("error_code") or "")
+                except TimeoutError:
+                    raise
                 except Exception:
                     err_code = ""
                 if err_code not in _RETRYABLE_503_CODES:
+                    raise
+                if deadline is None:
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
