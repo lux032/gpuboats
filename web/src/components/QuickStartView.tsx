@@ -1458,7 +1458,7 @@ export const RECIPES: RecipeCard[] = [
     category: 'rag',
     taskType: 'rerank',
     requiresInput: true,
-    expectedInputName: 'pairs.jsonl',
+    expectedInputName: 'input.jsonl',
     acceptedExtensions: ['.jsonl'],
     formatHintZh: 'UTF-8 JSONL，每行含 query 与 documents 字段用于批量重排',
     formatHintEn: 'UTF-8 JSONL with query and documents fields for batch reranking',
@@ -1476,7 +1476,7 @@ export const RECIPES: RecipeCard[] = [
     category: 'audio',
     taskType: 'audio',
     requiresInput: true,
-    expectedInputName: 'audio.mp3',
+    expectedInputName: 'input.mp3',
     acceptedExtensions: ['.mp3', '.wav', '.m4a', '.ogg', '.flac'],
     formatHintZh: '支持 .mp3 / .wav / .m4a / .ogg / .flac（单文件 ≤ 50 MB）',
     formatHintEn: 'Supports .mp3 / .wav / .m4a / .ogg / .flac (max 50 MB)',
@@ -1601,6 +1601,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   locale,
   connected,
   hasAdminScope,
+  isLoading,
+  isError,
   draft,
   draftRestored = false,
   onDraftChange,
@@ -1686,14 +1688,27 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const [estimating, setEstimating] = useState(false);
   const reqSeqRef = useRef(0);
 
+  const rotateIdempotencyKey = () => {
+    setIdempotencyKey(`qs-${crypto.randomUUID().slice(0, 12)}`);
+  };
+
   const accountId = draft.accountId;
-  const setAccountId = (v: string) => onDraftChange({ accountId: v });
+  const setAccountId = (v: string) => {
+    onDraftChange({ accountId: v });
+    rotateIdempotencyKey();
+  };
   const accelerator = draft.accelerator;
-  const setAccelerator = (v: string) => onDraftChange({ accelerator: v });
+  const setAccelerator = (v: string) => {
+    onDraftChange({ accelerator: v });
+    rotateIdempotencyKey();
+  };
   const acceleratorTouched = draft.acceleratorTouched;
   const setAcceleratorTouched = (v: boolean) => onDraftChange({ acceleratorTouched: v });
   const maxCu = draft.maxCu;
-  const setMaxCu = (v: number) => onDraftChange({ maxCu: v });
+  const setMaxCu = (v: number) => {
+    onDraftChange({ maxCu: v });
+    rotateIdempotencyKey();
+  };
   const [inputsByTemplate, setInputsByTemplate] = useState<Record<string, TemplateInputState>>({});
   const [uploadingFile, setUploadingFile] = useState(false);
   const [quickAccId, setQuickAccId] = useState('my-colab');
@@ -3213,7 +3228,14 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                         return;
                       }
                       setUploadingFile(true);
-                      updateCurrentInput({ filename: '', verifiedByUpload: false, error: null });
+                      // Clear previous artifactId immediately so a failed replacement upload
+                      // can never silently reuse the stale prior input file (Pi P2-4).
+                      updateCurrentInput({
+                        artifactId: '',
+                        filename: '',
+                        verifiedByUpload: false,
+                        error: null,
+                      });
                       try {
                         const art = await client.uploadStagedInput(f);
                         updateCurrentInput({
@@ -3290,8 +3312,25 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                 </div>
               )}
 
-              {/* Zero-account quick onboarding */}
-              {accounts.length === 0 && (
+              {/* Zero-account quick onboarding (respect loading & error states, Pi P2-5) */}
+              {isLoading && accounts.length === 0 ? (
+                <div className="rounded-xl border border-hairline bg-subtle/60 p-4 space-y-2 animate-pulse">
+                  <div className="h-4 w-48 rounded bg-hairline/70" />
+                  <div className="h-9 w-full rounded bg-hairline/50" />
+                </div>
+              ) : isError && accounts.length === 0 ? (
+                <div className="rounded-xl border border-danger/30 bg-danger-soft/60 p-4 flex items-center justify-between gap-3">
+                  <p className="text-sm text-danger leading-relaxed">
+                    {locale === 'zh'
+                      ? '算力平台列表加载失败，暂无法确认可用账号，请刷新重试。'
+                      : 'Failed to load compute platforms; unable to verify available accounts.'}
+                  </p>
+                  <Button variant="secondary" size="sm" onClick={() => void onRefresh()}>
+                    {locale === 'zh' ? '重试' : 'Retry'}
+                  </Button>
+                </div>
+              ) : (
+                accounts.length === 0 && (
                 <div className="rounded-xl border border-brand-border bg-brand-soft/60 p-4 space-y-2.5">
                   {!hasAdminScope ? (
                     <p className="text-sm text-secondary leading-relaxed">
@@ -3350,6 +3389,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                     </>
                   )}
                 </div>
+                )
               )}
 
               {justRegisteredColabId && (
@@ -3631,7 +3671,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
                           <div className="relative">
                             <select
                               value={moeEngine}
-                              onChange={(e) => setMoeEngine(e.target.value as 'strata' | 'magnitude')}
+                              onChange={(e) => {
+                                setMoeEngine(e.target.value as 'strata' | 'magnitude');
+                                rotateIdempotencyKey();
+                              }}
                               className="h-9 w-full appearance-none rounded-lg border border-hairline bg-surface pl-2.5 pr-7 font-mono text-sm text-ink focus:border-brand focus:outline-none cursor-pointer"
                             >
                               <option value="strata">Strata</option>

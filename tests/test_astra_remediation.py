@@ -1375,9 +1375,20 @@ def test_p2_15_p2_17_p2_18_p2_19_and_sdk_contract(
             )
         return _FakeResp()
 
-    monkeypatch.setattr(mod.request, "urlopen", _fake_urlopen)
+    class _FakeOpener:
+        def __init__(self, fn: Any) -> None:
+            self._fn = fn
+
+        def open(self, req: Any, timeout: float = 10.0) -> Any:
+            return self._fn(req, timeout=timeout)
+
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
-    with mod.GpuBoatsClient("https://gpu.example.com", "gb_key", max_retry_seconds=10.0) as gb:
+    with mod.GpuBoatsClient(
+        "https://gpu.example.com",
+        "gb_key",
+        max_retry_seconds=10.0,
+        opener=_FakeOpener(_fake_urlopen),
+    ) as gb:
         vecs = gb.embeddings("ep-1", ["hello"])
     assert calls["n"] == 2
     assert vecs == [[0.1, 0.2]]
@@ -1395,10 +1406,14 @@ def test_p2_15_p2_17_p2_18_p2_19_and_sdk_contract(
             io.BytesIO(b'{"error_code":"GPU_KILL_SWITCH_ACTIVE"}'),
         )
 
-    monkeypatch.setattr(mod.request, "urlopen", _fake_ks_urlopen)
     with (
         pytest.raises(urlerror.HTTPError),
-        mod.GpuBoatsClient("https://gpu.example.com", "gb_key", max_retry_seconds=30.0) as gb,
+        mod.GpuBoatsClient(
+            "https://gpu.example.com",
+            "gb_key",
+            max_retry_seconds=30.0,
+            opener=_FakeOpener(_fake_ks_urlopen),
+        ) as gb,
     ):
         gb.embeddings("ep-1", ["hello"])
     assert ks_calls["n"] == 1
@@ -2700,11 +2715,18 @@ async def test_p2_14_and_stage2_vault_env_modal_bytes_chunked_413_webhook_queue_
             )
         return _OkResp()
 
+    class _DeadlineOpener:
+        def open(self, req: Any, timeout: float = 120.0) -> _OkResp:
+            return _deadline_urlopen(req, timeout=timeout)
+
     monkeypatch.setattr(sdk_mod.time, "monotonic", _fake_monotonic)
     monkeypatch.setattr(sdk_mod.time, "sleep", _fake_sleep)
-    monkeypatch.setattr(sdk_mod.request, "urlopen", _deadline_urlopen)
     with sdk_mod.GpuBoatsClient(
-        "https://gpu.example.com", "gb_key", timeout=120.0, max_retry_seconds=10.0
+        "https://gpu.example.com",
+        "gb_key",
+        timeout=120.0,
+        max_retry_seconds=10.0,
+        opener=_DeadlineOpener(),
     ) as gb:
         out_vecs = gb.embeddings("ep-1", ["hi"])
     assert out_vecs == [[1.0]]
@@ -3631,12 +3653,20 @@ async def test_g12_g13_g14_stream_fixedpoint_modal_bridge_strict_sdk_cli_and_loc
             clk["t"] += 2.0  # Slow trickling chunk exceeds total 1.0s budget
             return b'{"partial":'
 
+    class _SlowOpener:
+        def open(self, _req: Any, timeout: float = 10.0) -> _SlowBodyResp:
+            return _SlowBodyResp()
+
     with monkeypatch.context() as mp:
         mp.setattr(sdk_mod.time, "monotonic", lambda: clk["t"])
-        mp.setattr(sdk_mod.request, "urlopen", lambda _req, timeout=10.0: _SlowBodyResp())
         with (
             pytest.raises(TimeoutError, match="deadline"),
-            sdk_mod.GpuBoatsClient("https://gpu.example.com", "gb_k", max_retry_seconds=1.0) as gb,
+            sdk_mod.GpuBoatsClient(
+                "https://gpu.example.com",
+                "gb_k",
+                max_retry_seconds=1.0,
+                opener=_SlowOpener(),
+            ) as gb,
         ):
             gb.embeddings("ep-1", ["hi"])
 

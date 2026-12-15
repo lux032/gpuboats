@@ -143,6 +143,7 @@ class _FaultyNonMockProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         return ExecResult(returncode=0, stdout="ok", stderr="")
 

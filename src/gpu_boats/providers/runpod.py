@@ -19,6 +19,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from gpu_boats.providers._exec import run_sanitized_subprocess
+from gpu_boats.providers._ssh_transport import (
+    build_stdin_env_runner_cmd,
+    enforce_local_file_max_bytes,
+    parse_remote_byte_size,
+    remote_file_size_check_cmd,
+)
 from gpu_boats.providers.base import (
     ExecResult,
     PreCreateValidationError,
@@ -473,6 +479,8 @@ class RunPodProvider:
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
         extra_secrets: list[str] | None = None,
+        stdin_bytes: bytes | None = None,
+        capture_raw_stdout: bool = False,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         if not cfg.ssh_private_key_pem:
@@ -531,6 +539,8 @@ class RunPodProvider:
                 job_id=job_id,
                 timeout_seconds=rem_timeout,
                 cancel_event=cancel_event,
+                stdin_bytes=stdin_bytes,
+                capture_raw_stdout=capture_raw_stdout,
             )
 
     async def whoami(self, account_id: str) -> WhoamiInfo:
@@ -606,6 +616,7 @@ class RunPodProvider:
             raise PreCreateValidationError(f"Unsupported RunPod accelerator: {accelerator}")
         try:
             cfg = self._load_config(account_id)
+            safe_session = _validate_session_name(session_name)
         except Exception as exc:
             raise PreCreateValidationError(str(exc)) from exc
         # Fail closed BEFORE creating any billed Pod if SSH execution keys are absent (P1-03/16)
@@ -632,7 +643,7 @@ class RunPodProvider:
             "volumeInGb": 20,
             "containerDiskInGb": 20,
             "gpuTypeId": gpu_type_id,
-            "name": session_name,
+            "name": safe_session,
             "imageName": cfg.default_image,
             "startSsh": True,
             "ports": "22/tcp",
@@ -725,6 +736,7 @@ class RunPodProvider:
                 str(paths["id_key"]),
                 "-P",
                 str(port),
+                "--",
                 str(local_path),
                 f"{cfg.ssh_user}@{_scp_host(ip)}:{target_remote}",
             ]
@@ -785,25 +797,11 @@ class RunPodProvider:
         pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         remote_script_abs = f"{session_dir}/{remote_script_rel}"
-        env_assignments: list[str] = [
-            f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
-            "PYTHONSAFEPATH=1",
-        ]
-        for k, v in (env_vars or {}).items():
-            if not _SAFE_ENV_KEY_RE.match(k):
-                raise ValueError(f"Unsafe environment variable key for RunPod execution: {k!r}")
-            if k in _BLOCKED_EXEC_ENV_KEYS:
-                continue
-            env_assignments.append(f"{k}={shlex.quote(v)}")
-        env_prefix = "env " + " ".join(env_assignments)
-        py_q = shlex.quote(cfg.python_bin)
-        sc_q = shlex.quote(remote_script_abs)
-        remote_cmd = (
-            f"cd {shlex.quote(session_dir)} && "
-            f"sh -c 'sc=\"$1\"; py=\"$2\"; shift 2; "
-            f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
-            f'else "$@" "$py" -u "$sc"; fi; '
-            f'rc=$?; rm -f -- "$sc"; exit $rc\' _ {sc_q} {py_q} {env_prefix}'
+        remote_cmd, env_stdin, secret_vals = build_stdin_env_runner_cmd(
+            session_dir=session_dir,
+            remote_script_abs=remote_script_abs,
+            python_bin=cfg.python_bin,
+            env_vars=env_vars,
         )
         return await self._run_pod_ssh(
             account_id,
@@ -812,7 +810,8 @@ class RunPodProvider:
             job_id=job_id,
             timeout_seconds=max(1, int(deadline - time.monotonic())),
             cancel_event=cancel_event,
-            extra_secrets=[v for v in (env_vars or {}).values() if len(v) >= 6],
+            extra_secrets=secret_vals,
+            stdin_bytes=env_stdin,
         )
 
     async def download(
@@ -823,6 +822,7 @@ class RunPodProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         if not cfg.ssh_private_key_pem:
@@ -838,6 +838,33 @@ class RunPodProvider:
         pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         src_remote = _map_remote_path(session_dir, remote_path)
+        if max_bytes is not None:
+            sz_res = await self._run_pod_ssh(
+                account_id,
+                pod_id,
+                remote_file_size_check_cmd(src_remote),
+                job_id=job_id,
+                timeout_seconds=30,
+                capture_raw_stdout=True,
+            )
+            if sz_res.returncode != 0:
+                return sz_res
+            remote_size = parse_remote_byte_size(sz_res.stdout)
+            if remote_size is None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"REMOTE_SIZE_CHECK_FAILED: unable to parse size for {remote_path}",
+                )
+            if remote_size > max_bytes:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: remote file ({remote_size} bytes) "
+                        f"exceeds max_bytes={max_bytes}"
+                    ),
+                )
         local_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         ip, port = await self._wait_for_pod_ssh(account_id, pod_id)
@@ -868,16 +895,30 @@ class RunPodProvider:
                 str(paths["id_key"]),
                 "-P",
                 str(port),
+                "--",
                 f"{cfg.ssh_user}@{_scp_host(ip)}:{src_remote}",
                 str(local_path),
             ]
-            return await run_sanitized_subprocess(
+            res = await run_sanitized_subprocess(
                 argv,
                 sanitizer=sanitizer,
                 log_dir=self.log_dir,
                 job_id=job_id,
                 timeout_seconds=180,
             )
+            oversized = await asyncio.to_thread(
+                enforce_local_file_max_bytes, local_path, max_bytes
+            )
+            if oversized is not None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: downloaded file ({oversized} bytes) "
+                        f"exceeds max_bytes={max_bytes}"
+                    ),
+                )
+            return res
 
     async def stop_runtime(
         self,

@@ -125,6 +125,6 @@ uv run --no-dev gpu-boats auth reset-password \
 | 直接请求容器 `8000` 端口认证接口报 `400 HTTPS_REQUIRED` | 绕过了 Caddy 反向代理直接走明文 HTTP | 生产环境请始终通过 Caddy 的 `https://` 入口访问；本地调试可经 `ssh -L` 访问 `127.0.0.1` |
 | 容器启动报 `ValidationError: cookie_secure` | `.env` 中误将 `GPU_BOATS_COOKIE_SECURE` 写成了 `true` | 改为合法枚举值 `always`、`auto` 或 `never` |
 | 唤醒第二个端点报 `503 ENDPOINT_CAPACITY_EXCEEDED` 或 `GLOBAL_ENDPOINT_CAPACITY_EXCEEDED` | 达到单账号（默认 `1`）或全局（默认 `2`）热态上限 | 先休眠其他热态端点，或按配额调大 `GPU_BOATS_MAX_WARM_ENDPOINTS_PER_ACCOUNT` / `GPU_BOATS_MAX_TOTAL_WARM_ENDPOINTS` |
-| 算力平台账号变成 `frozen` 无法派发新任务 | 上一次远端实例释放未获明确确认，触发防漏扣费保护 | 登录云厂商控制台确认无残留实例；若存在 `unknown` 运行时先由管理员经 `POST /api/v1/runtimes/<id>/acknowledge-stopped` 留痕核销，再执行 `gpu-boats accounts unfreeze <id>` |
+| 算力平台账号变成 `frozen` 无法派发新任务 | 上一次远端实例释放未获明确确认，触发防漏扣费保护 | 登录云厂商控制台确认无残留实例；若存在 `unknown` 运行时先由管理员经 `POST /api/v1/runtimes/<id>/acknowledge-stopped` 留痕核销，若存在 `error`/`stopping` 端点经 `POST /api/v1/endpoints/<id>/acknowledge-stopped` 留痕核销，再执行 `gpu-boats accounts unfreeze <id>` |
 | 升级后旧排队任务长期停在 `queued` 且不派发 | 旧版数据库历史任务被自动隔离为 `legacy_unknown` 防误派发付费 GPU | 管理员核实任务归属后调用 `POST /api/v1/jobs/<id>/confirm-mode?target_mode=live` 放行，或直接取消 |
 | Webhook 推送失败显示 `redirect_blocked` 或 `400` | 目标返回了 301/302 重定向，或命中了默认私网/云元数据 SSRF 拦截 | 配置直达的最终 HTTPS URL（不跳转）；内网回调需设 `GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=true` |

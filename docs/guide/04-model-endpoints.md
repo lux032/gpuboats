@@ -90,8 +90,10 @@ with GpuBoatsClient(
 2. **完整的每日 & 账号级滚动月度 CU 预算护栏 + 最大会话排空**：
    - 唤醒前原子预留：同时检查端点当日上限 `max_daily_cu` 与所属账号 30 天滚动月度上限 `max_monthly_cu`（统一汇总批处理与端点消耗），并在进入 `warming` 的同一事务内预留冷启动最低 2 分钟 CU（防止并发批任务与冷启动重复消耗同一余额）；超限时分别返回 `422 BUDGET_EXCEEDED` 或 `422 MONTHLY_BUDGET_EXCEEDED`，不会分配远端 GPU。
    - 墙钟计费与跨日完整记账：冷启动成功按 `max(2 分钟最低启动成本, 实际启动墙钟)` 结算（跨 UTC 午夜时当日上限按午夜后重置，账号 30 天月度账本保留完整墙钟区间）；热态期间严格按墙钟时长累加 CU（不对高频请求虚增最低费，也不把未执行请求写入账本）。到达 `max_session_seconds`、端点日上限或账号月度上限时，端点立即切换为 **`draining`** 拒绝新请求（返回 `503 ENDPOINT_DRAINING`），等待已有在途推理完成（或到达硬排空截止时间强制中止）后自动释放回 `0 CU`。
-3. **控制平面重启后的自愈回收**：
+3. **控制平面重启自愈、健康熔断与异常核销**：
    - 远端推理 Worker 使用受 `0600` 权限保护的随机 Token 认证（不硬编码进调用脚本）；如果控制平面容器发生重启导致内存 Token 丢失，下次唤醒或调用会自动以 Fail-Closed 方式先确认停止旧远端实例、再拉起全新实例，绝不重复计费。
+   - **健康熔断**：热态端点连续 3 次远端推理 Worker 异常（`ENDPOINT_UPLOAD_FAILED` / `ENDPOINT_INVOKE_FAILED` / `ENDPOINT_RESPONSE_MISSING`）后，系统自动切换至 `draining` 并触发休眠释放，防止崩溃后的无响应实例持续空转消耗 CU。
+   - **管理员核销逃生出口**：若唤醒期间因网络中断或停机导致端点停留在 `error`/`stopping` 且账号冻结，管理员在云厂商控制台确认远端无残留实例后，可调用 `POST /api/v1/endpoints/{id}/acknowledge-stopped`（二次远端核验通过后留痕归零回 `sleeping`），随后执行 `gpu-boats accounts unfreeze <account_id>` 解冻。
 4. **全局紧急熔断开关（`GPU_BOATS_GPU_KILL_SWITCH`）**：
    - 如遇异常流量需要瞬间禁止一切新 GPU 分配与端点唤醒，请在 `.env` 中设置：
      ```ini

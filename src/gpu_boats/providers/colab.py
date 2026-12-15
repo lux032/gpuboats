@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import os
 import re
+import secrets
 import shutil
 from pathlib import Path
 
 from gpu_boats.providers._exec import run_sanitized_subprocess
+from gpu_boats.providers._ssh_transport import enforce_local_file_max_bytes
 from gpu_boats.providers.base import (
     ExecResult,
     PreCreateValidationError,
@@ -41,6 +45,41 @@ _BLOCKED_EXEC_ENV_KEYS = frozenset(
         "PYTHONINSPECT",
     }
 )
+
+
+def _write_colab_env_wrapper(
+    run_root: Path, local_script: Path, clean_env: dict[str, str]
+) -> Path:
+    orig_src = local_script.read_text(encoding="utf-8")
+    run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(run_root, 0o700)
+    tmp_wrapper = run_root / f"colab-exec-{secrets.token_hex(8)}.py"
+    env_json = json.dumps(clean_env, ensure_ascii=False)
+    wrapper_src = (
+        "import json as _gb_json, os as _gb_os\n"
+        f"_gb_os.environ.update(_gb_json.loads({env_json!r}))\n"
+        "del _gb_json, _gb_os\n"
+        f"_gb_src = {orig_src!r}\n"
+        f"exec(compile(_gb_src, {local_script.name!r}, 'exec'), "
+        f"{{'__name__': '__main__', '__file__': {local_script.name!r}}})\n"
+    )
+    fd = os.open(tmp_wrapper, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fp:
+        fp.write(wrapper_src)
+    return tmp_wrapper
+
+
+def _wipe_colab_wrapper(tmp_wrapper: Path) -> None:
+    if not tmp_wrapper.exists():
+        return
+    with contextlib.suppress(OSError):
+        size = tmp_wrapper.stat().st_size
+        if size > 0:
+            with tmp_wrapper.open("r+b") as fp:
+                fp.write(b"\x00" * size)
+                fp.flush()
+    with contextlib.suppress(OSError):
+        tmp_wrapper.unlink(missing_ok=True)
 
 
 class ColabProviderError(RuntimeError):
@@ -186,32 +225,48 @@ class ColabProvider:
         timeout_seconds: int = 300,
         cancel_event: asyncio.Event | None = None,
     ) -> ExecResult:
-        args = [
-            "exec",
-            "--session",
-            session_name,
-            "--file",
-            str(local_script),
-            "--timeout",
-            str(float(timeout_seconds)),
-        ]
+        clean_env: dict[str, str] = {}
         secret_vals: list[str] = []
         for k, v in (env_vars or {}).items():
             if not _SAFE_ENV_KEY_RE.match(k):
                 raise ValueError(f"Unsafe environment variable key for Colab: {k!r}")
             if k in _BLOCKED_EXEC_ENV_KEYS:
                 continue
-            args.extend(["--env", f"{k}={v}"])
+            clean_env[k] = v
             if len(v) >= 6:
                 secret_vals.append(v)
-        return await self._run_cli(
-            account_id,
-            args,
-            job_id=job_id,
-            cmd_timeout=float(timeout_seconds + 30),
-            cancel_event=cancel_event,
-            extra_secrets=secret_vals,
-        )
+
+        # Avoid passing secret values via `--env K=V` in argv (/proc/<pid>/cmdline exposure,
+        # Pi P1-5): inject env_vars inside an ephemeral 0600 tmpfs wrapper script wiped on exit.
+        tmp_wrapper: Path | None = None
+        exec_file = local_script
+        try:
+            if clean_env:
+                tmp_wrapper = await asyncio.to_thread(
+                    _write_colab_env_wrapper, self.vault.run_root, local_script, clean_env
+                )
+                exec_file = tmp_wrapper
+
+            args = [
+                "exec",
+                "--session",
+                session_name,
+                "--file",
+                str(exec_file),
+                "--timeout",
+                str(float(timeout_seconds)),
+            ]
+            return await self._run_cli(
+                account_id,
+                args,
+                job_id=job_id,
+                cmd_timeout=float(timeout_seconds + 30),
+                cancel_event=cancel_event,
+                extra_secrets=secret_vals,
+            )
+        finally:
+            if tmp_wrapper is not None:
+                await asyncio.to_thread(_wipe_colab_wrapper, tmp_wrapper)
 
     async def download(
         self,
@@ -221,14 +276,26 @@ class ColabProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        return await self._run_cli(
+        res = await self._run_cli(
             account_id,
             ["download", "--session", session_name, remote_path, str(local_path)],
             job_id=job_id,
             cmd_timeout=120.0,
         )
+        oversized = await asyncio.to_thread(enforce_local_file_max_bytes, local_path, max_bytes)
+        if oversized is not None:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=(
+                    f"ARTIFACT_TOO_LARGE: downloaded file ({oversized} bytes) "
+                    f"exceeds max_bytes={max_bytes}"
+                ),
+            )
+        return res
 
     async def stop_runtime(
         self,

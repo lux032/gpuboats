@@ -382,6 +382,7 @@ class _SlowInvokeRemoteProvider(_FakeRemoteProvider):
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         payload = json.dumps(
             {
@@ -696,6 +697,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
         timeout_seconds: int = 300,
         cancel_event: asyncio.Event | None = None,
         extra_secrets: Any = None,
+        stdin_bytes: bytes | None = None,
     ) -> ExecResult:
         ssh_cmds.append(remote_cmd)
         return ExecResult(returncode=0, stdout="", stderr="")

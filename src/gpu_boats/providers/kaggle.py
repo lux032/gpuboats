@@ -483,8 +483,11 @@ class KaggleProvider:
         if acc_upper not in KAGGLE_ACCELERATOR_MAP:
             raise PreCreateValidationError(f"Unsupported Kaggle accelerator: {accelerator}")
 
-        cfg = self._load_config(account_id)
-        safe_session = validate_session_name(session_name)
+        try:
+            cfg = self._load_config(account_id)
+            safe_session = validate_session_name(session_name)
+        except Exception as exc:
+            raise PreCreateValidationError(str(exc)) from exc
         slug = self._make_slug(safe_session)
         kernel_ref = f"{cfg.username}/{slug}"
 
@@ -573,12 +576,12 @@ class KaggleProvider:
             gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
             tarfile.open(fileobj=gz, mode="w") as tf,
         ):
-                for p in files:
-                    total += p.stat().st_size
-                    if total > MAX_KAGGLE_INPUT_BYTES:
-                        raise ValueError("Kaggle input bundle exceeds 8 MB limit")
-                    rel = p.relative_to(inputs_dir).as_posix()
-                    tf.add(p, arcname=rel, recursive=False)
+            for p in files:
+                total += p.stat().st_size
+                if total > MAX_KAGGLE_INPUT_BYTES:
+                    raise ValueError("Kaggle input bundle exceeds 8 MB limit")
+                rel = p.relative_to(inputs_dir).as_posix()
+                tf.add(p, arcname=rel, recursive=False)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
     async def execute_script(
@@ -779,6 +782,7 @@ class KaggleProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         safe_session = validate_session_name(session_name)
         meta = self._session_meta.get((account_id, safe_session))
@@ -802,6 +806,21 @@ class KaggleProvider:
                 stdout="",
                 stderr=f"Kaggle output file not found: {remote_path}",
             )
+        effective_max = (
+            min(MAX_KAGGLE_OUTPUT_BYTES, max_bytes)
+            if max_bytes is not None
+            else MAX_KAGGLE_OUTPUT_BYTES
+        )
+        cand_size = candidate.stat().st_size
+        if cand_size > effective_max:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=(
+                    f"ARTIFACT_TOO_LARGE: Kaggle output ({cand_size} bytes) "
+                    f"exceeds max_bytes={effective_max}"
+                ),
+            )
         local_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         await asyncio.to_thread(shutil.copy2, candidate, local_path)
         return ExecResult(returncode=0, stdout=f"downloaded:{rel}", stderr="")
@@ -824,6 +843,38 @@ class KaggleProvider:
             else (session_or_endpoint if "/" in session_or_endpoint else "")
         )
         pushed = bool(meta["pushed"]) if meta is not None else bool(kernel_ref)
+
+        if meta is None and not kernel_ref:
+            # Post-restart/unknown metadata with bare session_name: verify absence remotely
+            # before claiming clean release (Pi P2-3).
+            try:
+                sessions = await self.list_sessions(account_id)
+            except Exception as exc:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"KAGGLE_STATUS_VERIFY_FAILED: {exc}",
+                )
+            slug_guess = ""
+            try:
+                slug_guess = self._make_slug(session_name)
+            except ValueError:
+                slug_guess = ""
+            owned_guess = self._extract_owned_session(slug_guess) if slug_guess else None
+            if any(
+                s.local_name == session_name
+                or (owned_guess is not None and s.local_name == owned_guess)
+                or (slug_guess and s.endpoint_id.lower().endswith(f"/{slug_guess}"))
+                for s in sessions
+            ):
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"KAGGLE_KERNEL_STILL_ACTIVE: remote kernel for '{session_name}' "
+                        "is still running"
+                    ),
+                )
 
         if pushed and kernel_ref:
             st_res = await self._run_cli(

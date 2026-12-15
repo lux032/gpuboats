@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import re
 import secrets
 import shlex
@@ -20,6 +21,28 @@ _SAFE_ROOT_RE = re.compile(r"^/[a-zA-Z0-9._/-]{1,200}$")
 _SAFE_BIN_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,128}$")
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SAFE_HOST_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$")
+_SAFE_REMOTE_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,255}$")
+_STDIN_ENV_RUNNER_CODE = (
+    "import json, os, subprocess, sys; "
+    "sc, py, pg = sys.argv[1], sys.argv[2], sys.argv[3]; "
+    "pg and open(pg, 'w', encoding='utf-8').write(str(os.getpid()) + '\\n'); "
+    "env = dict(os.environ); "
+    "raw = sys.stdin.buffer.read(); "
+    "env.update({str(k): str(v) for k, v in json.loads(raw.decode('utf-8')).items()}) "
+    "if raw.strip() else None; "
+    "cmd = ([py, '-P', '-u', sc] "
+    "if subprocess.run([py, '-P', '-c', ''], stderr=subprocess.DEVNULL).returncode == 0 "
+    "else [py, '-u', sc]); "
+    "rc = 1\n"
+    "try:\n"
+    "    rc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL).returncode\n"
+    "finally:\n"
+    "    try:\n"
+    "        os.unlink(sc)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "sys.exit(rc)\n"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,9 +143,78 @@ def map_remote_path(
     parts = [p for p in rel.split("/") if p]
     if not parts or any(p in {".", ".."} for p in parts) or "\x00" in rel:
         raise ValueError(f"Invalid remote file path: {remote_path!r}")
+    if any(not _SAFE_REMOTE_SEG_RE.match(p) for p in parts):
+        raise ValueError(f"Unsafe characters in remote file path: {remote_path!r}")
     if not allow_exec_dir and parts[0] in {".gb_exec", ".pgids"}:
         raise ValueError(f"Reserved internal directory in remote path: {remote_path!r}")
     return f"{session_dir}/{'/'.join(parts)}"
+
+
+def remote_file_size_check_cmd(remote_abs_path: str) -> str:
+    """Return a POSIX-portable command that prints the byte size of remote_abs_path."""
+    return f"sh -c 'wc -c < \"$1\"' _ {shlex.quote(remote_abs_path)}"
+
+
+def parse_remote_byte_size(stdout: str) -> int | None:
+    """Parse integer byte count emitted by remote_file_size_check_cmd."""
+    tok = stdout.strip().split()
+    if not tok:
+        return None
+    try:
+        size = int(tok[-1])
+        return size if size >= 0 else None
+    except ValueError:
+        return None
+
+
+def enforce_local_file_max_bytes(local_path: Path, max_bytes: int | None) -> int | None:
+    """Sync helper: if local_path exceeds max_bytes, unlink it and return actual byte size."""
+    if max_bytes is None or not local_path.exists():
+        return None
+    actual = local_path.stat().st_size
+    if actual > max_bytes:
+        local_path.unlink(missing_ok=True)
+        return actual
+    return None
+
+
+def build_stdin_env_runner_cmd(
+    *,
+    session_dir: str,
+    remote_script_abs: str,
+    python_bin: str,
+    env_vars: dict[str, str] | None,
+    pgid_file: str | None = None,
+    use_setsid: bool = False,
+) -> tuple[str, bytes, list[str]]:
+    """Build remote execution command passing env_vars via stdin JSON, never argv (Pi P1-5)."""
+    payload_env: dict[str, str] = {}
+    secret_vals: list[str] = []
+    for k, v in (env_vars or {}).items():
+        if not _SAFE_ENV_KEY_RE.match(k):
+            raise ValueError(f"Invalid env_var key for remote execution: {k!r}")
+        if k in _BLOCKED_EXEC_ENV_KEYS:
+            continue
+        payload_env[k] = v
+        if len(v) >= 6:
+            secret_vals.append(v)
+    payload_env["GPUBOATS_WORKDIR"] = session_dir
+    payload_env["PYTHONSAFEPATH"] = "1"
+
+    stdin_bytes = json.dumps(payload_env, ensure_ascii=False).encode("utf-8")
+    py_q = shlex.quote(python_bin)
+    sc_q = shlex.quote(remote_script_abs)
+    pg_q = shlex.quote(pgid_file or "")
+    code_q = shlex.quote(_STDIN_ENV_RUNNER_CODE)
+    runner = f"{py_q} -c {code_q} {sc_q} {py_q} {pg_q}"
+    if use_setsid:
+        runner = f"setsid {runner}"
+    prefix = ""
+    if pgid_file:
+        pgid_dir = pgid_file.rsplit("/", 1)[0]
+        prefix = f"mkdir -p {shlex.quote(pgid_dir)} && chmod 700 {shlex.quote(pgid_dir)} && "
+    remote_cmd = f"{prefix}cd {shlex.quote(session_dir)} && {runner}"
+    return remote_cmd, stdin_bytes, secret_vals
 
 
 def format_scp_host(host: str) -> str:
@@ -298,6 +390,7 @@ async def scp_upload_file(
             return mk_res
         scp_argv = [
             *_build_scp_base_args(scp_bin, target, paths["id_key"], kh),
+            "--",
             str(local_path),
             f"{target.user}@{format_scp_host(target.host)}:{dest}",
         ]
@@ -320,12 +413,14 @@ async def scp_download_file(
     remote_path: str,
     local_path: Path,
     job_id: str,
+    ssh_bin: str = "ssh",
     scp_bin: str = "scp",
     sanitizer: LogSanitizer | None = None,
     timeout_seconds: int = 180,
     tofu_known_hosts: Path | None = None,
+    max_bytes: int | None = None,
 ) -> ExecResult:
-    """Download a file from inside session_dir to local_path."""
+    """Download a file from inside session_dir to local_path with pre-download size cap."""
     src = map_remote_path(session_dir, remote_path)
     local_path.parent.mkdir(parents=True, exist_ok=True)
     san = sanitizer or LogSanitizer([target.private_key_pem])
@@ -340,18 +435,61 @@ async def scp_download_file(
             if target.known_hosts is not None or tofu_known_hosts is None
             else tofu_known_hosts
         )
+        if max_bytes is not None:
+            size_argv = [
+                *_build_ssh_base_args(ssh_bin, target, paths["id_key"], kh),
+                remote_file_size_check_cmd(src),
+            ]
+            sz_res = await run_sanitized_subprocess(
+                size_argv,
+                sanitizer=san,
+                log_dir=log_dir,
+                job_id=job_id,
+                timeout_seconds=30,
+                capture_raw_stdout=True,
+            )
+            if sz_res.returncode != 0:
+                return sz_res
+            remote_size = parse_remote_byte_size(sz_res.stdout)
+            if remote_size is None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"REMOTE_SIZE_CHECK_FAILED: unable to parse size for {remote_path}",
+                )
+            if remote_size > max_bytes:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: remote file ({remote_size} bytes) "
+                        f"exceeds max_bytes={max_bytes}"
+                    ),
+                )
         scp_argv = [
             *_build_scp_base_args(scp_bin, target, paths["id_key"], kh),
+            "--",
             f"{target.user}@{format_scp_host(target.host)}:{src}",
             str(local_path),
         ]
-        return await run_sanitized_subprocess(
+        res = await run_sanitized_subprocess(
             scp_argv,
             sanitizer=san,
             log_dir=log_dir,
             job_id=job_id,
             timeout_seconds=timeout_seconds,
         )
+        oversized = await asyncio.to_thread(enforce_local_file_max_bytes, local_path, max_bytes)
+        if oversized is not None:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=(
+                    f"ARTIFACT_TOO_LARGE: downloaded file ({oversized} bytes) "
+                    f"exceeds max_bytes={max_bytes}"
+                ),
+            )
+        return res
 
 
 async def ssh_execute_script(
@@ -395,26 +533,11 @@ async def ssh_execute_script(
     if up_res.returncode != 0:
         return up_res
 
-    exports: list[str] = [
-        f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
-        "PYTHONSAFEPATH=1",
-    ]
-    if env_vars:
-        for k, v in env_vars.items():
-            if not _SAFE_ENV_KEY_RE.match(k):
-                raise ValueError(f"Invalid env_var key for SSH execution: {k!r}")
-            if k in _BLOCKED_EXEC_ENV_KEYS:
-                continue
-            exports.append(f"{k}={shlex.quote(v)}")
-    env_prefix = "env " + " ".join(exports)
-    py_q = shlex.quote(target.python_bin)
-    sc_q = shlex.quote(remote_script_abs)
-    remote_cmd = (
-        f"cd {shlex.quote(session_dir)} && "
-        f"sh -c 'sc=\"$1\"; py=\"$2\"; shift 2; "
-        f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
-        f'else "$@" "$py" -u "$sc"; fi; '
-        f'rc=$?; rm -f -- "$sc"; exit $rc\' _ {sc_q} {py_q} {env_prefix}'
+    remote_cmd, env_stdin, secret_vals = build_stdin_env_runner_cmd(
+        session_dir=session_dir,
+        remote_script_abs=remote_script_abs,
+        python_bin=target.python_bin,
+        env_vars=env_vars,
     )
     secret_files: dict[str, bytes] = {
         "id_key": target.private_key_pem.encode("utf-8"),
@@ -435,5 +558,6 @@ async def ssh_execute_script(
             job_id=job_id,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
-            extra_secrets=[v for v in (env_vars or {}).values() if len(v) >= 6],
+            stdin_bytes=env_stdin,
+            extra_secrets=secret_vals,
         )

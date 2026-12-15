@@ -119,6 +119,7 @@ class ComputeProvider(Protocol):
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult: ...
 
     async def stop_runtime(

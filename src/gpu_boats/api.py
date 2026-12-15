@@ -1440,6 +1440,19 @@ async def sleep_endpoint(
 
 
 @router.post(
+    "/api/v1/endpoints/{endpoint_id}/acknowledge-stopped",
+    response_model=ModelEndpointRecord,
+)
+async def acknowledge_endpoint_stopped(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("admin")],
+    note: Annotated[str, Query(min_length=4, max_length=300)] = "Verified absent in cloud console",
+) -> ModelEndpointRecord:
+    return await services.confirm_endpoint_stopped(endpoint_id, note=note, principal=auth)
+
+
+@router.post(
     "/api/v1/endpoints/{endpoint_id}/embeddings",
     response_model=EndpointEmbeddingsResponse,
 )

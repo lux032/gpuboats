@@ -309,11 +309,7 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
     if (body.error_code) {
       errorCode = body.error_code;
     }
-    if (body.message) {
-      message = body.error_code ? `${body.error_code}: ${body.message}` : body.message;
-    } else if (typeof body.detail === 'string') {
-      message = body.detail;
-    } else if (Array.isArray(body.detail) && body.detail.length > 0) {
+    if (Array.isArray(body.detail) && body.detail.length > 0) {
       for (const item of body.detail) {
         const loc = Array.isArray(item.loc)
           ? item.loc.filter((p) => p !== 'body').join('.')
@@ -321,6 +317,12 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
         const msg = item.msg ?? 'invalid value';
         fieldErrors.push(loc ? `${loc}: ${msg}` : msg);
       }
+    }
+    if (body.message) {
+      message = body.error_code ? `${body.error_code}: ${body.message}` : body.message;
+    } else if (typeof body.detail === 'string') {
+      message = body.detail;
+    } else if (fieldErrors.length > 0) {
       errorCode = errorCode ?? 'VALIDATION_ERROR';
       message = `参数校验失败：${fieldErrors.join('；')}`;
     }
@@ -380,7 +382,7 @@ export class ApiClient {
   private async rawFetch(
     path: string,
     init?: RequestInit,
-    opts?: { isMultipart?: boolean; networkErrorMessage?: string }
+    opts?: { isMultipart?: boolean; networkErrorMessage?: string; timeoutMs?: number }
   ): Promise<Response> {
     const method = (init?.method ?? 'GET').toUpperCase();
     const headers = new Headers(init?.headers);
@@ -392,6 +394,26 @@ export class ApiClient {
       headers.set('Content-Type', 'application/json');
     }
 
+    const timeoutMs = opts?.timeoutMs ?? 30_000;
+    const controller = new AbortController();
+    const externalSignal = init?.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    let timedOut = false;
+    const timer =
+      timeoutMs > 0
+        ? globalThis.setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : null;
+
     let resp: Response;
     try {
       resp = await fetch(path, {
@@ -399,14 +421,25 @@ export class ApiClient {
         method,
         headers,
         credentials: 'same-origin',
+        signal: controller.signal,
       });
     } catch (err) {
+      if (timedOut) {
+        throw new ApiError(`请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒未响应），请重试`, {
+          status: 0,
+          errorCode: 'REQUEST_TIMEOUT',
+          isNetworkError: true,
+        });
+      }
       throw new ApiError(
         err instanceof Error
           ? `${opts?.networkErrorMessage ?? '无法连接控制平面'}（${err.message}）`
           : opts?.networkErrorMessage ?? '无法连接控制平面，请检查服务是否运行',
         { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
       );
+    } finally {
+      if (timer !== null) globalThis.clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     }
     if (!resp.ok) {
       throw await parseErrorResponse(resp);
@@ -416,9 +449,10 @@ export class ApiClient {
 
   private async requestWithResponse<T>(
     path: string,
-    init?: RequestInit
+    init?: RequestInit,
+    opts?: { timeoutMs?: number }
   ): Promise<{ data: T; headers: Headers }> {
-    const resp = await this.rawFetch(path, init);
+    const resp = await this.rawFetch(path, init, opts);
     try {
       return { data: (await resp.json()) as T, headers: resp.headers };
     } catch {
@@ -429,8 +463,12 @@ export class ApiClient {
     }
   }
 
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const { data } = await this.requestWithResponse<T>(path, init);
+  private async request<T>(
+    path: string,
+    init?: RequestInit,
+    opts?: { timeoutMs?: number }
+  ): Promise<T> {
+    const { data } = await this.requestWithResponse<T>(path, init, opts);
     return data;
   }
 
@@ -676,7 +714,7 @@ export class ApiClient {
     const resp = await this.rawFetch(
       '/api/v1/uploads',
       { method: 'POST', body: form },
-      { isMultipart: true, networkErrorMessage: '上传失败' }
+      { isMultipart: true, networkErrorMessage: '上传失败', timeoutMs: 120_000 }
     );
     return (await resp.json()) as ArtifactRecord;
   }
@@ -685,7 +723,7 @@ export class ApiClient {
     const resp = await this.rawFetch(
       `/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`,
       { method: 'GET' },
-      { networkErrorMessage: '下载失败' }
+      { networkErrorMessage: '下载失败', timeoutMs: 180_000 }
     );
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
@@ -797,15 +835,30 @@ export class ApiClient {
   }
 
   wakeEndpoint(endpointId: string): Promise<ModelEndpointRecord> {
-    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/wake`, {
-      method: 'POST',
-    });
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/wake`,
+      { method: 'POST' },
+      { timeoutMs: 240_000 }
+    );
   }
 
   sleepEndpoint(endpointId: string): Promise<ModelEndpointRecord> {
-    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/sleep`, {
-      method: 'POST',
-    });
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/sleep`,
+      { method: 'POST' },
+      { timeoutMs: 120_000 }
+    );
+  }
+
+  acknowledgeEndpointStopped(
+    endpointId: string,
+    note = 'Verified absent in cloud console'
+  ): Promise<ModelEndpointRecord> {
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/acknowledge-stopped?note=${encodeURIComponent(note)}`,
+      { method: 'POST' },
+      { timeoutMs: 60_000 }
+    );
   }
 
   invokeEndpointEmbeddings(
@@ -817,10 +870,14 @@ export class ApiClient {
     data: Array<{ index: number; embedding: number[] }>;
     usage: Record<string, number>;
   }> {
-    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/embeddings`, {
-      method: 'POST',
-      body: JSON.stringify({ input, normalize: true, wait: true }),
-    });
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/embeddings`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ input, normalize: true, wait: true }),
+      },
+      { timeoutMs: 240_000 }
+    );
   }
 
   invokeEndpointRerank(
@@ -836,16 +893,20 @@ export class ApiClient {
       document?: { text: string } | null;
     }>;
   }> {
-    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/rerank`, {
-      method: 'POST',
-      body: JSON.stringify({
-        query,
-        documents,
-        top_n: topN,
-        return_documents: true,
-        wait: true,
-      }),
-    });
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/rerank`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          query,
+          documents,
+          top_n: topN,
+          return_documents: true,
+          wait: true,
+        }),
+      },
+      { timeoutMs: 240_000 }
+    );
   }
 
   invokeEndpointChat(
@@ -860,14 +921,18 @@ export class ApiClient {
     choices: Array<{ index: number; message: { role: string; content: string } }>;
     usage: Record<string, number>;
   }> {
-    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/chat/completions`, {
-      method: 'POST',
-      body: JSON.stringify({
-        messages: [{ role: 'user', content: prompt }],
-        max_tokens: maxTokens,
-        temperature: 0.7,
-        wait: true,
-      }),
-    });
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/chat/completions`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: prompt }],
+          max_tokens: maxTokens,
+          temperature: 0.7,
+          wait: true,
+        }),
+      },
+      { timeoutMs: 240_000 }
+    );
   }
 }

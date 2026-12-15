@@ -746,6 +746,7 @@ async def test_p2_b_scheduler_heartbeat_resilience_and_shutdown_interrupted(
                 local_path: Path,
                 *,
                 job_id: str,
+                max_bytes: int | None = None,
             ) -> ExecResult:
                 return ExecResult(returncode=0, stdout="", stderr="")
 

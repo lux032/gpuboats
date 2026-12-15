@@ -491,6 +491,27 @@ class ControlPlaneServices:
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc
 
+    async def confirm_endpoint_stopped(
+        self,
+        endpoint_id: str,
+        *,
+        note: str,
+        principal: AuthPrincipal | None = None,
+    ) -> ModelEndpointRecord:
+        """Admin-audited escape hatch for an endpoint stuck in error/stopping (Pi P1-1)."""
+        if principal is not None and not principal.has_scope("admin"):
+            raise ServiceError(
+                "FORBIDDEN",
+                "Manually acknowledging a stopped endpoint requires admin scope",
+                status_code=403,
+            )
+        try:
+            return await self._require_endpoints().acknowledge_stopped(
+                endpoint_id, note=note
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
     async def invoke_endpoint_embeddings(
         self, endpoint_id: str, req: EndpointEmbeddingsRequest
     ) -> EndpointEmbeddingsResponse:
@@ -982,6 +1003,11 @@ class ControlPlaneServices:
         pair_mem_key = f"{client_ip}:{norm_user}"
         since_unix = int(time.time()) - 900
 
+        # Read recent failure counts BEFORE entering the in-memory reservation lock
+        # so SQLite I/O never serializes concurrent login evaluations (Pi P2-4).
+        counts = await self.storage.count_recent_login_attempts(
+            [ip_key, user_key, pair_key], since_unix=since_unix
+        )
         # Atomic in-flight reservation + adaptive tier evaluation (P1-1)
         async with self._inflight_lock:
             cur_ip_inf = self._inflight_by_ip.get(client_ip, 0)
@@ -995,9 +1021,6 @@ class ControlPlaneServices:
                     retryable=True,
                     headers={"Retry-After": "5"},
                 )
-            counts = await self.storage.count_recent_login_attempts(
-                [ip_key, user_key, pair_key], since_unix=since_unix
-            )
             eff_ip = counts.get(ip_key, 0) + cur_ip_inf
             eff_user = counts.get(user_key, 0) + cur_user_inf
             eff_pair = counts.get(pair_key, 0) + cur_pair_inf
@@ -1318,11 +1341,18 @@ class ControlPlaneServices:
     ) -> str:
         """Strip raw credential values and quoted inputs from HTTP 422 validation errors (P2-04)."""
         secrets_list: list[str] = []
+        short_secrets: list[str] = []
         if isinstance(raw_creds, dict):
             for val in raw_creds.values():
-                if isinstance(val, str) and len(val) >= 4:
-                    secrets_list.append(val)
+                if isinstance(val, str):
+                    if len(val) >= 6:
+                        secrets_list.append(val)
+                    elif len(val) >= 4:
+                        short_secrets.append(val)
         msg = LogSanitizer(secrets_list).sanitize_line(str(exc))
+        for short_val in sorted(short_secrets, key=len, reverse=True):
+            if short_val in msg:
+                msg = msg.replace(short_val, "[REDACTED]")
         # Redact Python int()/float() literal echoes like "base 10: '...'"
         msg = re.sub(r"base 10:\s*'.*'", "base 10: '[REDACTED]'", msg)
         return msg[:300]

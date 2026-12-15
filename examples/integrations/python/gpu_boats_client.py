@@ -18,7 +18,6 @@ from urllib import request
 _RETRYABLE_503_CODES = frozenset(
     {"ENDPOINT_WARMING", "ENDPOINT_DRAINING", "ENDPOINT_NOT_READY"}
 )
-_DEFAULT_URLOPEN = request.urlopen
 
 
 class _NoRedirectHandler(request.HTTPRedirectHandler):
@@ -45,6 +44,25 @@ class _NoRedirectHandler(request.HTTPRedirectHandler):
 _NO_REDIRECT_OPENER = request.build_opener(_NoRedirectHandler)
 
 
+def _extract_raw_socket(obj: Any) -> Any:
+    """Walk HTTPResponse / HTTPError wrappers to locate the underlying socket (Pi P2-1)."""
+    cur: Any = obj
+    for _ in range(4):
+        if cur is None:
+            return None
+        raw_sock = getattr(getattr(cur, "raw", None), "_sock", None)
+        if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+            return raw_sock
+        direct_sock = getattr(cur, "_sock", None)
+        if direct_sock is not None and hasattr(direct_sock, "settimeout"):
+            return direct_sock
+        nxt = getattr(cur, "fp", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return None
+
+
 class GpuBoatsClient:
     def __init__(
         self,
@@ -53,6 +71,7 @@ class GpuBoatsClient:
         *,
         timeout: float = 180.0,
         max_retry_seconds: float = 180.0,
+        opener: Any | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         parsed = urlparse.urlparse(self.base_url)
@@ -61,6 +80,7 @@ class GpuBoatsClient:
         self.api_key = api_key
         self.timeout = timeout
         self.max_retry_seconds = max(0.0, max_retry_seconds)
+        self._opener = opener if opener is not None else _NO_REDIRECT_OPENER
 
     def __enter__(self) -> GpuBoatsClient:
         return self
@@ -72,12 +92,9 @@ class GpuBoatsClient:
         """Placeholder close hook for context-manager symmetry."""
         return None
 
-    @staticmethod
-    def _open(req: request.Request, *, timeout: float) -> Any:
-        """Open HTTP request without following redirects (preserves test monkeypatching)."""
-        if request.urlopen is not _DEFAULT_URLOPEN:
-            return request.urlopen(req, timeout=timeout)  # noqa: S310
-        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+    def _open(self, req: request.Request, *, timeout: float) -> Any:
+        """Always open requests via fail-closed non-redirecting opener (Pi P1-1)."""
+        return self._opener.open(req, timeout=timeout)
 
     @staticmethod
     def _read_body_with_deadline(
@@ -87,11 +104,10 @@ class GpuBoatsClient:
 
         Uses single-recv `read1()` whenever available and caps socket timeout to
         `min(per_read_timeout, remaining)` so a slow trickling server can NEVER bypass
-        total deadline or amplify per-call socket timeout (P2-05, F-14).
+        total deadline or amplify per-call socket timeout (P2-05, F-14, Pi P2-1).
         """
         chunks: list[bytes] = []
-        raw_fp = getattr(resp, "fp", None)
-        raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+        raw_sock = _extract_raw_socket(resp)
         read1 = getattr(resp, "read1", None)
         while True:
             if deadline is not None:

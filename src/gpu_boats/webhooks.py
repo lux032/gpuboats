@@ -375,7 +375,10 @@ class WebhookDispatcher:
                             last_err_class = "redirect_blocked"
                             return False, resp.status_code, last_err_class, attempt
                         last_err_class = f"http_{resp.status_code}"
-                        if 400 <= resp.status_code < 500:
+                        if (
+                            400 <= resp.status_code < 500
+                            and resp.status_code not in (408, 425, 429)
+                        ):
                             return False, resp.status_code, last_err_class, attempt
                 except httpx.TimeoutException:
                     last_err_class = "timeout"

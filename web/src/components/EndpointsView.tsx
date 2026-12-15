@@ -423,10 +423,21 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [presetGpuFilter, setPresetGpuFilter] = useState<'all' | 'T4' | 'L4' | 'G4' | 'A100'>('all');
   const [presetSearch, setPresetSearch] = useState('');
 
-  // Async states
+  // Async states (per-endpoint busy map + playground request seq guard, Pi P2-3)
   const [creating, setCreating] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const playgroundSeqRef = useRef(0);
+
+  const isEndpointBusy = (id: string) => Boolean(busyIds[id]);
+  const setEndpointBusy = (id: string, busy: boolean) => {
+    setBusyIds((prev) => {
+      if (busy) return { ...prev, [id]: true };
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
 
   // Step 2 Playground & Integration Code states
   const [testInput, setTestInput] = useState('Linux kernel epoll event loop optimization');
@@ -595,8 +606,10 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   };
 
   const openPlaygroundFor = (ep: ModelEndpointRecord) => {
+    playgroundSeqRef.current += 1;
     setPlaygroundEpId(ep.id);
     setLastCreatedEp(ep);
+    setTesting(false);
     setTestOutput(null);
     setTestError(null);
     if (ep.capability === 'embedding') {
@@ -675,22 +688,25 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
   const handleRunPlayground = async () => {
     if (!activePlaygroundEp) return;
+    const seq = ++playgroundSeqRef.current;
+    const targetEp = activePlaygroundEp;
     setTesting(true);
     setTestError(null);
     setTestOutput(null);
     try {
       let res: Record<string, unknown>;
-      if (activePlaygroundEp.capability === 'embedding') {
-        res = await client.invokeEndpointEmbeddings(activePlaygroundEp.id, [testInput]);
-      } else if (activePlaygroundEp.capability === 'rerank') {
+      if (targetEp.capability === 'embedding') {
+        res = await client.invokeEndpointEmbeddings(targetEp.id, [testInput]);
+      } else if (targetEp.capability === 'rerank') {
         const docs = testDocs
           .split('\n')
           .map((s) => s.trim())
           .filter(Boolean);
-        res = await client.invokeEndpointRerank(activePlaygroundEp.id, testInput, docs);
+        res = await client.invokeEndpointRerank(targetEp.id, testInput, docs);
       } else {
-        res = await client.invokeEndpointChat(activePlaygroundEp.id, testInput);
+        res = await client.invokeEndpointChat(targetEp.id, testInput);
       }
+      if (playgroundSeqRef.current !== seq) return;
       const preview = JSON.stringify(
         res,
         (k, v) =>
@@ -702,6 +718,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       setTestOutput(preview);
       await onRefresh();
     } catch (err) {
+      if (playgroundSeqRef.current !== seq) return;
       const msg = err instanceof Error ? err.message : String(err);
       const isDraining =
         (err instanceof ApiError && err.errorCode === 'ENDPOINT_DRAINING') ||
@@ -722,12 +739,14 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       }
       await onRefresh();
     } finally {
-      setTesting(false);
+      if (playgroundSeqRef.current === seq) {
+        setTesting(false);
+      }
     }
   };
 
   const handleWake = async (ep: ModelEndpointRecord) => {
-    setBusyId(ep.id);
+    setEndpointBusy(ep.id, true);
     try {
       const updated = await client.wakeEndpoint(ep.id);
       if (lastCreatedEp?.id === ep.id) setLastCreatedEp(updated);
@@ -739,12 +758,12 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyId(null);
+      setEndpointBusy(ep.id, false);
     }
   };
 
   const handleSleep = async (ep: ModelEndpointRecord) => {
-    setBusyId(ep.id);
+    setEndpointBusy(ep.id, true);
     try {
       const updated = await client.sleepEndpoint(ep.id);
       if (lastCreatedEp?.id === ep.id) setLastCreatedEp(updated);
@@ -756,16 +775,17 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyId(null);
+      setEndpointBusy(ep.id, false);
     }
   };
 
   const handleDelete = async (ep: ModelEndpointRecord) => {
-    setBusyId(ep.id);
+    setEndpointBusy(ep.id, true);
     setConfirmDeleteId(null);
     try {
       await client.deleteEndpoint(ep.id);
       if (playgroundEpId === ep.id) {
+        playgroundSeqRef.current += 1;
         setPlaygroundEpId(null);
         setLastCreatedEp(null);
       }
@@ -777,7 +797,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyId(null);
+      setEndpointBusy(ep.id, false);
     }
   };
 
@@ -1714,7 +1734,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     variant="secondary"
                     size="sm"
                     disabled={
-                      busyId === activePlaygroundEp.id ||
+                      isEndpointBusy(activePlaygroundEp.id) ||
                       activePlaygroundEp.state === 'warming'
                     }
                     onClick={() => void handleWake(activePlaygroundEp)}
@@ -1726,7 +1746,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={busyId === activePlaygroundEp.id || !hasAdminScope}
+                    disabled={isEndpointBusy(activePlaygroundEp.id) || !hasAdminScope}
                     onClick={() => void handleSleep(activePlaygroundEp)}
                   >
                     <MoonStars className="h-3.5 w-3.5" />
@@ -1738,7 +1758,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   variant="ghost"
                   size="sm"
                   onClick={() => {
+                    playgroundSeqRef.current += 1;
                     setPlaygroundEpId(null);
+                    setTesting(false);
                     setTestOutput(null);
                     setTestError(null);
                   }}
@@ -2110,7 +2132,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           <Button
                             variant="secondary"
                             size="sm"
-                            disabled={busyId === ep.id || ep.state === 'stopping'}
+                            disabled={isEndpointBusy(ep.id) || ep.state === 'stopping'}
                             onClick={() => void handleWake(ep)}
                           >
                             <Play className="h-3.5 w-3.5 text-brand" />
@@ -2120,7 +2142,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           <Button
                             variant="secondary"
                             size="sm"
-                            disabled={busyId === ep.id || !hasAdminScope || ep.state === 'draining'}
+                            disabled={
+                              isEndpointBusy(ep.id) || !hasAdminScope || ep.state === 'draining'
+                            }
                             onClick={() => void handleSleep(ep)}
                           >
                             <MoonStars className="h-3.5 w-3.5" />
@@ -2140,7 +2164,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               <Button
                                 variant="danger"
                                 size="sm"
-                                disabled={busyId === ep.id}
+                                disabled={isEndpointBusy(ep.id)}
                                 onClick={() => void handleDelete(ep)}
                               >
                                 {locale === 'zh' ? '确认删除' : 'Confirm'}
@@ -2148,7 +2172,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               <Button
                                 variant="ghost"
                                 size="sm"
-                                disabled={busyId === ep.id}
+                                disabled={isEndpointBusy(ep.id)}
                                 onClick={() => setConfirmDeleteId(null)}
                               >
                                 {locale === 'zh' ? '取消' : 'Cancel'}
@@ -2158,7 +2182,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                             <Button
                               variant="ghost"
                               size="sm"
-                              disabled={busyId === ep.id}
+                              disabled={isEndpointBusy(ep.id)}
                               onClick={() => setConfirmDeleteId(ep.id)}
                               aria-label={`Delete ${ep.id}`}
                             >

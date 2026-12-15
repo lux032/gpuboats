@@ -40,6 +40,7 @@ from gpu_boats.storage import Storage, now_ms
 logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MB hard cap on downloaded inference JSON
+_MAX_HEALTH_FAILURES = 3  # Consecutive remote worker failures before circuit-breaker drain (Pi P2)
 _REMOTE_CONTENT_DIR = "/content"  # Maps to /content on Colab or $GPUBOATS_WORKDIR elsewhere
 
 
@@ -1003,6 +1004,85 @@ class EndpointManager:
         self._emit_state_change(updated)
         return updated
 
+    async def acknowledge_stopped(
+        self, endpoint_id: str, *, note: str
+    ) -> ModelEndpointRecord:
+        """Admin-audited escape hatch for an endpoint stuck in error/stopping after operator
+        verifies absence in the cloud provider console (Pi P1-1)."""
+        async with self._lock_for(endpoint_id):
+            ep = await self.storage.get_endpoint(endpoint_id)
+            if ep is None:
+                raise EndpointError(
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+            if (
+                ep.state == "sleeping"
+                and not ep.provider_runtime_id
+                and not ep.session_name
+            ):
+                return ep
+            current_mode = self._current_provider_mode()
+            if ep.provider_mode not in (current_mode, "legacy_unknown"):
+                raise EndpointError(
+                    "CROSS_MODE_RELEASE_BLOCKED",
+                    f"Refusing to acknowledge '{ep.provider_mode}' endpoint "
+                    f"in '{current_mode}' mode",
+                    status_code=502,
+                )
+            stuck_sleeping = ep.state == "sleeping" and bool(
+                ep.provider_runtime_id or ep.session_name
+            )
+            if ep.state not in ("error", "stopping") and not stuck_sleeping:
+                raise EndpointError(
+                    "ENDPOINT_STATE_INVALID",
+                    f"Endpoint '{endpoint_id}' is in state '{ep.state}'; sleep it normally first",
+                    status_code=409,
+                )
+            if ep.provider_mode == current_mode:
+                provider = await self._provider_for_endpoint(ep)
+                if provider.capabilities().supports_session_list:
+                    try:
+                        sessions = await provider.list_sessions(ep.account_id)
+                    except Exception as exc:
+                        raise EndpointError(
+                            "PROVIDER_CHECK_FAILED",
+                            f"Cannot verify absence before manual acknowledgement: {exc}",
+                            status_code=502,
+                        ) from exc
+                    if any(
+                        (ep.provider_runtime_id and s.endpoint_id == ep.provider_runtime_id)
+                        or (ep.session_name and s.local_name == ep.session_name)
+                        for s in sessions
+                    ):
+                        raise EndpointError(
+                            "ENDPOINT_REMOTE_STILL_ACTIVE",
+                            "Remote runtime for endpoint is still reported active; "
+                            "sleep/stop it before acknowledging",
+                            status_code=409,
+                        )
+            rate = _rate_for_accelerator(ep.accelerator)
+            await self.storage.atomic_accrue_idle_warm_cu(
+                ep.id,
+                rate_per_hr=rate,
+                include_lifecycle_states=True,
+            )
+            drain_task = self._drain_tasks.pop(endpoint_id, None)
+            if drain_task is not None and not drain_task.done():
+                drain_task.cancel()
+            self._worker_tokens.pop(ep.id, None)
+            updated = await self.storage.update_endpoint_state(
+                ep.id,
+                state="sleeping",
+                clear_runtime=True,
+                health_failures=0,
+                last_error=f"ACKNOWLEDGED_STOPPED: {note}"[:500],
+                bump_epoch=True,
+            )
+            if updated is None:
+                raise RuntimeError("Endpoint disappeared during acknowledge_stopped")
+            self._emit_state_change(updated)
+            return updated
+
     async def sleep(self, endpoint_id: str) -> ModelEndpointRecord:
         """Fail-closed stop of remote runtime; only marks sleeping once release is confirmed."""
         orig_epoch: int | None = None
@@ -1107,6 +1187,54 @@ class EndpointManager:
             self._inflight.pop(endpoint_id, None)
             self._inflight_zero.pop(endpoint_id, None)
 
+    async def _record_worker_failure(self, ep: ModelEndpointRecord, err_code: str) -> None:
+        """Increment endpoint health_failures; trip circuit breaker to draining at threshold."""
+        latest = await self.storage.get_endpoint(ep.id)
+        if latest is None or latest.state != "warm" or latest.lease_epoch != ep.lease_epoch:
+            return
+        next_failures = latest.health_failures + 1
+        ts = now_ms()
+        if next_failures >= _MAX_HEALTH_FAILURES:
+            draining = await self.storage.update_endpoint_state(
+                ep.id,
+                state="draining",
+                health_failures=next_failures,
+                last_health_at=ts,
+                last_error=(
+                    f"CIRCUIT_BREAKER_TRIPPED: {next_failures} consecutive worker failures "
+                    f"({err_code}); draining runtime to 0 CU"
+                )[:500],
+            )
+            self._emit_state_change(draining)
+            self._schedule_drain_sleep(
+                ep.id,
+                expected_epoch=latest.lease_epoch,
+                expected_rt_id=latest.provider_runtime_id,
+            )
+        else:
+            await self.storage.update_endpoint_state(
+                ep.id,
+                state="warm",
+                health_failures=next_failures,
+                last_health_at=ts,
+                last_error=f"WORKER_FAILURE ({err_code}, {next_failures}/{_MAX_HEALTH_FAILURES})",
+            )
+
+    async def _record_worker_success(self, ep: ModelEndpointRecord) -> None:
+        latest = await self.storage.get_endpoint(ep.id)
+        if (
+            latest is not None
+            and latest.state == "warm"
+            and latest.lease_epoch == ep.lease_epoch
+            and latest.health_failures > 0
+        ):
+            await self.storage.update_endpoint_state(
+                ep.id,
+                state="warm",
+                health_failures=0,
+                last_health_at=now_ms(),
+            )
+
     async def _invoke_remote_json(
         self,
         ep: ModelEndpointRecord,
@@ -1132,6 +1260,7 @@ class EndpointManager:
                     ep.account_id, session, req_file, remote_req, job_id=job_id
                 )
                 if up_req.returncode != 0:
+                    await self._record_worker_failure(ep, "ENDPOINT_UPLOAD_FAILED")
                     raise EndpointError(
                         "ENDPOINT_UPLOAD_FAILED",
                         f"Failed to upload inference payload (rc={up_req.returncode})",
@@ -1140,13 +1269,14 @@ class EndpointManager:
 
                 caller = tmp_dir / "call.py"
                 caller.write_text(
-                    "import os, pathlib, urllib.request\n"
+                    "import os, pathlib, sys, urllib.request\n"
                     "base = pathlib.Path(\n"
                     f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                     ")\n"
                     "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
                     f"req_p = base / {req_name!r}\n"
                     f"resp_p = base / {resp_name!r}\n"
+                    f"max_b = {MAX_RESPONSE_BYTES}\n"
                     "try:\n"
                     "    data = req_p.read_bytes()\n"
                     "    hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok}\n"
@@ -1155,7 +1285,11 @@ class EndpointManager:
                     "        url, data=data, headers=hdrs, method='POST'\n"
                     "    )\n"
                     "    with urllib.request.urlopen(req, timeout=120) as r:\n"
-                    "        resp_p.write_bytes(r.read())\n"
+                    "        raw_out = r.read(max_b + 1)\n"
+                    "        if len(raw_out) > max_b:\n"
+                    "            sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
+                    "            sys.exit(2)\n"
+                    "        resp_p.write_bytes(raw_out)\n"
                     "finally:\n"
                     "    req_p.unlink(missing_ok=True)\n",
                     encoding="utf-8",
@@ -1168,6 +1302,13 @@ class EndpointManager:
                     timeout_seconds=150,
                 )
                 if res.returncode != 0:
+                    if "RESPONSE_TOO_LARGE" in (res.stderr or ""):
+                        raise EndpointError(
+                            "RESPONSE_TOO_LARGE",
+                            f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
+                            status_code=502,
+                        )
+                    await self._record_worker_failure(ep, "ENDPOINT_INVOKE_FAILED")
                     raise EndpointError(
                         "ENDPOINT_INVOKE_FAILED",
                         f"Remote worker call failed (rc={res.returncode})",
@@ -1176,21 +1317,36 @@ class EndpointManager:
 
                 local_resp = tmp_dir / "resp.json"
                 dl = await provider.download(
-                    ep.account_id, session, remote_resp, local_resp, job_id=job_id
+                    ep.account_id,
+                    session,
+                    remote_resp,
+                    local_resp,
+                    job_id=job_id,
+                    max_bytes=MAX_RESPONSE_BYTES,
                 )
                 if dl.returncode != 0 or not local_resp.exists():
+                    if "ARTIFACT_TOO_LARGE" in (dl.stderr or ""):
+                        raise EndpointError(
+                            "RESPONSE_TOO_LARGE",
+                            f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
+                            status_code=502,
+                        )
+                    await self._record_worker_failure(ep, "ENDPOINT_RESPONSE_MISSING")
                     raise EndpointError(
                         "ENDPOINT_RESPONSE_MISSING",
                         "Failed to download inference response from runtime",
                         status_code=502,
                     )
                 if local_resp.stat().st_size > MAX_RESPONSE_BYTES:
+                    local_resp.unlink(missing_ok=True)
                     raise EndpointError(
                         "RESPONSE_TOO_LARGE",
                         f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
                         status_code=502,
                     )
-                return dict(json.loads(local_resp.read_text(encoding="utf-8")))
+                parsed = dict(json.loads(local_resp.read_text(encoding="utf-8")))
+                await self._record_worker_success(ep)
+                return parsed
             finally:
                 # Track remote JSON cleanup with its OWN self-contained temp directory so outer
                 # cancellation cannot unlink clean.py prematurely; propagate caller CancelledError

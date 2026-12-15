@@ -121,7 +121,9 @@ def _parse_ssh_endpoint(inst: dict[str, Any], default_user: str) -> tuple[str, i
     return host, port, validate_ssh_user(m.group("user") or default_user)
 
 
-def validate_autodl_credentials(raw: dict[str, Any]) -> AutoDLConfig:
+def validate_autodl_credentials(
+    raw: dict[str, Any], *, require_exec_params: bool = True
+) -> AutoDLConfig:
     """Validate AutoDL OpenAPI credentials and enforce strict SSH key-only authentication."""
     api_token = str(raw.get("api_token", "")).strip()
     if len(api_token) < 8:
@@ -132,20 +134,27 @@ def validate_autodl_credentials(raw: dict[str, Any]) -> AutoDLConfig:
             "AutoDL password authentication is forbidden; configure ssh_private_key_pem"
         )
 
-    raw_priv = raw.get("ssh_private_key_pem")
-    ssh_private_key_pem = str(raw_priv) if raw_priv is not None and str(raw_priv).strip() else ""
-    if "PRIVATE KEY-----" not in ssh_private_key_pem:
-        raise ValueError(
-            "AutoDL ssh_private_key_pem (OpenSSH PEM private key) is required; "
-            "password/sshpass login is disabled for security"
-        )
-
     base_url = str(raw.get("base_url", DEFAULT_AUTODL_BASE_URL)).strip().rstrip("/")
     parsed = urlparse(base_url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme.lower() != "https" or host not in ALLOWED_AUTODL_HOSTS:
         raise ValueError(
             "AutoDL base_url must use https:// on an allowlisted host (api.autodl.com)"
+        )
+
+    raw_priv = raw.get("ssh_private_key_pem")
+    ssh_private_key_pem = str(raw_priv) if raw_priv is not None and str(raw_priv).strip() else ""
+    if not require_exec_params:
+        return AutoDLConfig(
+            api_token=api_token,
+            ssh_private_key_pem=ssh_private_key_pem,
+            base_url=base_url,
+        )
+
+    if "PRIVATE KEY-----" not in ssh_private_key_pem:
+        raise ValueError(
+            "AutoDL ssh_private_key_pem (OpenSSH PEM private key) is required; "
+            "password/sshpass login is disabled for security"
         )
 
     region_sign = str(raw.get("region_sign", "west-B")).strip()
@@ -242,9 +251,11 @@ class AutoDLProvider:
             return raw_name[len(prefix) :] or None
         return None
 
-    def _load_config(self, account_id: str) -> AutoDLConfig:
+    def _load_config(
+        self, account_id: str, *, require_exec_params: bool = True
+    ) -> AutoDLConfig:
         raw = self.vault.load_account_secret_json(account_id, "autodl")
-        return validate_autodl_credentials(raw)
+        return validate_autodl_credentials(raw, require_exec_params=require_exec_params)
 
     def _tofu_known_hosts_path(self, instance_uuid: str) -> Path:
         existing = self._instance_known_hosts.get(instance_uuid)
@@ -266,7 +277,7 @@ class AutoDLProvider:
         path: str,
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        cfg = self._load_config(account_id)
+        cfg = self._load_config(account_id, require_exec_params=False)
         sanitizer = LogSanitizer([cfg.api_token, cfg.ssh_private_key_pem])
         url = f"{cfg.base_url}{path}"
         headers = {
@@ -588,16 +599,21 @@ class AutoDLProvider:
                 else:
                     await asyncio.sleep(sleep_for)
         except BaseException as exc:
-            # Roll back billed GPU AND verify remote absence; only raise CreateRolledBackError
-            # when release + absence are strictly confirmed (P1-03, F-04).
+            # Roll back billed GPU AND verify remote absence under shield so repeated cancel
+            # cannot interrupt release mid-flight (P1-03, F-04, Pi P2-4).
             rolled_back_confirmed = False
-            try:
+
+            async def _do_rollback() -> bool:
                 stop_res = await self.stop_runtime(account_id, instance_uuid, job_id=job_id)
                 if stop_res.returncode == 0:
                     rem = await self.list_sessions(account_id)
                     if not any(s.endpoint_id == instance_uuid for s in rem):
-                        rolled_back_confirmed = True
-            except Exception:
+                        return True
+                return False
+
+            try:
+                rolled_back_confirmed = await asyncio.shield(_do_rollback())
+            except BaseException:
                 rolled_back_confirmed = False
             if rolled_back_confirmed and isinstance(exc, Exception):
                 raise CreateRolledBackError(
@@ -680,6 +696,7 @@ class AutoDLProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         safe_session = validate_session_name(session_name)
         instance_uuid, target, cfg = await self._resolve_ssh_target(account_id, safe_session)
@@ -693,11 +710,13 @@ class AutoDLProvider:
             remote_path=remote_path,
             local_path=local_path,
             job_id=job_id,
+            ssh_bin=self.ssh_bin,
             scp_bin=self.scp_bin,
             sanitizer=LogSanitizer([cfg.api_token, cfg.ssh_private_key_pem]),
             tofu_known_hosts=(
                 None if cfg.ssh_known_hosts else self._tofu_known_hosts_path(instance_uuid)
             ),
+            max_bytes=max_bytes,
         )
 
     async def stop_runtime(

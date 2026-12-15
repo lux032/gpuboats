@@ -467,12 +467,23 @@ class Scheduler:
                         rel = f"{job.id}/outputs/{fname}"
                         local_out = safe_resolve_under(self.settings.artifact_dir, rel)
                         dl_res = await prov.download(
-                            job.account_id, attempt_token, rpath, local_out, job_id=job.id
+                            job.account_id,
+                            attempt_token,
+                            rpath,
+                            local_out,
+                            job_id=job.id,
+                            max_bytes=self.settings.max_artifact_bytes,
                         )
                         if dl_res.returncode != 0 or not local_out.exists():
                             final_status = JobStatus.FAILED
-                            error_code = "DOWNLOAD_FAILED"
-                            error_message = (dl_res.stderr or f"Failed to download {rpath}")[:500]
+                            if "ARTIFACT_TOO_LARGE" in (dl_res.stderr or ""):
+                                error_code = "ARTIFACT_TOO_LARGE"
+                                error_message = f"Output artifact {fname} exceeds max size limit"
+                            else:
+                                error_code = "DOWNLOAD_FAILED"
+                                error_message = (
+                                    dl_res.stderr or f"Failed to download {rpath}"
+                                )[:500]
                             return
                         size_bytes = await asyncio.to_thread(lambda p=local_out: p.stat().st_size)
                         if size_bytes > self.settings.max_artifact_bytes:
@@ -788,11 +799,17 @@ class Scheduler:
                     )
                     if not still_there:
                         if rt_id is not None:
-                            await self.storage.atomic_confirm_runtime_released(
+                            released_rt = await self.storage.atomic_confirm_runtime_released(
                                 rt_id,
                                 release_owner=release_owner if owns_claim else None,
                                 actual_cu=settle_job_actual_cu,
                             )
+                            if released_rt is None:
+                                cur_rt = await self.storage.get_runtime(rt_id)
+                                if cur_rt is not None and cur_rt.state == RuntimeState.STOPPED:
+                                    confirmed_released = True
+                                    return CleanupState.RELEASED
+                                return CleanupState.CLEANUP_PENDING
                         confirmed_released = True
                         return CleanupState.RELEASED
                 await asyncio.sleep(0.05)

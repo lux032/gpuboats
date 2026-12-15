@@ -368,6 +368,26 @@ class StagedUploadQuotaError(ValueError):
     """Raised atomically when per-user or global staged upload quota would be exceeded."""
 
 
+def _safe_truncate_json(raw_json: str, max_len: int) -> str:
+    """Return valid JSON strictly <= max_len chars without slicing mid-token (Pi P2-2)."""
+    if len(raw_json) <= max_len:
+        return raw_json
+    base = {"truncated": True, "original_chars": len(raw_json), "preview": ""}
+    overhead = len(json.dumps(base, ensure_ascii=False))
+    budget = max(0, max_len - overhead)
+    preview = raw_json[:budget]
+    while True:
+        encoded = json.dumps(
+            {"truncated": True, "original_chars": len(raw_json), "preview": preview},
+            ensure_ascii=False,
+        )
+        if len(encoded) <= max_len or not preview:
+            return encoded[:max_len]
+        # Shrink proportionally if JSON escaping expanded non-ASCII/quotes
+        overflow = len(encoded) - max_len
+        preview = preview[: max(0, len(preview) - max(1, overflow))]
+
+
 class Storage:
     """Single-writer async SQLite store with explicit cursor close before commit."""
 
@@ -2316,9 +2336,9 @@ class Storage:
     # --- Events ---
 
     async def append_event(self, job_id: str, event_type: str, detail: dict[str, Any]) -> None:
-        detail_str = json.dumps(detail, sort_keys=True, ensure_ascii=False)
-        if len(detail_str) > 4096:
-            detail_str = detail_str[:4090] + '"}'
+        detail_str = _safe_truncate_json(
+            json.dumps(detail, sort_keys=True, ensure_ascii=False), 4096
+        )
         async with self._write_tx() as conn:
             await conn.execute(
                 """
@@ -3130,7 +3150,7 @@ class Storage:
     ) -> WebhookDeliveryRecord:
         did = new_uuid()
         now = now_ms()
-        safe_payload = payload_json[:8192]
+        safe_payload = _safe_truncate_json(payload_json, 8192)
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """

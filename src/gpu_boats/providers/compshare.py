@@ -18,7 +18,11 @@ from typing import Any
 
 from gpu_boats.providers._exec import build_isolated_env, run_sanitized_subprocess
 from gpu_boats.providers._ssh_transport import (
+    build_stdin_env_runner_cmd,
+    enforce_local_file_max_bytes,
     map_remote_path,
+    parse_remote_byte_size,
+    remote_file_size_check_cmd,
     validate_python_bin,
     validate_remote_root,
     validate_session_name,
@@ -71,7 +75,9 @@ class CompShareConfig:
     prefer_modelscope_mirror: bool = True
 
 
-def validate_compshare_credentials(raw: dict[str, Any]) -> CompShareConfig:
+def validate_compshare_credentials(
+    raw: dict[str, Any], *, require_exec_params: bool = True
+) -> CompShareConfig:
     """Validate CompShare (优云智算) API key pair and optional region/pricing guardrails."""
     public_key = str(raw.get("public_key", "")).strip()
     private_key = str(raw.get("private_key", "")).strip()
@@ -79,6 +85,9 @@ def validate_compshare_credentials(raw: dict[str, Any]) -> CompShareConfig:
         raise ValueError("CompShare public_key is required (min 6 characters)")
     if len(private_key) < 6:
         raise ValueError("CompShare private_key is required (min 6 characters)")
+
+    if not require_exec_params:
+        return CompShareConfig(public_key=public_key, private_key=private_key)
 
     region = str(raw.get("region", "cn-wlcb")).strip()
     if not _SAFE_TOKEN_RE.match(region) or ".." in region:
@@ -206,9 +215,11 @@ class CompShareProvider:
             return raw_name[len(prefix) :] or None
         return None
 
-    def _load_config(self, account_id: str) -> CompShareConfig:
+    def _load_config(
+        self, account_id: str, *, require_exec_params: bool = True
+    ) -> CompShareConfig:
         raw = self.vault.load_account_secret_json(account_id, "compshare")
-        return validate_compshare_credentials(raw)
+        return validate_compshare_credentials(raw, require_exec_params=require_exec_params)
 
     @contextmanager
     def _isolated_cli_env(self, cfg: CompShareConfig) -> Generator[dict[str, str]]:
@@ -245,9 +256,12 @@ class CompShareProvider:
         capture_raw_stdout: bool = True,
         json_mode: bool = True,
         extra_secrets: list[str] | None = None,
+        stdin_bytes: bytes | None = None,
+        require_exec_params: bool = True,
     ) -> ExecResult:
-        cfg = self._load_config(account_id)
-        sanitizer = LogSanitizer([cfg.public_key, cfg.private_key, *(extra_secrets or [])])
+        cfg = self._load_config(account_id, require_exec_params=require_exec_params)
+        all_secrets = [cfg.public_key, cfg.private_key, *(extra_secrets or [])]
+        sanitizer = LogSanitizer(all_secrets)
         argv = (
             [self.compshare_bin, "--json", *args]
             if json_mode
@@ -262,12 +276,15 @@ class CompShareProvider:
                 timeout_seconds=timeout_seconds,
                 cancel_event=cancel_event,
                 env=env,
-                extra_secrets=[cfg.public_key, cfg.private_key],
+                stdin_bytes=stdin_bytes,
+                extra_secrets=all_secrets,
                 capture_raw_stdout=capture_raw_stdout,
             )
 
     async def whoami(self, account_id: str) -> WhoamiInfo:
-        res = await self._run_cli(account_id, ["doctor"], timeout_seconds=30)
+        res = await self._run_cli(
+            account_id, ["doctor"], timeout_seconds=30, require_exec_params=False
+        )
         if res.returncode != 0:
             raise RuntimeError(f"CompShare doctor failed (rc={res.returncode}): {res.stderr[:300]}")
         return WhoamiInfo(
@@ -289,7 +306,10 @@ class CompShareProvider:
 
     async def list_sessions(self, account_id: str) -> list[RemoteSession]:
         res = await self._run_cli(
-            account_id, ["instance", "list", "--all"], timeout_seconds=45
+            account_id,
+            ["instance", "list", "--all"],
+            timeout_seconds=45,
+            require_exec_params=False,
         )
         if res.returncode != 0:
             raise RuntimeError(
@@ -339,8 +359,11 @@ class CompShareProvider:
         if gpu is None:
             raise PreCreateValidationError(f"Unsupported CompShare accelerator: {accelerator}")
 
-        cfg = self._load_config(account_id)
-        safe_session = validate_session_name(session_name)
+        try:
+            cfg = self._load_config(account_id)
+            safe_session = validate_session_name(session_name)
+        except Exception as exc:
+            raise PreCreateValidationError(str(exc)) from exc
         tagged_name = self._tagged_name(safe_session)
         args = [
             "instance",
@@ -513,26 +536,11 @@ class CompShareProvider:
             merged_env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
             merged_env.setdefault("MODELSCOPE_CACHE", "/workspace/.cache/modelscope")
 
-        env_assignments = [
-            f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
-            "PYTHONSAFEPATH=1",
-        ]
-        for k, v in merged_env.items():
-            if not _SAFE_ENV_KEY_RE.match(k):
-                raise ValueError(f"Unsafe environment variable key for CompShare: {k!r}")
-            if k in _BLOCKED_EXEC_ENV_KEYS:
-                continue
-            env_assignments.append(f"{k}={shlex.quote(v)}")
-
-        env_prefix = "env " + " ".join(env_assignments)
-        py_q = shlex.quote(cfg.python_bin)
-        sc_q = shlex.quote(remote_script_abs)
-        remote_shell = (
-            f"cd {shlex.quote(session_dir)} && "
-            f"sh -c 'sc=\"$1\"; py=\"$2\"; shift 2; "
-            f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
-            f'else "$@" "$py" -u "$sc"; fi; '
-            f'rc=$?; rm -f -- "$sc"; exit $rc\' _ {sc_q} {py_q} {env_prefix}'
+        remote_shell, env_stdin, secret_vals = build_stdin_env_runner_cmd(
+            session_dir=session_dir,
+            remote_script_abs=remote_script_abs,
+            python_bin=cfg.python_bin,
+            env_vars=merged_env,
         )
         return await self._run_cli(
             account_id,
@@ -542,7 +550,8 @@ class CompShareProvider:
             cancel_event=cancel_event,
             capture_raw_stdout=False,
             json_mode=False,
-            extra_secrets=[v for v in merged_env.values() if len(v) >= 6],
+            extra_secrets=secret_vals,
+            stdin_bytes=env_stdin,
         )
 
     async def download(
@@ -553,14 +562,42 @@ class CompShareProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         safe_session = validate_session_name(session_name)
         inst_id = await self._resolve_instance_id(account_id, safe_session)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         src = map_remote_path(session_dir, remote_path)
+        if max_bytes is not None:
+            sz_res = await self._run_cli(
+                account_id,
+                ["instance", "ssh", inst_id, "--", "sh", "-c", remote_file_size_check_cmd(src)],
+                job_id=job_id,
+                timeout_seconds=30,
+                capture_raw_stdout=True,
+                json_mode=False,
+            )
+            if sz_res.returncode != 0:
+                return sz_res
+            remote_size = parse_remote_byte_size(sz_res.stdout)
+            if remote_size is None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"REMOTE_SIZE_CHECK_FAILED: unable to parse size for {remote_path}",
+                )
+            if remote_size > max_bytes:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: remote file ({remote_size} bytes) "
+                        f"exceeds max_bytes={max_bytes}"
+                    ),
+                )
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        return await self._run_cli(
+        res = await self._run_cli(
             account_id,
             ["instance", "cp", inst_id, f":{src}", str(local_path)],
             job_id=job_id,
@@ -568,6 +605,17 @@ class CompShareProvider:
             capture_raw_stdout=False,
             json_mode=False,
         )
+        oversized = await asyncio.to_thread(enforce_local_file_max_bytes, local_path, max_bytes)
+        if oversized is not None:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=(
+                    f"ARTIFACT_TOO_LARGE: downloaded file ({oversized} bytes) "
+                    f"exceeds max_bytes={max_bytes}"
+                ),
+            )
+        return res
 
     async def stop_runtime(
         self,
@@ -586,6 +634,7 @@ class CompShareProvider:
             job_id=job_id,
             timeout_seconds=150,
             capture_raw_stdout=True,
+            require_exec_params=False,
         )
         # Step 2: Delete instance completely to halt storage & compute billing
         del_res = await self._run_cli(
@@ -594,6 +643,7 @@ class CompShareProvider:
             job_id=job_id,
             timeout_seconds=150,
             capture_raw_stdout=True,
+            require_exec_params=False,
         )
         if del_res.returncode != 0:
             # Verify via authoritative list_sessions whether instance was already deleted (P1-4)

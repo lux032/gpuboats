@@ -62,7 +62,9 @@ class ModalConfig:
     python_bin: str = "python3"
 
 
-def validate_modal_credentials(raw: dict[str, Any]) -> ModalConfig:
+def validate_modal_credentials(
+    raw: dict[str, Any], *, require_exec_params: bool = True
+) -> ModalConfig:
     """Validate Modal API token pair and sandbox safety limits."""
     token_id = str(raw.get("token_id", "")).strip()
     token_secret = str(raw.get("token_secret", "")).strip()
@@ -71,13 +73,20 @@ def validate_modal_credentials(raw: dict[str, Any]) -> ModalConfig:
     if len(token_secret) < 8:
         raise ValueError("Modal token_secret is required (min 8 characters)")
 
-    app_name = str(raw.get("app_name", "gpu-boats")).strip()
-    if not _SAFE_APP_RE.match(app_name):
-        raise ValueError("Invalid Modal app_name format")
-
     environment = str(raw.get("environment", "")).strip()
     if environment and not _SAFE_APP_RE.match(environment):
         raise ValueError("Invalid Modal environment format")
+
+    if not require_exec_params:
+        return ModalConfig(
+            token_id=token_id,
+            token_secret=token_secret,
+            environment=environment,
+        )
+
+    app_name = str(raw.get("app_name", "gpu-boats")).strip()
+    if not _SAFE_APP_RE.match(app_name):
+        raise ValueError("Invalid Modal app_name format")
 
     default_image = str(raw.get("default_image", "debian_slim")).strip()
     if not _SAFE_IMAGE_RE.match(default_image) or ".." in default_image:
@@ -151,9 +160,11 @@ class ModalProvider:
             accelerators=tuple(MODAL_GPU_MAP.keys()),
         )
 
-    def _load_config(self, account_id: str) -> ModalConfig:
+    def _load_config(
+        self, account_id: str, *, require_exec_params: bool = True
+    ) -> ModalConfig:
         raw = self.vault.load_account_secret_json(account_id, "modal")
-        return validate_modal_credentials(raw)
+        return validate_modal_credentials(raw, require_exec_params=require_exec_params)
 
     @contextmanager
     def _isolated_env(self, cfg: ModalConfig) -> Generator[dict[str, str]]:
@@ -185,8 +196,9 @@ class ModalProvider:
         cancel_event: asyncio.Event | None = None,
         raise_on_timeout_or_cancel: bool = True,
         extra_secrets: list[str] | None = None,
+        require_exec_params: bool = True,
     ) -> tuple[dict[str, Any], ExecResult]:
-        cfg = self._load_config(account_id)
+        cfg = self._load_config(account_id, require_exec_params=require_exec_params)
         all_secrets = [cfg.token_id, cfg.token_secret, *(extra_secrets or [])]
         sanitizer = LogSanitizer(all_secrets)
         stdin_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -262,7 +274,7 @@ class ModalProvider:
             os.close(fd)
 
     async def whoami(self, account_id: str) -> WhoamiInfo:
-        cfg = self._load_config(account_id)
+        cfg = self._load_config(account_id, require_exec_params=False)
         await self._call_bridge(
             account_id,
             {
@@ -271,6 +283,7 @@ class ModalProvider:
                 "environment": cfg.environment,
             },
             timeout_seconds=30,
+            require_exec_params=False,
         )
         return WhoamiInfo(
             provider="modal",
@@ -290,7 +303,7 @@ class ModalProvider:
         )
 
     async def list_sessions(self, account_id: str) -> list[RemoteSession]:
-        cfg = self._load_config(account_id)
+        cfg = self._load_config(account_id, require_exec_params=False)
         data, _ = await self._call_bridge(
             account_id,
             {
@@ -300,6 +313,7 @@ class ModalProvider:
                 "environment": cfg.environment,
             },
             timeout_seconds=45,
+            require_exec_params=False,
         )
         if "sessions" not in data or not isinstance(data["sessions"], list):
             raise RuntimeError("Modal list_sessions bridge response missing 'sessions' array")
@@ -336,8 +350,11 @@ class ModalProvider:
         if acc_upper not in MODAL_GPU_MAP:
             raise PreCreateValidationError(f"Unsupported Modal accelerator: {accelerator}")
 
-        cfg = self._load_config(account_id)
-        safe_session = validate_session_name(session_name)
+        try:
+            cfg = self._load_config(account_id)
+            safe_session = validate_session_name(session_name)
+        except Exception as exc:
+            raise PreCreateValidationError(str(exc)) from exc
         # Dynamic timeout respects cfg.max_timeout_seconds (up to 7500s+) instead of 3600s cap
         sandbox_timeout = max(cfg.max_timeout_seconds, cfg.idle_timeout_seconds + 300)
         data, res = await self._call_bridge(
@@ -505,6 +522,7 @@ class ModalProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         safe_session = validate_session_name(session_name)
@@ -512,6 +530,11 @@ class ModalProvider:
         session_dir = f"{cfg.remote_root}/{safe_session}"
         src = map_remote_path(session_dir, remote_path)
         local_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        effective_max = (
+            min(self.max_download_bytes, max_bytes)
+            if max_bytes is not None
+            else self.max_download_bytes
+        )
         try:
             await self._call_bridge(
                 account_id,
@@ -520,14 +543,17 @@ class ModalProvider:
                     "sandbox_id": sb_id,
                     "remote_path": src,
                     "local_path": str(local_path),
-                    "max_bytes": self.max_download_bytes,
+                    "max_bytes": effective_max,
                 },
                 job_id=job_id,
                 timeout_seconds=180,
             )
             return ExecResult(returncode=0, stdout=f"downloaded:{src}", stderr="")
         except Exception as exc:
-            return ExecResult(returncode=1, stdout="", stderr=str(exc)[:400])
+            msg = str(exc)[:400]
+            if "exceeds max_bytes" in msg or "ARTIFACT_TOO_LARGE" in msg:
+                return ExecResult(returncode=1, stdout="", stderr=f"ARTIFACT_TOO_LARGE: {msg}")
+            return ExecResult(returncode=1, stdout="", stderr=msg)
 
     async def stop_runtime(
         self,
@@ -546,6 +572,7 @@ class ModalProvider:
                 {"action": "terminate", "sandbox_id": sb_id},
                 job_id=job_id,
                 timeout_seconds=60,
+                require_exec_params=False,
             )
         except Exception as exc:
             # Verify via authoritative list_sessions whether sandbox already terminated (P1-4)

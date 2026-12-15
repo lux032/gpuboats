@@ -707,6 +707,7 @@ export const App: React.FC = () => {
       jobsPageQ.error,
       runtimesQ.error,
       templatesQ.error,
+      presetsQ.error,
       endpointsQ.error,
     ].filter(Boolean);
     for (const err of errs) {
@@ -715,7 +716,7 @@ export const App: React.FC = () => {
           void handleSessionExpired();
           return;
         }
-        if (err.isNetworkError || err.status >= 500) {
+        if (err.isNetworkError || err.status >= 500 || err.status >= 400) {
           setNetworkError(err.message);
           return;
         }
@@ -730,6 +731,7 @@ export const App: React.FC = () => {
     jobsPageQ.error,
     runtimesQ.error,
     templatesQ.error,
+    presetsQ.error,
     endpointsQ.error,
     handleSessionExpired,
   ]);

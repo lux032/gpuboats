@@ -167,11 +167,17 @@ class MockProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
+        payload = '{"status":"ok","provider":"mock"}\n'
+        if max_bytes is not None and len(payload.encode("utf-8")) > max_bytes:
+            return ExecResult(
+                returncode=1,
+                stdout="",
+                stderr=f"ARTIFACT_TOO_LARGE: mock payload exceeds max_bytes={max_bytes}",
+            )
         await asyncio.to_thread(local_path.parent.mkdir, parents=True, exist_ok=True)
-        await asyncio.to_thread(
-            local_path.write_text, '{"status":"ok","provider":"mock"}\n', "utf-8"
-        )
+        await asyncio.to_thread(local_path.write_text, payload, "utf-8")
         self._write_log(job_id, f"[mock] Downloaded {remote_path}")
         return ExecResult(returncode=0, stdout="downloaded", stderr="")
 
@@ -270,6 +276,7 @@ class MockIsolatedProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         raise self._block("download")
 

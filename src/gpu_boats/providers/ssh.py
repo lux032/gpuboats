@@ -11,8 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from gpu_boats.providers._exec import run_sanitized_subprocess
+from gpu_boats.providers._ssh_transport import (
+    build_stdin_env_runner_cmd,
+    enforce_local_file_max_bytes,
+    parse_remote_byte_size,
+    remote_file_size_check_cmd,
+)
 from gpu_boats.providers.base import (
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -26,6 +33,7 @@ _SAFE_SESSION_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SAFE_ROOT_RE = re.compile(r"^/[a-zA-Z0-9._/-]{1,200}$")
 _SAFE_BIN_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,128}$")
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SAFE_REMOTE_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,255}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +47,9 @@ class SSHConfig:
     python_bin: str
 
 
-def validate_ssh_credentials(raw: dict[str, Any]) -> SSHConfig:
+def validate_ssh_credentials(
+    raw: dict[str, Any], *, require_exec_params: bool = True
+) -> SSHConfig:
     """Validate SSH account credentials before encrypting or invoking OpenSSH."""
     host = str(raw.get("host", "")).strip()
     user = str(raw.get("user", "")).strip()
@@ -69,7 +79,9 @@ def validate_ssh_credentials(raw: dict[str, Any]) -> SSHConfig:
     if not _SAFE_ROOT_RE.match(remote_root) or ".." in remote_root:
         raise ValueError("Invalid SSH remote_root path")
     if not _SAFE_BIN_RE.match(python_bin) or ".." in python_bin:
-        raise ValueError("Invalid SSH python_bin")
+        if require_exec_params:
+            raise ValueError("Invalid SSH python_bin")
+        python_bin = "python3"
 
     return SSHConfig(
         host=host,
@@ -115,6 +127,8 @@ def _map_remote_path(
     parts = [p for p in rel.split("/") if p]
     if not parts or any(p in {".", ".."} for p in parts) or "\x00" in rel:
         raise ValueError(f"Invalid remote file path: {remote_path!r}")
+    if any(not _SAFE_REMOTE_SEG_RE.match(p) for p in parts):
+        raise ValueError(f"Unsafe characters in remote file path: {remote_path!r}")
     if not allow_exec_dir and parts[0] in {".gb_exec", ".pgids"}:
         raise ValueError(f"Reserved internal directory in remote path: {remote_path!r}")
     return f"{session_dir}/{'/'.join(parts)}"
@@ -151,9 +165,9 @@ class SSHProvider:
             accelerators=("CPU", "T4", "L4", "A100", "H100", "RTX3090", "RTX4090", "MPS"),
         )
 
-    def _load_config(self, account_id: str) -> SSHConfig:
+    def _load_config(self, account_id: str, *, require_exec_params: bool = True) -> SSHConfig:
         raw = self.vault.load_account_secret_json(account_id, "ssh")
-        return validate_ssh_credentials(raw)
+        return validate_ssh_credentials(raw, require_exec_params=require_exec_params)
 
     def _base_ssh_args(self, cfg: SSHConfig, key_path: Path, kh_path: Path) -> list[str]:
         return [
@@ -221,6 +235,8 @@ class SSHProvider:
         job_id: str | None = None,
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
+        stdin_bytes: bytes | None = None,
+        capture_raw_stdout: bool = False,
     ) -> ExecResult:
         return await run_sanitized_subprocess(
             argv,
@@ -229,6 +245,8 @@ class SSHProvider:
             job_id=job_id,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
+            stdin_bytes=stdin_bytes,
+            capture_raw_stdout=capture_raw_stdout,
         )
 
     async def _run_ssh(
@@ -240,8 +258,11 @@ class SSHProvider:
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
         extra_secrets: list[str] | None = None,
+        stdin_bytes: bytes | None = None,
+        capture_raw_stdout: bool = False,
+        require_exec_params: bool = True,
     ) -> ExecResult:
-        cfg = self._load_config(account_id)
+        cfg = self._load_config(account_id, require_exec_params=require_exec_params)
         sanitizer = LogSanitizer([cfg.private_key_pem, *(extra_secrets or [])])
         secret_files = {
             "id_key": cfg.private_key_pem.encode("utf-8"),
@@ -258,11 +279,15 @@ class SSHProvider:
                 job_id=job_id,
                 timeout_seconds=timeout_seconds,
                 cancel_event=cancel_event,
+                stdin_bytes=stdin_bytes,
+                capture_raw_stdout=capture_raw_stdout,
             )
 
     async def whoami(self, account_id: str) -> WhoamiInfo:
-        cfg = self._load_config(account_id)
-        res = await self._run_ssh(account_id, "whoami && hostname", timeout_seconds=30)
+        cfg = self._load_config(account_id, require_exec_params=False)
+        res = await self._run_ssh(
+            account_id, "whoami && hostname", timeout_seconds=30, require_exec_params=False
+        )
         if res.returncode != 0:
             raise RuntimeError(f"SSH whoami failed: {res.stderr.strip()}")
         return WhoamiInfo(
@@ -282,9 +307,11 @@ class SSHProvider:
         )
 
     async def list_sessions(self, account_id: str) -> list[RemoteSession]:
-        cfg = self._load_config(account_id)
+        cfg = self._load_config(account_id, require_exec_params=False)
         cmd = f"mkdir -p {shlex.quote(cfg.remote_root)} && ls -1 {shlex.quote(cfg.remote_root)}"
-        res = await self._run_ssh(account_id, cmd, timeout_seconds=30)
+        res = await self._run_ssh(
+            account_id, cmd, timeout_seconds=30, require_exec_params=False
+        )
         if res.returncode != 0:
             raise RuntimeError(f"SSH list_sessions failed: {res.stderr.strip()}")
         sessions: list[RemoteSession] = []
@@ -311,8 +338,13 @@ class SSHProvider:
         job_id: str,
         cancel_event: asyncio.Event | None = None,
     ) -> str:
-        cfg = self._load_config(account_id)
-        safe_session = _validate_session_name(session_name)
+        if cancel_event is not None and cancel_event.is_set():
+            raise PreCreateValidationError("Cancelled before SSH runtime creation")
+        try:
+            cfg = self._load_config(account_id)
+            safe_session = _validate_session_name(session_name)
+        except Exception as exc:
+            raise PreCreateValidationError(str(exc)) from exc
         session_dir = f"{cfg.remote_root}/{safe_session}"
         cmd = f"mkdir -p {shlex.quote(session_dir)}"
         res = await self._run_ssh(
@@ -355,6 +387,7 @@ class SSHProvider:
         async with self.vault.unseal_secret_files(account_id, secret_files) as paths:
             argv = [
                 *self._base_scp_args(cfg, paths["id_key"], paths["known_hosts"]),
+                "--",
                 str(local_path),
                 f"{cfg.user}@{cfg.host}:{target_remote}",
             ]
@@ -389,29 +422,14 @@ class SSHProvider:
         safe_session = _validate_session_name(session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         remote_script_abs = f"{session_dir}/{remote_script_name}"
-        env_assignments: list[str] = [
-            f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
-            "PYTHONSAFEPATH=1",
-        ]
-        for k, v in (env_vars or {}).items():
-            if not _SAFE_ENV_KEY_RE.match(k):
-                raise ValueError(f"Unsafe environment variable key for SSH execution: {k!r}")
-            if k in _BLOCKED_EXEC_ENV_KEYS:
-                continue
-            env_assignments.append(f"{k}={shlex.quote(v)}")
-        env_prefix = "env " + " ".join(env_assignments) + " "
-        pgid_dir = f"{cfg.remote_root}/.pgids/{safe_session}"
-        pgid_file = f"{pgid_dir}/{inv_id}.pgid"
-        py_q = shlex.quote(cfg.python_bin)
-        script_q = shlex.quote(remote_script_abs)
-        remote_cmd = (
-            f"mkdir -p {shlex.quote(pgid_dir)} && chmod 700 {shlex.quote(pgid_dir)} && "
-            f"cd {shlex.quote(session_dir)} && "
-            f"setsid sh -c 'echo $$ > \"$1\"; sc=\"$2\"; py=\"$3\"; shift 3; "
-            f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
-            f'else "$@" "$py" -u "$sc"; fi; '
-            f'rc=$?; rm -f -- "$sc"; exit $rc\' _ '
-            f"{shlex.quote(pgid_file)} {script_q} {py_q} {env_prefix.rstrip()}"
+        pgid_file = f"{cfg.remote_root}/.pgids/{safe_session}/{inv_id}.pgid"
+        remote_cmd, env_stdin, secret_vals = build_stdin_env_runner_cmd(
+            session_dir=session_dir,
+            remote_script_abs=remote_script_abs,
+            python_bin=cfg.python_bin,
+            env_vars=env_vars,
+            pgid_file=pgid_file,
+            use_setsid=True,
         )
         return await self._run_ssh(
             account_id,
@@ -419,7 +437,8 @@ class SSHProvider:
             job_id=job_id,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
-            extra_secrets=[v for v in (env_vars or {}).values() if len(v) >= 6],
+            extra_secrets=secret_vals,
+            stdin_bytes=env_stdin,
         )
 
     async def download(
@@ -430,11 +449,38 @@ class SSHProvider:
         local_path: Path,
         *,
         job_id: str,
+        max_bytes: int | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         safe_session = _validate_session_name(session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         src_remote = _map_remote_path(session_dir, remote_path)
+        if max_bytes is not None:
+            sz_res = await self._run_ssh(
+                account_id,
+                remote_file_size_check_cmd(src_remote),
+                job_id=job_id,
+                timeout_seconds=30,
+                capture_raw_stdout=True,
+            )
+            if sz_res.returncode != 0:
+                return sz_res
+            remote_size = parse_remote_byte_size(sz_res.stdout)
+            if remote_size is None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"REMOTE_SIZE_CHECK_FAILED: unable to parse size for {remote_path}",
+                )
+            if remote_size > max_bytes:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: remote file ({remote_size} bytes) "
+                        f"exceeds max_bytes={max_bytes}"
+                    ),
+                )
         local_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         sanitizer = LogSanitizer([cfg.private_key_pem])
         secret_files = {
@@ -444,12 +490,26 @@ class SSHProvider:
         async with self.vault.unseal_secret_files(account_id, secret_files) as paths:
             argv = [
                 *self._base_scp_args(cfg, paths["id_key"], paths["known_hosts"]),
+                "--",
                 f"{cfg.user}@{cfg.host}:{src_remote}",
                 str(local_path),
             ]
-            return await self._run_proc(
+            res = await self._run_proc(
                 argv, sanitizer=sanitizer, job_id=job_id, timeout_seconds=180
             )
+            oversized = await asyncio.to_thread(
+                enforce_local_file_max_bytes, local_path, max_bytes
+            )
+            if oversized is not None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: downloaded file ({oversized} bytes) "
+                        f"exceeds max_bytes={max_bytes}"
+                    ),
+                )
+            return res
 
     @staticmethod
     def _build_stop_python_script() -> str:
@@ -594,7 +654,7 @@ class SSHProvider:
         *,
         job_id: str | None = None,
     ) -> ExecResult:
-        cfg = self._load_config(account_id)
+        cfg = self._load_config(account_id, require_exec_params=False)
         safe_session = _validate_session_name(session_or_endpoint)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         pgid_dir = f"{cfg.remote_root}/.pgids/{safe_session}"
@@ -604,4 +664,6 @@ class SSHProvider:
             f"{shlex.quote(cfg.python_bin)} -c {shlex.quote(script)} "
             f"{shlex.quote(session_dir)} {shlex.quote(pgid_dir)} {shlex.quote(pgid_legacy)}"
         )
-        return await self._run_ssh(account_id, cmd, job_id=job_id, timeout_seconds=60)
+        return await self._run_ssh(
+            account_id, cmd, job_id=job_id, timeout_seconds=60, require_exec_params=False
+        )
