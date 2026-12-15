@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -342,18 +342,21 @@ class EndpointManager:
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     async def shutdown(self) -> None:
-        """Cancel and await ALL background, in-flight, and cleanup tasks before storage closes."""
-        bg_tasks = list(self._bg_tasks)
-        inflight_tasks = [
-            t for task_set in list(self._inflight_tasks.values()) for t in list(task_set)
-        ]
-        cleanup_tasks = list(self._cleanup_tasks)
-        for task in [*bg_tasks, *inflight_tasks]:
-            if not task.done():
+        """Cancel and drain ALL background, in-flight, and newly spawned cleanup tasks (P2-06)."""
+        for _ in range(10):
+            bg_tasks = [t for t in list(self._bg_tasks) if not t.done()]
+            inflight_tasks = [
+                t
+                for task_set in list(self._inflight_tasks.values())
+                for t in list(task_set)
+                if not t.done()
+            ]
+            cleanup_tasks = [t for t in list(self._cleanup_tasks) if not t.done()]
+            if not bg_tasks and not inflight_tasks and not cleanup_tasks:
+                break
+            for task in [*bg_tasks, *inflight_tasks]:
                 task.cancel()
-        all_tasks = [*bg_tasks, *inflight_tasks, *cleanup_tasks]
-        if all_tasks:
-            await asyncio.gather(*all_tasks, return_exceptions=True)
+            await asyncio.gather(*bg_tasks, *inflight_tasks, *cleanup_tasks, return_exceptions=True)
         self._bg_tasks.clear()
         self._drain_tasks.clear()
         self._inflight_tasks.clear()
@@ -634,10 +637,12 @@ class EndpointManager:
                 monthly_startup_cu=monthly_startup_cu,
                 lease_epoch=reserved_ep.lease_epoch,
                 now_ts=now,
+                check_monthly_cap=True,
             )
             if updated is None:
-                raise RuntimeError("Endpoint disappeared during wake")
-            self._emit_state_change(updated)
+                raise RuntimeError("Endpoint lease changed or disappeared during wake")
+            if updated.state != "stopping":
+                self._emit_state_change(updated)
             new_used = updated.daily_estimated_cu
         except BaseException as exc:
             self._worker_tokens.pop(ep.id, None)
@@ -742,6 +747,19 @@ class EndpointManager:
                 status_code=502,
             ) from exc
 
+        if updated.state == "stopping":
+            # Monthly CU cap was exceeded atomically INSIDE finalize before publishing 'warm'
+            # (P2-01): sleep runtime immediately and return 422 MONTHLY_BUDGET_EXCEEDED.
+            await self._sleep_unlocked(updated, now_ts=now)
+            _, m_used, m_cap = await self.storage.is_account_monthly_budget_exhausted(
+                ep.account_id, now_ts=now
+            )
+            raise EndpointError(
+                "MONTHLY_BUDGET_EXCEEDED",
+                f"Account '{ep.account_id}' cold-start exceeded monthly CU cap "
+                f"({m_used:.4f}/{m_cap or 0.0:.2f}); runtime has been put to sleep",
+                status_code=422,
+            )
         if new_used > updated.max_daily_cu:
             await self._sleep_unlocked(updated, now_ts=now)
             raise EndpointError(
@@ -853,17 +871,8 @@ class EndpointManager:
         if not force_drain:
             await self._wait_inflight_drain(ep.id, max_wait_seconds=self._max_drain_seconds)
         target = ep.provider_runtime_id or ep.session_name
-        # Guard cross-mode BEFORE accruing CU or altering billing state (R-05 P1-B)
+        # Guard cross-mode BEFORE accruing CU or mutating endpoint state (P1-01, R-05 P1-B)
         if target and ep.provider_mode != self._current_provider_mode():
-            err_ep = await self.storage.update_endpoint_state(
-                ep.id,
-                state="error",
-                last_error=(
-                    f"CLEANUP_UNKNOWN: refusing to confirm release of "
-                    f"'{ep.provider_mode}' runtime in '{self._current_provider_mode()}' mode"
-                )[:500],
-            )
-            self._emit_state_change(err_ep)
             raise EndpointError(
                 "ENDPOINT_CLEANUP_UNKNOWN",
                 f"Cannot confirm release of '{ep.provider_mode}' endpoint '{ep.id}' "
@@ -1062,7 +1071,18 @@ class EndpointManager:
                 raise EndpointError(
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
-            if ep.lease_epoch != orig_epoch or ep.provider_runtime_id != orig_rt_id:
+            # Allow clean background drain completion of THIS SAME lease epoch (state='sleeping',
+            # runtime cleared) without raising spurious 409; reject only genuine concurrent re-wake
+            # or foreign runtime mutation (P2-03).
+            same_epoch_drained = (
+                ep.lease_epoch == orig_epoch
+                and ep.state == "sleeping"
+                and not ep.provider_runtime_id
+                and not ep.session_name
+            )
+            if not same_epoch_drained and (
+                ep.lease_epoch != orig_epoch or ep.provider_runtime_id != orig_rt_id
+            ):
                 raise EndpointError(
                     "ENDPOINT_BUSY",
                     f"Endpoint '{endpoint_id}' lease changed concurrently during delete",
@@ -1173,7 +1193,8 @@ class EndpointManager:
                 return dict(json.loads(local_resp.read_text(encoding="utf-8")))
             finally:
                 # Track remote JSON cleanup with its OWN self-contained temp directory so outer
-                # cancellation cannot unlink clean.py prematurely and shutdown() awaits it (P2-12).
+                # cancellation cannot unlink clean.py prematurely; propagate caller CancelledError
+                # while keeping clean_task tracked for shutdown() to drain cleanly (P2-06, P2-12).
                 clean_task = asyncio.create_task(
                     self._cleanup_remote_json_files(
                         provider, ep.account_id, session, job_id, req_name, resp_name
@@ -1181,8 +1202,7 @@ class EndpointManager:
                 )
                 self._cleanup_tasks.add(clean_task)
                 clean_task.add_done_callback(self._cleanup_tasks.discard)
-                with suppress(asyncio.CancelledError):
-                    await asyncio.shield(clean_task)
+                await asyncio.shield(clean_task)
 
     async def _cleanup_remote_json_files(
         self,

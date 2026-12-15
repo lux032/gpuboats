@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS accounts (
         'active','frozen','auth_expired','disabled'
     )),
     frozen_provider_mode TEXT,
+    freeze_epoch INTEGER NOT NULL DEFAULT 0,
     cu_balance REAL,
     max_monthly_cu REAL,
     created_at INTEGER NOT NULL
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     max_cu_budget REAL NOT NULL,
     estimated_cu REAL NOT NULL DEFAULT 0.0,
     actual_cu REAL,
+    settled_at INTEGER,
     provider_mode TEXT NOT NULL DEFAULT 'live',
     error_code TEXT,
     error_message TEXT,
@@ -104,6 +106,8 @@ CREATE TABLE IF NOT EXISTS runtimes (
     state TEXT NOT NULL CHECK(state IN (
         'creating','active','stopping','stopped','orphan','unknown'
     )),
+    release_owner TEXT,
+    release_claimed_at INTEGER,
     provider_mode TEXT NOT NULL DEFAULT 'live',
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
@@ -466,6 +470,10 @@ class Storage:
                 WHERE status = 'frozen' AND frozen_provider_mode IS NULL
                 """
             )
+        if "freeze_epoch" not in acc_cols:
+            await conn.execute(
+                "ALTER TABLE accounts ADD COLUMN freeze_epoch INTEGER NOT NULL DEFAULT 0"
+            )
         cur_art = await conn.execute("PRAGMA table_info(artifacts)")
         art_cols = {str(r[1]) for r in await cur_art.fetchall()}
         await cur_art.close()
@@ -573,6 +581,8 @@ class Storage:
         await cur_j2.close()
         if "actual_cu" not in job_cols2:
             await conn.execute("ALTER TABLE jobs ADD COLUMN actual_cu REAL")
+        if "settled_at" not in job_cols2:
+            await conn.execute("ALTER TABLE jobs ADD COLUMN settled_at INTEGER")
         if "provider_mode" not in job_cols2:
             # Fail-closed upgrade: historical jobs with unknown mode MUST NOT auto-enter
             # live paid scheduling after upgrading from pre-mode-isolation DBs (N-01, R-05).
@@ -587,6 +597,10 @@ class Storage:
                 "ALTER TABLE runtimes ADD COLUMN "
                 "provider_mode TEXT NOT NULL DEFAULT 'legacy_unknown'"
             )
+        if "release_owner" not in rt_cols:
+            await conn.execute("ALTER TABLE runtimes ADD COLUMN release_owner TEXT")
+        if "release_claimed_at" not in rt_cols:
+            await conn.execute("ALTER TABLE runtimes ADD COLUMN release_claimed_at INTEGER")
         cur_ep_sql = await conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='model_endpoints'"
         )
@@ -708,6 +722,55 @@ class Storage:
                         """,
                         (str(aj_id), str(mrow[0])),
                     )
+        # Migration v2 provenance guard (P1-01): DBs upgraded through intermediate releases
+        # (e.g. 07bd413 -> 72eed65 -> current) lacked provider_mode_migration_version='2' and
+        # had legacy rows defaulted to 'live'. Quarantine ALL pre-v2 unproven rows to
+        # 'legacy_unknown' so historical Mock jobs can NEVER auto-dispatch into Live GPUs.
+        cur_mv = await conn.execute(
+            "SELECT value FROM control_plane_meta WHERE key = 'provider_mode_migration_version'"
+        )
+        mv_row = await cur_mv.fetchone()
+        await cur_mv.close()
+        if mv_row is None or str(mv_row[0]) != "2":
+            await conn.execute(
+                """
+                UPDATE jobs
+                SET provider_mode = 'legacy_unknown'
+                WHERE provider_mode = 'live'
+                  AND status IN (
+                      'queued','provisioning','uploading','running',
+                      'downloading','stopping','cancel_requested'
+                  )
+                """
+            )
+            await conn.execute(
+                """
+                UPDATE runtimes
+                SET provider_mode = 'legacy_unknown'
+                WHERE provider_mode = 'live' AND state != 'stopped'
+                """
+            )
+            await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET provider_mode = 'legacy_unknown'
+                WHERE provider_mode = 'live' AND state != 'sleeping'
+                """
+            )
+            await conn.execute(
+                """
+                UPDATE accounts
+                SET frozen_provider_mode = 'legacy_unknown'
+                WHERE status = 'frozen'
+                  AND (frozen_provider_mode IS NULL OR frozen_provider_mode = 'live')
+                """
+            )
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO control_plane_meta (key, value)
+                VALUES ('provider_mode_migration_version', '2')
+                """
+            )
         await conn.commit()
         self._quarantined = False
         self._conn = conn
@@ -792,7 +855,7 @@ class Storage:
         cur = await conn.execute(
             """
             SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at,
-                   billing_unit, voucher_balance, frozen_provider_mode
+                   billing_unit, voucher_balance, frozen_provider_mode, freeze_epoch
             FROM accounts WHERE id = ?
             """,
             (account_id,),
@@ -806,7 +869,7 @@ class Storage:
         cur = await conn.execute(
             """
             SELECT id, provider, label, email, status, cu_balance, max_monthly_cu, created_at,
-                   billing_unit, voucher_balance, frozen_provider_mode
+                   billing_unit, voucher_balance, frozen_provider_mode, freeze_epoch
             FROM accounts ORDER BY created_at ASC
             """
         )
@@ -825,6 +888,7 @@ class Storage:
         frozen_provider_mode: str | None = None,
     ) -> bool:
         clear_freeze = 1 if status == AccountStatus.ACTIVE else 0
+        inc_freeze = 1 if status == AccountStatus.FROZEN else 0
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
@@ -837,6 +901,10 @@ class Storage:
                         WHEN ? = 1 THEN NULL
                         WHEN ? IS NOT NULL THEN ?
                         ELSE frozen_provider_mode
+                    END,
+                    freeze_epoch = CASE
+                        WHEN ? = 1 THEN freeze_epoch + 1
+                        ELSE freeze_epoch
                     END
                 WHERE id = ?
                 RETURNING id
@@ -849,6 +917,7 @@ class Storage:
                     clear_freeze,
                     frozen_provider_mode,
                     frozen_provider_mode,
+                    inc_freeze,
                     account_id,
                 ),
             )
@@ -856,6 +925,120 @@ class Storage:
             await cur.close()
             await conn.commit()
             return row is not None
+
+    async def atomic_unfreeze_account_if_clean(
+        self,
+        account_id: str,
+        *,
+        expected_freeze_epoch: int,
+        current_mode: str,
+    ) -> tuple[str, AccountRecord | None]:
+        """Atomically unfreeze an account ONLY if freeze_epoch matches and ZERO unconfirmed
+        runtimes or endpoints appeared since pre-check (P1-03)."""
+        async with self._write_tx() as conn:
+            cur_acc = await conn.execute(
+                """
+                SELECT status, freeze_epoch, frozen_provider_mode
+                FROM accounts
+                WHERE id = ?
+                """,
+                (account_id,),
+            )
+            acc_row = await cur_acc.fetchone()
+            await cur_acc.close()
+            if acc_row is None:
+                return ("not_found", None)
+            st_val = str(acc_row[0])
+            cur_epoch = int(acc_row[1])
+            f_mode = str(acc_row[2]) if acc_row[2] is not None else None
+            if f_mode is not None and f_mode != current_mode:
+                return ("mode_mismatch", None)
+            if cur_epoch != expected_freeze_epoch:
+                return ("freeze_epoch_changed", None)
+
+            # Re-verify ZERO unconfirmed or cross-mode active runtimes inside write tx
+            cur_rt = await conn.execute(
+                """
+                SELECT id, state, provider_mode FROM runtimes
+                WHERE account_id = ?
+                  AND state IN ('creating','active','stopping','orphan','unknown')
+                """,
+                (account_id,),
+            )
+            rt_rows = list(await cur_rt.fetchall())
+            await cur_rt.close()
+            for _rid, rst, rmode in rt_rows:
+                if str(rmode) != current_mode:
+                    return ("mode_mismatch", None)
+                if str(rst) in ("unknown", "stopping", "orphan"):
+                    return ("unconfirmed_resources_pending", None)
+
+            cur_ep = await conn.execute(
+                """
+                SELECT id, state, provider_mode FROM model_endpoints
+                WHERE account_id = ?
+                  AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)
+                """,
+                (account_id,),
+            )
+            ep_rows = list(await cur_ep.fetchall())
+            await cur_ep.close()
+            for _eid, est, emode in ep_rows:
+                if str(emode) != current_mode:
+                    return ("mode_mismatch", None)
+                if str(est) in ("error", "stopping"):
+                    return ("unconfirmed_resources_pending", None)
+
+            if st_val != AccountStatus.FROZEN.value:
+                await conn.commit()
+                acc = await self.get_account(account_id)
+                return ("already_active", acc)
+
+            upd = await conn.execute(
+                """
+                UPDATE accounts
+                SET status = 'active', frozen_provider_mode = NULL
+                WHERE id = ? AND status = 'frozen' AND freeze_epoch = ?
+                RETURNING id
+                """,
+                (account_id, expected_freeze_epoch),
+            )
+            hit = await upd.fetchone()
+            await upd.close()
+            await conn.commit()
+            if hit is None:
+                return ("freeze_epoch_changed", None)
+        acc = await self.get_account(account_id)
+        return ("unfrozen", acc)
+
+    async def confirm_legacy_job_mode(
+        self, job_id: str, *, target_mode: str, note: str = ""
+    ) -> JobRecord | None:
+        """Explicitly confirm execution mode for a quarantined 'legacy_unknown' queued job."""
+        ts = now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE jobs
+                SET provider_mode = ?, updated_at = ?
+                WHERE id = ? AND status = 'queued' AND provider_mode = 'legacy_unknown'
+                RETURNING id
+                """,
+                (target_mode, ts, job_id),
+            )
+            hit = await cur.fetchone()
+            await cur.close()
+            if hit is None:
+                return None
+            await conn.execute(
+                """
+                INSERT INTO job_events (job_id, event_type, detail_json, created_at)
+                VALUES (?, 'legacy_mode_confirmed', ?, ?)
+                """,
+                (job_id, json.dumps({"target_mode": target_mode, "note": note[:300]}), ts),
+            )
+            await conn.commit()
+        return await self.get_job(job_id)
 
     # --- Usage Snapshots ---
 
@@ -958,9 +1141,13 @@ class Storage:
         staged_upload_ids: list[str] | None = None,
     ) -> tuple[JobRecord, bool]:
         job_id = new_uuid()
+        # Exclude per-attempt random env_vault_ref from payload_hash so concurrent identical
+        # idempotent submissions compute the exact same hash while owning independent vault keys
+        # (P1-06, P3-04).
+        payload_for_hash = {k: v for k, v in payload.items() if k != "env_vault_ref"}
         p_hash = hash_payload(
             {
-                "payload": payload,
+                "payload": payload_for_hash,
                 "template_name": template_name,
                 "timeout_seconds": timeout_seconds,
                 "max_cu_budget": max_cu_budget,
@@ -1105,49 +1292,63 @@ class Storage:
             ts = now_ms()
             exp = ts + lease_ttl_ms
             since_ms = ts - 30 * 86_400 * 1000
-            if allow_gpu:
-                cur = await conn.execute(
-                    """
-                    SELECT j.id, j.account_id, a.max_monthly_cu FROM jobs j
-                    JOIN accounts a ON a.id = j.account_id
-                    WHERE j.status = 'queued'
-                      AND a.status = 'active'
-                      AND (? IS NULL OR j.provider_mode = ?)
-                    ORDER BY j.created_at ASC
-                    LIMIT 25
-                    """,
-                    (provider_mode, provider_mode),
-                )
-            else:
-                cur = await conn.execute(
-                    """
-                    SELECT j.id, j.account_id, a.max_monthly_cu FROM jobs j
-                    JOIN accounts a ON a.id = j.account_id
-                    WHERE j.status = 'queued'
-                      AND a.status = 'active'
-                      AND (? IS NULL OR j.provider_mode = ?)
-                      AND COALESCE(json_extract(j.payload_json, '$.accelerator'), 'CPU') = 'CPU'
-                    ORDER BY j.created_at ASC
-                    LIMIT 25
-                    """,
-                    (provider_mode, provider_mode),
-                )
-            candidates = list(await cur.fetchall())
-            await cur.close()
+            # Keyset-paginated scan with per-account exhaustion cache eliminates global
+            # head-of-line queue starvation when one account's queued jobs exceed cap (P1-04).
+            exhausted_accounts: set[str] = set()
+            cursor_created = -1
+            cursor_id = ""
             picked_id: str | None = None
-            for cand in candidates:
-                c_id = str(cand[0])
-                c_acc = str(cand[1])
-                c_cap = float(cand[2]) if cand[2] is not None else None
-                if c_cap is not None:
-                    # Re-verify monthly CU budget at claim time (R-02 P1-A): since active
-                    # queued jobs stay counted regardless of created_at age, used already
-                    # includes c_id's reservation; reject claim if account is over cap.
-                    used = await self._sum_account_monthly_cu_in_tx(conn, c_acc, since_ms)
-                    if used > c_cap + 1e-6:
+            while picked_id is None:
+                if allow_gpu:
+                    cur = await conn.execute(
+                        """
+                        SELECT j.id, j.account_id, a.max_monthly_cu, j.created_at
+                        FROM jobs j
+                        JOIN accounts a ON a.id = j.account_id
+                        WHERE j.status = 'queued'
+                          AND a.status = 'active'
+                          AND (? IS NULL OR j.provider_mode = ?)
+                          AND (j.created_at > ? OR (j.created_at = ? AND j.id > ?))
+                        ORDER BY j.created_at ASC, j.id ASC
+                        LIMIT 50
+                        """,
+                        (provider_mode, provider_mode, cursor_created, cursor_created, cursor_id),
+                    )
+                else:
+                    cur = await conn.execute(
+                        """
+                        SELECT j.id, j.account_id, a.max_monthly_cu, j.created_at
+                        FROM jobs j
+                        JOIN accounts a ON a.id = j.account_id
+                        WHERE j.status = 'queued'
+                          AND a.status = 'active'
+                          AND (? IS NULL OR j.provider_mode = ?)
+                          AND COALESCE(json_extract(j.payload_json, '$.accelerator'), 'CPU') = 'CPU'
+                          AND (j.created_at > ? OR (j.created_at = ? AND j.id > ?))
+                        ORDER BY j.created_at ASC, j.id ASC
+                        LIMIT 50
+                        """,
+                        (provider_mode, provider_mode, cursor_created, cursor_created, cursor_id),
+                    )
+                candidates = list(await cur.fetchall())
+                await cur.close()
+                if not candidates:
+                    break
+                for cand in candidates:
+                    c_id = str(cand[0])
+                    c_acc = str(cand[1])
+                    c_cap = float(cand[2]) if cand[2] is not None else None
+                    cursor_created = int(cand[3])
+                    cursor_id = c_id
+                    if c_acc in exhausted_accounts:
                         continue
-                picked_id = c_id
-                break
+                    if c_cap is not None:
+                        used = await self._sum_account_monthly_cu_in_tx(conn, c_acc, since_ms)
+                        if used > c_cap + 1e-6:
+                            exhausted_accounts.add(c_acc)
+                            continue
+                    picked_id = c_id
+                    break
             if picked_id is None:
                 return None
             cur2 = await conn.execute(
@@ -1600,20 +1801,207 @@ class Storage:
             )
             await conn.commit()
 
+    async def claim_runtime_release(
+        self,
+        runtime_id: str,
+        *,
+        owner: str,
+        claim_ttl_ms: int = 120_000,
+    ) -> tuple[str, RuntimeRecord | None]:
+        """Atomically claim exclusive release ownership for a non-stopped runtime (P1-02)."""
+        ts = now_ms()
+        stale_before = ts - claim_ttl_ms
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT state, release_owner, release_claimed_at
+                FROM runtimes
+                WHERE id = ?
+                """,
+                (runtime_id,),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            if row is None:
+                return ("not_found", None)
+            state_val = str(row[0])
+            cur_owner = str(row[1]) if row[1] is not None else None
+            claimed_at = int(row[2]) if row[2] is not None else None
+            if state_val == RuntimeState.STOPPED.value:
+                rt = await self.get_runtime(runtime_id)
+                return ("already_stopped", rt)
+            if (
+                cur_owner is not None
+                and cur_owner != owner
+                and claimed_at is not None
+                and claimed_at >= stale_before
+            ):
+                rt = await self.get_runtime(runtime_id)
+                return ("release_in_progress", rt)
+            upd = await conn.execute(
+                """
+                UPDATE runtimes
+                SET release_owner = ?, release_claimed_at = ?, last_seen_at = ?
+                WHERE id = ?
+                  AND state != 'stopped'
+                  AND (
+                      release_owner IS NULL
+                      OR release_owner = ?
+                      OR release_claimed_at IS NULL
+                      OR release_claimed_at < ?
+                  )
+                RETURNING id
+                """,
+                (owner, ts, ts, runtime_id, owner, stale_before),
+            )
+            hit = await upd.fetchone()
+            await upd.close()
+            await conn.commit()
+            if hit is None:
+                rt = await self.get_runtime(runtime_id)
+                if rt is not None and rt.state == RuntimeState.STOPPED:
+                    return ("already_stopped", rt)
+                return ("release_in_progress", rt)
+        rt = await self.get_runtime(runtime_id)
+        return ("claimed", rt)
+
+    async def release_runtime_claim(
+        self,
+        runtime_id: str,
+        *,
+        owner: str,
+        new_state: RuntimeState | None = None,
+    ) -> None:
+        """Release exclusive ownership after failed/aborted stop; NEVER downgrades STOPPED."""
+        ts = now_ms()
+        async with self._write_tx() as conn:
+            if new_state is not None and new_state != RuntimeState.STOPPED:
+                await conn.execute(
+                    """
+                    UPDATE runtimes
+                    SET state = ?, release_owner = NULL, release_claimed_at = NULL,
+                        last_seen_at = ?
+                    WHERE id = ? AND release_owner = ? AND state != 'stopped'
+                    """,
+                    (new_state.value, ts, runtime_id, owner),
+                )
+            else:
+                await conn.execute(
+                    """
+                    UPDATE runtimes
+                    SET release_owner = NULL, release_claimed_at = NULL, last_seen_at = ?
+                    WHERE id = ? AND release_owner = ?
+                    """,
+                    (ts, runtime_id, owner),
+                )
+            await conn.commit()
+
+    async def atomic_confirm_runtime_released(
+        self,
+        runtime_id: str,
+        *,
+        release_owner: str | None = None,
+        actual_cu: float | None = None,
+        settled_at: int | None = None,
+        audit_note: str | None = None,
+    ) -> RuntimeRecord | None:
+        """Atomically mark runtime STOPPED + job cleanup_state RELEASED + actual_cu + settled_at
+        in ONE SQLite commit (P1-02, P2-07)."""
+        ts = settled_at if settled_at is not None else now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT job_id, state, release_owner
+                FROM runtimes
+                WHERE id = ?
+                """,
+                (runtime_id,),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            if row is None:
+                return None
+            job_id = str(row[0]) if row[0] is not None else None
+            cur_state = str(row[1])
+            cur_owner = str(row[2]) if row[2] is not None else None
+            if (
+                release_owner is not None
+                and cur_state != RuntimeState.STOPPED.value
+                and cur_owner is not None
+                and cur_owner != release_owner
+            ):
+                return None
+            await conn.execute(
+                """
+                UPDATE runtimes
+                SET state = 'stopped',
+                    stopped_at = COALESCE(stopped_at, ?),
+                    last_seen_at = ?,
+                    release_owner = NULL,
+                    release_claimed_at = NULL
+                WHERE id = ?
+                """,
+                (ts, ts, runtime_id),
+            )
+            if job_id is not None:
+                await conn.execute(
+                    """
+                    UPDATE jobs
+                    SET runtime_cleanup_state = 'released',
+                        actual_cu = COALESCE(?, actual_cu),
+                        settled_at = CASE
+                            WHEN ? IS NOT NULL THEN ?
+                            ELSE COALESCE(settled_at, ?)
+                        END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (actual_cu, actual_cu, ts, ts, ts, job_id),
+                )
+                if audit_note:
+                    await conn.execute(
+                        """
+                        INSERT INTO job_events (job_id, event_type, detail_json, created_at)
+                        VALUES (?, 'runtime_manually_confirmed_stopped', ?, ?)
+                        """,
+                        (
+                            job_id,
+                            json.dumps({"runtime_id": runtime_id, "note": audit_note[:300]}),
+                            ts,
+                        ),
+                    )
+            await conn.commit()
+        return await self.get_runtime(runtime_id)
+
     async def update_runtime_state(
         self, runtime_id: str, state: RuntimeState, *, stopped: bool = False
     ) -> None:
         ts = now_ms()
         stopped_at = ts if stopped else None
         async with self._write_tx() as conn:
-            await conn.execute(
-                """
-                UPDATE runtimes
-                SET state = ?, last_seen_at = ?, stopped_at = COALESCE(?, stopped_at)
-                WHERE id = ?
-                """,
-                (state.value, ts, stopped_at, runtime_id),
-            )
+            if state == RuntimeState.STOPPED:
+                await conn.execute(
+                    """
+                    UPDATE runtimes
+                    SET state = 'stopped',
+                        last_seen_at = ?,
+                        stopped_at = COALESCE(stopped_at, ?),
+                        release_owner = NULL,
+                        release_claimed_at = NULL
+                    WHERE id = ?
+                    """,
+                    (ts, stopped_at or ts, runtime_id),
+                )
+            else:
+                # Monotonic terminal invariant (P1-02): NEVER downgrade STOPPED -> UNKNOWN/STOPPING
+                await conn.execute(
+                    """
+                    UPDATE runtimes
+                    SET state = ?, last_seen_at = ?, stopped_at = COALESCE(?, stopped_at)
+                    WHERE id = ? AND state != 'stopped'
+                    """,
+                    (state.value, ts, stopped_at, runtime_id),
+                )
             await conn.commit()
 
     async def find_unconfirmed_runtimes(
@@ -1703,7 +2091,7 @@ class Storage:
             cur = await conn.execute(
                 """
                 SELECT id, account_id, idempotency_namespace, idempotency_key,
-                       status, payload_json
+                       status, payload_json, template_name, timeout_seconds, max_cu_budget
                 FROM jobs
                 WHERE json_type(payload_json, '$.env_vars') = 'object'
                   AND payload_json != '{}'
@@ -1711,7 +2099,17 @@ class Storage:
             )
             rows = list(await cur.fetchall())
             await cur.close()
-            for j_id, acc_id, ns, idem_key, j_status, raw_pj in rows:
+            for (
+                j_id,
+                acc_id,
+                ns,
+                idem_key,
+                j_status,
+                raw_pj,
+                tpl_name,
+                timeout_s,
+                max_cu,
+            ) in rows:
                 try:
                     payload = json.loads(str(raw_pj))
                 except ValueError:
@@ -1728,6 +2126,18 @@ class Storage:
                     json.dumps(env_dict, sort_keys=True, ensure_ascii=False).encode("utf-8")
                 ).hexdigest()
                 new_payload["env_vars_digest"] = env_digest
+                # Recompute canonical payload_hash excluding env_vault_ref so post-migration
+                # idempotent retries with the same payload match cleanly (P3-04).
+                migrated_hash = hash_payload(
+                    {
+                        "payload": {
+                            k: v for k, v in new_payload.items() if k != "env_vault_ref"
+                        },
+                        "template_name": str(tpl_name) if tpl_name is not None else None,
+                        "timeout_seconds": int(timeout_s),
+                        "max_cu_budget": float(max_cu),
+                    }
+                )
                 if str(j_status) in {
                     "queued",
                     "provisioning",
@@ -1751,8 +2161,8 @@ class Storage:
                     )
                     new_payload["env_vault_ref"] = vault_ref
                 await conn.execute(
-                    "UPDATE jobs SET payload_json = ? WHERE id = ?",
-                    (json.dumps(new_payload, sort_keys=True), str(j_id)),
+                    "UPDATE jobs SET payload_json = ?, payload_hash = ? WHERE id = ?",
+                    (json.dumps(new_payload, sort_keys=True), migrated_hash, str(j_id)),
                 )
                 migrated += 1
             if migrated:
@@ -2116,7 +2526,7 @@ class Storage:
                           'downloading', 'stopping', 'cancel_requested'
                       )
                       OR (
-                          COALESCE(finished_at, started_at, created_at) >= ?
+                          COALESCE(settled_at, finished_at, started_at, created_at) >= ?
                           AND (
                               status != 'cancelled'
                               OR runtime_id IS NOT NULL
@@ -3194,59 +3604,71 @@ class Storage:
             if state == "error" and not has_runtime:
                 return (False, daily_cu, max_cu)
 
-            # Monotonic UTC date & timestamp protection (P1-12): a stale reaper clock
-            # can NEVER roll back a newer UTC date or overwrite newer metering.
+            # Monotonic UTC date & timestamp protection (P1-12) PLUS guaranteed in-place
+            # warming reservation settlement even on 0-elapsed or clock skew (P2-01, F-12).
+            reserve_key = f"{endpoint_id}:{ep_lease_epoch}"
+            cur_res = await conn.execute(
+                """
+                SELECT delta_cu FROM account_cu_ledger
+                WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
+                LIMIT 1
+                """,
+                (reserve_key,),
+            )
+            res_row = await cur_res.fetchone()
+            await cur_res.close()
+            has_reserve = res_row is not None
+            min_reserve_cu = float(res_row[0]) if res_row is not None else 0.0
+
             req_today = time.strftime("%Y-%m-%d", time.gmtime(ts / 1000.0))
-            if daily_date and req_today < daily_date:
-                return (daily_cu >= max_cu, daily_cu, max_cu)
-            if last_health is not None and ts < last_health:
+            clock_regressed = (bool(daily_date) and req_today < daily_date) or (
+                last_health is not None and ts < last_health
+            )
+            if clock_regressed and not has_reserve:
                 return (daily_cu >= max_cu, daily_cu, max_cu)
 
-            today = req_today
+            today = daily_date if (daily_date and req_today < daily_date) else req_today
+            eff_ts = max(ts, last_health) if last_health is not None else ts
             used_today = daily_cu if daily_date == today else 0.0
-            raw_last_meter_ms = last_health or warmed_at or ts
+            raw_last_meter_ms = last_health or warmed_at or eff_ts
             # Monthly ledger captures FULL wall-clock delta across UTC midnight (R-01 Problem 3)
             full_delta = round(
-                max(0.0, (ts - raw_last_meter_ms) / 3_600_000.0) * rate_per_hr, 6
+                max(0.0, (eff_ts - raw_last_meter_ms) / 3_600_000.0) * rate_per_hr, 6
             )
             daily_meter_start = raw_last_meter_ms
             if daily_date != today:
-                day_start_ms = (ts // 86_400_000) * 86_400_000
+                day_start_ms = (eff_ts // 86_400_000) * 86_400_000
                 daily_meter_start = max(daily_meter_start, day_start_ms)
             daily_delta = round(
-                max(0.0, (ts - daily_meter_start) / 3_600_000.0) * rate_per_hr, 6
+                max(0.0, (eff_ts - daily_meter_start) / 3_600_000.0) * rate_per_hr, 6
             )
-            new_used = round(used_today + daily_delta, 6)
-            reserve_key = f"{endpoint_id}:{ep_lease_epoch}"
-            # Settle any stranded crash/warming reservation IN-PLACE to avoid double-billing (N-03)
-            if full_delta <= 0.0:
-                upd_res = await conn.execute(
-                    """
-                    DELETE FROM account_cu_ledger
-                    WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
-                    """,
-                    (reserve_key,),
-                )
-            else:
+            settled_reserve = 0
+            if has_reserve:
+                settled_monthly = round(max(min_reserve_cu, full_delta), 6)
+                if daily_date == today:
+                    daily_delta = max(daily_delta, settled_monthly)
+                else:
+                    daily_delta = max(daily_delta, 0.0)
                 upd_res = await conn.execute(
                     """
                     UPDATE account_cu_ledger
                     SET source_type = 'endpoint_wake_settled', delta_cu = ?, recorded_at = ?
                     WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
                     """,
-                    (full_delta, ts, reserve_key),
+                    (settled_monthly, eff_ts, reserve_key),
                 )
-            settled_reserve = upd_res.rowcount
-            await upd_res.close()
-            if settled_reserve == 0 and full_delta > 0.0:
+                settled_reserve = upd_res.rowcount
+                await upd_res.close()
+            elif full_delta > 0.0:
                 await self._record_cu_ledger(
                     conn,
                     account_id=account_id,
                     source_type="endpoint_idle",
                     source_id=endpoint_id,
                     delta_cu=full_delta,
-                    recorded_at=ts,
+                    recorded_at=eff_ts,
                 )
+            new_used = round(used_today + daily_delta, 6)
             if full_delta > 0.0 or daily_date != today or settled_reserve > 0:
                 if include_lifecycle_states:
                     upd = await conn.execute(
@@ -3259,7 +3681,7 @@ class Storage:
                         WHERE id = ?
                           AND state IN ('warm', 'warming', 'draining', 'stopping', 'error')
                         """,
-                        (new_used, today, ts, ts, endpoint_id),
+                        (new_used, today, eff_ts, eff_ts, endpoint_id),
                     )
                 else:
                     upd = await conn.execute(
@@ -3271,7 +3693,7 @@ class Storage:
                             updated_at = ?
                         WHERE id = ? AND state IN ('warm', 'draining')
                         """,
-                        (new_used, today, ts, ts, endpoint_id),
+                        (new_used, today, eff_ts, eff_ts, endpoint_id),
                     )
                 await upd.close()
                 await conn.commit()
@@ -3322,15 +3744,21 @@ class Storage:
         now_ts: int,
         lease_epoch: int | None = None,
         monthly_startup_cu: float | None = None,
+        check_monthly_cap: bool = False,
     ) -> ModelEndpointRecord | None:
-        """Atomically mark endpoint warm and settle startup reservation + ledger in one commit."""
+        """Atomically mark endpoint warm (or stopping if monthly cap exceeded) and settle
+        startup reservation + ledger in ONE fenced commit (P2-01)."""
         today = time.strftime("%Y-%m-%d", time.gmtime(now_ts / 1000.0))
         ledger_cu = round(
             monthly_startup_cu if monthly_startup_cu is not None else startup_cu, 6
         )
         async with self._write_tx() as conn:
             cur_acc = await conn.execute(
-                "SELECT account_id, daily_cu_date, lease_epoch FROM model_endpoints WHERE id = ?",
+                """
+                SELECT account_id, daily_cu_date, lease_epoch, state
+                FROM model_endpoints
+                WHERE id = ?
+                """,
                 (endpoint_id,),
             )
             acc_row = await cur_acc.fetchone()
@@ -3339,7 +3767,11 @@ class Storage:
                 return None
             account_id = str(acc_row[0])
             existing_date = str(acc_row[1] or "")
-            eff_epoch = lease_epoch if lease_epoch is not None else int(acc_row[2])
+            db_epoch = int(acc_row[2])
+            db_state = str(acc_row[3])
+            if lease_epoch is not None and (db_epoch != lease_epoch or db_state != "warming"):
+                return None
+            eff_epoch = lease_epoch if lease_epoch is not None else db_epoch
             effective_date = existing_date if existing_date and today < existing_date else today
             reserve_key = f"{endpoint_id}:{eff_epoch}"
             # Settle existing warming reservation in-place so total monthly CU is exact (R-01)
@@ -3362,44 +3794,109 @@ class Storage:
                     delta_cu=ledger_cu,
                     recorded_at=now_ts,
                 )
-            cur = await conn.execute(
-                """
-                UPDATE model_endpoints
-                SET state = 'warm',
-                    provider_runtime_id = ?,
-                    session_name = ?,
-                    warmed_at = ?,
-                    last_invoked_at = ?,
-                    last_health_at = ?,
-                    health_failures = 0,
-                    last_error = NULL,
-                    daily_estimated_cu = CASE
-                        WHEN daily_cu_date < ? THEN ?
-                        ELSE daily_estimated_cu + ?
-                    END,
-                    daily_cu_date = CASE
-                        WHEN daily_cu_date < ? THEN ?
-                        ELSE daily_cu_date
-                    END,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    provider_runtime_id,
-                    session_name,
-                    now_ts,
-                    now_ts,
-                    now_ts,
-                    effective_date,
-                    startup_cu,
-                    startup_cu,
-                    effective_date,
-                    effective_date,
-                    now_ts,
-                    endpoint_id,
-                ),
-            )
-            await cur.close()
+            # Check monthly CU cap INSIDE the same transaction BEFORE publishing 'warm' (P2-01)
+            target_state = "warm"
+            if check_monthly_cap:
+                cap_cur = await conn.execute(
+                    "SELECT max_monthly_cu FROM accounts WHERE id = ?",
+                    (account_id,),
+                )
+                cap_row = await cap_cur.fetchone()
+                await cap_cur.close()
+                if cap_row is not None and cap_row[0] is not None:
+                    cap_val = float(cap_row[0])
+                    since_ms = now_ts - 30 * 86_400 * 1000
+                    m_used = await self._sum_account_monthly_cu_in_tx(
+                        conn, account_id, since_ms
+                    )
+                    if m_used > cap_val + 1e-6:
+                        target_state = "stopping"
+            if lease_epoch is not None:
+                cur = await conn.execute(
+                    """
+                    UPDATE model_endpoints
+                    SET state = ?,
+                        provider_runtime_id = ?,
+                        session_name = ?,
+                        warmed_at = ?,
+                        last_invoked_at = ?,
+                        last_health_at = ?,
+                        health_failures = 0,
+                        last_error = NULL,
+                        daily_estimated_cu = CASE
+                            WHEN daily_cu_date < ? THEN ?
+                            ELSE daily_estimated_cu + ?
+                        END,
+                        daily_cu_date = CASE
+                            WHEN daily_cu_date < ? THEN ?
+                            ELSE daily_cu_date
+                        END,
+                        updated_at = ?
+                    WHERE id = ? AND lease_epoch = ? AND state = 'warming'
+                    RETURNING id
+                    """,
+                    (
+                        target_state,
+                        provider_runtime_id,
+                        session_name,
+                        now_ts,
+                        now_ts,
+                        now_ts,
+                        effective_date,
+                        startup_cu,
+                        startup_cu,
+                        effective_date,
+                        effective_date,
+                        now_ts,
+                        endpoint_id,
+                        lease_epoch,
+                    ),
+                )
+                hit = await cur.fetchone()
+                await cur.close()
+                if hit is None:
+                    await conn.rollback()
+                    return None
+            else:
+                cur = await conn.execute(
+                    """
+                    UPDATE model_endpoints
+                    SET state = ?,
+                        provider_runtime_id = ?,
+                        session_name = ?,
+                        warmed_at = ?,
+                        last_invoked_at = ?,
+                        last_health_at = ?,
+                        health_failures = 0,
+                        last_error = NULL,
+                        daily_estimated_cu = CASE
+                            WHEN daily_cu_date < ? THEN ?
+                            ELSE daily_estimated_cu + ?
+                        END,
+                        daily_cu_date = CASE
+                            WHEN daily_cu_date < ? THEN ?
+                            ELSE daily_cu_date
+                        END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        target_state,
+                        provider_runtime_id,
+                        session_name,
+                        now_ts,
+                        now_ts,
+                        now_ts,
+                        effective_date,
+                        startup_cu,
+                        startup_cu,
+                        effective_date,
+                        effective_date,
+                        now_ts,
+                        endpoint_id,
+                    ),
+                )
+                await cur.close()
             await conn.commit()
         return await self.get_endpoint(endpoint_id)
 
@@ -3890,6 +4387,7 @@ class Storage:
             frozen_provider_mode=(
                 str(row[10]) if len(row) > 10 and row[10] is not None else None
             ),
+            freeze_epoch=int(row[11]) if len(row) > 11 and row[11] is not None else 0,
         )
 
     @staticmethod

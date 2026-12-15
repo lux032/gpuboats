@@ -125,7 +125,8 @@ rm -f ssh.json
 GPU.Boats 贯彻 **Fail-Closed（宁可保守冻结，绝不悄悄漏扣费）** 原则：
 
 - 当远端运行时停止指令失败或无法确认远端实例已彻底释放时，调度器会自动将该算力账号状态切换为 **`frozen`（已冻结）**，暂停该账号下所有新任务与端点唤醒，避免发生“幽灵 GPU”持续扣费。
-- 请先登录对应云平台控制台人工确认实例已关机/释放，随后在 GPU.Boats 控制台的 **「运行实例」** 或通过 CLI 执行解冻：
+- 请先登录对应云平台控制台人工确认实例已关机/释放；若账号下仍有处于 `unknown` / `stopping` 的未决运行时记录，管理员需先等待自动巡检确认释放，或在云控制台核实无残留后调用 `POST /api/v1/runtimes/<runtime_id>/acknowledge-stopped` 留痕核销，随后再在控制台或通过 CLI 执行解冻（解冻提交会原子校验冻结代次，避免覆盖并发新冻结）：
   ```bash
   gpu-boats accounts unfreeze <account_id>
   ```
+- **跨版本升级隔离提示**：从旧版本数据库升级后，无法确认历史来源的待执行任务或冻结记录会被自动隔离为 `legacy_unknown` 模式，不会自动派发到付费 Live GPU。管理员核实后可通过 `POST /api/v1/jobs/<job_id>/confirm-mode?target_mode=live` 显式放行，或直接取消这些历史排队任务。

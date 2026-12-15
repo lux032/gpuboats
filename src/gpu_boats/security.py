@@ -93,12 +93,14 @@ class LogSanitizer:
     def __init__(self, extra_secrets: list[str] | None = None) -> None:
         extras: list[str] = []
         for s in extra_secrets or []:
-            if len(s) >= 8:
+            if len(s) >= 6 and s not in extras:
                 extras.append(s)
             for line in s.splitlines():
                 stripped = line.strip()
-                if len(stripped) >= 8 and stripped not in extras:
+                if len(stripped) >= 6 and stripped not in extras:
                     extras.append(stripped)
+        # Sort longest-first so compound secrets are redacted in full before shorter substrings
+        extras.sort(key=len, reverse=True)
         self._extra = extras
         self._in_pem_block = False
 
@@ -116,11 +118,13 @@ class LogSanitizer:
             return f"[REDACTED_PEM_BLOCK]{suffix}"
 
         out = line
-        for pat in _SECRET_PATTERNS:
-            out = pat.sub("[REDACTED]", out)
+        # Redact exact custom secrets FIRST (longest-first) so embedded regex tokens
+        # (e.g. prefix-sk-xxx-suffix) never shatter the custom secret match (P1-07 B).
         for secret in self._extra:
             if secret in out:
                 out = out.replace(secret, "[REDACTED]")
+        for pat in _SECRET_PATTERNS:
+            out = pat.sub("[REDACTED]", out)
         return out
 
     @property
@@ -142,7 +146,8 @@ class LogSanitizer:
         if cut <= 0:
             return 0
         # Fixed-point loop ensures whitespace snapping NEVER moves cut back inside a
-        # space-containing custom secret or regex match (N-09, G-12).
+        # space-containing custom secret or regex match; fail closed if unconverged (P1-07 A).
+        converged = False
         for _ in range(32):
             prev = cut
             # 1. Never cut inside any active regex secret match
@@ -177,8 +182,9 @@ class LogSanitizer:
                 if m_tail is not None:
                     cut -= len(prefix_tail) - m_tail.start()
             if cut <= 0 or cut == prev:
+                converged = True
                 break
-        return max(0, cut)
+        return max(0, cut) if converged else 0
 
 
 def safe_resolve_under(base_dir: Path, rel_path: str) -> Path:

@@ -81,20 +81,23 @@ def validate_compshare_credentials(raw: dict[str, Any]) -> CompShareConfig:
 
     region = str(raw.get("region", "cn-wlcb")).strip()
     if not _SAFE_TOKEN_RE.match(region) or ".." in region:
-        raise ValueError(f"Invalid CompShare region: {region!r}")
+        raise ValueError("Invalid CompShare region format")
 
     zone = str(raw.get("zone", "")).strip()
     if zone and (not _SAFE_TOKEN_RE.match(zone) or ".." in zone):
-        raise ValueError(f"Invalid CompShare zone: {zone!r}")
+        raise ValueError("Invalid CompShare zone format")
 
     default_image = str(raw.get("default_image", "")).strip()
     if default_image and (not _SAFE_TOKEN_RE.match(default_image) or ".." in default_image):
-        raise ValueError(f"Invalid CompShare default_image: {default_image!r}")
+        raise ValueError("Invalid CompShare default_image format")
 
     raw_max_price = raw.get("max_price")
     max_price: float | None = None
     if raw_max_price is not None and str(raw_max_price).strip() != "":
-        max_price = float(raw_max_price)
+        try:
+            max_price = float(raw_max_price)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("CompShare max_price must be a positive number") from exc
         if max_price <= 0:
             raise ValueError("CompShare max_price must be > 0")
 

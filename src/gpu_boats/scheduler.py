@@ -8,6 +8,7 @@ import hashlib
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from gpu_boats.config import Settings
@@ -21,7 +22,11 @@ from gpu_boats.models import (
     RuntimeState,
 )
 from gpu_boats.object_store import ArtifactObjectStore, LocalArtifactStore
-from gpu_boats.providers.base import ComputeProvider
+from gpu_boats.providers.base import (
+    ComputeProvider,
+    CreateRolledBackError,
+    PreCreateValidationError,
+)
 from gpu_boats.providers.registry import ProviderRegistry
 from gpu_boats.security import CredentialVault, LogSanitizer, safe_resolve_under
 from gpu_boats.storage import LeaseLostError, Storage, now_ms
@@ -70,6 +75,10 @@ class Scheduler:
         self._reconcile_task: asyncio.Task[None] | None = None
         self._usage_task: asyncio.Task[None] | None = None
         self._last_auth_prune_monotonic: float = 0.0
+        self._in_flight_vault_refs_provider: Callable[[], set[str]] | None = None
+
+    def set_in_flight_vault_refs_provider(self, provider: Callable[[], set[str]]) -> None:
+        self._in_flight_vault_refs_provider = provider
 
     async def _provider_for_account(self, account_id: str) -> ComputeProvider:
         acc = await self.storage.get_account(account_id)
@@ -136,6 +145,7 @@ class Scheduler:
                     if deleted_ids:
                         await self.storage.delete_staged_uploads_by_ids(deleted_ids)
                     await self._sweep_orphan_env_vault_refs()
+                    await self._sweep_provider_staging_dirs()
                     self._last_auth_prune_monotonic = now_mono
             except asyncio.CancelledError:
                 raise
@@ -224,6 +234,8 @@ class Scheduler:
         error_code: str | None = None
         error_message: str | None = None
         requeued_for_kill_switch = False
+        create_confirmed_clean = False
+        create_never_dispatched = False
 
         try:
             # Decrypt job env_vars INSIDE lifecycle try/finally so errors cleanly stop heartbeat,
@@ -479,6 +491,21 @@ class Scheduler:
                 final_status = JobStatus.SUCCEEDED
         except LeaseLostError:
             lease_lost.set()
+        except PreCreateValidationError as exc:
+            # Local config/credential check failed BEFORE any remote create call was sent:
+            # zero remote GPU exists; mark runtime stopped without freezing account (P1-03).
+            create_confirmed_clean = True
+            create_never_dispatched = True
+            final_status = JobStatus.FAILED
+            error_code = "PRE_CREATE_VALIDATION_ERROR"
+            error_message = str(exc)[:500]
+        except CreateRolledBackError as exc:
+            # Post-create failure where provider explicitly confirmed remote termination &
+            # absence: safe to mark runtime stopped without permanent freeze (P1-03).
+            create_confirmed_clean = True
+            final_status = JobStatus.CANCELLED if cancel_ev.is_set() else JobStatus.FAILED
+            error_code = None if cancel_ev.is_set() else "CREATE_ROLLED_BACK"
+            error_message = None if cancel_ev.is_set() else str(exc)[:500]
         except Exception as exc:
             if cancel_ev.is_set():
                 final_status = JobStatus.CANCELLED
@@ -493,14 +520,39 @@ class Scheduler:
                         # Failed before write_ahead_runtime / create_runtime was ever attempted:
                         # no remote GPU was allocated, so do not freeze the account (N-07 / G-09).
                         cleanup_state = CleanupState.NONE
+                    elif create_confirmed_clean:
+                        cleanup_state = CleanupState.RELEASED
+                        if rt_id is not None:
+                            pre_cu = (
+                                0.0
+                                if create_never_dispatched
+                                else self._compute_elapsed_cu(
+                                    accelerator=accelerator,
+                                    start_ts=job.started_at or job.created_at,
+                                    estimated_cu=job.estimated_cu,
+                                    cleanup_state=CleanupState.RELEASED,
+                                )
+                            )
+                            await self.storage.atomic_confirm_runtime_released(
+                                rt_id, actual_cu=pre_cu
+                            )
                     else:
-                        # Keep heartbeat alive during cleanup so reconciler does not race us
+                        # Keep heartbeat alive during cleanup under exclusive release ownership
+                        worker_rel_owner = f"worker:{self.settings.worker_id}:{job.lease_epoch}"
+                        est_release_cu = self._compute_elapsed_cu(
+                            accelerator=accelerator,
+                            start_ts=job.started_at or job.created_at,
+                            estimated_cu=job.estimated_cu,
+                            cleanup_state=CleanupState.RELEASED,
+                        )
                         cleanup_state = await self._bounded_cleanup(
                             account_id=job.account_id,
                             job_id=job.id,
                             rt_id=rt_id,
                             attempt_token=attempt_token,
                             endpoint_id=endpoint_id,
+                            release_owner=worker_rel_owner,
+                            settle_job_actual_cu=est_release_cu,
                         )
                     cur_after = await self.storage.get_job(job.id)
                     if cur_after is not None and cur_after.status == JobStatus.CANCEL_REQUESTED:
@@ -531,9 +583,9 @@ class Scheduler:
                         )
 
                     # Compute UNCAPPED actual consumed CU for started/allocated jobs (R-02).
-                    # Pre-provisioning failure bills 0.0; unreleased preserves estimated_cu.
+                    # Pre-provisioning/pre-create validation failure bills 0.0.
                     actual_cu: float | None = None
-                    if rt_id is None and endpoint_id is None:
+                    if (rt_id is None and endpoint_id is None) or create_never_dispatched:
                         actual_cu = 0.0
                     elif rt_id is not None or job.started_at is not None:
                         actual_cu = self._compute_elapsed_cu(
@@ -623,19 +675,44 @@ class Scheduler:
         rt_id: str | None,
         attempt_token: str,
         endpoint_id: str | None,
+        release_owner: str | None = None,
+        already_claimed: bool = False,
+        settle_job_actual_cu: float | None = None,
     ) -> CleanupState:
-        """Stop confirmed remote session (up to 3 retries) and verify absence."""
+        """Stop confirmed remote session (up to 3 retries) under single release ownership."""
+        owns_claim = already_claimed
         if rt_id is not None:
             rt_rec = await self.storage.get_runtime(rt_id)
+            if rt_rec is not None and rt_rec.state == RuntimeState.STOPPED:
+                return CleanupState.RELEASED
             if rt_rec is not None and rt_rec.provider_mode != self._current_provider_mode():
                 # Never confirm release across execution modes (e.g. live runtime in mock mode)
                 await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
                 return CleanupState.CLEANUP_UNKNOWN
+            if release_owner is not None and not already_claimed:
+                c_status, _crt = await self.storage.claim_runtime_release(
+                    rt_id, owner=release_owner
+                )
+                if c_status == "already_stopped":
+                    return CleanupState.RELEASED
+                if c_status != "claimed":
+                    return CleanupState.CLEANUP_PENDING
+                owns_claim = True
+
+        async def _mark_unknown_and_release() -> CleanupState:
+            if rt_id is not None:
+                if release_owner is not None and owns_claim:
+                    await self.storage.release_runtime_claim(
+                        rt_id, owner=release_owner, new_state=RuntimeState.UNKNOWN
+                    )
+                else:
+                    await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
+            return CleanupState.CLEANUP_UNKNOWN
 
         try:
             prov = await self._provider_for_account(account_id)
         except Exception:
-            return CleanupState.CLEANUP_UNKNOWN
+            return await _mark_unknown_and_release()
 
         async def _cleanup_local() -> None:
             cleanup_fn = getattr(prov, "cleanup_local_staging", None)
@@ -643,6 +720,7 @@ class Scheduler:
                 with contextlib.suppress(Exception):
                     await cleanup_fn(account_id, endpoint_id or attempt_token)
 
+        confirmed_released = False
         try:
             caps = prov.capabilities()
             # When endpoint_id is KNOWN, NEVER skip stop_runtime on a single empty list_sessions
@@ -658,25 +736,19 @@ class Scheduler:
                     try:
                         remote_sessions = await prov.list_sessions(account_id)
                     except Exception:
-                        if rt_id is not None:
-                            await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
-                        return CleanupState.CLEANUP_UNKNOWN
+                        return await _mark_unknown_and_release()
 
                     matched = [s for s in remote_sessions if s.local_name == attempt_token]
                     if matched:
                         break
                     untracked = [s for s in remote_sessions if s.local_name is None]
                     if untracked or not caps.supports_named_sessions:
-                        if rt_id is not None:
-                            await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
-                        return CleanupState.CLEANUP_UNKNOWN
+                        return await _mark_unknown_and_release()
                     if idx + 1 < self._absence_verify_attempts and self._absence_verify_delay > 0:
                         await asyncio.sleep(self._absence_verify_delay)
 
                 if not matched:
-                    if rt_id is not None:
-                        await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
-                    return CleanupState.CLEANUP_UNKNOWN
+                    return await _mark_unknown_and_release()
                 stop_target = matched[0].endpoint_id
 
             for _ in range(3):
@@ -688,25 +760,27 @@ class Scheduler:
                     try:
                         after = await prov.list_sessions(account_id)
                     except Exception:
-                        if rt_id is not None:
-                            await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
-                        return CleanupState.CLEANUP_UNKNOWN
+                        return await _mark_unknown_and_release()
                     still_there = any(
                         s.endpoint_id == stop_target or s.local_name == attempt_token
                         for s in after
                     )
                     if not still_there:
                         if rt_id is not None:
-                            await self.storage.update_runtime_state(
-                                rt_id, RuntimeState.STOPPED, stopped=True
+                            await self.storage.atomic_confirm_runtime_released(
+                                rt_id,
+                                release_owner=release_owner if owns_claim else None,
+                                actual_cu=settle_job_actual_cu,
                             )
+                        confirmed_released = True
                         return CleanupState.RELEASED
                 await asyncio.sleep(0.05)
 
-            if rt_id is not None:
-                await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
-            return CleanupState.CLEANUP_UNKNOWN
+            return await _mark_unknown_and_release()
         finally:
+            if not confirmed_released and rt_id is not None and release_owner and owns_claim:
+                with contextlib.suppress(Exception):
+                    await self.storage.release_runtime_claim(rt_id, owner=release_owner)
             # Always clean up local plaintext staging (e.g. Kaggle) even on provider errors (R-11)
             await _cleanup_local()
 
@@ -739,11 +813,29 @@ class Scheduler:
             with contextlib.suppress(Exception):
                 self.vault.delete_account_secret_json(env_ref, JOB_ENV_VAULT_NAMESPACE)
 
+    async def _sweep_provider_staging_dirs(self) -> int:
+        """Continuously retry failed local plaintext staging cleanup across providers (P1-07 C)."""
+        total_cleaned = 0
+        for name in self.providers.names():
+            prov = self.providers.get(name)
+            sweep_fn = getattr(prov, "sweep_stale_staging", None)
+            if callable(sweep_fn):
+                with contextlib.suppress(Exception):
+                    res = await sweep_fn()
+                    if isinstance(res, int):
+                        total_cleaned += res
+        return total_cleaned
+
     async def _sweep_orphan_env_vault_refs(self) -> int:
-        """Remove orphan job_env vault files unreferenced by any active job (P2-14)."""
+        """Remove orphan job_env vault files unreferenced by any active/in-flight job (P1-06)."""
         if self.vault is None:
             return 0
-        active_refs = await self.storage.list_active_env_vault_refs()
+        in_flight_refs = (
+            self._in_flight_vault_refs_provider()
+            if self._in_flight_vault_refs_provider is not None
+            else set()
+        )
+        active_refs = await self.storage.list_active_env_vault_refs() | in_flight_refs
         vault_dir = self.vault.vault_dir
         cutoff = time.time() - 300.0
 
@@ -772,57 +864,74 @@ class Scheduler:
         return await asyncio.to_thread(_scan_and_delete)
 
     async def _reconcile_unconfirmed_runtimes(self) -> list[str]:
-        """Independently track & release UNKNOWN/STOPPING runtimes post-terminal Job (R-03)."""
+        """Independently track & release UNKNOWN/STOPPING runtimes under single release ownership
+        with atomic Runtime + Job + CU settlement (P1-02, R-03)."""
         current_mode = self._current_provider_mode()
         unconfirmed = await self.storage.find_unconfirmed_runtimes(provider_mode=current_mode)
         resolved_rt_ids: list[str] = []
+        rec_owner = f"reconciler:{self.settings.worker_id}:{secrets.token_hex(4)}"
         for rt in unconfirmed:
-            try:
-                prov = await self._provider_for_account(rt.account_id)
-                remote_sessions = await prov.list_sessions(rt.account_id)
-            except Exception as exc:
-                logger.debug(
-                    "Deferred unconfirmed runtime check for %s: %s", rt.id, type(exc).__name__
-                )
-                continue
-            proven = [
-                s
-                for s in remote_sessions
-                if (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
-                or s.local_name == rt.attempt_token
-            ]
-            target_ep_id: str | None = None
-            if proven:
-                target_ep_id = proven[0].endpoint_id
-                await self.storage.record_late_provider_runtime_id(rt.id, target_ep_id)
-            elif rt.provider_runtime_id is not None:
-                target_ep_id = rt.provider_runtime_id
-            else:
-                # Creation outcome unknown and still not observed remotely: stay UNKNOWN fail-closed
-                continue
-
-            cleanup_state = await self._bounded_cleanup(
-                account_id=rt.account_id,
-                job_id=rt.job_id or rt.id,
-                rt_id=rt.id,
-                attempt_token=rt.attempt_token,
-                endpoint_id=target_ep_id,
+            c_status, claimed_rt = await self.storage.claim_runtime_release(
+                rt.id, owner=rec_owner
             )
-            if cleanup_state == CleanupState.RELEASED:
-                resolved_rt_ids.append(rt.id)
+            if c_status != "claimed" or claimed_rt is None:
+                continue
+            rt = claimed_rt
+            released_cleanly = False
+            try:
+                try:
+                    prov = await self._provider_for_account(rt.account_id)
+                    remote_sessions = await prov.list_sessions(rt.account_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Deferred unconfirmed runtime check for %s: %s",
+                        rt.id,
+                        type(exc).__name__,
+                    )
+                    continue
+                proven = [
+                    s
+                    for s in remote_sessions
+                    if (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
+                    or s.local_name == rt.attempt_token
+                ]
+                target_ep_id: str | None = None
+                if proven:
+                    target_ep_id = proven[0].endpoint_id
+                    await self.storage.record_late_provider_runtime_id(rt.id, target_ep_id)
+                elif rt.provider_runtime_id is not None:
+                    target_ep_id = rt.provider_runtime_id
+                else:
+                    # Creation outcome unknown and not observed remotely: stay UNKNOWN fail-closed
+                    continue
+
+                settled_cu: float | None = None
                 if rt.job_id is not None:
                     job = await self.storage.get_job(rt.job_id)
-                    settled_cu = (
-                        self._compute_elapsed_cu(
+                    if job is not None:
+                        settled_cu = self._compute_elapsed_cu(
                             accelerator=rt.accelerator,
                             start_ts=job.started_at or job.created_at,
                             estimated_cu=job.estimated_cu,
                             cleanup_state=CleanupState.RELEASED,
                         )
-                        if job is not None
-                        else None
-                    )
-                    await self.storage.mark_job_cleanup_released(rt.job_id, actual_cu=settled_cu)
+                cleanup_state = await self._bounded_cleanup(
+                    account_id=rt.account_id,
+                    job_id=rt.job_id or rt.id,
+                    rt_id=rt.id,
+                    attempt_token=rt.attempt_token,
+                    endpoint_id=target_ep_id,
+                    release_owner=rec_owner,
+                    already_claimed=True,
+                    settle_job_actual_cu=settled_cu,
+                )
+                if cleanup_state == CleanupState.RELEASED:
+                    released_cleanly = True
+                    resolved_rt_ids.append(rt.id)
+            finally:
+                if not released_cleanly:
+                    with contextlib.suppress(Exception):
+                        await self.storage.release_runtime_claim(rt.id, owner=rec_owner)
         return resolved_rt_ids
 
     async def reconcile_once(self, *, startup: bool = False) -> list[str]:

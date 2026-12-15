@@ -65,6 +65,7 @@ class AccountRecord(BaseModel):
     email: str | None = None
     status: AccountStatus = AccountStatus.ACTIVE
     frozen_provider_mode: str | None = None
+    freeze_epoch: int = 0
     cu_balance: float | None = None
     billing_unit: str | None = None
     voucher_balance: float | None = None

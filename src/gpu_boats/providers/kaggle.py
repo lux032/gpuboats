@@ -209,22 +209,27 @@ _KAGGLE_EXACT_STATUSES = frozenset(
 
 
 def _parse_kaggle_status(output: str) -> str:
-    """Strictly parse official Kaggle CLI kernel status lines; fail-closed to 'unknown' (R-04)."""
+    """Strictly parse official Kaggle CLI kernel status lines; fail-closed to 'unknown' (P1-08).
+
+    Every non-empty line MUST strictly match an official status format via fullmatch; any
+    unrecognized line, trailing error text, or conflicting status fails closed to 'unknown'.
+    """
     found: set[str] = set()
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        m_quoted = re.search(
-            r'has status\s+"(?:KernelStatus\.)?([a-zA-Z]+)"', line, flags=re.IGNORECASE
+        m_quoted = re.fullmatch(
+            r'[^\r\n]+\s+has status\s+"(?:KernelStatus\.)?([a-zA-Z]+)"',
+            line,
+            flags=re.IGNORECASE,
         )
         if m_quoted is not None:
             cand = m_quoted.group(1).strip().lower()
             if cand in _KAGGLE_EXACT_STATUSES:
                 found.add(cand)
-            else:
-                return "unknown"
-            continue
+                continue
+            return "unknown"
         m_enum = re.fullmatch(
             r"(?:status\s*[:=]\s*)?(?:KernelStatus\.)?([a-zA-Z]+)",
             line,
@@ -234,8 +239,10 @@ def _parse_kaggle_status(output: str) -> str:
             cand = m_enum.group(1).strip().lower()
             if cand in _KAGGLE_EXACT_STATUSES:
                 found.add(cand)
-            else:
-                return "unknown"
+                continue
+            return "unknown"
+        # Any non-empty unrecognized line in stdout fails closed (P1-08)
+        return "unknown"
     if len(found) == 1:
         return next(iter(found))
     return "unknown"
@@ -265,6 +272,7 @@ class KaggleProvider:
         self.poll_interval_seconds = poll_interval_seconds
         self._session_meta: dict[tuple[str, str], dict[str, Any]] = {}
         self._ref_to_session: dict[tuple[str, str], str] = {}
+        self._failed_cleanup_dirs: set[Path] = set()
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -314,10 +322,12 @@ class KaggleProvider:
         timeout_seconds: int = 120,
         cancel_event: asyncio.Event | None = None,
         capture_raw_stdout: bool = True,
+        extra_secrets: list[str] | None = None,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         kaggle_json = json.dumps({"username": cfg.username, "key": cfg.api_key}).encode("utf-8")
-        sanitizer = LogSanitizer([cfg.api_key])
+        all_secrets = [cfg.api_key, *(extra_secrets or [])]
+        sanitizer = LogSanitizer(all_secrets)
         async with self.vault.unseal_secret_files(
             account_id, {"kaggle.json": kaggle_json}
         ) as paths:
@@ -336,7 +346,7 @@ class KaggleProvider:
                 timeout_seconds=timeout_seconds,
                 cancel_event=cancel_event,
                 env=env,
-                extra_secrets=[cfg.api_key],
+                extra_secrets=all_secrets,
                 capture_raw_stdout=capture_raw_stdout,
             )
 
@@ -631,6 +641,7 @@ class KaggleProvider:
         # Mark push attempted BEFORE invoking CLI so timeout/cancel mid-push still requires
         # remote status verification on stop_runtime instead of assuming not submitted (R-11).
         meta["pushed"] = True
+        env_secrets = [v for v in (env_vars or {}).values() if len(v) >= 6]
         push_res = await self._run_cli(
             account_id,
             push_args,
@@ -638,6 +649,7 @@ class KaggleProvider:
             timeout_seconds=120,
             cancel_event=cancel_event,
             capture_raw_stdout=False,
+            extra_secrets=env_secrets,
         )
         if push_res.cancelled:
             return ExecResult(
@@ -869,11 +881,13 @@ class KaggleProvider:
         if target_dir is not None and await asyncio.to_thread(target_dir.exists):
             try:
                 await asyncio.to_thread(shutil.rmtree, target_dir)
+                self._failed_cleanup_dirs.discard(target_dir)
             except OSError as exc:
                 deleted_ok = False
+                self._failed_cleanup_dirs.add(target_dir)
                 logger.warning(
                     "Failed to delete Kaggle local staging dir for session '%s' (%s); "
-                    "retaining entry for retry",
+                    "queued for periodic cleanup retry",
                     session_name,
                     type(exc).__name__,
                 )
@@ -881,6 +895,25 @@ class KaggleProvider:
             self._session_meta.pop((account_id, session_name), None)
             if kernel_ref:
                 self._ref_to_session.pop((account_id, kernel_ref), None)
+
+    async def sweep_stale_staging(self) -> int:
+        """Continuously retry failed plaintext staging deletions from reconciler loop (P1-07 C)."""
+        cleaned = 0
+        for target_dir in list(self._failed_cleanup_dirs):
+            if not await asyncio.to_thread(target_dir.exists):
+                self._failed_cleanup_dirs.discard(target_dir)
+                continue
+            try:
+                await asyncio.to_thread(shutil.rmtree, target_dir)
+                self._failed_cleanup_dirs.discard(target_dir)
+                cleaned += 1
+            except OSError as exc:
+                logger.warning(
+                    "Retry delete of Kaggle staging dir '%s' failed (%s)",
+                    target_dir.name,
+                    type(exc).__name__,
+                )
+        return cleaned
 
     def cleanup_stale_staging_dirs(self) -> int:
         """Sweep leftover plaintext Kaggle staging directories on startup (R-11)."""

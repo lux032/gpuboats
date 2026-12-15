@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import re
 import time
@@ -27,7 +26,9 @@ from gpu_boats.providers._ssh_transport import (
     validate_ssh_user,
 )
 from gpu_boats.providers.base import (
+    CreateRolledBackError,
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -293,9 +294,8 @@ class AutoDLProvider:
             return data if isinstance(data, dict) else {"value": data}
 
     async def _list_raw_instances(self, account_id: str) -> list[dict[str, Any]]:
-        """Paginate through ALL AutoDL instances; raise on malformed or truncated payloads."""
-        all_items: list[dict[str, Any]] = []
-        seen_uuids: set[str] = set()
+        """Paginate through ALL AutoDL instances; fail closed on malformed/truncated payloads."""
+        seen_by_uuid: dict[str, dict[str, Any]] = {}
         page_size = 50
         max_pages = 50
         expected_total: int | None = None
@@ -327,18 +327,27 @@ class AutoDLProvider:
                         )
                     # Do NOT count malformed/unidentifiable terminal entries toward pagination total
                     continue
-                if uid not in seen_uuids:
-                    seen_uuids.add(uid)
-                    new_unique_on_page += 1
-                    all_items.append(item)
+                if uid in seen_by_uuid:
+                    prev_status = str(seen_by_uuid[uid].get("status") or "").lower()
+                    if prev_status != status:
+                        raise RuntimeError(
+                            f"AutoDL duplicate instance uuid '{uid}' status conflicted across "
+                            f"pages ({prev_status!r} -> {status!r})"
+                        )
+                    continue
+                seen_by_uuid[uid] = item
+                new_unique_on_page += 1
             total_raw = data.get("total")
             if total_raw is not None:
-                try:
-                    total_count = int(total_raw)
-                except (TypeError, ValueError) as exc:
+                if (
+                    isinstance(total_raw, bool)
+                    or not isinstance(total_raw, int)
+                    or total_raw < 0
+                ):
                     raise RuntimeError(
-                        f"AutoDL instance list payload has non-integer 'total': {total_raw!r}"
-                    ) from exc
+                        f"AutoDL instance list payload has invalid 'total': {total_raw!r}"
+                    )
+                total_count = total_raw
                 if expected_total is None:
                     expected_total = total_count
                 elif total_count != expected_total:
@@ -346,7 +355,20 @@ class AutoDLProvider:
                         f"AutoDL instance list 'total' drifted across pages "
                         f"({expected_total} -> {total_count})"
                     )
-                if len(seen_uuids) >= total_count:
+            elif expected_total is not None:
+                # Subsequent page dropped previously declared 'total' -> fail closed (P1-08, F-11)
+                raise RuntimeError(
+                    f"AutoDL instance list 'total' ({expected_total}) disappeared on page "
+                    f"{page_index}"
+                )
+
+            if expected_total is not None:
+                if len(seen_by_uuid) > expected_total:
+                    raise RuntimeError(
+                        f"AutoDL instance list unique count ({len(seen_by_uuid)}) exceeded "
+                        f"declared total ({expected_total})"
+                    )
+                if len(seen_by_uuid) == expected_total:
                     completed = True
                     break
                 if not page_items or new_unique_on_page == 0:
@@ -362,9 +384,9 @@ class AutoDLProvider:
         if not completed:
             raise RuntimeError(
                 f"AutoDL instance list pagination truncated after {page_index} page(s) "
-                f"({len(seen_uuids)} unique items fetched)"
+                f"({len(seen_by_uuid)} unique items fetched)"
             )
-        return all_items
+        return list(seen_by_uuid.values())
 
     async def whoami(self, account_id: str) -> WhoamiInfo:
         data = await self._post_api(account_id, "/api/v1/dev/wallet/balance", {})
@@ -470,13 +492,16 @@ class AutoDLProvider:
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Cancelled before AutoDL instance creation")
+            raise PreCreateValidationError("Cancelled before AutoDL instance creation")
         gpu_names = AUTODL_GPU_NAMES.get(accelerator.upper())
         if gpu_names is None:
-            raise ValueError(f"Unsupported AutoDL accelerator: {accelerator}")
+            raise PreCreateValidationError(f"Unsupported AutoDL accelerator: {accelerator}")
 
-        cfg = self._load_config(account_id)
-        safe_session = validate_session_name(session_name)
+        try:
+            cfg = self._load_config(account_id)
+            safe_session = validate_session_name(session_name)
+        except Exception as exc:
+            raise PreCreateValidationError(str(exc)) from exc
         tagged_name = self._tagged_name(safe_session)
         create_body: dict[str, Any] = {
             "name": tagged_name,
@@ -562,10 +587,23 @@ class AutoDLProvider:
                         pass
                 else:
                     await asyncio.sleep(sleep_for)
-        except BaseException:
-            # Best-effort immediate rollback so failed/cancelled provision never leaks billed GPU
-            with contextlib.suppress(Exception):
-                await self.stop_runtime(account_id, instance_uuid, job_id=job_id)
+        except BaseException as exc:
+            # Roll back billed GPU AND verify remote absence; only raise CreateRolledBackError
+            # when release + absence are strictly confirmed (P1-03, F-04).
+            rolled_back_confirmed = False
+            try:
+                stop_res = await self.stop_runtime(account_id, instance_uuid, job_id=job_id)
+                if stop_res.returncode == 0:
+                    rem = await self.list_sessions(account_id)
+                    if not any(s.endpoint_id == instance_uuid for s in rem):
+                        rolled_back_confirmed = True
+            except Exception:
+                rolled_back_confirmed = False
+            if rolled_back_confirmed and isinstance(exc, Exception):
+                raise CreateRolledBackError(
+                    f"AutoDL provision failed and instance '{instance_uuid}' rollback confirmed: "
+                    f"{exc}"
+                ) from exc
             raise
 
     async def upload(

@@ -71,21 +71,27 @@ def validate_modal_credentials(raw: dict[str, Any]) -> ModalConfig:
 
     app_name = str(raw.get("app_name", "gpu-boats")).strip()
     if not _SAFE_APP_RE.match(app_name):
-        raise ValueError(f"Invalid Modal app_name: {app_name!r}")
+        raise ValueError("Invalid Modal app_name format")
 
     environment = str(raw.get("environment", "")).strip()
     if environment and not _SAFE_APP_RE.match(environment):
-        raise ValueError(f"Invalid Modal environment: {environment!r}")
+        raise ValueError("Invalid Modal environment format")
 
     default_image = str(raw.get("default_image", "debian_slim")).strip()
     if not _SAFE_IMAGE_RE.match(default_image) or ".." in default_image:
-        raise ValueError(f"Invalid Modal default_image: {default_image!r}")
+        raise ValueError("Invalid Modal default_image format")
 
-    idle_timeout = int(raw.get("idle_timeout_seconds", 300))
+    try:
+        idle_timeout = int(raw.get("idle_timeout_seconds", 300))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Modal idle_timeout_seconds must be an integer") from exc
     if not (60 <= idle_timeout <= 3600):
         raise ValueError("Modal idle_timeout_seconds must be between 60 and 3600")
 
-    max_timeout = int(raw.get("max_timeout_seconds", 7500))
+    try:
+        max_timeout = int(raw.get("max_timeout_seconds", 7500))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Modal max_timeout_seconds must be an integer") from exc
     if not (300 <= max_timeout <= 86_400):
         raise ValueError("Modal max_timeout_seconds must be between 300 and 86400")
 
@@ -434,16 +440,15 @@ class ModalProvider:
             return ExecResult(returncode=1, stdout="", stderr=str(exc)[:400])
 
         if res.cancelled:
-            # Explicit remote terminate(wait=True) so billed GPU stops immediately on cancel
-            await self.stop_runtime(account_id, sb_id, job_id=job_id)
+            # Single release owner (P1-02): do NOT call stop_runtime() here; the scheduler's
+            # exclusive release cleanup owns remote sandbox termination + absence verification.
             return ExecResult(
                 returncode=137,
                 stdout="",
-                stderr="MODAL_EXEC_CANCELLED_TERMINATED",
+                stderr="MODAL_EXEC_CANCELLED",
                 cancelled=True,
             )
         if res.timed_out:
-            await self.stop_runtime(account_id, sb_id, job_id=job_id)
             return ExecResult(
                 returncode=124,
                 stdout="",

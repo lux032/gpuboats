@@ -50,10 +50,13 @@ def _handle_list_sessions(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
 
     sessions: list[dict[str, Any]] = []
     for sb in modal.Sandbox.list(**kwargs):
-        sb_id = str(getattr(sb, "object_id", "") or "").strip()
-        if not sb_id:
-            # Fail closed: never silently drop a Sandbox missing object_id (R-04 P1-A, G-13)
-            raise RuntimeError("Modal Sandbox.list() returned a sandbox without object_id")
+        raw_id = getattr(sb, "object_id", None)
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            # Fail closed: require strict non-empty string object_id (P1-08, R-04, G-13)
+            raise RuntimeError(
+                "Modal Sandbox.list() returned a sandbox without valid string object_id"
+            )
+        sb_id = raw_id.strip()
         poll = None
         if hasattr(sb, "poll"):
             try:

@@ -19,10 +19,11 @@ import {
 } from '@phosphor-icons/react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type {
-  AccountRecord,
-  ApiClient,
-  ModelEndpointRecord,
+import {
+  ApiError,
+  type AccountRecord,
+  type ApiClient,
+  type ModelEndpointRecord,
   ProviderInfo,
 } from '../lib/api';
 import { providerSupportsEndpoints } from '../lib/billing';
@@ -700,11 +701,19 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       await onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('ENDPOINT_DRAINING')) {
+      const isDraining =
+        (err instanceof ApiError && err.errorCode === 'ENDPOINT_DRAINING') ||
+        msg.includes('ENDPOINT_DRAINING');
+      if (isDraining) {
+        const retrySec = err instanceof ApiError ? err.retryAfterSeconds : null;
         setTestError(
           locale === 'zh'
-            ? `端点正在排空释放 GPU，请等待 15 秒后重试（${msg}）`
-            : `Endpoint is draining and releasing GPU; retry after ~15s (${msg})`
+            ? retrySec !== null
+              ? `端点正在排空释放 GPU，请等待约 ${retrySec} 秒后重试（${msg}）`
+              : `端点正在排空释放 GPU，请稍候重试（${msg}）`
+            : retrySec !== null
+              ? `Endpoint is draining and releasing GPU; retry after ~${retrySec}s (${msg})`
+              : `Endpoint is draining and releasing GPU; please retry shortly (${msg})`
         );
       } else {
         setTestError(msg);

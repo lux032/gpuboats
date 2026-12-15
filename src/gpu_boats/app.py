@@ -280,6 +280,7 @@ def create_app(
                 webhooks=webhooks,
                 endpoints=endpoints,
             )
+            scheduler.set_in_flight_vault_refs_provider(lambda: set(services._in_flight_vault_refs))
             await services.ensure_auth_bootstrap()
 
             fastapi_app.state.settings = cfg

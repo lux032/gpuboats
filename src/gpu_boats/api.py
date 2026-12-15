@@ -1215,6 +1215,19 @@ async def cancel_job(
     return job
 
 
+@router.post("/api/v1/jobs/{job_id}/confirm-mode", response_model=JobRecord)
+async def confirm_legacy_job_mode(
+    job_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("admin")],
+    target_mode: Annotated[str, Query(pattern="^(live|mock)$")] = "live",
+    note: Annotated[str, Query(max_length=300)] = "",
+) -> JobRecord:
+    return await services.confirm_legacy_job_mode(
+        job_id, target_mode=target_mode, note=note, principal=auth
+    )
+
+
 @router.get("/api/v1/jobs/{job_id}/logs")
 async def get_job_logs(
     job_id: str,
@@ -1303,6 +1316,18 @@ async def stop_runtime(
     ],
 ) -> RuntimeRecord:
     return await services.stop_runtime(runtime_id, principal=auth)
+
+
+@router.post("/api/v1/runtimes/{runtime_id}/acknowledge-stopped", response_model=RuntimeRecord)
+async def acknowledge_unknown_runtime_stopped(
+    runtime_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("admin")],
+    note: Annotated[str, Query(min_length=4, max_length=300)] = "Verified absent in cloud console",
+) -> RuntimeRecord:
+    return await services.confirm_unknown_runtime_stopped(
+        runtime_id, note=note, principal=auth
+    )
 
 
 # --- Webhooks ---

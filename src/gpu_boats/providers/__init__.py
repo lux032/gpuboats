@@ -3,7 +3,9 @@
 from gpu_boats.providers.autodl import AutoDLProvider, validate_autodl_credentials
 from gpu_boats.providers.base import (
     ComputeProvider,
+    CreateRolledBackError,
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -27,11 +29,13 @@ __all__ = [
     "ColabProvider",
     "CompShareProvider",
     "ComputeProvider",
+    "CreateRolledBackError",
     "ExecResult",
     "KaggleProvider",
     "MockIsolatedProvider",
     "MockProvider",
     "ModalProvider",
+    "PreCreateValidationError",
     "ProviderCapabilities",
     "ProviderNotFoundError",
     "ProviderRegistry",

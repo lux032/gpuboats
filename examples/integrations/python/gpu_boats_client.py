@@ -48,27 +48,47 @@ class GpuBoatsClient:
         return None
 
     @staticmethod
-    def _read_body_with_deadline(resp: Any, deadline: float | None) -> bytes:
-        """Read full response body while strictly enforcing a monotonic wall-clock deadline."""
+    def _read_body_with_deadline(
+        resp: Any, deadline: float | None, *, per_read_timeout: float = 180.0
+    ) -> bytes:
+        """Read full response body while strictly enforcing a monotonic wall-clock deadline.
+
+        Uses single-recv `read1()` whenever available and caps socket timeout to
+        `min(per_read_timeout, remaining)` so a slow trickling server can NEVER bypass
+        total deadline or amplify per-call socket timeout (P2-05, F-14).
+        """
         chunks: list[bytes] = []
         raw_fp = getattr(resp, "fp", None)
         raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+        read1 = getattr(resp, "read1", None)
         while True:
             if deadline is not None:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError("GPU.Boats response read exceeded total deadline")
                 if raw_sock is not None and hasattr(raw_sock, "settimeout"):
-                    raw_sock.settimeout(rem)
+                    raw_sock.settimeout(min(per_read_timeout, rem))
             try:
-                chunk = resp.read(65_536)
-            except TypeError:
-                chunk = resp.read()
-                if chunk:
-                    chunks.append(chunk)
-                if deadline is not None and time.monotonic() > deadline:
-                    raise TimeoutError("GPU.Boats response read exceeded total deadline") from None
-                break
+                if callable(read1):
+                    chunk = read1(65_536)
+                else:
+                    try:
+                        chunk = resp.read(4096)
+                    except TypeError:
+                        chunk = resp.read()
+                        if chunk:
+                            chunks.append(chunk)
+                        if deadline is not None and time.monotonic() > deadline:
+                            raise TimeoutError(
+                                "GPU.Boats response read exceeded total deadline"
+                            ) from None
+                        break
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "GPU.Boats response read exceeded total deadline"
+                    ) from None
+                raise
             if not chunk:
                 break
             chunks.append(chunk)
@@ -99,7 +119,9 @@ class GpuBoatsClient:
             )
             try:
                 with request.urlopen(req, timeout=req_timeout) as resp:  # noqa: S310
-                    raw = self._read_body_with_deadline(resp, deadline)
+                    raw = self._read_body_with_deadline(
+                        resp, deadline, per_read_timeout=self.timeout
+                    )
                     return dict(json.loads(raw.decode("utf-8")))
             except urlerror.HTTPError as exc:
                 if exc.code != 503:
@@ -107,7 +129,11 @@ class GpuBoatsClient:
                 err_code = ""
                 try:
                     raw_body = (
-                        self._read_body_with_deadline(exc, deadline) if exc.fp is not None else b""
+                        self._read_body_with_deadline(
+                            exc, deadline, per_read_timeout=self.timeout
+                        )
+                        if exc.fp is not None
+                        else b""
                     )
                     parsed_err = json.loads(raw_body.decode("utf-8", errors="replace"))
                     if isinstance(parsed_err, dict):

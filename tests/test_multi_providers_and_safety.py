@@ -753,6 +753,14 @@ else:
     await cancel_task
     assert ex_res.cancelled is True
 
+    # Single release owner (P1-02): execute_script returns cancelled=True without racing terminate;
+    # scheduler/caller explicitly calls stop_runtime() once to terminate the remote sandbox.
+    logged_before = [
+        json.loads(line) for line in actions_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [x["action"] for x in logged_before] == ["whoami", "create_runtime", "exec"]
+    stop_m = await prov.stop_runtime("acc-modal", sb_id, job_id="job-m-1")
+    assert stop_m.returncode == 0
     logged = [json.loads(line) for line in actions_log.read_text(encoding="utf-8").splitlines()]
     assert [x["action"] for x in logged] == ["whoami", "create_runtime", "exec", "terminate"]
     # Dynamic timeout must reflect max_timeout_seconds (7500), not hardcoded 3600

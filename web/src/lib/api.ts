@@ -92,6 +92,12 @@ export interface JobRecord {
   payload: Record<string, unknown>;
 }
 
+export interface JobCancelResponse {
+  id: string;
+  status: string;
+  runtime_cleanup_state: string;
+}
+
 export interface RuntimeRecord {
   id: string;
   account_id: string;
@@ -260,6 +266,7 @@ export class ApiError extends Error {
   errorCode: string | null;
   fieldErrors: string[];
   isNetworkError: boolean;
+  retryAfterSeconds: number | null;
 
   constructor(
     message: string,
@@ -268,6 +275,7 @@ export class ApiError extends Error {
       errorCode?: string | null;
       fieldErrors?: string[];
       isNetworkError?: boolean;
+      retryAfterSeconds?: number | null;
     }
   ) {
     super(message);
@@ -276,6 +284,7 @@ export class ApiError extends Error {
     this.errorCode = opts.errorCode ?? null;
     this.fieldErrors = opts.fieldErrors ?? [];
     this.isNetworkError = Boolean(opts.isNetworkError);
+    this.retryAfterSeconds = opts.retryAfterSeconds ?? null;
   }
 }
 
@@ -319,11 +328,19 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
     // non-JSON response body
   }
 
+  const rawRetryAfter = resp.headers.get('Retry-After');
+  const parsedRetryAfter = rawRetryAfter !== null ? Number(rawRetryAfter) : NaN;
+  const retryAfterSeconds =
+    Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0
+      ? Math.ceil(parsedRetryAfter)
+      : null;
+
   return new ApiError(message, {
     status: resp.status,
     errorCode,
     fieldErrors,
     isNetworkError: false,
+    retryAfterSeconds,
   });
 }
 
@@ -624,7 +641,7 @@ export class ApiClient {
     return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
   }
 
-  cancelJob(jobId: string): Promise<JobRecord> {
+  cancelJob(jobId: string): Promise<JobRecord | JobCancelResponse> {
     return this.request(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: 'POST',
     });

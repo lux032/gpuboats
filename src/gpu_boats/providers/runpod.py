@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from gpu_boats.providers._exec import run_sanitized_subprocess
 from gpu_boats.providers.base import (
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -163,6 +164,23 @@ def validate_runpod_credentials(
     if not default_image:
         raise ValueError("RunPod default_image cannot be empty")
 
+    if not require_ssh_keypair:
+        # Full control-plane decoupling (P2-02): GraphQL management operations (list_sessions,
+        # stop_runtime, whoami, get_usage) ONLY depend on API key & endpoint and MUST NOT be
+        # blocked by historical corrupted/unrelated SSH execution fields.
+        return RunPodConfig(
+            api_key=api_key,
+            endpoint_url=endpoint_url,
+            default_image=default_image,
+            cloud_type=cloud_type,
+            ssh_private_key_pem=None,
+            ssh_public_key=None,
+            ssh_user="root",
+            ssh_known_hosts=None,
+            remote_root="/workspace/gpu-boats",
+            python_bin="python3",
+        )
+
     raw_priv = raw.get("ssh_private_key_pem")
     ssh_private_key_pem = str(raw_priv) if raw_priv is not None and str(raw_priv).strip() else None
     if ssh_private_key_pem is not None and "PRIVATE KEY-----" not in ssh_private_key_pem:
@@ -176,11 +194,10 @@ def validate_runpod_credentials(
         or not ssh_public_key.startswith(_SSH_PUBKEY_PREFIXES)
     ):
         raise ValueError("RunPod ssh_public_key must be a single-line OpenSSH public key")
-    if require_ssh_keypair:
-        if ssh_private_key_pem is not None and ssh_public_key is not None:
-            _verify_ssh_keypair_match(ssh_private_key_pem, ssh_public_key)
-        elif ssh_private_key_pem is not None:
-            _derive_openssh_pubkey(ssh_private_key_pem)
+    if ssh_private_key_pem is not None and ssh_public_key is not None:
+        _verify_ssh_keypair_match(ssh_private_key_pem, ssh_public_key)
+    elif ssh_private_key_pem is not None:
+        _derive_openssh_pubkey(ssh_private_key_pem)
 
     ssh_user = str(raw.get("ssh_user", "root")).strip()
     if not _SAFE_USER_RE.match(ssh_user):
@@ -573,14 +590,17 @@ class RunPodProvider:
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Cancelled before RunPod pod creation")
+            raise PreCreateValidationError("Cancelled before RunPod pod creation")
         gpu_type_id = RUNPOD_GPU_TYPE_IDS.get(accelerator.upper())
         if gpu_type_id is None:
-            raise ValueError(f"Unsupported RunPod accelerator: {accelerator}")
-        cfg = self._load_config(account_id)
-        # Fail closed BEFORE creating any billed Pod if SSH execution keys are absent (P1-16)
+            raise PreCreateValidationError(f"Unsupported RunPod accelerator: {accelerator}")
+        try:
+            cfg = self._load_config(account_id)
+        except Exception as exc:
+            raise PreCreateValidationError(str(exc)) from exc
+        # Fail closed BEFORE creating any billed Pod if SSH execution keys are absent (P1-03/16)
         if not cfg.ssh_private_key_pem or not cfg.ssh_public_key:
-            raise RuntimeError(
+            raise PreCreateValidationError(
                 "RUNPOD_EXEC_UNCONFIGURED: RunPod account is missing ssh_private_key_pem/"
                 "ssh_public_key; refusing to allocate a billed Pod that cannot execute scripts"
             )

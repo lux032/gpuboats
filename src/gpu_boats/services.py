@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from collections import deque
@@ -38,6 +40,7 @@ from gpu_boats.models import (
     AuthStatusResponse,
     ChangePasswordRequest,
     CheckpointRecord,
+    CleanupState,
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
@@ -248,6 +251,7 @@ class ControlPlaneServices:
         self._inflight_by_user: dict[str, int] = {}
         self._inflight_by_pair: dict[str, int] = {}
         self._inflight_global: int = 0
+        self._in_flight_vault_refs: set[str] = set()
 
     def _get_altcha_hmac_key(self) -> bytes:
         if self._altcha_key_cache is None:
@@ -1306,6 +1310,75 @@ class ControlPlaneServices:
 
     # --- Accounts ---
 
+    @staticmethod
+    def _sanitize_credential_error(
+        exc: Exception, raw_creds: dict[str, Any] | None
+    ) -> str:
+        """Strip raw credential values and quoted inputs from HTTP 422 validation errors (P2-04)."""
+        secrets_list: list[str] = []
+        if isinstance(raw_creds, dict):
+            for val in raw_creds.values():
+                if isinstance(val, str) and len(val) >= 4:
+                    secrets_list.append(val)
+        msg = LogSanitizer(secrets_list).sanitize_line(str(exc))
+        # Redact Python int()/float() literal echoes like "base 10: '...'"
+        msg = re.sub(r"base 10:\s*'.*'", "base 10: '[REDACTED]'", msg)
+        return msg[:300]
+
+    def _encrypt_job_env_payload(
+        self, base_payload: dict[str, Any], env_vars: dict[str, str]
+    ) -> tuple[dict[str, Any], str | None]:
+        """Encrypt job env_vars into AES-256-GCM Vault under a per-attempt unique random key.
+
+        Unique keys eliminate concurrent idempotent Vault delete races (P1-06, F-08).
+        """
+        if not env_vars:
+            payload = dict(base_payload)
+            payload["env_vars"] = {}
+            return payload, None
+        if self.vault is None:
+            raise ServiceError(
+                "VAULT_UNAVAILABLE",
+                "Credential vault is required to submit encrypted job env_vars",
+                status_code=503,
+            )
+        clean_env = {str(k): str(v) for k, v in env_vars.items()}
+        env_digest = hashlib.sha256(
+            json.dumps(clean_env, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        env_vault_ref = f"je_{secrets.token_hex(16)}"
+        self._in_flight_vault_refs.add(env_vault_ref)
+        try:
+            self.vault.save_account_secret_json(
+                env_vault_ref,
+                JOB_ENV_VAULT_NAMESPACE,
+                clean_env,
+                overwrite=False,
+            )
+        except BaseException:
+            self._in_flight_vault_refs.discard(env_vault_ref)
+            raise
+        payload = dict(base_payload)
+        payload.pop("env_vars", None)
+        payload["env_var_keys"] = sorted(clean_env.keys())
+        payload["env_vars_digest"] = env_digest
+        payload["env_vault_ref"] = env_vault_ref
+        return payload, env_vault_ref
+
+    async def _cleanup_uncommitted_job_vault_ref(self, env_vault_ref: str | None) -> None:
+        """Delete a per-attempt Vault ref ONLY if SQLite does not reference it (P1-06)."""
+        if env_vault_ref is None or self.vault is None:
+            return
+        try:
+            still_referenced = await asyncio.shield(
+                self.storage.has_job_referencing_env_vault(env_vault_ref)
+            )
+        except BaseException:
+            still_referenced = True
+        if not still_referenced:
+            with contextlib.suppress(Exception):
+                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
+
     async def create_account(self, req: CreateAccountRequest) -> AccountRecord:
         existing = await self.storage.get_account(req.id)
         if existing is not None:
@@ -1330,13 +1403,21 @@ class ControlPlaneServices:
                 try:
                     creds_to_store = ensure_runpod_ssh_keypair(creds_to_store)
                 except (TypeError, ValueError) as exc:
-                    raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
+                    raise ServiceError(
+                        "INVALID_CREDENTIALS",
+                        self._sanitize_credential_error(exc, req.credentials),
+                        status_code=422,
+                    ) from exc
             validator = _CREDENTIAL_VALIDATORS.get(req.provider)
             if validator is not None:
                 try:
                     validator(creds_to_store)
                 except (TypeError, ValueError) as exc:
-                    raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
+                    raise ServiceError(
+                        "INVALID_CREDENTIALS",
+                        self._sanitize_credential_error(exc, req.credentials),
+                        status_code=422,
+                    ) from exc
             if self.vault is None:
                 raise ServiceError(
                     "VAULT_NOT_CONFIGURED",
@@ -1498,9 +1579,31 @@ class ControlPlaneServices:
                 "session(s); stop them before unfreezing",
                 status_code=409,
             )
-        await self.storage.update_account_status(account_id, status=AccountStatus.ACTIVE)
-        updated = await self.storage.get_account(account_id)
-        assert updated is not None
+        # CAS unfreeze: re-verify freeze_epoch AND zero unconfirmed resources inside _write_tx
+        # so a new freeze/UNKNOWN runtime arriving during list_sessions() is NEVER clobbered (P1-03)
+        status_code_res, updated = await self.storage.atomic_unfreeze_account_if_clean(
+            account_id,
+            expected_freeze_epoch=acc.freeze_epoch,
+            current_mode=current_mode,
+        )
+        if status_code_res == "mode_mismatch":
+            raise ServiceError(
+                "CROSS_MODE_UNFREEZE_BLOCKED",
+                f"Account '{account_id}' cannot be unfrozen in '{current_mode}' mode",
+                status_code=502,
+            )
+        if status_code_res in ("freeze_epoch_changed", "unconfirmed_resources_pending"):
+            raise ServiceError(
+                "UNCONFIRMED_RUNTIMES_PENDING",
+                f"Account '{account_id}' received a new freeze or unconfirmed runtime while "
+                "checking remote sessions; verify release and retry unfreeze",
+                status_code=409,
+                retryable=True,
+            )
+        if updated is None:
+            raise ServiceError(
+                "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
+            )
         return updated
 
     # --- Templates ---
@@ -1654,15 +1757,15 @@ class ControlPlaneServices:
             )
 
         env_vars = tpl.render_env_vars(validated_params, timeout_s)
-        payload = {
+        base_payload: dict[str, Any] = {
             "accelerator": req.accelerator,
             "script_content": tpl.script_content,
-            "env_vars": env_vars,
             "template_version": tpl.info.version,
             "template_sha256": tpl.info.content_sha256,
             "input_artifacts": input_bindings,
             "expected_outputs": tpl.info.expected_outputs,
         }
+        payload, env_vault_ref = self._encrypt_job_env_payload(base_payload, env_vars)
         current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
         try:
             job, created = await self.storage.submit_job(
@@ -1679,13 +1782,27 @@ class ControlPlaneServices:
                 staged_upload_ids=staged_ids,
             )
         except IdempotencyConflictError as exc:
+            await self._cleanup_uncommitted_job_vault_ref(env_vault_ref)
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
         except MonthlyBudgetExceededError as exc:
+            await self._cleanup_uncommitted_job_vault_ref(env_vault_ref)
             raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
         except StagedUploadExpiredError as exc:
+            await self._cleanup_uncommitted_job_vault_ref(env_vault_ref)
             raise ServiceError("STAGED_UPLOAD_EXPIRED", str(exc), status_code=422) from exc
+        except BaseException:
+            await self._cleanup_uncommitted_job_vault_ref(env_vault_ref)
+            raise
+        finally:
+            if env_vault_ref is not None:
+                self._in_flight_vault_refs.discard(env_vault_ref)
 
         if not created:
+            if env_vault_ref is not None and self.vault is not None:
+                with contextlib.suppress(Exception):
+                    self.vault.delete_account_secret_json(
+                        env_vault_ref, JOB_ENV_VAULT_NAMESPACE
+                    )
             self._assert_job_access(job, principal)
 
         if created:
@@ -1744,37 +1861,55 @@ class ControlPlaneServices:
         try:
             put_task = asyncio.create_task(self.artifact_store.put_bytes(rel_path, data))
             try:
-                size_bytes, digest = await put_task
+                # Shield from the VERY FIRST await so outer CancelledError NEVER cancels
+                # put_task prematurely while the background to_thread write is still running
+                # before os.replace() / S3 put_object() (P1-05, F-07).
+                size_bytes, digest = await asyncio.shield(put_task)
             except ValueError as exc:
                 raise ServiceError("INVALID_FILENAME", str(exc), status_code=400) from exc
             return await self.storage.confirm_staged_upload(
                 up_id, size_bytes=size_bytes, sha256=digest
             )
         except BaseException:
-            # Wait for any in-flight to_thread write to settle before deleting backing object so
-            # CancelledError mid-write never leaves an untracked orphan object (R-08 P1-B, G-10).
-            if put_task is not None and not put_task.done():
-                try:
-                    await asyncio.shield(put_task)
-                except BaseException:
-                    logger.debug("In-flight upload task aborted for %s", rel_path)
+            # Wait UNINTERRUPTIBLY (surviving repeated CancelledError) until the real worker
+            # thread finishes (including final os.replace / S3 commit), THEN delete backing object.
+            if put_task is not None:
+                while not put_task.done():
+                    try:
+                        await asyncio.shield(put_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
             object_deleted = False
-            try:
-                await asyncio.shield(self.artifact_store.delete(rel_path))
-                object_deleted = True
-            except BaseException as del_exc:
-                logger.warning(
-                    "Failed to clean staged upload object %s (retaining deleting row): %r",
-                    rel_path,
-                    del_exc,
-                )
-            try:
-                if object_deleted:
-                    await asyncio.shield(self.storage.delete_staged_upload(up_id))
-                else:
-                    await asyncio.shield(self.storage.mark_staged_upload_deleting(up_id))
-            except BaseException as db_exc:
-                logger.warning("Failed to reconcile pending upload row %s: %r", up_id, db_exc)
+            del_task = asyncio.create_task(self.artifact_store.delete(rel_path))
+            while not del_task.done():
+                try:
+                    await asyncio.shield(del_task)
+                    object_deleted = True
+                except asyncio.CancelledError:
+                    continue
+                except Exception as del_exc:
+                    logger.warning(
+                        "Failed to clean staged upload object %s (retaining deleting row): %r",
+                        rel_path,
+                        del_exc,
+                    )
+                    break
+            db_coro = (
+                self.storage.delete_staged_upload(up_id)
+                if object_deleted
+                else self.storage.mark_staged_upload_deleting(up_id)
+            )
+            db_task = asyncio.create_task(db_coro)
+            while not db_task.done():
+                try:
+                    await asyncio.shield(db_task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception as db_exc:
+                    logger.warning("Failed to reconcile pending upload row %s: %r", up_id, db_exc)
+                    break
             raise
 
     async def upload_job_artifact(
@@ -2029,52 +2164,14 @@ class ControlPlaneServices:
                 status_code=422,
             )
 
-        # Encrypt raw job env_vars in AES-256-GCM Vault instead of plaintext SQLite (P2-14)
+        # Encrypt raw job env_vars in AES-256-GCM Vault under a per-attempt unique key (P1-06)
         ns = self._idempotency_namespace(principal)
         current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
-        env_vault_ref: str | None = None
-        wrote_vault = False
-        if req.env_vars:
-            if self.vault is None:
-                raise ServiceError(
-                    "VAULT_UNAVAILABLE",
-                    "Credential vault is required to submit encrypted job env_vars",
-                    status_code=503,
-                )
-            env_digest = hashlib.sha256(
-                json.dumps(req.env_vars, sort_keys=True, ensure_ascii=False).encode("utf-8")
-            ).hexdigest()
-            script_digest = hashlib.sha256(req.script_content.encode("utf-8")).hexdigest()[:16]
-            env_vault_ref = (
-                "je_"
-                + hashlib.sha256(
-                    f"{req.account_id}:{ns}:{req.idempotency_key}:{req.accelerator}:"
-                    f"{script_digest}:{env_digest}".encode()
-                ).hexdigest()[:24]
-            )
-            try:
-                self.vault.save_account_secret_json(
-                    env_vault_ref,
-                    JOB_ENV_VAULT_NAMESPACE,
-                    dict(req.env_vars),
-                    overwrite=False,
-                )
-                wrote_vault = True
-            except FileExistsError:
-                wrote_vault = False
-            payload: dict[str, Any] = {
-                "accelerator": req.accelerator,
-                "script_content": req.script_content,
-                "env_var_keys": sorted(req.env_vars.keys()),
-                "env_vars_digest": env_digest,
-                "env_vault_ref": env_vault_ref,
-            }
-        else:
-            payload = {
-                "accelerator": req.accelerator,
-                "script_content": req.script_content,
-                "env_vars": {},
-            }
+        base_payload: dict[str, Any] = {
+            "accelerator": req.accelerator,
+            "script_content": req.script_content,
+        }
+        payload, env_vault_ref = self._encrypt_job_env_payload(base_payload, dict(req.env_vars))
         try:
             job, created = await self.storage.submit_job(
                 account_id=req.account_id,
@@ -2089,43 +2186,24 @@ class ControlPlaneServices:
                 provider_mode=current_mode,
             )
         except IdempotencyConflictError as exc:
-            if wrote_vault and env_vault_ref is not None and self.vault is not None:
-                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
+            await self._cleanup_uncommitted_job_vault_ref(env_vault_ref)
             raise ServiceError("IDEMPOTENCY_CONFLICT", str(exc), status_code=409) from exc
         except MonthlyBudgetExceededError as exc:
-            if wrote_vault and env_vault_ref is not None and self.vault is not None:
-                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
+            await self._cleanup_uncommitted_job_vault_ref(env_vault_ref)
             raise ServiceError("MONTHLY_BUDGET_EXCEEDED", str(exc), status_code=422) from exc
         except BaseException:
-            # Verify SQLite does NOT already contain a committed reference (e.g. post-commit
-            # cancellation or concurrent idempotent submit) before deleting Vault secret (N-06).
-            if wrote_vault and env_vault_ref is not None and self.vault is not None:
-                try:
-                    still_referenced = await asyncio.shield(
-                        self.storage.has_job_referencing_env_vault(env_vault_ref)
-                    )
-                except BaseException:
-                    still_referenced = True
-                if not still_referenced:
+            await self._cleanup_uncommitted_job_vault_ref(env_vault_ref)
+            raise
+        finally:
+            if env_vault_ref is not None:
+                self._in_flight_vault_refs.discard(env_vault_ref)
+
+        if not created:
+            if env_vault_ref is not None and self.vault is not None:
+                with contextlib.suppress(Exception):
                     self.vault.delete_account_secret_json(
                         env_vault_ref, JOB_ENV_VAULT_NAMESPACE
                     )
-            raise
-
-        if not created:
-            if (
-                wrote_vault
-                and env_vault_ref is not None
-                and self.vault is not None
-                and job.status
-                in {
-                    JobStatus.SUCCEEDED,
-                    JobStatus.FAILED,
-                    JobStatus.CANCELLED,
-                    JobStatus.INTERRUPTED,
-                }
-            ):
-                self.vault.delete_account_secret_json(env_vault_ref, JOB_ENV_VAULT_NAMESPACE)
             self._assert_job_access(job, principal)
 
         if created:
@@ -2216,6 +2294,16 @@ class ControlPlaneServices:
         self, job_id: str, *, principal: AuthPrincipal | None = None
     ) -> JobRecord:
         existing = await self.get_job(job_id, principal=principal)
+        current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
+        if existing.provider_mode != current_mode and not (
+            existing.provider_mode == "legacy_unknown" and existing.status == JobStatus.QUEUED
+        ):
+            raise ServiceError(
+                "CROSS_MODE_CANCEL_BLOCKED",
+                f"Refusing to cancel '{existing.provider_mode}' job while Control Plane "
+                f"is in '{current_mode}' mode",
+                status_code=409,
+            )
         minimal = principal is not None and not principal.has_scope("jobs:read")
         updated = await self.storage.request_cancel(job_id)
         if updated is None:
@@ -2230,6 +2318,34 @@ class ControlPlaneServices:
             if self.webhooks is not None:
                 self.webhooks.dispatch_job_event(updated, "job.cancelled")
         return self._redact_job(updated, minimal=minimal)
+
+    async def confirm_legacy_job_mode(
+        self,
+        job_id: str,
+        *,
+        target_mode: str,
+        note: str = "",
+        principal: AuthPrincipal | None = None,
+    ) -> JobRecord:
+        """Admin-audited confirmation of execution mode for a quarantined legacy_unknown job."""
+        if principal is not None and not principal.has_scope("admin"):
+            raise ServiceError(
+                "FORBIDDEN", "Confirming legacy job mode requires admin scope", status_code=403
+            )
+        if target_mode not in ("live", "mock"):
+            raise ServiceError(
+                "INVALID_MODE", "target_mode must be 'live' or 'mock'", status_code=422
+            )
+        updated = await self.storage.confirm_legacy_job_mode(
+            job_id, target_mode=target_mode, note=note
+        )
+        if updated is None:
+            raise ServiceError(
+                "JOB_NOT_LEGACY_QUEUED",
+                f"Job '{job_id}' is not a queued 'legacy_unknown' job",
+                status_code=409,
+            )
+        return self._redact_job(updated)
 
     def read_job_logs(
         self, job_id: str, offset: int = 0, limit_bytes: int = 65_536
@@ -2283,6 +2399,8 @@ class ControlPlaneServices:
                     "Stopping this runtime requires admin scope or ownership of the associated job",
                     status_code=403,
                 )
+        if rt.state == RuntimeState.STOPPED:
+            return rt
         current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
         if rt.provider_mode != current_mode:
             await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
@@ -2292,10 +2410,8 @@ class ControlPlaneServices:
                 f"'{current_mode}' mode",
                 status_code=502,
             )
-        if rt.state == RuntimeState.STOPPED:
-            return rt
 
-        # Unify manual stop with scheduler job cancellation & single release ownership (R-06/N-04)
+        # Unify manual stop with scheduler job cancellation & single release ownership (R-06/P1-02)
         assoc_job: JobRecord | None = None
         if rt.job_id is not None:
             assoc_job = await self.storage.get_job(rt.job_id)
@@ -2317,98 +2433,226 @@ class ControlPlaneServices:
             and assoc_job.lease_expires_at > now_ms()
         )
         if lease_active:
-            # Single release owner: while the scheduler worker holds an active lease, NEVER
-            # issue a racing provider stop_runtime or return premature 'stopped' on repeated
-            # stop requests (N-04, R-06 P1-A/C). Record stopping intent idempotently.
             if rt.state in (RuntimeState.CREATING, RuntimeState.ACTIVE):
                 await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPING)
             updated_pending = await self.storage.get_runtime(runtime_id)
             assert updated_pending is not None
             return updated_pending
 
+        # Acquire persistent exclusive release ownership BEFORE calling Provider API (P1-02, F-02)
+        rel_owner = f"manual:{secrets.token_hex(8)}"
+        claim_status, claimed_rt = await self.storage.claim_runtime_release(
+            rt.id, owner=rel_owner
+        )
+        if claim_status == "already_stopped":
+            assert claimed_rt is not None
+            return claimed_rt
+        if claim_status == "release_in_progress":
+            assert claimed_rt is not None
+            return claimed_rt
+        if claim_status != "claimed" or claimed_rt is None:
+            raise ServiceError(
+                "RUNTIME_NOT_FOUND", f"Runtime '{runtime_id}' not found", status_code=404
+            )
+        rt = claimed_rt
+
         acc = await self.storage.get_account(rt.account_id)
         prov = self._resolve_provider(acc.provider if acc is not None else "colab")
 
-        # Fail closed when creation outcome is unknown (no provider_runtime_id & no active lease):
-        # never mark 'stopped' solely because list_sessions() returned empty (R-03/R-06).
-        if rt.provider_runtime_id is None:
-            if not prov.capabilities().supports_session_list:
-                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
-                raise ServiceError(
-                    "RUNTIME_RELEASE_UNCONFIRMED",
-                    f"Creation outcome unknown for '{rt.attempt_token}' and provider cannot list",
-                    status_code=502,
-                    retryable=True,
-                )
-            try:
-                sessions = await prov.list_sessions(rt.account_id)
-            except Exception as exc:
-                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
-                raise ServiceError(
-                    "RUNTIME_RELEASE_UNCONFIRMED",
-                    f"Unable to inspect remote sessions for '{rt.attempt_token}': {exc}",
-                    status_code=502,
-                    retryable=True,
-                ) from exc
-            matched = [s for s in sessions if s.local_name == rt.attempt_token]
-            if not matched:
-                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
-                raise ServiceError(
-                    "RUNTIME_RELEASE_UNCONFIRMED",
-                    f"Creation outcome unknown; session '{rt.attempt_token}' not observed remotely",
-                    status_code=502,
-                    retryable=True,
-                )
-            target = matched[0].endpoint_id
-            await self.storage.record_late_provider_runtime_id(rt.id, target)
-        else:
-            target = rt.provider_runtime_id
-
         try:
-            res = await prov.stop_runtime(rt.account_id, target, job_id=rt.job_id)
-        except Exception as exc:
-            await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
-            raise ServiceError(
-                "STOP_RUNTIME_FAILED",
-                f"Failed to stop runtime '{target}': {exc}",
-                status_code=502,
-                retryable=True,
-            ) from exc
-        if res.returncode != 0:
-            await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
-            raise ServiceError(
-                "STOP_RUNTIME_FAILED",
-                f"Failed to stop runtime '{target}': {res.stderr}",
-                status_code=502,
-                retryable=True,
-            )
-        # Fail-closed remote absence verification identical to scheduler cleanup (P1-09)
-        if prov.capabilities().supports_session_list:
+            # Fail closed on unknown creation outcome (no provider_runtime_id & no active lease):
+            # never mark 'stopped' solely because list_sessions() returned empty (R-03/R-06).
+            if rt.provider_runtime_id is None:
+                if not prov.capabilities().supports_session_list:
+                    await self.storage.release_runtime_claim(
+                        rt.id, owner=rel_owner, new_state=RuntimeState.UNKNOWN
+                    )
+                    raise ServiceError(
+                        "RUNTIME_RELEASE_UNCONFIRMED",
+                        f"Creation outcome unknown for '{rt.attempt_token}' "
+                        "and provider cannot list",
+                        status_code=502,
+                        retryable=True,
+                    )
+                try:
+                    sessions = await prov.list_sessions(rt.account_id)
+                except Exception as exc:
+                    await self.storage.release_runtime_claim(
+                        rt.id, owner=rel_owner, new_state=RuntimeState.UNKNOWN
+                    )
+                    raise ServiceError(
+                        "RUNTIME_RELEASE_UNCONFIRMED",
+                        f"Unable to inspect remote sessions for '{rt.attempt_token}': {exc}",
+                        status_code=502,
+                        retryable=True,
+                    ) from exc
+                matched = [s for s in sessions if s.local_name == rt.attempt_token]
+                if not matched:
+                    await self.storage.release_runtime_claim(
+                        rt.id, owner=rel_owner, new_state=RuntimeState.UNKNOWN
+                    )
+                    raise ServiceError(
+                        "RUNTIME_RELEASE_UNCONFIRMED",
+                        f"Creation outcome unknown; session '{rt.attempt_token}' "
+                        "not observed remotely",
+                        status_code=502,
+                        retryable=True,
+                    )
+                target = matched[0].endpoint_id
+                await self.storage.record_late_provider_runtime_id(rt.id, target)
+            else:
+                target = rt.provider_runtime_id
+
             try:
-                sessions = await prov.list_sessions(rt.account_id)
+                res = await prov.stop_runtime(rt.account_id, target, job_id=rt.job_id)
             except Exception as exc:
-                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                await self.storage.release_runtime_claim(
+                    rt.id, owner=rel_owner, new_state=RuntimeState.UNKNOWN
+                )
                 raise ServiceError(
-                    "RUNTIME_RELEASE_UNCONFIRMED",
-                    f"stop_runtime succeeded but list_sessions verification failed: {exc}",
+                    "STOP_RUNTIME_FAILED",
+                    f"Failed to stop runtime '{target}': {exc}",
                     status_code=502,
                     retryable=True,
                 ) from exc
-            still_present = any(
-                (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
-                or s.endpoint_id == target
-                or s.local_name == rt.attempt_token
-                for s in sessions
-            )
-            if still_present:
-                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+            if res.returncode != 0:
+                await self.storage.release_runtime_claim(
+                    rt.id, owner=rel_owner, new_state=RuntimeState.UNKNOWN
+                )
                 raise ServiceError(
-                    "RUNTIME_RELEASE_UNCONFIRMED",
-                    f"Remote runtime '{target}' still reported active after stop_runtime",
+                    "STOP_RUNTIME_FAILED",
+                    f"Failed to stop runtime '{target}': {res.stderr}",
                     status_code=502,
                     retryable=True,
                 )
-        await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPED, stopped=True)
-        updated = await self.storage.get_runtime(runtime_id)
+            # Fail-closed remote absence verification identical to scheduler cleanup (P1-09)
+            if prov.capabilities().supports_session_list:
+                try:
+                    sessions = await prov.list_sessions(rt.account_id)
+                except Exception as exc:
+                    await self.storage.release_runtime_claim(
+                        rt.id, owner=rel_owner, new_state=RuntimeState.UNKNOWN
+                    )
+                    raise ServiceError(
+                        "RUNTIME_RELEASE_UNCONFIRMED",
+                        f"stop_runtime succeeded but list_sessions verification failed: {exc}",
+                        status_code=502,
+                        retryable=True,
+                    ) from exc
+                still_present = any(
+                    (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
+                    or s.endpoint_id == target
+                    or s.local_name == rt.attempt_token
+                    for s in sessions
+                )
+                if still_present:
+                    await self.storage.release_runtime_claim(
+                        rt.id, owner=rel_owner, new_state=RuntimeState.UNKNOWN
+                    )
+                    raise ServiceError(
+                        "RUNTIME_RELEASE_UNCONFIRMED",
+                        f"Remote runtime '{target}' still reported active after stop_runtime",
+                        status_code=502,
+                        retryable=True,
+                    )
+
+            # Atomically confirm Runtime STOPPED + Job cleanup_state RELEASED + actual_cu +
+            # settled_at in ONE SQLite commit (P1-02 Race B/C, P2-07).
+            settled_cu: float | None = None
+            if assoc_job is not None:
+                settled_cu = Scheduler._compute_elapsed_cu(
+                    accelerator=rt.accelerator,
+                    start_ts=assoc_job.started_at or assoc_job.created_at,
+                    estimated_cu=assoc_job.estimated_cu,
+                    cleanup_state=CleanupState.RELEASED,
+                )
+            updated = await self.storage.atomic_confirm_runtime_released(
+                rt.id,
+                release_owner=rel_owner,
+                actual_cu=settled_cu,
+            )
+            if updated is None:
+                updated = await self.storage.get_runtime(runtime_id)
+            assert updated is not None
+            return updated
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self.storage.release_runtime_claim(rt.id, owner=rel_owner)
+            raise
+
+    async def confirm_unknown_runtime_stopped(
+        self,
+        runtime_id: str,
+        *,
+        note: str,
+        principal: AuthPrincipal | None = None,
+    ) -> RuntimeRecord:
+        """Admin-audited resolution for a genuinely UNKNOWN runtime after operator verifies
+        absence in the cloud provider console (P1-03)."""
+        if principal is not None and not principal.has_scope("admin"):
+            raise ServiceError(
+                "FORBIDDEN",
+                "Manually acknowledging an unknown runtime requires admin scope",
+                status_code=403,
+            )
+        rt = await self.storage.get_runtime(runtime_id)
+        if rt is None:
+            raise ServiceError(
+                "RUNTIME_NOT_FOUND", f"Runtime '{runtime_id}' not found", status_code=404
+            )
+        if rt.state == RuntimeState.STOPPED:
+            return rt
+        current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
+        if rt.provider_mode not in (current_mode, "legacy_unknown"):
+            raise ServiceError(
+                "CROSS_MODE_RELEASE_BLOCKED",
+                f"Refusing to acknowledge '{rt.provider_mode}' runtime in '{current_mode}' mode",
+                status_code=502,
+            )
+        if rt.state not in (RuntimeState.UNKNOWN, RuntimeState.STOPPING, RuntimeState.ORPHAN):
+            raise ServiceError(
+                "RUNTIME_STATE_INVALID",
+                f"Runtime '{runtime_id}' is in state '{rt.state.value}'; stop it normally first",
+                status_code=409,
+            )
+        if rt.provider_mode == current_mode:
+            acc = await self.storage.get_account(rt.account_id)
+            prov = self._resolve_provider(acc.provider if acc is not None else "colab")
+            if prov.capabilities().supports_session_list:
+                try:
+                    sessions = await prov.list_sessions(rt.account_id)
+                except Exception as exc:
+                    raise ServiceError(
+                        "PROVIDER_CHECK_FAILED",
+                        f"Cannot verify absence before manual acknowledgement: {exc}",
+                        status_code=502,
+                        retryable=True,
+                    ) from exc
+                if any(
+                    (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
+                    or s.local_name == rt.attempt_token
+                    for s in sessions
+                ):
+                    raise ServiceError(
+                        "RUNTIME_STILL_ACTIVE",
+                        "Remote runtime is still reported active; stop it before acknowledging",
+                        status_code=409,
+                    )
+        assoc_job = await self.storage.get_job(rt.job_id) if rt.job_id else None
+        settled_cu = (
+            Scheduler._compute_elapsed_cu(
+                accelerator=rt.accelerator,
+                start_ts=assoc_job.started_at or assoc_job.created_at,
+                estimated_cu=assoc_job.estimated_cu,
+                cleanup_state=CleanupState.RELEASED,
+            )
+            if assoc_job is not None
+            else None
+        )
+        updated = await self.storage.atomic_confirm_runtime_released(
+            rt.id,
+            actual_cu=settled_cu,
+            audit_note=note,
+        )
         assert updated is not None
         return updated

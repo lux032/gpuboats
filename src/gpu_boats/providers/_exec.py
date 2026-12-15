@@ -35,6 +35,7 @@ class StreamSanitizerPump:
         self._overlap_chars = max(min_overlap_chars, sanitizer.max_extra_secret_len + 128)
         self._buf = bytearray()
         self._discarding_long_line = False
+        self._discard_tail = ""
 
     def feed(self, chunk: bytes) -> list[str]:
         if not chunk:
@@ -44,7 +45,16 @@ class StreamSanitizerPump:
         if self._discarding_long_line:
             nl_pos = data.find(b"\n")
             if nl_pos == -1:
+                # Track sliding tail across discarded chunks so a PEM BEGIN/END marker
+                # straddling the discard chunk boundary STILL activates PEM state (P1-07 A, F-09).
+                disc_text = data.decode("utf-8", errors="replace")
+                window = self._discard_tail + disc_text
+                self._sanitizer.observe_discarded_line_prefix(window)
+                self._discard_tail = window[-64:]
                 return []
+            disc_text = data[:nl_pos].decode("utf-8", errors="replace")
+            self._sanitizer.observe_discarded_line_prefix(self._discard_tail + disc_text)
+            self._discard_tail = ""
             self._discarding_long_line = False
             data = data[nl_pos + 1 :]
             if not data:
@@ -76,7 +86,9 @@ class StreamSanitizerPump:
                     self._buf = bytearray(retained_raw) + utf8_tail
                     if len(self._buf) >= self._max_line_buffer:
                         # Retained raw token still fills buffer -> preserve PEM state & fail closed
-                        self._sanitizer.observe_discarded_line_prefix(raw_text[safe_cut:])
+                        tail_str = raw_text[safe_cut:]
+                        self._sanitizer.observe_discarded_line_prefix(tail_str)
+                        self._discard_tail = tail_str[-64:]
                         emitted.append("[LONG_LINE_TRUNCATED]\n")
                         self._buf.clear()
                         self._discarding_long_line = True
@@ -84,6 +96,7 @@ class StreamSanitizerPump:
                 else:
                     # Unbroken secret/PEM/token spans entire buffer -> preserve PEM state & discard
                     self._sanitizer.observe_discarded_line_prefix(raw_text)
+                    self._discard_tail = raw_text[-64:]
                     emitted.append("[LONG_LINE_TRUNCATED]\n")
                     self._buf.clear()
                     self._discarding_long_line = True
@@ -294,6 +307,8 @@ async def run_sanitized_subprocess(
         if stdin_bytes is not None:
             coros.append(_feed_stdin(proc.stdin))
         io_tasks = asyncio.gather(*coros)
+        wait_task: asyncio.Task[int] | None = None
+        cancel_task: asyncio.Task[bool] | None = None
 
         wait_task = asyncio.create_task(proc.wait())
         if cancel_event is not None:
@@ -331,6 +346,12 @@ async def run_sanitized_subprocess(
                     await io_tasks
     except BaseException:
         await _terminate_group()
+        # Cancel & await wait_task and cancel_task cleanly so zero background tasks leak (P2-08)
+        for bg_t in (cancel_task, wait_task):
+            if bg_t is not None and not bg_t.done():
+                bg_t.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await bg_t
         if io_tasks is not None and not io_tasks.done():
             io_tasks.cancel()
             with contextlib.suppress(asyncio.CancelledError):

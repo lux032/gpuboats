@@ -43,7 +43,13 @@ def validate_ssh_credentials(raw: dict[str, Any]) -> SSHConfig:
     """Validate SSH account credentials before encrypting or invoking OpenSSH."""
     host = str(raw.get("host", "")).strip()
     user = str(raw.get("user", "")).strip()
-    port = int(raw.get("port", 22))
+    raw_port = raw.get("port", 22)
+    if isinstance(raw_port, bool):
+        raise ValueError("SSH port must be an integer between 1 and 65535")
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SSH port must be an integer between 1 and 65535") from exc
     private_key_pem = str(raw.get("private_key_pem", ""))
     known_hosts = str(raw.get("known_hosts", "")).strip()
     default_root = f"/home/{user}/.cache/gpu-boats-sessions" if user else "/var/lib/gpu-boats"

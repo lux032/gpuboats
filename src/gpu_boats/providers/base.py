@@ -58,6 +58,16 @@ class ExecResult:
     cancelled: bool = False
 
 
+class PreCreateValidationError(ValueError, RuntimeError):
+    """Raised when local config/credential validation fails BEFORE any remote create call
+    is dispatched (zero remote GPU created; must not permanently freeze account, P1-03)."""
+
+
+class CreateRolledBackError(RuntimeError):
+    """Raised when a post-create step failed AND the provider explicitly confirmed remote
+    termination + absence (zero remote GPU left; safe to mark runtime stopped, P1-03)."""
+
+
 class ComputeProvider(Protocol):
     def capabilities(self) -> ProviderCapabilities: ...
 
