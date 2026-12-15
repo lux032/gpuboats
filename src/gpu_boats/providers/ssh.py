@@ -345,8 +345,7 @@ class SSHProvider:
         remote_cmd = (
             f"mkdir -p {shlex.quote(pgid_dir)} && chmod 700 {shlex.quote(pgid_dir)} && "
             f"cd {shlex.quote(session_dir)} && "
-            f"setsid sh -c 'pf=\"$1\"; shift; trap \"rm -f \\\"$pf\\\"\" EXIT; "
-            f"echo $$ > \"$pf\"; \"$@\"; rc=$?; rm -f \"$pf\"; exit $rc' _ "
+            f"setsid sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' _ "
             f"{shlex.quote(pgid_file)} {env_prefix}{shlex.quote(cfg.python_bin)} -u "
             f"{shlex.quote(f'{session_dir}/{remote_script_name}')}"
         )
@@ -387,6 +386,94 @@ class SSHProvider:
                 argv, sanitizer=sanitizer, job_id=job_id, timeout_seconds=180
             )
 
+    @staticmethod
+    def _build_stop_python_script() -> str:
+        """Return a self-contained Python cleanup script run on the remote SSH host.
+
+        Identifies session processes strictly via NUL-delimited `GPUBOATS_WORKDIR=<session_dir>`
+        in `/proc/<pid>/environ` or exact `<session_dir>/` path boundary in `/proc/<pid>/cmdline`,
+        preventing both `/sessions/abc` vs `/sessions/abc2` prefix collisions and reused-PGID
+        collateral kills while guaranteeing `SIGTERM`-ignoring or `setsid()` grandchildren are
+        terminated before reporting success.
+        """
+        return (
+            "import os, pathlib, shutil, signal, sys, time\n"
+            "session_dir, pgid_dir, pgid_legacy = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "uid = os.getuid()\n"
+            "self_pids = {os.getpid(), os.getppid()}\n"
+            "env_needle = b'\\x00GPUBOATS_WORKDIR=' + session_dir.encode('utf-8') + b'\\x00'\n"
+            "path_prefix = (session_dir.rstrip('/') + '/').encode('utf-8')\n"
+            "def find_pids():\n"
+            "    found = set()\n"
+            "    for ent in os.listdir('/proc'):\n"
+            "        if not ent.isdigit():\n"
+            "            continue\n"
+            "        pid = int(ent)\n"
+            "        if pid in self_pids:\n"
+            "            continue\n"
+            "        pdir = pathlib.Path('/proc') / ent\n"
+            "        try:\n"
+            "            if pdir.stat().st_uid != uid:\n"
+            "                continue\n"
+            "            env_raw = b'\\x00' + (pdir / 'environ').read_bytes() + b'\\x00'\n"
+            "            if env_needle in env_raw:\n"
+            "                found.add(pid)\n"
+            "                continue\n"
+            "            cmd_raw = (pdir / 'cmdline').read_bytes()\n"
+            "            args = [a for a in cmd_raw.split(b'\\x00') if a]\n"
+            "            if any(\n"
+            "                a.startswith(path_prefix)\n"
+            "                or (b'=' in a and a.split(b'=', 1)[1].startswith(path_prefix))\n"
+            "                for a in args\n"
+            "            ):\n"
+            "                found.add(pid)\n"
+            "        except OSError:\n"
+            "            continue\n"
+            "    return found\n"
+            "def signal_all(pids, sig):\n"
+            "    pgids = set()\n"
+            "    for pid in pids:\n"
+            "        try:\n"
+            "            pg = os.getpgid(pid)\n"
+            "            if pg != os.getpgid(0):\n"
+            "                pgids.add(pg)\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "        try:\n"
+            "            os.kill(pid, sig)\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "    for pg in pgids:\n"
+            "        try:\n"
+            "            os.killpg(pg, sig)\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "pids = find_pids()\n"
+            "if pids:\n"
+            "    signal_all(pids, signal.SIGTERM)\n"
+            "    deadline = time.monotonic() + 1.0\n"
+            "    while time.monotonic() < deadline and find_pids():\n"
+            "        time.sleep(0.05)\n"
+            "    rem = find_pids()\n"
+            "    if rem:\n"
+            "        signal_all(rem, signal.SIGKILL)\n"
+            "        deadline2 = time.monotonic() + 1.0\n"
+            "        while time.monotonic() < deadline2 and find_pids():\n"
+            "            time.sleep(0.05)\n"
+            "    if find_pids():\n"
+            "        sys.stderr.write('REMOTE_PROCESS_STILL_ALIVE\\n')\n"
+            "        sys.exit(1)\n"
+            "shutil.rmtree(pgid_dir, ignore_errors=True)\n"
+            "try:\n"
+            "    os.remove(pgid_legacy)\n"
+            "except FileNotFoundError:\n"
+            "    pass\n"
+            "shutil.rmtree(session_dir, ignore_errors=True)\n"
+            "if os.path.exists(session_dir):\n"
+            "    sys.stderr.write('REMOTE_SESSION_DIR_REMAINS\\n')\n"
+            "    sys.exit(1)\n"
+        )
+
     async def stop_runtime(
         self,
         account_id: str,
@@ -397,49 +484,11 @@ class SSHProvider:
         cfg = self._load_config(account_id)
         safe_session = _validate_session_name(session_or_endpoint)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        qdir = shlex.quote(session_dir)
-        # Regex-escape session_dir and bracket-escape '[r]un' / '[g]puboats' so the remote
-        # `bash -c` cleanup command line NEVER self-matches `pkill -f` / `pgrep -f` (BUG-002).
-        escaped_dir = re.escape(session_dir)
-        qpat = shlex.quote(f"{escaped_dir}/([r]un(-[0-9a-f]+)?\\.py|[g]puboats_ep_worker\\.py)")
-        qpgid_dir = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}")
-        qpgid_legacy = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}.pgid")
-        # Verify PGID still belongs to this session_dir before signalling (prevents PID/PGID reuse
-        # from killing unrelated processes).
+        pgid_dir = f"{cfg.remote_root}/.pgids/{safe_session}"
+        pgid_legacy = f"{cfg.remote_root}/.pgids/{safe_session}.pgid"
+        script = self._build_stop_python_script()
         cmd = (
-            f"pgid_matches() {{ "
-            f"  ps -eo pgid=,args= 2>/dev/null | "
-            f"  awk -v g=\"$1\" -v d={qdir} "
-            f"  '$1 == g && index($0, d) > 0 && index($0, \"pgid_matches\") == 0 "
-            f"  && index($0, \"awk -v g=\") == 0 {{ found=1; exit 0 }} "
-            f"  END {{ exit(found ? 0 : 1) }}'; "
-            f"}}; "
-            f"for pf in {qpgid_legacy} {qpgid_dir}/*.pgid; do "
-            f"  [ -f \"$pf\" ] || continue; "
-            f"  pgid=$(cat \"$pf\"); "
-            f"  case \"$pgid\" in ''|*[!0-9]*) rm -f \"$pf\"; continue ;; esac; "
-            f"  if pgid_matches \"$pgid\"; then "
-            f"    kill -TERM -\"$pgid\" 2>/dev/null || true; "
-            f"  else "
-            f"    rm -f \"$pf\"; "
-            f"  fi; "
-            f"done; "
-            f"sleep 1; "
-            f"for pf in {qpgid_legacy} {qpgid_dir}/*.pgid; do "
-            f"  [ -f \"$pf\" ] || continue; "
-            f"  pgid=$(cat \"$pf\"); "
-            f"  case \"$pgid\" in ''|*[!0-9]*) rm -f \"$pf\"; continue ;; esac; "
-            f"  if pgid_matches \"$pgid\"; then "
-            f"    kill -KILL -\"$pgid\" 2>/dev/null || true; "
-            f"    if pgid_matches \"$pgid\"; then "
-            f"      echo 'REMOTE_PGID_STILL_ALIVE' >&2; exit 1; "
-            f"    fi; "
-            f"  fi; "
-            f"done; "
-            f"pkill -TERM -u $(id -u) -f {qpat} 2>/dev/null || true; "
-            f"pkill -KILL -u $(id -u) -f {qpat} 2>/dev/null || true; "
-            f"if pgrep -u $(id -u) -f {qpat} >/dev/null 2>&1; then "
-            f"echo 'REMOTE_PROCESS_STILL_ALIVE' >&2; exit 1; fi; "
-            f"rm -rf {qpgid_dir} {qpgid_legacy} {qdir}"
+            f"{shlex.quote(cfg.python_bin)} -c {shlex.quote(script)} "
+            f"{shlex.quote(session_dir)} {shlex.quote(pgid_dir)} {shlex.quote(pgid_legacy)}"
         )
         return await self._run_ssh(account_id, cmd, job_id=job_id, timeout_seconds=60)

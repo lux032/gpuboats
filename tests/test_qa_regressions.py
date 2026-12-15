@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -688,22 +689,92 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
     assert all(re.match(r"^run-[0-9a-f]{12}\.py$", n) for n in uploaded_names)
     assert len(ssh_cmds) == 2 and ssh_cmds[0] != ssh_cmds[1]
     assert ".pgids/ep-sess-1/" in ssh_cmds[0] and ".pgids/ep-sess-1/" in ssh_cmds[1]
-    assert 'trap "rm -f' in ssh_cmds[0], "execute_script must delete .pgid file on normal exit"
 
-    # Verify stop_runtime regex never self-matches its own bash command yet kills all targets
-    ssh_cmds.clear()
-    await prov.stop_runtime("acc-ssh-conc", "ep-sess-1", job_id="stop-1")
-    stop_cmd = ssh_cmds[0]
-    session_dir = "/home/qauser/.cache/gpu-boats-sessions/ep-sess-1"
-    pattern = f"{re.escape(session_dir)}/([r]un(-[0-9a-f]+)?\\.py|[g]puboats_ep_worker\\.py)"
-    assert re.search(pattern, stop_cmd) is None
-    assert re.search(pattern, f"python3 -u {session_dir}/{uploaded_names[0]}") is not None
-    assert re.search(pattern, f"python3 -u {session_dir}/gpuboats_ep_worker.py") is not None
-    assert "pgid_matches" in stop_cmd, "stop_runtime must verify PGID identity before signalling"
+    # Real Linux process lifecycle verification for stop_runtime script:
+    # 1) Stubborn SIGTERM-ignoring process + detached setsid grandchild under /sessions/abc
+    # 2) Sibling process under /sessions/abc2 (prefix collision & reused-PGID test)
+    sess_abc = tmp_path / "sessions" / "abc"
+    sess_abc2 = tmp_path / "sessions" / "abc2"
+    pgid_dir = tmp_path / "sessions" / ".pgids" / "abc"
+    pgid_legacy = tmp_path / "sessions" / ".pgids" / "abc.pgid"
+    await asyncio.to_thread(sess_abc.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(sess_abc2.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(pgid_dir.mkdir, parents=True, exist_ok=True)
+
+    grandchild_pid_file = tmp_path / "gc.pid"
+    gc_snippet = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    )
+    stubborn_code = (
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "gc = subprocess.Popen(\n"
+        f"    [sys.executable, '-c', {gc_snippet!r}],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "time.sleep(60)\n"
+    )
+    env_abc = {**os.environ, "GPUBOATS_WORKDIR": str(sess_abc)}
+    env_abc2 = {**os.environ, "GPUBOATS_WORKDIR": str(sess_abc2)}
+    proc_abc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        stubborn_code,
+        env=env_abc,
+        start_new_session=True,
+    )
+    proc_abc2 = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)",
+        env=env_abc2,
+        start_new_session=True,
+    )
+    try:
+        # Wait for detached grandchild PID file to appear
+        for _ in range(50):
+            if grandchild_pid_file.exists():
+                break
+            await asyncio.sleep(0.05)
+        gc_pid = int((await asyncio.to_thread(grandchild_pid_file.read_text, "utf-8")).strip())
+        # Poison pgid_legacy with sibling abc2's PGID to simulate OS PGID reuse!
+        await asyncio.to_thread(pgid_legacy.write_text, str(os.getpgid(proc_abc2.pid)), "utf-8")
+
+        stop_script = SSHProvider._build_stop_python_script()
+        killer = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            stop_script,
+            str(sess_abc),
+            str(pgid_dir),
+            str(pgid_legacy),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _out, err = await asyncio.wait_for(killer.communicate(), timeout=15)
+        assert killer.returncode == 0, err.decode("utf-8", errors="replace")
+        assert await asyncio.wait_for(proc_abc.wait(), timeout=2) != 0
+        # Detached SIGTERM-ignoring grandchild must also be dead!
+        with pytest.raises(ProcessLookupError):
+            os.kill(gc_pid, 0)
+        # Sibling under /sessions/abc2 MUST still be alive (no prefix collision or PGID reuse kill)
+        assert proc_abc2.returncode is None, "Sibling /sessions/abc2 must NOT be terminated!"
+        assert not sess_abc.exists(), "/sessions/abc directory must be removed"
+        assert sess_abc2.exists(), "/sessions/abc2 directory must remain intact"
+    finally:
+        for p in (proc_abc, proc_abc2):
+            if p.returncode is None:
+                p.kill()
+                await p.wait()
 
 
 @pytest.mark.asyncio
-async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(tmp_path: Path) -> None:
+async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gpu_boats.endpoints as ep_mod
+
     cfg = Settings(
         data_dir=tmp_path / "data",
         run_root=tmp_path / "run",
@@ -712,6 +783,7 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(tmp_path:
     app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
     async with app.router.lifespan_context(app):
         storage = app.state.services.storage
+        mgr = app.state.services.endpoints
         await storage.create_account(account_id="acc-utc", provider="mock", label="UTC")
         await storage.create_endpoint(
             endpoint_id="ep-utc",
@@ -727,9 +799,43 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(tmp_path:
             max_session_seconds=3600,
             max_daily_cu=3.0,
         )
-        # 2026-12-15 23:00:00 UTC -> 2026-12-16 01:00:00 UTC (2h total, ONLY 1h in new UTC day!)
-        day1_23h = 1797375600 * 1000  # 2026-12-15T23:00:00Z
-        day2_01h = day1_23h + 7_200_000  # 2026-12-16T01:00:00Z
+        # 1) Cross-UTC-midnight wake startup (23:30 UTC -> 00:30 UTC next day):
+        #    MUST charge ONLY 0.5h (~0.98 CU) to new day, NOT 1.0h (~1.96 CU)!
+        day1_2330 = 1797377400 * 1000  # 2026-12-15T23:30:00Z
+        day2_0030 = day1_2330 + 3_600_000  # 2026-12-16T00:30:00Z
+        ticks = iter([day1_2330, day2_0030])
+        monkeypatch.setattr(ep_mod, "now_ms", lambda: next(ticks, day2_0030))
+        w_cross = await mgr.wake("ep-utc")
+        monkeypatch.setattr(ep_mod, "now_ms", now_ms)
+        assert w_cross.state == "warm"
+        assert w_cross.daily_estimated_cu == pytest.approx(0.98, abs=0.02)
+
+        # 2) Post-commit cancellation inside atomic_finalize_endpoint_wake must NOT double-charge
+        await mgr.sleep("ep-utc")
+        orig_get = storage.get_endpoint
+        cancel_once = True
+
+        async def cancel_after_commit(eid: str) -> Any:
+            nonlocal cancel_once
+            res = await orig_get(eid)
+            if cancel_once and res is not None and res.state == "warm":
+                cancel_once = False
+                raise asyncio.CancelledError
+            return res
+
+        monkeypatch.setattr(storage, "get_endpoint", cancel_after_commit)
+        with pytest.raises(asyncio.CancelledError):
+            await mgr.wake("ep-utc")
+        monkeypatch.setattr(storage, "get_endpoint", orig_get)
+        ep_after_c = await storage.get_endpoint("ep-utc")
+        assert ep_after_c is not None and ep_after_c.state == "error"
+        assert ep_after_c.provider_runtime_id is None
+        # Only one startup fee (~0.0653) added on top of ~0.98 (no second startup charge)
+        assert ep_after_c.daily_estimated_cu < 1.10
+
+        # 3) 2026-12-20 23:00:00 UTC -> 2026-12-21 01:00:00 UTC (2h total, ONLY 1h in new UTC day!)
+        day1_23h = 1797807600 * 1000  # 2026-12-20T23:00:00Z
+        day2_01h = day1_23h + 7_200_000  # 2026-12-21T01:00:00Z
         ep = await storage.atomic_finalize_endpoint_wake(
             "ep-utc",
             provider_runtime_id="mock-rt-utc",

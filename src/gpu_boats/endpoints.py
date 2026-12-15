@@ -498,8 +498,12 @@ class EndpointManager:
                 )
 
             now = now_ms()
-            elapsed_startup_cu = max(0.0, (now - wake_started_ms) / 3_600_000.0) * rate
-            startup_cu = round(max(min_startup_cu, elapsed_startup_cu), 6)
+            day_start_ms = (now // 86_400_000) * 86_400_000
+            if wake_started_ms < day_start_ms:
+                startup_cu = round(max(0.0, (now - day_start_ms) / 3_600_000.0) * rate, 6)
+            else:
+                elapsed_startup_cu = max(0.0, (now - wake_started_ms) / 3_600_000.0) * rate
+                startup_cu = round(max(min_startup_cu, elapsed_startup_cu), 6)
             updated = await self.storage.atomic_finalize_endpoint_wake(
                 ep.id,
                 provider_runtime_id=provider_rt_id,
