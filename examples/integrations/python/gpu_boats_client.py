@@ -10,28 +10,66 @@ import hmac
 import json
 import time
 from typing import Any
+from urllib import error as urlerror
+from urllib import parse as urlparse
 from urllib import request
 
 
 class GpuBoatsClient:
-    def __init__(self, base_url: str, api_key: str, *, timeout: float = 180.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        timeout: float = 180.0,
+        max_retry_seconds: float = 180.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
+        parsed = urlparse.urlparse(self.base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"base_url must use http:// or https:// (got {base_url!r})")
         self.api_key = api_key
         self.timeout = timeout
+        self.max_retry_seconds = max(0.0, max_retry_seconds)
+
+    def __enter__(self) -> GpuBoatsClient:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Placeholder close hook for context-manager symmetry."""
+        return None
 
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = request.Request(
-            f"{self.base_url}{path}",
-            data=body,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        with request.urlopen(req, timeout=self.timeout) as resp:
-            return dict(json.loads(resp.read().decode("utf-8")))
+        deadline = time.monotonic() + self.max_retry_seconds
+        while True:
+            req = request.Request(  # noqa: S310
+                f"{self.base_url}{path}",
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310
+                    return dict(json.loads(resp.read().decode("utf-8")))
+            except urlerror.HTTPError as exc:
+                if exc.code != 503 or time.monotonic() >= deadline:
+                    raise
+                raw_retry = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    wait_s = float(raw_retry) if raw_retry is not None else 5.0
+                except ValueError:
+                    wait_s = 5.0
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(max(1.0, wait_s), remaining))
 
     def embeddings(
         self,

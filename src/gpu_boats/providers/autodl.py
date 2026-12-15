@@ -293,31 +293,48 @@ class AutoDLProvider:
             return data if isinstance(data, dict) else {"value": data}
 
     async def _list_raw_instances(self, account_id: str) -> list[dict[str, Any]]:
-        """Paginate through ALL AutoDL instances; raise on any error (never return empty [])."""
+        """Paginate through ALL AutoDL instances; raise on malformed or truncated payloads."""
         all_items: list[dict[str, Any]] = []
         page_size = 50
         max_pages = 50
+        completed = False
         for page_index in range(1, max_pages + 1):
             data = await self._post_api(
                 account_id,
                 "/api/v1/dev/instance/pro/list",
                 {"page_index": page_index, "page_size": page_size},
             )
-            page_items = data.get("list") or data.get("items") or []
+            if "list" in data:
+                page_items = data["list"]
+            elif "items" in data:
+                page_items = data["items"]
+            else:
+                raise RuntimeError("AutoDL instance list payload missing 'list'/'items' array")
             if not isinstance(page_items, list):
-                raise RuntimeError("AutoDL instance list payload missing 'list' array")
+                raise RuntimeError("AutoDL instance list payload 'list'/'items' is not an array")
             for item in page_items:
-                if isinstance(item, dict):
-                    all_items.append(item)
+                if not isinstance(item, dict):
+                    raise RuntimeError("AutoDL instance list entry is not an object")
+                all_items.append(item)
             total_raw = data.get("total")
             if total_raw is not None:
                 try:
-                    if len(all_items) >= int(total_raw):
-                        break
-                except (TypeError, ValueError):
-                    pass
+                    total_count = int(total_raw)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"AutoDL instance list payload has non-integer 'total': {total_raw!r}"
+                    ) from exc
+                if len(all_items) >= total_count:
+                    completed = True
+                    break
             if len(page_items) < page_size:
+                completed = True
                 break
+        if not completed:
+            raise RuntimeError(
+                f"AutoDL instance list pagination truncated after {max_pages} pages "
+                f"({len(all_items)} items fetched)"
+            )
         return all_items
 
     async def whoami(self, account_id: str) -> WhoamiInfo:

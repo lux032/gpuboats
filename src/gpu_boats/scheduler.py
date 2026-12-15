@@ -12,6 +12,7 @@ from pathlib import Path
 
 from gpu_boats.config import Settings
 from gpu_boats.endpoints import EndpointManager
+from gpu_boats.estimator import get_cu_rate_per_hour
 from gpu_boats.models import (
     AccountStatus,
     CleanupState,
@@ -23,7 +24,7 @@ from gpu_boats.object_store import ArtifactObjectStore, LocalArtifactStore
 from gpu_boats.providers.base import ComputeProvider
 from gpu_boats.providers.registry import ProviderRegistry
 from gpu_boats.security import safe_resolve_under
-from gpu_boats.storage import LeaseLostError, Storage
+from gpu_boats.storage import LeaseLostError, Storage, now_ms
 from gpu_boats.webhooks import WebhookDispatcher
 
 logger = logging.getLogger(__name__)
@@ -41,11 +42,15 @@ class Scheduler:
         artifact_store: ArtifactObjectStore | None = None,
         webhooks: WebhookDispatcher | None = None,
         endpoints: EndpointManager | None = None,
+        absence_verify_attempts: int = 3,
+        absence_verify_delay: float = 0.25,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.webhooks = webhooks
         self.endpoints = endpoints
+        self._absence_verify_attempts = max(1, absence_verify_attempts)
+        self._absence_verify_delay = max(0.0, absence_verify_delay)
         if isinstance(provider, ProviderRegistry):
             self.providers = provider
         else:
@@ -149,10 +154,15 @@ class Scheduler:
             except Exception:
                 logger.exception("Usage sync loop failed")
 
+    def _current_provider_mode(self) -> str:
+        return "mock" if self.settings.provider_mode == "mock" else "live"
+
     async def process_one_job(self) -> bool:
         """Claim and execute at most one queued job. Returns True if a job was claimed."""
         job = await self.storage.claim_next_job(
-            self.settings.worker_id, lease_ttl_ms=self.settings.lease_ttl_ms
+            self.settings.worker_id,
+            lease_ttl_ms=self.settings.lease_ttl_ms,
+            allow_gpu=not self.settings.gpu_kill_switch,
         )
         if job is None:
             return False
@@ -196,8 +206,18 @@ class Scheduler:
         final_status = JobStatus.FAILED
         error_code: str | None = None
         error_message: str | None = None
+        requeued_for_kill_switch = False
 
         try:
+            # Double-check global GPU kill switch right before provisioning any remote GPU (P1-04)
+            if self.settings.gpu_kill_switch and accelerator != "CPU":
+                requeued_for_kill_switch = await self.storage.requeue_job_for_kill_switch(
+                    job.id,
+                    worker_id=self.settings.worker_id,
+                    lease_epoch=job.lease_epoch,
+                )
+                return
+
             prov = await self._provider_for_account(job.account_id)
             rt = await self.storage.write_ahead_runtime(
                 account_id=job.account_id,
@@ -206,6 +226,7 @@ class Scheduler:
                 worker_id=self.settings.worker_id,
                 lease_epoch=job.lease_epoch,
                 accelerator=accelerator,
+                provider_mode=self._current_provider_mode(),
             )
             rt_id = rt.id
             await self.storage.append_event(
@@ -403,7 +424,7 @@ class Scheduler:
                 error_message = str(exc)[:500]
         finally:
             try:
-                if not lease_lost.is_set():
+                if not lease_lost.is_set() and not requeued_for_kill_switch:
                     # Keep heartbeat alive during cleanup so reconciler does not race us
                     cleanup_state = await self._bounded_cleanup(
                         account_id=job.account_id,
@@ -435,6 +456,20 @@ class Scheduler:
                             error_message or "Remote runtime release unconfirmed; account frozen"
                         )
 
+                    # Compute actual consumed CU for started/allocated jobs so cancelling a
+                    # running job retains already-spent budget instead of freeing 100% (P1-06).
+                    actual_cu: float | None = None
+                    if rt_id is not None or job.started_at is not None:
+                        try:
+                            rate = get_cu_rate_per_hour(accelerator)
+                        except ValueError:
+                            rate = 0.0
+                        start_ts = job.started_at or job.created_at
+                        elapsed_s = max(1.0, (now_ms() - start_ts) / 1000.0)
+                        raw_spent = rate * (elapsed_s / 3600.0)
+                        min_spent = min(job.estimated_cu, rate * (1.0 / 3600.0))
+                        actual_cu = round(min(job.estimated_cu, max(raw_spent, min_spent)), 6)
+
                     transitioned = await self.storage.fenced_transition(
                         job.id,
                         worker_id=self.settings.worker_id,
@@ -451,6 +486,7 @@ class Scheduler:
                         runtime_cleanup_state=cleanup_state,
                         error_code=error_code,
                         error_message=error_message,
+                        actual_cu=actual_cu,
                     )
                     if (
                         transitioned
@@ -499,27 +535,54 @@ class Scheduler:
         endpoint_id: str | None,
     ) -> CleanupState:
         """Stop confirmed remote session (up to 3 retries) and verify absence."""
+        if rt_id is not None:
+            rt_rec = await self.storage.get_runtime(rt_id)
+            if rt_rec is not None and rt_rec.provider_mode != self._current_provider_mode():
+                # Never confirm release across execution modes (e.g. live runtime in mock mode)
+                await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
+                return CleanupState.CLEANUP_UNKNOWN
+
         target = endpoint_id or attempt_token
         try:
             prov = await self._provider_for_account(account_id)
-            remote_sessions = await prov.list_sessions(account_id)
         except Exception:
             return CleanupState.CLEANUP_UNKNOWN
 
-        matched = [
-            s
-            for s in remote_sessions
-            if s.endpoint_id == endpoint_id or s.local_name == attempt_token
-        ]
-        if not matched:
-            untracked = [s for s in remote_sessions if s.local_name is None]
-            if endpoint_id is None and untracked:
-                # Creation outcome unknown + untracked remote session -> cannot claim released
+        caps = prov.capabilities()
+        attempts = self._absence_verify_attempts if endpoint_id is None else 1
+        matched = []
+        for idx in range(attempts):
+            try:
+                remote_sessions = await prov.list_sessions(account_id)
+            except Exception:
                 if rt_id is not None:
                     await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
                 return CleanupState.CLEANUP_UNKNOWN
+
+            matched = [
+                s
+                for s in remote_sessions
+                if (endpoint_id is not None and s.endpoint_id == endpoint_id)
+                or s.local_name == attempt_token
+            ]
+            if matched:
+                break
+            untracked = [s for s in remote_sessions if s.local_name is None]
+            if endpoint_id is None and (untracked or not caps.supports_named_sessions):
+                if rt_id is not None:
+                    await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
+                return CleanupState.CLEANUP_UNKNOWN
+            if idx + 1 < attempts and self._absence_verify_delay > 0:
+                await asyncio.sleep(self._absence_verify_delay)
+
+        if not matched:
             if rt_id is not None:
                 await self.storage.update_runtime_state(rt_id, RuntimeState.STOPPED, stopped=True)
+            # Always clean up local plaintext staging (e.g. Kaggle) even if remote already exited
+            cleanup_fn = getattr(prov, "cleanup_local_staging", None)
+            if callable(cleanup_fn):
+                with contextlib.suppress(Exception):
+                    await cleanup_fn(account_id, endpoint_id or attempt_token)
             return CleanupState.RELEASED
 
         target = matched[0].endpoint_id
@@ -573,6 +636,26 @@ class Scheduler:
                     cleanup_state=CleanupState.RELEASED,
                     error_code="LEASE_EXPIRED_NO_RUNTIME",
                     error_message="Worker lease expired before runtime creation",
+                )
+                reconciled_ids.append(job.id)
+                continue
+
+            if rt.provider_mode != self._current_provider_mode():
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                await self.storage.update_account_status(
+                    job.account_id, status=AccountStatus.FROZEN
+                )
+                await self.storage.mark_job_reconciled(
+                    job.id,
+                    reconciler_id=reconciler_id,
+                    expected_epoch=new_epoch,
+                    status=JobStatus.INTERRUPTED,
+                    cleanup_state=CleanupState.CLEANUP_UNKNOWN,
+                    error_code="CROSS_MODE_RECONCILE_BLOCKED",
+                    error_message=(
+                        f"Refusing to verify '{rt.provider_mode}' runtime while running "
+                        f"in '{self._current_provider_mode()}' mode; account frozen"
+                    ),
                 )
                 reconciled_ids.append(job.id)
                 continue

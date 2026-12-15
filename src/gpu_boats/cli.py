@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -33,6 +34,7 @@ accounts_app = typer.Typer(help="Manage compute accounts")
 templates_app = typer.Typer(help="List and run declarative compute templates")
 jobs_app = typer.Typer(help="Submit and inspect compute jobs")
 runtimes_app = typer.Typer(help="Inspect and stop runtimes")
+endpoints_app = typer.Typer(help="Inspect and control Scale-to-Zero model endpoints")
 mcp_app = typer.Typer(help="Run FastMCP 4 forwarding server for AI Harnesses")
 app.add_typer(auth_app, name="auth")
 app.add_typer(users_app, name="users")
@@ -40,6 +42,7 @@ app.add_typer(accounts_app, name="accounts")
 app.add_typer(templates_app, name="templates")
 app.add_typer(jobs_app, name="jobs")
 app.add_typer(runtimes_app, name="runtimes")
+app.add_typer(endpoints_app, name="endpoints")
 app.add_typer(mcp_app, name="mcp")
 
 
@@ -116,10 +119,24 @@ def list_accounts(
         _handle_response(c.get("/api/v1/accounts"), as_json)
 
 
+@accounts_app.command("unfreeze")
+def unfreeze_account(
+    account_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Unfreeze a frozen account after confirming no orphan remote GPU remains."""
+    with _client(base_url, api_key) as c:
+        _handle_response(c.post(f"/api/v1/accounts/{account_id}/unfreeze"), as_json)
+
+
 @accounts_app.command("auth")
 def auth_colab_account(
     account_id: str,
-    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    data_dir: Annotated[
+        Path, typer.Option("--data-dir", envvar="GPU_BOATS_DATA_DIR")
+    ] = _DEFAULT_DATA_DIR,
     colab_bin: Annotated[str, typer.Option("--colab-bin")] = "colab",
 ) -> None:
     """Run interactive Colab OAuth2 login inside the account's isolated AES-256-GCM vault."""
@@ -274,6 +291,41 @@ def list_runtimes(
         )
 
 
+@endpoints_app.command("list")
+def list_endpoints(
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List Scale-to-Zero model endpoints."""
+    with _client(base_url, api_key) as c:
+        _handle_response(c.get("/api/v1/endpoints"), as_json)
+
+
+@endpoints_app.command("wake")
+def wake_endpoint(
+    endpoint_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Wake a sleeping model endpoint."""
+    with _client(base_url, api_key) as c:
+        _handle_response(c.post(f"/api/v1/endpoints/{endpoint_id}/wake"), as_json)
+
+
+@endpoints_app.command("sleep")
+def sleep_endpoint(
+    endpoint_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Put a warm model endpoint to sleep (releases GPU)."""
+    with _client(base_url, api_key) as c:
+        _handle_response(c.post(f"/api/v1/endpoints/{endpoint_id}/sleep"), as_json)
+
+
 @mcp_app.command("serve")
 def serve_mcp(
     transport: Annotated[str, typer.Option("--transport")] = "stdio",
@@ -321,6 +373,31 @@ def estimate_fit(
         _handle_response(c.post("/api/v1/estimator/check", json=body), as_json)
 
 
+def _find_web_dist_dir() -> Path | None:
+    repo_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+    if repo_dist.is_dir():
+        return repo_dist
+    bundled = Path(__file__).resolve().parent / "_bundled_web"
+    if bundled.is_dir():
+        return bundled
+    return None
+
+
+def _check_modal_sdk(modal_python: str) -> bool:
+    exe = shutil.which(modal_python) or modal_python
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [exe, "-c", "import modal"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
 def _collect_doctor_report(data_dir: Path) -> dict[str, Any]:
     colab_path = shutil.which("colab")
     colab_ver: str | None = None
@@ -338,6 +415,13 @@ def _collect_doctor_report(data_dir: Path) -> dict[str, Any]:
             colab_ver = None
     ssh_path = shutil.which("ssh")
     scp_path = shutil.which("scp")
+    compshare_bin = os.environ.get("GPU_BOATS_COMPSHARE_BIN", "compshare")
+    compshare_path = shutil.which(compshare_bin)
+    kaggle_bin = os.environ.get("GPU_BOATS_KAGGLE_BIN", "kaggle")
+    kaggle_path = shutil.which(kaggle_bin)
+    modal_python = os.environ.get("GPU_BOATS_MODAL_PYTHON_BIN", sys.executable)
+    modal_ok = _check_modal_sdk(modal_python)
+    web_dist = _find_web_dist_dir()
     granian_path = shutil.which("granian")
     shm_ok = Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)  # noqa: S108
     recommendations: list[str] = []
@@ -348,12 +432,36 @@ def _collect_doctor_report(data_dir: Path) -> dict[str, Any]:
         )
     if not ssh_path or not scp_path:
         recommendations.append("Install openssh-client to enable SSH & RunPod Pod SSH execution.")
+    if not compshare_path:
+        recommendations.append(
+            "Optional (CompShare/优云智算): install compshare CLI or use the official Docker image."
+        )
+    if not kaggle_path:
+        recommendations.append(
+            "Optional (Kaggle Kernels): install kaggle CLI (uv tool install kaggle)."
+        )
+    if not modal_ok:
+        recommendations.append(
+            "Optional (Modal): install Modal SDK (pip/uv install modal) and set "
+            "GPU_BOATS_MODAL_PYTHON_BIN if installed in a separate venv."
+        )
+    if web_dist is None:
+        recommendations.append(
+            "Web UI bundle missing: run 'cd web && npm ci && npm run build' before "
+            "starting gpu-boats up from a source checkout."
+        )
     return {
         "python_version": sys.version.split()[0],
         "data_dir": str(data_dir),
         "shm_writable": shm_ok,
         "colab_cli": {"installed": bool(colab_path), "path": colab_path, "version": colab_ver},
         "openssh": {"ssh": bool(ssh_path), "scp": bool(scp_path)},
+        "providers_runtime": {
+            "compshare_cli": {"installed": bool(compshare_path), "path": compshare_path},
+            "kaggle_cli": {"installed": bool(kaggle_path), "path": kaggle_path},
+            "modal_sdk": {"installed": modal_ok, "python": modal_python},
+        },
+        "web_ui": {"ready": web_dist is not None, "path": str(web_dist) if web_dist else None},
         "granian_installed": bool(granian_path),
         "recommendations": recommendations,
     }
@@ -361,10 +469,12 @@ def _collect_doctor_report(data_dir: Path) -> dict[str, Any]:
 
 @app.command("doctor")
 def doctor(
-    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    data_dir: Annotated[
+        Path, typer.Option("--data-dir", envvar="GPU_BOATS_DATA_DIR")
+    ] = _DEFAULT_DATA_DIR,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Check local runtime prerequisites (Python, google-colab-cli, OpenSSH, /dev/shm)."""
+    """Check local runtime prerequisites (Python, provider CLIs, OpenSSH, Web UI, /dev/shm)."""
     report = _collect_doctor_report(data_dir)
     _emit(report, as_json)
 
@@ -410,7 +520,9 @@ def launch_local(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", min=1024, max=65535)] = 8000,
     provider_mode: Annotated[str, typer.Option("--provider-mode")] = "colab",
-    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    data_dir: Annotated[
+        Path, typer.Option("--data-dir", envvar="GPU_BOATS_DATA_DIR")
+    ] = _DEFAULT_DATA_DIR,
     open_browser: Annotated[bool, typer.Option("--open/--no-open")] = True,
 ) -> None:
     """Zero-Docker single-command launcher for local GPU.Boats Control Plane + Web UI."""
@@ -425,13 +537,15 @@ def launch_local(
     typer.echo(f"GPU.Boats Control Plane starting at {url} (provider_mode={provider_mode})")
     key_path = data_dir / ".bootstrap_api_key"
     if created:
-        typer.echo(f"Generated local Admin API Key for CLI/MCP (saved 0600 at {key_path}):")
-        typer.echo(f"  {key}")
+        typer.echo(
+            f"Generated local Admin API Key for CLI/MCP (saved mode 0600 at {key_path}). "
+            "Read this file directly when configuring local CLI/MCP clients."
+        )
     else:
         typer.echo(f"Using saved Admin API Key for CLI/MCP from {key_path}")
     typer.echo(
         f"Web UI login uses username + password. On first run, read the one-time Setup Token "
-        f"printed below or at {data_dir / '.setup_token'}."
+        f"from {data_dir / '.setup_token'} (mode 0600)."
     )
 
     if provider_mode == "colab" and not report["colab_cli"]["installed"]:
@@ -441,6 +555,13 @@ def launch_local(
             "google-colab-cli==0.8.1\n"
             "  2) Run isolated vault login: gpu-boats accounts auth <account_id> "
             "or use --provider-mode mock to try UI."
+        )
+
+    if not report["web_ui"]["ready"]:
+        typer.echo(
+            "Warning: Web UI static bundle not found (web/dist missing). "
+            "Build it first with 'cd web && npm ci && npm run build' to access the console.",
+            err=True,
         )
 
     env = dict(os.environ)
@@ -466,6 +587,7 @@ def launch_local(
             "gpu_boats.app:app",
         ],
         env=env,
+        start_new_session=True,
     )
 
     if open_browser:
@@ -485,7 +607,15 @@ def launch_local(
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
-    raise typer.Exit(code=proc.wait())
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        rc = proc.wait()
+    raise typer.Exit(code=rc)
 
 
 def _read_password_input(*, password_stdin: bool, prompt: str, confirm: bool) -> str:
@@ -508,7 +638,9 @@ def _read_password_input(*, password_stdin: bool, prompt: str, confirm: bool) ->
 def auth_create_admin(
     username: Annotated[str, typer.Option("--username")],
     display_name: Annotated[str | None, typer.Option("--display-name")] = None,
-    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    data_dir: Annotated[
+        Path, typer.Option("--data-dir", envvar="GPU_BOATS_DATA_DIR")
+    ] = _DEFAULT_DATA_DIR,
     offline: Annotated[bool, typer.Option("--offline")] = False,
     password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,
 ) -> None:
@@ -548,7 +680,9 @@ def auth_create_admin(
 @auth_app.command("reset-password")
 def auth_reset_password(
     username: Annotated[str, typer.Option("--username")],
-    data_dir: Annotated[Path, typer.Option("--data-dir")] = _DEFAULT_DATA_DIR,
+    data_dir: Annotated[
+        Path, typer.Option("--data-dir", envvar="GPU_BOATS_DATA_DIR")
+    ] = _DEFAULT_DATA_DIR,
     offline: Annotated[bool, typer.Option("--offline")] = False,
     enable_user: Annotated[bool, typer.Option("--enable")] = False,
     password_stdin: Annotated[bool, typer.Option("--password-stdin")] = False,

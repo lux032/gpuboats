@@ -41,7 +41,7 @@ GPU.Boats 采用清晰、无歧义的 **2 级角色权限模型**：`admin`（�
 ![普通成员（member）视角：菜单自动收敛与跨成员任务严格隔离](images/06-member-rbac-view.png)
 
 > [!IMPORTANT]
-> **实时吊销保障**：一旦管理员禁用某位成员或为其重置密码，该成员在所有浏览器上的旧会话会立刻失效返回 `401`，且正在监听的实时 **SSE 日志流也会在瞬间主动断开**。
+> **实时吊销保障**：一旦管理员禁用某位成员或为其重置密码，该成员在所有浏览器上的旧会话会立刻失效返回 `401`，且正在监听的实时 **SSE 日志流也会在每个有界日志块（含终态排空）发送前复核会话并立即触发 `revoked` 事件主动断开**。
 
 ---
 
@@ -70,7 +70,7 @@ GPU_BOATS_S3_SECRET_ACCESS_KEY=你的SecretKey
 
 > [!WARNING]
 > **自签 CA 的 S3/MinIO 必须使用合并根证书束**：
-> GPU.Boats 强制要求 HTTPS-only 且严禁关闭 TLS 证书校验（将 `AWS_CA_BUNDLE` 设为 `false`/`0`/`no`/`off` 会直接拒绝启动）。如果使用私有 CA，请把私有根证书追加到系统根证书束（例如 `/etc/ssl/certs/ca-certificates.crt`），挂载进容器并同时设置 `AWS_CA_BUNDLE` 与 `SSL_CERT_FILE`，避免影响公网 Hugging Face / 云厂商 API 的 HTTPS 访问。
+> GPU.Boats 强制要求 HTTPS-only 且严禁关闭 TLS 证书校验（将 `AWS_CA_BUNDLE` 设为 `false`/`0`/`no`/`off` 会直接拒绝启动，且默认禁用外部 `AWS_ENDPOINT_URL` 覆盖）。如果使用私有 CA，请把私有根证书追加到系统根证书束，在 `compose.override.yaml` 中将合并证书束挂载到容器（例如 `/etc/ssl/certs/custom-ca-bundle.crt:ro`），并同时在 `environment` 中设置 `AWS_CA_BUNDLE` 与 `SSL_CERT_FILE` 指向该路径，避免影响公网 Hugging Face / 云厂商 API 的 HTTPS 访问。
 
 ---
 
@@ -78,7 +78,7 @@ GPU_BOATS_S3_SECRET_ACCESS_KEY=你的SecretKey
 
 GPU.Boats 的全部持久化状态均位于数据目录 `/data`（Docker 命名卷 `gpu_boats_data`）：
 
-- `/data/state.db`（及 `-wal`/`-shm`）：SQLite 控制平面状态库（用户、任务、端点、审计记录）。
+- `/data/gpu_boats.db`（及 `-wal`/`-shm`）：SQLite 控制平面状态库（用户、任务、端点、CU 账本与审计记录）。
 - `/data/vault/`：所有算力平台与 SSH 私钥的 AES-256-GCM 密文文件。
 - `/data/master.key`：解密 Vault 的根主密钥（权限 `0600`）。
 

@@ -64,10 +64,10 @@ print("向量维度:", len(res.data[0].embedding))
 
 ### 2. 使用仓库内置弹性客户端（支持 `503 ENDPOINT_WARMING` 自动重试）
 
-仓库在 `sdk/python/gpu_boats_client.py` 与 `sdk/typescript/gpuBoatsClient.ts` 提供了专门针对冷启动优化的轻量客户端，当端点返回 `503 ENDPOINT_WARMING` + `Retry-After` 时自动按退避策略等待就绪：
+仓库在 `examples/integrations/python/gpu_boats_client.py` 与 `examples/integrations/typescript/gpuBoatsClient.ts` 提供了专门针对冷启动优化的轻量客户端，当端点返回 `503 ENDPOINT_WARMING` 或 `503 ENDPOINT_DRAINING` 并附带 `Retry-After` 头时，会按有界最大重试时长（默认 180 秒）自动退避等待就绪：
 
 ```python
-from gpu_boats_client import GpuBoatsClient
+from examples.integrations.python.gpu_boats_client import GpuBoatsClient
 
 with GpuBoatsClient(
     base_url="https://gpu.example.com",
@@ -84,17 +84,17 @@ with GpuBoatsClient(
 
 在生产环境使用按需端点时，请务必了解以下 4 项内置保护机制：
 
-1. **单账号同时热态端点上限（默认 `1`）**：
-   - 默认环境变量 `GPU_BOATS_MAX_WARM_ENDPOINTS_PER_ACCOUNT=1`、`GPU_BOATS_MAX_TOTAL_WARM_ENDPOINTS=4`（可在 `.env` 中按你的平台并发配额调整）。
-   - 如果同一个算力账号下已有 1 个端点处于 `warm`（例如 `rag-embedding-v1`），再唤醒同账号下的第二个端点（例如 `qwen38-chat`）会返回 **`503 ENDPOINT_CAPACITY_EXCEEDED`**。请先将前一个端点休眠，或将不同端点绑定到不同算力账号。
-2. **完整的每日 CU 预算护栏**：
-   - 唤醒前预检：若 `今日已用 CU + 最小启动成本 > max_daily_cu`，直接返回 `422 BUDGET_EXCEEDED`，不会分配远端 GPU。
-   - 运行与休眠计费：每次推理调用、后台巡检与手动休眠都会按实际墙钟时长累计 CU；一旦触达 `max_daily_cu`，控制平面会等待在途推理安全排空后自动休眠端点，绝不会强杀正在执行的请求。
+1. **单账号与全局同时热态端点上限（默认 `1` / `2`）**：
+   - 默认环境变量 `GPU_BOATS_MAX_WARM_ENDPOINTS_PER_ACCOUNT=1`、`GPU_BOATS_MAX_TOTAL_WARM_ENDPOINTS=2`（可在 `.env` 中按你的平台并发配额调整）。
+   - 容量计数覆盖所有尚未确认释放资源的端点（含 `warming`、`warm`、`draining`、`stopping` 及仍持有远端 Runtime 的 `error` 状态）。如果同账号下已有 1 个端点占用槽位，唤醒第二个端点会返回 **`503 ENDPOINT_CAPACITY_EXCEEDED`**。
+2. **完整的每日 & 账号级滚动月度 CU 预算护栏 + 最大会话排空**：
+   - 唤醒前预检：同时检查端点当日上限 `max_daily_cu` 与所属账号 30 天滚动月度上限 `max_monthly_cu`（统一汇总批处理与端点消耗）；超限时分别返回 `422 BUDGET_EXCEEDED` 或 `422 MONTHLY_BUDGET_EXCEEDED`，不会分配远端 GPU。
+   - 纯墙钟计费与预算分离：控制平面严格按热态墙钟时长持续累加 CU（不会对高频请求虚增最低费，也不会把被拒绝的未执行请求预留写入账本）。到达 `max_session_seconds` 或预算上限时，端点立即切换为 **`draining`** 拒绝新请求（返回 `503 ENDPOINT_DRAINING`），等待已有在途推理完成后自动释放回 `0 CU`。
 3. **控制平面重启后的自愈回收**：
-   - 远端推理 Worker 使用随机内存 Token 认证；如果控制平面容器发生重启导致内存 Token 丢失，下次唤醒或调用会自动以 Fail-Closed 方式先确认停止旧远端实例、再拉起全新实例，绝不重复计费。
+   - 远端推理 Worker 使用受 `0600` 权限保护的随机 Token 认证（不硬编码进调用脚本）；如果控制平面容器发生重启导致内存 Token 丢失，下次唤醒或调用会自动以 Fail-Closed 方式先确认停止旧远端实例、再拉起全新实例，绝不重复计费。
 4. **全局紧急熔断开关（`GPU_BOATS_GPU_KILL_SWITCH`）**：
    - 如遇异常流量需要瞬间禁止一切新 GPU 分配与端点唤醒，请在 `.env` 中设置：
      ```ini
      GPU_BOATS_GPU_KILL_SWITCH=true
      ```
-   - **注意**：该开关为**启动期配置**，修改 `.env` 后必须重启服务（`docker compose up -d --force-recreate gpu-boats`）才会生效；生效后所有新 GPU 任务与端点唤醒将立即返回 `503 GPU_KILL_SWITCH_ENABLED`，且不影响查看已有日志与手动休眠释放。
+   - **注意**：该开关为**启动期配置**，修改 `.env` 后必须重启服务（`docker compose up -d --force-recreate gpu-boats`）才会生效；生效后所有新 GPU 任务与端点唤醒将立即返回 **`503 GPU_KILL_SWITCH_ACTIVE`**，后台调度器同时暂停领取已排队的历史 GPU 任务（保留 CPU 任务、日志查看与手动休眠释放）。

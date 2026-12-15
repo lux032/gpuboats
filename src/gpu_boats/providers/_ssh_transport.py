@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
+import secrets
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,15 +96,33 @@ def validate_cloud_ssh_host(
     return str(ip_obj)
 
 
-def map_remote_path(session_dir: str, remote_path: str) -> str:
+_BLOCKED_EXEC_ENV_KEYS = frozenset(
+    {
+        "GPUBOATS_WORKDIR",
+        "PYTHONSAFEPATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    }
+)
+
+
+def map_remote_path(
+    session_dir: str, remote_path: str, *, allow_exec_dir: bool = False
+) -> str:
     """Map /content/<rel> or relative paths strictly inside session_dir."""
     rel = remote_path.strip()
     if rel.startswith("/content/"):
         rel = rel[len("/content/") :]
     rel = rel.lstrip("/")
-    if not rel or ".." in rel or "\x00" in rel:
+    parts = [p for p in rel.split("/") if p]
+    if not parts or ".." in parts or "\x00" in rel:
         raise ValueError(f"Invalid remote file path: {remote_path!r}")
-    return f"{session_dir}/{rel}"
+    if not allow_exec_dir and parts[0] in {".gb_exec", ".pgids"}:
+        raise ValueError(f"Reserved internal directory in remote path: {remote_path!r}")
+    return f"{session_dir}/{'/'.join(parts)}"
 
 
 def format_scp_host(host: str) -> str:
@@ -224,10 +243,14 @@ async def scp_upload_file(
     sanitizer: LogSanitizer | None = None,
     timeout_seconds: int = 180,
     tofu_known_hosts: Path | None = None,
+    _allow_exec_dir: bool = False,
 ) -> ExecResult:
     """Create parent directory and upload a file strictly inside session_dir."""
-    dest = map_remote_path(session_dir, remote_path)
+    dest = map_remote_path(session_dir, remote_path, allow_exec_dir=_allow_exec_dir)
     parent = dest.rsplit("/", 1)[0]
+    mkdir_cmd = f"mkdir -p {shlex.quote(parent)}"
+    if _allow_exec_dir:
+        mkdir_cmd += f" && chmod 700 {shlex.quote(parent)}"
     san = sanitizer or LogSanitizer([target.private_key_pem])
     secret_files: dict[str, bytes] = {
         "id_key": target.private_key_pem.encode("utf-8"),
@@ -242,7 +265,7 @@ async def scp_upload_file(
         )
         mkdir_argv = [
             *_build_ssh_base_args(ssh_bin, target, paths["id_key"], kh),
-            f"mkdir -p {shlex.quote(parent)}",
+            mkdir_cmd,
         ]
         mk_res = await run_sanitized_subprocess(
             mkdir_argv,
@@ -328,8 +351,11 @@ async def ssh_execute_script(
     sanitizer: LogSanitizer | None = None,
     tofu_known_hosts: Path | None = None,
 ) -> ExecResult:
-    """Upload a script into session_dir and run it with strictly escaped env_vars."""
+    """Upload a script into isolated .gb_exec/ dir and run it with strictly escaped env_vars."""
     san = sanitizer or LogSanitizer([target.private_key_pem])
+    inv_id = secrets.token_hex(6)
+    remote_script_rel = f".gb_exec/run-{inv_id}.py"
+    remote_script_abs = f"{session_dir}/{remote_script_rel}"
     up_res = await scp_upload_file(
         vault,
         log_dir,
@@ -337,29 +363,38 @@ async def ssh_execute_script(
         target,
         session_dir=session_dir,
         local_path=local_script,
-        remote_path="_gpuboats_script.py",
+        remote_path=remote_script_rel,
         job_id=job_id,
         ssh_bin=ssh_bin,
         scp_bin=scp_bin,
         sanitizer=san,
         timeout_seconds=60,
         tofu_known_hosts=tofu_known_hosts,
+        _allow_exec_dir=True,
     )
     if up_res.returncode != 0:
         return up_res
 
-    exports: list[str] = [f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}"]
+    exports: list[str] = [
+        f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
+        "PYTHONSAFEPATH=1",
+    ]
     if env_vars:
         for k, v in env_vars.items():
             if not _SAFE_ENV_KEY_RE.match(k):
                 raise ValueError(f"Invalid env_var key for SSH execution: {k!r}")
-            if k == "GPUBOATS_WORKDIR":
+            if k in _BLOCKED_EXEC_ENV_KEYS:
                 continue
             exports.append(f"{k}={shlex.quote(v)}")
-    env_prefix = "env " + " ".join(exports) + " "
+    env_prefix = "env " + " ".join(exports)
+    py_q = shlex.quote(target.python_bin)
+    sc_q = shlex.quote(remote_script_abs)
     remote_cmd = (
         f"cd {shlex.quote(session_dir)} && "
-        f"exec {env_prefix}{shlex.quote(target.python_bin)} -u _gpuboats_script.py"
+        f"sh -c 'sc=\"$1\"; py=\"$2\"; shift 2; "
+        f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
+        f'else "$@" "$py" -u "$sc"; fi; '
+        f'rc=$?; rm -f -- "$sc"; exit $rc\' _ {sc_q} {py_q} {env_prefix}'
     )
     secret_files: dict[str, bytes] = {
         "id_key": target.private_key_pem.encode("utf-8"),

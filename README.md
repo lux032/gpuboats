@@ -22,9 +22,9 @@ Built for AI Harnesses (**Antigravity**, **Claude Code**, **Codex**, **OpenCode*
 - **Multi-Provider Routing (`ProviderRegistry`)**:
   - **`colab`**: Official `google-colab-cli 0.8.1` isolated in `uv tool` with dual-directory isolation (persistent `$HOME` for `sessions.json` + ephemeral `/dev/shm` tmpfs AES-256-GCM encrypted keyring).
   - **`autodl` / `compshare`**: Domestic China GPU cloud providers (AutoDL & CompShare / 优云智算) with installation-scoped ownership guards (`gb-<installation_id>-*`) and strict SSH execution.
-  - **`kaggle` / `modal`**: Serverless GPU execution via Kaggle Kernels (`T4×2` / `P100`) and Modal isolated Sandboxes.
-  - **`ssh`**: Self-hosted Linux/macOS GPU & CPU machines over strict OpenSSH/SCP (`BatchMode=yes`, `StrictHostKeyChecking=yes`, `IdentitiesOnly=yes`, tmpfs key unsealing, and `pidfd` + `/proc` per-PID cleanup).
-  - **`runpod`**: On-demand GPU Pods over allowlisted HTTPS GraphQL (`api.runpod.io`) with automatic SSH public key injection, public port polling, and per-pod TOFU host-key pinning (`StrictHostKeyChecking=accept-new` + `GlobalKnownHostsFile=/dev/null`).
+  - **`kaggle` / `modal`**: Serverless GPU execution via Kaggle Kernels (`CPU` / `T4` / `L4` / `RTXPRO6000` / `TPU_V5E8` / `TPU_V6E8`) and Modal isolated Sandboxes.
+  - **`ssh`**: Self-hosted Linux GPU & CPU machines over strict OpenSSH/SCP (`BatchMode=yes`, `StrictHostKeyChecking=yes`, `IdentitiesOnly=yes`, tmpfs key unsealing, and Linux `pidfd` + `/proc` per-PID cleanup).
+  - **`runpod`**: On-demand GPU Pods over allowlisted HTTPS GraphQL (`api.runpod.io`) with backend-generated dedicated `ed25519` SSH execution keypairs stored encrypted in Vault, automatic `PUBLIC_KEY` injection, public port polling, and per-pod TOFU host-key pinning (`StrictHostKeyChecking=accept-new` + `GlobalKnownHostsFile=/dev/null`).
   - **`mock`**: Zero-CU deterministic provider for CI and local verification.
 - **Web Auth, 2-Tier Team RBAC & Self-Hosted ALTCHA PoW**:
   - First-boot one-time `gb_setup_*` wizard (`0600` `/data/.setup_token`) or env-var headless bootstrap (`GPU_BOATS_ADMIN_USERNAME` / `GPU_BOATS_ADMIN_PASSWORD`), Argon2id hashing, HttpOnly `gpu_boats_session` cookies, CSRF double-submit & Origin protection, pure self-hosted SHA-256 ALTCHA Proof-of-Work anti-bot protection, and 2-tier RBAC (`admin` / `member`) with real-time SSE revocation.
@@ -53,9 +53,13 @@ docker compose up -d --build
 docker exec gpu-boats cat /data/.setup_token
 ```
 
-### Option B: Zero-Docker Local Launch (`uv`)
+### Option B: Zero-Docker Local Launch (`uv` + Node.js 26 LTS)
 
 ```bash
+# 1. Build the Web UI bundle once from a source checkout
+(cd web && npm ci --no-audit --no-fund && npm run build)
+
+# 2. Install locked Python 3.15.3 runtime, verify prerequisites, and launch
 uv sync --python 3.15.3 --locked --no-dev
 uv run --no-dev gpu-boats doctor
 uv run --no-dev gpu-boats up --provider-mode mock --host 127.0.0.1 --port 8000 --no-open

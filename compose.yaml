@@ -32,6 +32,10 @@ services:
       GPU_BOATS_S3_PREFIX: ${GPU_BOATS_S3_PREFIX:-gpu-boats/}
       GPU_BOATS_S3_ACCESS_KEY_ID: ${GPU_BOATS_S3_ACCESS_KEY_ID:-}
       GPU_BOATS_S3_SECRET_ACCESS_KEY: ${GPU_BOATS_S3_SECRET_ACCESS_KEY:-}
+      # Optional: for private-CA HTTPS S3/MinIO, mount your merged CA bundle in
+      # compose.override.yaml and uncomment the two lines below:
+      # AWS_CA_BUNDLE: /etc/ssl/certs/custom-ca-bundle.crt
+      # SSL_CERT_FILE: /etc/ssl/certs/custom-ca-bundle.crt
     volumes:
       - gpu_boats_data:/data
     tmpfs:

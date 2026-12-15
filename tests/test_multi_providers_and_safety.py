@@ -798,7 +798,7 @@ def test_api_providers_kaggle_endpoint_rejection_and_account_rollback(tmp_path: 
         bootstrap_api_key=admin_key,
     )
     app = create_app(cfg, start_scheduler=False)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         hdr = {"Authorization": f"Bearer {admin_key}"}
 
         # All providers expose billing_unit, execution_model & supports_endpoints

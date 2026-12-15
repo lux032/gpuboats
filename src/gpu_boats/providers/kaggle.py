@@ -142,16 +142,28 @@ def _build_runner_script(
         "            if src is not None:",
         "                target.write_bytes(src.read())",
         "",
-        "_safe_extract(BUNDLE_B64, CONTENT_DIR)",
+        "_safe_extract(BUNDLE_B64, WORKDIR)",
+        "if CONTENT_DIR != WORKDIR:",
+        "    for item in WORKDIR.rglob('*'):",
+        "        if item.is_file() and not item.is_symlink():",
+        "            rel = item.relative_to(WORKDIR)",
+        "            dst = CONTENT_DIR / rel",
+        "            if not dst.exists():",
+        "                dst.parent.mkdir(parents=True, exist_ok=True)",
+        "                shutil.copy2(item, dst)",
         f"USER_SCRIPT = {json.dumps(user_script)}",
-        "script_file = WORKDIR / '_gpuboats_user_script.py'",
+        "EXEC_DIR = WORKDIR / '.gb_exec'",
+        "EXEC_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)",
+        "script_file = EXEC_DIR / '_gpuboats_user_script.py'",
         "script_file.write_text(USER_SCRIPT, encoding='utf-8')",
         "run_env = os.environ.copy()",
         "run_env['GPUBOATS_WORKDIR'] = str(WORKDIR)",
+        "run_env['PYTHONSAFEPATH'] = '1'",
         f"run_env.update({json.dumps(safe_env)})",
         "proc = subprocess.run(",
         "    [sys.executable, '-u', str(script_file)], env=run_env, cwd=str(WORKDIR)",
         ")",
+        "shutil.rmtree(EXEC_DIR, ignore_errors=True)",
         "if CONTENT_DIR != WORKDIR:",
         "    for item in CONTENT_DIR.rglob('*'):",
         "        if item.is_file() and not item.is_symlink():",
@@ -361,7 +373,9 @@ class KaggleProvider:
                     f"Kaggle kernel status check failed for '{ref}': {st_res.stderr[:200]}"
                 )
             st = _parse_kaggle_status(st_res.stdout + "\n" + st_res.stderr)
-            if st in {"running", "queued", "cancelrequested"}:
+            # Fail closed (P1-09): only confirmed terminal states are excluded; any unknown
+            # or non-terminal state MUST remain reported as active.
+            if st not in {"complete", "error", "cancelacknowledged", "cancelled", "canceled"}:
                 seen_refs.add(ref)
                 local_name = self._ref_to_session.get((account_id, ref), owned)
                 sessions.append(
@@ -742,7 +756,7 @@ class KaggleProvider:
                     stderr=f"KAGGLE_STATUS_VERIFY_FAILED: {st_res.stderr[:300]}",
                 )
             st = _parse_kaggle_status(st_res.stdout + "\n" + st_res.stderr)
-            if st in {"running", "queued", "cancelrequested"}:
+            if st not in {"complete", "error", "cancelacknowledged", "cancelled", "canceled"}:
                 return ExecResult(
                     returncode=1,
                     stdout="",
@@ -752,10 +766,42 @@ class KaggleProvider:
                     ),
                 )
 
+        await self.cleanup_local_staging(account_id, session_or_endpoint)
+        return ExecResult(returncode=0, stdout=f"cleaned:{kernel_ref or session_name}", stderr="")
+
+    async def cleanup_local_staging(
+        self, account_id: str, session_or_endpoint: str
+    ) -> None:
+        """Unconditionally remove local plaintext staging dir & in-memory maps (P1-17)."""
+        session_name = self._ref_to_session.get(
+            (account_id, session_or_endpoint), session_or_endpoint
+        )
+        meta = self._session_meta.pop((account_id, session_name), None)
+        kernel_ref = (
+            str(meta["kernel_ref"])
+            if meta is not None
+            else (session_or_endpoint if "/" in session_or_endpoint else "")
+        )
         if meta is not None:
             stage_dir = Path(meta["stage_dir"])
             await asyncio.to_thread(shutil.rmtree, stage_dir, True)
-            self._session_meta.pop((account_id, session_name), None)
+        else:
+            try:
+                safe_sess = validate_session_name(session_name)
+                cand_dir = self._session_stage_dir(account_id, safe_sess)
+                if cand_dir.exists():
+                    await asyncio.to_thread(shutil.rmtree, cand_dir, True)
+            except ValueError:
+                pass
         if kernel_ref:
             self._ref_to_session.pop((account_id, kernel_ref), None)
-        return ExecResult(returncode=0, stdout=f"cleaned:{kernel_ref or session_name}", stderr="")
+
+    def cleanup_stale_staging_dirs(self) -> int:
+        """Sweep leftover plaintext Kaggle staging directories on startup (P1-17)."""
+        if not self.staging_root.exists():
+            return 0
+        removed = 0
+        for child in list(self.staging_root.iterdir()):
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+        return removed

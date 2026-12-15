@@ -12,12 +12,13 @@ import secrets
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from gpu_boats.config import Settings
+from gpu_boats.estimator import get_cu_rate_per_hour
 from gpu_boats.models import (
     AccountStatus,
     ChatMessage,
@@ -40,14 +41,13 @@ logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MB hard cap on downloaded inference JSON
 _REMOTE_CONTENT_DIR = "/content"  # Maps to /content on Colab or $GPUBOATS_WORKDIR elsewhere
-_CU_RATE_PER_HR: dict[str, float] = {
-    "CPU": 0.10,
-    "T4": 1.96,
-    "L4": 4.82,
-    "G4": 5.50,
-    "A100": 11.77,
-    "H100": 22.00,
-}
+
+
+def _rate_for_accelerator(accelerator: str) -> float:
+    try:
+        return get_cu_rate_per_hour(accelerator)
+    except ValueError as exc:
+        raise EndpointError("UNSUPPORTED_ACCELERATOR", str(exc), status_code=422) from exc
 
 
 class EndpointError(Exception):
@@ -79,12 +79,15 @@ def _resolve_endpoint_engine(ep: ModelEndpointRecord) -> str:
 
 def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
     """Generate a loopback-only (127.0.0.1) model worker script for Managed Runtime."""
-    model_json = json.dumps(ep.model_name)
-    rev_json = json.dumps(ep.model_revision)
-    quant_json = json.dumps(ep.quantization)
-    cap_json = json.dumps(ep.capability)
-    engine_json = json.dumps(_resolve_endpoint_engine(ep))
-    port = ep.worker_port
+    worker_cfg = {
+        "capability": ep.capability,
+        "engine": _resolve_endpoint_engine(ep),
+        "model_name": ep.model_name,
+        "model_revision": ep.model_revision,
+        "quantization": ep.quantization,
+        "port": ep.worker_port,
+    }
+    cfg_json_literal = repr(json.dumps(worker_cfg, ensure_ascii=True))
     lines = [
         '"""GPU.Boats ephemeral loopback-only model worker (never binds 0.0.0.0)."""',
         "import json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.request",
@@ -95,15 +98,16 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "TOKEN_FILE = BASE_DIR / '.gpuboats_ep_token'",
         "if not TOKEN_FILE.exists():",
         "    raise RuntimeError('Missing worker token file')",
+        "os.chmod(TOKEN_FILE, 0o600)",
         "WORKER_TOKEN = TOKEN_FILE.read_text(encoding='utf-8').strip()",
-        "TOKEN_FILE.unlink(missing_ok=True)",
         "",
-        f"CAPABILITY = {cap_json}",
-        f"ENGINE = {engine_json}",
-        f"MODEL_NAME = {model_json}",
-        f"MODEL_REV = {rev_json}",
-        f"QUANT = {quant_json}",
-        f"PORT = {port}",
+        f"_WORKER_CFG = json.loads({cfg_json_literal})",
+        "CAPABILITY = _WORKER_CFG['capability']",
+        "ENGINE = _WORKER_CFG['engine']",
+        "MODEL_NAME = _WORKER_CFG['model_name']",
+        "MODEL_REV = _WORKER_CFG['model_revision']",
+        "QUANT = _WORKER_CFG['quantization']",
+        "PORT = int(_WORKER_CFG['port'])",
         "_model = None",
         "_engine_proc = None",
         "_engine_base_url = None",
@@ -315,15 +319,80 @@ class EndpointManager:
         settings: Settings,
         storage: Storage,
         providers: ProviderRegistry,
+        *,
+        absence_verify_attempts: int = 3,
+        absence_verify_delay: float = 0.25,
+        on_state_change: Callable[[ModelEndpointRecord], None] | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.providers = providers
+        self._absence_verify_attempts = max(1, absence_verify_attempts)
+        self._absence_verify_delay = max(0.0, absence_verify_delay)
+        self._on_state_change = on_state_change
         self._locks: dict[str, asyncio.Lock] = {}
         self._worker_tokens: dict[str, str] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._drain_tasks: dict[str, asyncio.Task[Any]] = {}
         self._inflight: dict[str, int] = {}
         self._inflight_zero: dict[str, asyncio.Event] = {}
+
+    def _emit_state_change(self, ep: ModelEndpointRecord | None) -> None:
+        if ep is not None and self._on_state_change is not None:
+            try:
+                self._on_state_change(ep)
+            except Exception:
+                logger.warning("on_state_change callback failed for endpoint %s", ep.id)
+
+    def _current_provider_mode(self) -> str:
+        return "mock" if self.settings.provider_mode == "mock" else "live"
+
+    async def _verify_absent_or_stop_unknown_session(
+        self,
+        provider: ComputeProvider,
+        ep: ModelEndpointRecord,
+        session_name: str,
+        *,
+        job_id: str,
+    ) -> tuple[bool, str | None, str | None]:
+        """Bounded multi-round verification when create_runtime outcome is unknown (P1-08).
+
+        Returns (confirmed_absent, matched_runtime_id, error_detail).
+        Never marks absent on a single empty query if eventual consistency could materialize
+        the runtime, and never marks absent when an unnamed session (local_name=None) exists.
+        """
+        caps = provider.capabilities()
+        if not caps.supports_session_list or not caps.supports_named_sessions:
+            return (
+                False,
+                None,
+                "provider cannot deterministically confirm absence of unnamed session",
+            )
+        for attempt in range(self._absence_verify_attempts):
+            try:
+                sessions = await provider.list_sessions(ep.account_id)
+            except Exception as list_exc:
+                return False, None, f"list_sessions verification failed: {list_exc}"
+            matched = next((s for s in sessions if s.local_name == session_name), None)
+            if matched is not None:
+                ok, stop_err = await self._stop_and_verify_runtime(
+                    provider,
+                    ep,
+                    matched.endpoint_id,
+                    session_name,
+                    job_id=job_id,
+                )
+                return ok, matched.endpoint_id, stop_err
+            untracked = [s for s in sessions if s.local_name is None]
+            if untracked:
+                return (
+                    False,
+                    None,
+                    "untracked unnamed remote session present; refusing to assume absence",
+                )
+            if attempt + 1 < self._absence_verify_attempts and self._absence_verify_delay > 0:
+                await asyncio.sleep(self._absence_verify_delay)
+        return True, None, None
 
     def _lock_for(self, endpoint_id: str) -> asyncio.Lock:
         lock = self._locks.get(endpoint_id)
@@ -420,9 +489,11 @@ class EndpointManager:
                 status_code=400,
             )
 
-        session_name = f"ep-{ep.id}-{secrets.token_hex(4)}"
-        req_job_id = f"ep-{ep.id}-boot-{uuid.uuid4().hex[:8]}"
-        rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+        # Fixed-length safe session name (24 chars) regardless of endpoint ID length (P2-11)
+        ep_hash = hashlib.sha256(ep.id.encode("utf-8")).hexdigest()[:12]
+        session_name = f"ep-{ep_hash}-{secrets.token_hex(4)}"
+        req_job_id = f"ep-{ep_hash}-boot-{uuid.uuid4().hex[:8]}"
+        rate = _rate_for_accelerator(ep.accelerator)
         min_startup_cu = round(rate * (2.0 / 60.0), 4)
         status, reserved_ep = await self.storage.atomic_try_start_endpoint_wake(
             ep.id,
@@ -430,6 +501,7 @@ class EndpointManager:
             max_per_account=self.settings.max_warm_endpoints_per_account,
             max_total=self.settings.max_total_warm_endpoints,
             min_startup_cu=min_startup_cu,
+            provider_mode=self._current_provider_mode(),
         )
         if status == "warm" and reserved_ep is not None:
             return reserved_ep
@@ -452,6 +524,12 @@ class EndpointManager:
             raise EndpointError(
                 "BUDGET_EXCEEDED",
                 f"Endpoint '{ep.id}' reached daily CU cap ({ep.max_daily_cu:.2f})",
+                status_code=422,
+            )
+        if status == "monthly_budget":
+            raise EndpointError(
+                "MONTHLY_BUDGET_EXCEEDED",
+                f"Account '{ep.account_id}' reached monthly CU cap; cannot wake endpoint '{ep.id}'",
                 status_code=422,
             )
         if status == "account_capacity":
@@ -513,6 +591,7 @@ class EndpointManager:
             )
             if updated is None:
                 raise RuntimeError("Endpoint disappeared during wake")
+            self._emit_state_change(updated)
             new_used = updated.daily_estimated_cu
         except BaseException as exc:
             self._worker_tokens.pop(ep.id, None)
@@ -553,40 +632,22 @@ class EndpointManager:
                         ep.account_id, status=AccountStatus.FROZEN
                     )
             else:
-                # create_runtime itself failed/cancelled; fail closed if we cannot
-                # positively confirm no remote runtime materialized.
-                confirmed_absent = False
-                stop_err: str | None = None
-                matched_rt_id: str | None = None
-                if caps.supports_session_list:
-                    try:
-                        sessions = await provider.list_sessions(ep.account_id)
-                        matched = next(
-                            (s for s in sessions if s.local_name == session_name),
-                            None,
-                        )
-                        if matched is None:
-                            confirmed_absent = True
-                        else:
-                            matched_rt_id = matched.endpoint_id
-                            ok, stop_err = await self._stop_and_verify_runtime(
-                                provider,
-                                ep,
-                                matched.endpoint_id,
-                                session_name,
-                                job_id=f"ep-{ep.id}-rollback",
-                            )
-                            confirmed_absent = ok
-                    except Exception as list_exc:
-                        stop_err = f"list_sessions verification failed: {list_exc}"
-                        logger.warning(
-                            "Could not verify remote sessions after create_runtime "
-                            "error for %s: %s",
-                            ep.id,
-                            list_exc,
-                        )
+                # create_runtime itself failed/cancelled; perform bounded multi-round
+                # verification (never single-shot empty assumption) and fail closed on
+                # cancellation or untracked sessions (P1-08).
+                if isinstance(exc, asyncio.CancelledError):
+                    confirmed_absent = False
+                    matched_rt_id = None
+                    stop_err = "create_runtime cancelled before completion; outcome unconfirmed"
                 else:
-                    stop_err = "provider does not support session listing"
+                    confirmed_absent, matched_rt_id, stop_err = (
+                        await self._verify_absent_or_stop_unknown_session(
+                            provider,
+                            ep,
+                            session_name,
+                            job_id=f"ep-{ep_hash}-rollback",
+                        )
+                    )
 
                 await self.storage.atomic_accrue_idle_warm_cu(
                     ep.id,
@@ -683,14 +744,20 @@ class EndpointManager:
                 "base = pathlib.Path(\n"
                 f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                 ")\n"
+                "tok_file = base / '.gpuboats_ep_token'\n"
+                "os.chmod(tok_file, 0o600)\n"
+                "worker_tok = tok_file.read_text(encoding='utf-8').strip()\n"
                 "logf = open(str(base / 'gpuboats_ep_worker.log'), 'ab')\n"
                 "worker_py = str(base / 'gpuboats_ep_worker.py')\n"
+                "env = dict(os.environ)\n"
+                "env['PYTHONSAFEPATH'] = '1'\n"
                 "subprocess.Popen([sys.executable, '-u', worker_py], "
-                "stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, cwd=str(base))\n"
+                "stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, "
+                "cwd=str(base), env=env)\n"
                 "for _ in range(180):\n"
                 "    try:\n"
                 f"        req = urllib.request.Request('http://127.0.0.1:{ep.worker_port}/healthz',"
-                f" headers={{'X-Worker-Token': {worker_token!r}}})\n"
+                " headers={'X-Worker-Token': worker_tok})\n"
                 "        with urllib.request.urlopen(req, timeout=2) as r:\n"
                 "            if r.status == 200:\n"
                 "                print('WORKER_READY')\n"
@@ -711,9 +778,11 @@ class EndpointManager:
     ) -> ModelEndpointRecord:
         """Internal fail-closed stop executed while caller holds `_lock_for(ep.id)`."""
         await self._wait_inflight_drain(ep.id)
-        rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+        rate = _rate_for_accelerator(ep.accelerator)
         has_runtime = bool(ep.provider_runtime_id or ep.session_name)
-        if ep.state in ("warm", "warming", "stopping") or (ep.state == "error" and has_runtime):
+        if ep.state in ("warm", "warming", "draining", "stopping") or (
+            ep.state == "error" and has_runtime
+        ):
             await self.storage.atomic_accrue_idle_warm_cu(
                 ep.id,
                 rate_per_hr=rate,
@@ -722,6 +791,21 @@ class EndpointManager:
             )
         target = ep.provider_runtime_id or ep.session_name
         if target:
+            if ep.provider_mode != self._current_provider_mode():
+                await self.storage.update_endpoint_state(
+                    ep.id,
+                    state="error",
+                    last_error=(
+                        f"CLEANUP_UNKNOWN: refusing to confirm release of "
+                        f"'{ep.provider_mode}' runtime in '{self._current_provider_mode()}' mode"
+                    )[:500],
+                )
+                raise EndpointError(
+                    "ENDPOINT_CLEANUP_UNKNOWN",
+                    f"Cannot confirm release of '{ep.provider_mode}' endpoint '{ep.id}' "
+                    f"while Control Plane is running in '{self._current_provider_mode()}' mode",
+                    status_code=502,
+                )
             await self.storage.update_endpoint_state(ep.id, state="stopping")
             try:
                 provider = await self._provider_for_endpoint(ep)
@@ -737,35 +821,48 @@ class EndpointManager:
                     status_code=502,
                 ) from exc
 
-            # When provider_runtime_id is missing (failed create_runtime), check list_sessions
-            # first so an already-absent session doesn't get rejected by stop_runtime(session_name).
+            # When provider_runtime_id is missing (failed create_runtime), run bounded
+            # multi-round verification before assuming absence (P1-08).
             already_absent = False
             resolved_target = target
-            if ep.provider_runtime_id is None and provider.capabilities().supports_session_list:
-                try:
-                    sessions = await provider.list_sessions(ep.account_id)
-                except Exception as exc:
+            if ep.provider_runtime_id is None:
+                if ep.session_name is None:
                     await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
-                        last_error=f"CLEANUP_UNKNOWN: list_sessions failed ({exc})"[:500],
+                        last_error="CLEANUP_UNKNOWN: missing runtime ID and session name",
+                    )
+                    raise EndpointError(
+                        "ENDPOINT_CLEANUP_UNKNOWN",
+                        f"Cannot verify absence of endpoint '{ep.id}' without runtime/session ID",
+                        status_code=502,
+                    )
+                confirmed, matched_rt, verify_err = (
+                    await self._verify_absent_or_stop_unknown_session(
+                        provider,
+                        ep,
+                        ep.session_name,
+                        job_id=f"ep-{ep.id[:12]}-sleep",
+                    )
+                )
+                if confirmed:
+                    already_absent = True
+                else:
+                    await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="error",
+                        provider_runtime_id=matched_rt,
+                        session_name=ep.session_name,
+                        last_error=f"CLEANUP_UNKNOWN: {verify_err}"[:500],
                     )
                     await self.storage.update_account_status(
                         ep.account_id, status=AccountStatus.FROZEN
                     )
                     raise EndpointError(
                         "ENDPOINT_CLEANUP_UNKNOWN",
-                        f"Cannot verify absence of session '{target}': {exc}",
+                        f"Cannot verify release of session '{target}': {verify_err}",
                         status_code=502,
-                    ) from exc
-                matched = next(
-                    (s for s in sessions if s.local_name == ep.session_name),
-                    None,
-                )
-                if matched is None:
-                    already_absent = True
-                else:
-                    resolved_target = matched.endpoint_id
+                    )
 
             if not already_absent:
                 stopped, stop_err = await self._stop_and_verify_runtime(
@@ -809,6 +906,7 @@ class EndpointManager:
         )
         if updated is None:
             raise RuntimeError("Endpoint disappeared during sleep")
+        self._emit_state_change(updated)
         return updated
 
     async def sleep(self, endpoint_id: str) -> ModelEndpointRecord:
@@ -819,17 +917,48 @@ class EndpointManager:
                 raise EndpointError(
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
-            return await self._sleep_unlocked(ep)
-
-    async def delete_endpoint(self, endpoint_id: str) -> None:
-        """Atomically stop any active/unverified runtime and delete endpoint under one lock."""
+            if self._inflight.get(endpoint_id, 0) <= 0:
+                return await self._sleep_unlocked(ep)
+            if ep.state == "warm":
+                draining_ep = await self.storage.update_endpoint_state(ep.id, state="draining")
+                self._emit_state_change(draining_ep)
+        # Wait for in-flight requests OUTSIDE _lock_for so concurrent invokes fail fast (503)
+        await self._wait_inflight_drain(endpoint_id)
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
                 raise EndpointError(
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
-            needs_stop = ep.state in ("warm", "warming", "stopping") or bool(
+            if ep.state == "sleeping" and not ep.provider_runtime_id and not ep.session_name:
+                return ep
+            return await self._sleep_unlocked(ep)
+
+    async def delete_endpoint(self, endpoint_id: str) -> None:
+        """Atomically stop any active/unverified runtime and delete endpoint under one lock."""
+        needs_drain = False
+        async with self._lock_for(endpoint_id):
+            ep = await self.storage.get_endpoint(endpoint_id)
+            if ep is None:
+                raise EndpointError(
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+            if self._inflight.get(endpoint_id, 0) > 0:
+                needs_drain = True
+                if ep.state == "warm":
+                    draining_ep = await self.storage.update_endpoint_state(
+                        ep.id, state="draining"
+                    )
+                    self._emit_state_change(draining_ep)
+        if needs_drain:
+            await self._wait_inflight_drain(endpoint_id)
+        async with self._lock_for(endpoint_id):
+            ep = await self.storage.get_endpoint(endpoint_id)
+            if ep is None:
+                raise EndpointError(
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+            needs_stop = ep.state in ("warm", "warming", "draining", "stopping") or bool(
                 ep.provider_runtime_id or ep.session_name
             )
             if needs_stop:
@@ -841,6 +970,9 @@ class EndpointManager:
                     f"Endpoint '{endpoint_id}' could not be deleted safely because it is not idle",
                     status_code=409,
                 )
+            drain_task = self._drain_tasks.pop(endpoint_id, None)
+            if drain_task is not None and not drain_task.done():
+                drain_task.cancel()
             self._worker_tokens.pop(endpoint_id, None)
             self._inflight.pop(endpoint_id, None)
             self._inflight_zero.pop(endpoint_id, None)
@@ -855,7 +987,6 @@ class EndpointManager:
         provider = await self._provider_for_endpoint(ep)
         req_id = uuid.uuid4().hex[:10]
         job_id = f"ep-{ep.id}-{req_id}"
-        token = self._worker_tokens.get(ep.id, "")
         req_name = f"gpuboats_ep_req_{req_id}.json"
         resp_name = f"gpuboats_ep_resp_{req_id}.json"
         remote_req = f"{_REMOTE_CONTENT_DIR}/{req_name}"
@@ -866,64 +997,92 @@ class EndpointManager:
             tmp_dir = Path(tmp)
             req_file = tmp_dir / "req.json"
             req_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            up_req = await provider.upload(
-                ep.account_id, session, req_file, remote_req, job_id=job_id
-            )
-            if up_req.returncode != 0:
-                raise EndpointError(
-                    "ENDPOINT_UPLOAD_FAILED",
-                    f"Failed to upload inference payload (rc={up_req.returncode})",
-                    status_code=502,
+            try:
+                up_req = await provider.upload(
+                    ep.account_id, session, req_file, remote_req, job_id=job_id
                 )
+                if up_req.returncode != 0:
+                    raise EndpointError(
+                        "ENDPOINT_UPLOAD_FAILED",
+                        f"Failed to upload inference payload (rc={up_req.returncode})",
+                        status_code=502,
+                    )
 
-            caller = tmp_dir / "call.py"
-            caller.write_text(
-                "import os, pathlib, urllib.request\n"
-                "base = pathlib.Path(\n"
-                f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
-                ")\n"
-                f"req_p = base / {req_name!r}\n"
-                f"resp_p = base / {resp_name!r}\n"
-                "data = req_p.read_bytes()\n"
-                f"hdrs = {{'Content-Type': 'application/json', 'X-Worker-Token': {token!r}}}\n"
-                f"url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
-                "req = urllib.request.Request(url, data=data, headers=hdrs, method='POST')\n"
-                "with urllib.request.urlopen(req, timeout=120) as r:\n"
-                "    resp_p.write_bytes(r.read())\n"
-                "req_p.unlink(missing_ok=True)\n",
-                encoding="utf-8",
-            )
-            res = await provider.execute_script(
-                ep.account_id,
-                session,
-                caller,
-                job_id=job_id,
-                timeout_seconds=150,
-            )
-            if res.returncode != 0:
-                raise EndpointError(
-                    "ENDPOINT_INVOKE_FAILED",
-                    f"Remote worker call failed (rc={res.returncode})",
-                    status_code=502,
+                caller = tmp_dir / "call.py"
+                caller.write_text(
+                    "import os, pathlib, urllib.request\n"
+                    "base = pathlib.Path(\n"
+                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
+                    ")\n"
+                    "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+                    f"req_p = base / {req_name!r}\n"
+                    f"resp_p = base / {resp_name!r}\n"
+                    "try:\n"
+                    "    data = req_p.read_bytes()\n"
+                    "    hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok}\n"
+                    f"    url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
+                    "    req = urllib.request.Request(\n"
+                    "        url, data=data, headers=hdrs, method='POST'\n"
+                    "    )\n"
+                    "    with urllib.request.urlopen(req, timeout=120) as r:\n"
+                    "        resp_p.write_bytes(r.read())\n"
+                    "finally:\n"
+                    "    req_p.unlink(missing_ok=True)\n",
+                    encoding="utf-8",
                 )
+                res = await provider.execute_script(
+                    ep.account_id,
+                    session,
+                    caller,
+                    job_id=job_id,
+                    timeout_seconds=150,
+                )
+                if res.returncode != 0:
+                    raise EndpointError(
+                        "ENDPOINT_INVOKE_FAILED",
+                        f"Remote worker call failed (rc={res.returncode})",
+                        status_code=502,
+                    )
 
-            local_resp = tmp_dir / "resp.json"
-            dl = await provider.download(
-                ep.account_id, session, remote_resp, local_resp, job_id=job_id
-            )
-            if dl.returncode != 0 or not local_resp.exists():
-                raise EndpointError(
-                    "ENDPOINT_RESPONSE_MISSING",
-                    "Failed to download inference response from runtime",
-                    status_code=502,
+                local_resp = tmp_dir / "resp.json"
+                dl = await provider.download(
+                    ep.account_id, session, remote_resp, local_resp, job_id=job_id
                 )
-            if local_resp.stat().st_size > MAX_RESPONSE_BYTES:
-                raise EndpointError(
-                    "RESPONSE_TOO_LARGE",
-                    f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
-                    status_code=502,
+                if dl.returncode != 0 or not local_resp.exists():
+                    raise EndpointError(
+                        "ENDPOINT_RESPONSE_MISSING",
+                        "Failed to download inference response from runtime",
+                        status_code=502,
+                    )
+                if local_resp.stat().st_size > MAX_RESPONSE_BYTES:
+                    raise EndpointError(
+                        "RESPONSE_TOO_LARGE",
+                        f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
+                        status_code=502,
+                    )
+                return dict(json.loads(local_resp.read_text(encoding="utf-8")))
+            finally:
+                # Best-effort cleanup of remote request/response JSON files (P2-12)
+                cleaner = tmp_dir / "clean.py"
+                cleaner.write_text(
+                    "import os, pathlib\n"
+                    "base = pathlib.Path(\n"
+                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
+                    ")\n"
+                    f"for name in ({req_name!r}, {resp_name!r}):\n"
+                    "    (base / name).unlink(missing_ok=True)\n",
+                    encoding="utf-8",
                 )
-            return dict(json.loads(local_resp.read_text(encoding="utf-8")))
+                try:
+                    await provider.execute_script(
+                        ep.account_id,
+                        session,
+                        cleaner,
+                        job_id=f"{job_id}-clean",
+                        timeout_seconds=30,
+                    )
+                except Exception:
+                    logger.debug("Best-effort remote cleanup skipped for %s", job_id)
 
     def _on_bg_wake_done(self, task: asyncio.Task[Any]) -> None:
         self._bg_tasks.discard(task)
@@ -931,6 +1090,32 @@ class EndpointManager:
             exc = task.exception()
             if exc is not None:
                 logger.warning("Background endpoint wake failed: %s", exc)
+
+    def _schedule_drain_sleep(self, endpoint_id: str) -> None:
+        existing = self._drain_tasks.get(endpoint_id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _drain() -> None:
+            try:
+                # Wait OUTSIDE _lock_for so concurrent invokes fail fast with 503
+                # ENDPOINT_DRAINING instead of blocking on the per-endpoint lock.
+                await self._inflight_event(endpoint_id).wait()
+                async with self._lock_for(endpoint_id):
+                    ep = await self.storage.get_endpoint(endpoint_id)
+                    if ep is None or ep.state != "draining":
+                        return
+                    if self._inflight.get(endpoint_id, 0) > 0:
+                        return
+                    await self._sleep_unlocked(ep)
+            finally:
+                if self._drain_tasks.get(endpoint_id) is asyncio.current_task():
+                    self._drain_tasks.pop(endpoint_id, None)
+
+        task = asyncio.create_task(_drain())
+        self._drain_tasks[endpoint_id] = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._on_bg_wake_done)
 
     @asynccontextmanager
     async def _acquire_invoke_lease(
@@ -950,6 +1135,36 @@ class EndpointManager:
                     f"expected '{expected_cap}'",
                     status_code=400,
                 )
+            if ep.state in ("draining", "stopping"):
+                raise EndpointError(
+                    "ENDPOINT_DRAINING",
+                    f"Endpoint '{ep.id}' is draining active requests before sleep; retry shortly",
+                    status_code=503,
+                    retry_after=15,
+                )
+
+            # Enforce max_session_seconds BEFORE admitting new requests (P1-11)
+            now_invoke_ms = now_ms()
+            if (
+                ep.state == "warm"
+                and ep.warmed_at is not None
+                and ep.warmed_at + ep.max_session_seconds * 1000 <= now_invoke_ms
+            ):
+                if self._inflight.get(ep.id, 0) > 0:
+                    draining_ep = await self.storage.update_endpoint_state(
+                        ep.id, state="draining"
+                    )
+                    self._emit_state_change(draining_ep)
+                    self._schedule_drain_sleep(ep.id)
+                    raise EndpointError(
+                        "ENDPOINT_DRAINING",
+                        f"Endpoint '{ep.id}' reached max_session_seconds and is draining "
+                        "in-flight requests before releasing GPU",
+                        status_code=503,
+                        retry_after=15,
+                    )
+                ep = await self._sleep_unlocked(ep, now_ts=now_invoke_ms)
+
             provider = await self._provider_for_endpoint(ep)
             needs_token_recycle = (
                 ep.state == "warm"
@@ -970,7 +1185,7 @@ class EndpointManager:
                 ep = await self._wake_unlocked(ep)
 
             assert ep.provider_runtime_id is not None
-            rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+            rate = _rate_for_accelerator(ep.accelerator)
             min_req_cu = round(rate * (10.0 / 3600.0), 6)
             meter_status, used_cu, cap_cu = (
                 await self.storage.atomic_touch_and_meter_warm_endpoint(
@@ -980,11 +1195,24 @@ class EndpointManager:
                     min_delta_cu=min_req_cu,
                 )
             )
-            if meter_status == "budget_exceeded":
-                await self._sleep_unlocked(ep)
+            if meter_status in ("budget_exceeded", "monthly_budget_exceeded"):
+                if self._inflight.get(ep.id, 0) > 0:
+                    draining_ep = await self.storage.update_endpoint_state(
+                        ep.id, state="draining"
+                    )
+                    self._emit_state_change(draining_ep)
+                    self._schedule_drain_sleep(ep.id)
+                else:
+                    await self._sleep_unlocked(ep)
+                err_code = (
+                    "MONTHLY_BUDGET_EXCEEDED"
+                    if meter_status == "monthly_budget_exceeded"
+                    else "BUDGET_EXCEEDED"
+                )
+                cap_kind = "monthly" if meter_status == "monthly_budget_exceeded" else "daily"
                 raise EndpointError(
-                    "BUDGET_EXCEEDED",
-                    f"Endpoint '{ep.id}' reached daily CU cap ({used_cu:.4f}/{cap_cu:.2f}); "
+                    err_code,
+                    f"Endpoint '{ep.id}' reached {cap_kind} CU cap ({used_cu:.4f}/{cap_cu:.2f}); "
                     "runtime has been put to sleep",
                     status_code=422,
                 )
@@ -1113,8 +1341,8 @@ class EndpointManager:
         self, *, now: int | None = None, include_warming: bool = False
     ) -> int:
         """Accrue idle warm CU, stop stale/over-budget endpoints, and retry failed cleanup."""
-        ts = now if now is not None else now_ms()
-        stale = await self.storage.find_stale_endpoints(now=ts)
+        scan_ts = now if now is not None else now_ms()
+        stale = await self.storage.find_stale_endpoints(now=scan_ts)
         needing_cleanup = await self.storage.find_endpoints_needing_cleanup(
             include_warming=True
         )
@@ -1133,23 +1361,37 @@ class EndpointManager:
                     ep = await self.storage.get_endpoint(cand.id)
                     if ep is None:
                         continue
+                    # Re-read wall clock AFTER acquiring per-endpoint lock (P1-12)
+                    ep_ts = now if now is not None else now_ms()
                     should_sleep = False
-                    if ep.state == "warm":
-                        rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+                    if ep.state in ("warm", "draining"):
+                        rate = _rate_for_accelerator(ep.accelerator)
                         exhausted, _used, _cap = await self.storage.atomic_accrue_idle_warm_cu(
-                            ep.id, rate_per_hr=rate, now_ts=ts
+                            ep.id, rate_per_hr=rate, now_ts=ep_ts
                         )
-                        if self._inflight.get(cand.id, 0) > 0:
-                            continue
                         max_sess_expired = (
                             ep.warmed_at is not None
-                            and ep.warmed_at + ep.max_session_seconds * 1000 < ts
+                            and ep.warmed_at + ep.max_session_seconds * 1000 < ep_ts
                         )
                         idle_expired = (
                             ep.last_invoked_at is not None
-                            and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ts
+                            and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ep_ts
                         )
-                        should_sleep = exhausted or max_sess_expired or idle_expired
+                        if self._inflight.get(cand.id, 0) > 0:
+                            # Stop admitting new requests once max_session or budget expires (P1-11)
+                            if (exhausted or max_sess_expired) and ep.state == "warm":
+                                draining_ep = await self.storage.update_endpoint_state(
+                                    ep.id, state="draining"
+                                )
+                                self._emit_state_change(draining_ep)
+                                self._schedule_drain_sleep(ep.id)
+                            continue
+                        should_sleep = (
+                            ep.state == "draining"
+                            or exhausted
+                            or max_sess_expired
+                            or idle_expired
+                        )
                     elif ep.state in ("warming", "stopping", "error") and (
                         ep.provider_runtime_id or ep.session_name
                     ):
@@ -1159,7 +1401,7 @@ class EndpointManager:
                             continue
                         should_sleep = True
                     if should_sleep:
-                        await self._sleep_unlocked(ep, now_ts=ts)
+                        await self._sleep_unlocked(ep, now_ts=ep_ts)
                         reaped += 1
             except EndpointError as exc:
                 logger.warning("Reap/cleanup deferred for endpoint %s: %s", cand.id, exc.message)

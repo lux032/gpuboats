@@ -8,6 +8,7 @@ import secrets
 from pathlib import Path
 
 from gpu_boats.providers.base import (
+    ComputeProvider,
     ExecResult,
     ProviderCapabilities,
     RemoteSession,
@@ -194,3 +195,89 @@ class MockProvider:
             del acct_map[ep]
         self._write_log(job_id, f"[mock] Stopped {session_or_endpoint}")
         return ExecResult(returncode=0, stdout="Session terminated.", stderr="")
+
+
+class MockIsolatedProvider:
+    """Fail-closed wrapper isolating real cloud/SSH providers while provider_mode='mock'.
+
+    Preserves the underlying provider's declared capabilities for UI/API inspection,
+    but blocks ALL real remote operations so mock mode can never allocate billed GPUs
+    or falsely confirm release of real live runtimes.
+    """
+
+    def __init__(self, wrapped: ComputeProvider) -> None:
+        self._wrapped = wrapped
+
+    def capabilities(self) -> ProviderCapabilities:
+        return self._wrapped.capabilities()
+
+    def _block(self, op: str) -> RuntimeError:
+        name = self._wrapped.capabilities().name
+        return RuntimeError(
+            f"MOCK_MODE_ISOLATED: real provider '{name}' cannot perform '{op}' "
+            "while GPU_BOATS_PROVIDER_MODE=mock"
+        )
+
+    async def whoami(self, account_id: str) -> WhoamiInfo:
+        raise self._block("whoami")
+
+    async def get_usage(self, account_id: str) -> UsageInfo:
+        raise self._block("get_usage")
+
+    async def list_sessions(self, account_id: str) -> list[RemoteSession]:
+        raise self._block("list_sessions")
+
+    async def create_runtime(
+        self,
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        raise self._block("create_runtime")
+
+    async def upload(
+        self,
+        account_id: str,
+        session_name: str,
+        local_path: Path,
+        remote_path: str,
+        *,
+        job_id: str,
+    ) -> ExecResult:
+        raise self._block("upload")
+
+    async def execute_script(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult:
+        raise self._block("execute_script")
+
+    async def download(
+        self,
+        account_id: str,
+        session_name: str,
+        remote_path: str,
+        local_path: Path,
+        *,
+        job_id: str,
+    ) -> ExecResult:
+        raise self._block("download")
+
+    async def stop_runtime(
+        self,
+        account_id: str,
+        session_or_endpoint: str,
+        *,
+        job_id: str | None = None,
+    ) -> ExecResult:
+        raise self._block("stop_runtime")

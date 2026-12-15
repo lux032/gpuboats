@@ -48,11 +48,18 @@ const ALL_SCOPES = [
     descEn: 'Read job statuses, logs, and artifacts',
   },
   {
+    id: 'templates:run',
+    labelZh: '模板批处理（templates:run）',
+    labelEn: 'templates:run',
+    descZh: '上传声明数据文件并按预设模板执行（不能提交自定义脚本或取消他人任务）',
+    descEn: 'Upload declared inputs and run preset templates only (no raw scripts)',
+  },
+  {
     id: 'jobs:write',
-    labelZh: '提交计算任务（jobs:write · 慎授）',
+    labelZh: '自定义脚本与任务控制（jobs:write · 慎授）',
     labelEn: 'jobs:write (caution)',
-    descZh: '允许提交模板或自定义 Python 计算脚本',
-    descEn: 'Submit templates or custom Python scripts',
+    descZh: '允许提交自定义 Python 脚本与取消工作区任务',
+    descEn: 'Submit arbitrary Python scripts and cancel workspace jobs',
   },
   {
     id: 'endpoints:manage',
@@ -81,6 +88,11 @@ const WEBHOOK_EVENTS = [
   { id: 'job.succeeded', zh: '任务成功 (job.succeeded)', en: 'job.succeeded' },
   { id: 'job.failed', zh: '任务失败 (job.failed)', en: 'job.failed' },
   { id: 'job.cancelled', zh: '任务取消 (job.cancelled)', en: 'job.cancelled' },
+  {
+    id: 'endpoint.state_changed',
+    zh: '端点状态变更 (endpoint.state_changed)',
+    en: 'endpoint.state_changed',
+  },
 ] as const;
 
 interface IntegrationsViewProps {
@@ -112,7 +124,6 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   const [keyName, setKeyName] = useState('my-app-client');
   const [selectedScopes, setSelectedScopes] = useState<string[]>([
     'endpoints:invoke',
-    'jobs:read',
   ]);
   const [customScopesOpen, setCustomScopesOpen] = useState(false);
   const [createdKeyPlaintext, setCreatedKeyPlaintext] = useState<string | null>(null);
@@ -182,11 +193,11 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
     setCustomScopesOpen(false);
     if (chosen === 'api') {
       setKeyName('my-app-client');
-      setSelectedScopes(['endpoints:invoke', 'jobs:read']);
+      setSelectedScopes(['endpoints:invoke']);
       setSnippetTab('python');
     } else {
       setKeyName('ai-agent-mcp');
-      setSelectedScopes(['endpoints:invoke', 'jobs:read', 'jobs:write', 'endpoints:manage']);
+      setSelectedScopes(['endpoints:invoke', 'jobs:read', 'templates:run']);
       setSnippetTab('mcp');
     }
     setGuideStep(2);

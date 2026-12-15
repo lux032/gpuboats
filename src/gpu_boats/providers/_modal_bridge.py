@@ -12,6 +12,7 @@ import importlib
 import itertools
 import json
 import os
+import secrets
 import signal
 import sys
 from typing import Any, NoReturn
@@ -137,15 +138,32 @@ def _handle_download(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "size_bytes": size}
 
 
+_BLOCKED_EXEC_ENV_KEYS = frozenset(
+    {
+        "GPUBOATS_WORKDIR",
+        "PYTHONSAFEPATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    }
+)
+
+
 def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
     sb = modal.Sandbox.from_id(str(req["sandbox_id"]))
     session_dir = str(req["session_dir"])
     local_script = str(req["local_script"])
-    remote_script = f"{session_dir}/_gpuboats_script.py"
+    inv_id = secrets.token_hex(6)
+    exec_dir = f"{session_dir}/.gb_exec"
+    remote_script = f"{exec_dir}/run-{inv_id}.py"
     python_bin = str(req.get("python_bin") or "python3")
     timeout = int(req.get("timeout") or 300)
-    env_vars = dict(req.get("env_vars") or {})
+    raw_env = dict(req.get("env_vars") or {})
+    env_vars = {k: v for k, v in raw_env.items() if k not in _BLOCKED_EXEC_ENV_KEYS}
     env_vars["GPUBOATS_WORKDIR"] = session_dir
+    env_vars["PYTHONSAFEPATH"] = "1"
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         with contextlib.suppress(Exception):
@@ -155,22 +173,27 @@ def _handle_exec(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
     signal.signal(signal.SIGTERM, _on_sigterm)
 
     sb.filesystem.make_directory(session_dir, create_parents=True)
+    sb.filesystem.make_directory(exec_dir, create_parents=True)
     sb.filesystem.copy_from_local(local_script, remote_script)
-    proc = sb.exec(
-        python_bin,
-        "-u",
-        remote_script,
-        env=env_vars,
-        workdir=session_dir,
-        timeout=timeout,
-    )
-    out_chunks: list[str] = []
-    err_chunks: list[str] = []
-    for line in proc.stdout:
-        out_chunks.append(line)
-    for line in proc.stderr:
-        err_chunks.append(line)
-    rc = int(proc.wait())
+    try:
+        proc = sb.exec(
+            python_bin,
+            "-u",
+            remote_script,
+            env=env_vars,
+            workdir=session_dir,
+            timeout=timeout,
+        )
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        for line in proc.stdout:
+            out_chunks.append(line)
+        for line in proc.stderr:
+            err_chunks.append(line)
+        rc = int(proc.wait())
+    finally:
+        with contextlib.suppress(Exception):
+            sb.filesystem.remove(remote_script)
     return {
         "ok": True,
         "returncode": rc,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import importlib.metadata
 import ipaddress
 import json
 import secrets
@@ -20,6 +21,7 @@ from gpu_boats.config import Settings
 from gpu_boats.models import (
     CreateWebhookResponse,
     JobRecord,
+    ModelEndpointRecord,
     WebhookDeliveryRecord,
     WebhookRecord,
     WebhookTestResponse,
@@ -31,7 +33,17 @@ WEBHOOK_VAULT_NAMESPACE = "webhook"
 _LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
 _LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
 _ALIBABA_METADATA_V4 = ipaddress.ip_network("100.100.100.200/32")
+_AWS_IMDS_V6 = ipaddress.ip_network("fd00:ec2::254/128")
 _CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
+_DNS_TIMEOUT_SECONDS = 5.0
+_MAX_CONCURRENT_WEBHOOKS = 8
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("gpu-boats")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.2.1"
 
 
 class WebhookValidationError(ValueError):
@@ -51,8 +63,10 @@ def _check_ip_allowed(ip_str: str, *, allow_private: bool) -> None:
         raise WebhookValidationError(
             "Link-local / cloud metadata IP addresses are permanently blocked"
         )
-    if isinstance(ip, ipaddress.IPv6Address) and ip in _LINK_LOCAL_V6:
-        raise WebhookValidationError("IPv6 link-local addresses are permanently blocked")
+    if isinstance(ip, ipaddress.IPv6Address) and (ip in _LINK_LOCAL_V6 or ip in _AWS_IMDS_V6):
+        raise WebhookValidationError(
+            "IPv6 link-local / cloud metadata addresses are permanently blocked"
+        )
     if ip.is_multicast or ip.is_unspecified:
         raise WebhookValidationError(f"Webhook target IP {ip} is not allowed")
     is_cgnat = isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_V4
@@ -117,6 +131,19 @@ def validate_webhook_url(url: str, *, allow_private: bool = False) -> tuple[str,
     return url.strip(), ips
 
 
+async def validate_webhook_url_async(
+    url: str, *, allow_private: bool = False
+) -> tuple[str, list[str]]:
+    """Non-blocking SSRF + bounded-timeout DNS validation off the event loop (P2-16)."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(validate_webhook_url, url, allow_private=allow_private),
+            timeout=_DNS_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise WebhookValidationError("DNS resolution timed out for webhook host") from exc
+
+
 def sign_webhook_payload(secret: str, timestamp: int, body: bytes) -> str:
     """Compute HMAC-SHA256 signature header value."""
     msg = f"{timestamp}.".encode() + body
@@ -145,6 +172,28 @@ def build_job_event_payload(job: JobRecord, event_type: str) -> dict[str, Any]:
     }
 
 
+def build_endpoint_event_payload(
+    ep: ModelEndpointRecord, event_type: str = "endpoint.state_changed"
+) -> dict[str, Any]:
+    """Strict whitelist payload for model endpoint lifecycle events."""
+    return {
+        "event_id": f"evt_{uuid.uuid4().hex[:16]}",
+        "event_type": event_type,
+        "timestamp": int(time.time()),
+        "endpoint": {
+            "id": ep.id,
+            "name": ep.name,
+            "account_id": ep.account_id,
+            "capability": ep.capability,
+            "accelerator": ep.accelerator,
+            "state": ep.state,
+            "daily_estimated_cu": ep.daily_estimated_cu,
+            "max_daily_cu": ep.max_daily_cu,
+            "updated_at": ep.updated_at,
+        },
+    }
+
+
 def _build_pinned_request_url(original_url: str, pinned_ip: str) -> tuple[str, str, str]:
     """Rewrite URL to connect directly to pinned_ip while preserving Host header & TLS SNI."""
     parsed = urlsplit(original_url)
@@ -167,11 +216,12 @@ class WebhookDispatcher:
         self.storage = storage
         self.vault = vault
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._delivery_sem = asyncio.Semaphore(_MAX_CONCURRENT_WEBHOOKS)
 
     async def create_webhook(
         self, *, name: str, url: str, events: list[str]
     ) -> CreateWebhookResponse:
-        normalized_url, _ips = validate_webhook_url(
+        normalized_url, _ips = await validate_webhook_url_async(
             url, allow_private=self.settings.allow_private_webhooks
         )
         webhook_id = f"wh_{uuid.uuid4().hex[:12]}"
@@ -228,7 +278,7 @@ class WebhookDispatcher:
 
         for attempt in range(1, max_attempts + 1):
             try:
-                norm_url, ips = validate_webhook_url(
+                norm_url, ips = await validate_webhook_url_async(
                     webhook.url, allow_private=self.settings.allow_private_webhooks
                 )
             except WebhookValidationError:
@@ -241,7 +291,7 @@ class WebhookDispatcher:
             sig = sign_webhook_payload(secret, ts, body_bytes)
             headers = {
                 "Content-Type": "application/json",
-                "User-Agent": "GPU.Boats-Webhook/0.3",
+                "User-Agent": f"GPU.Boats-Webhook/{_package_version()}",
                 "Host": host_header,
                 "X-GpuBoats-Event": event_type,
                 "X-GpuBoats-Timestamp": str(ts),
@@ -250,18 +300,21 @@ class WebhookDispatcher:
             extensions = {"sni_hostname": sni_host} if norm_url.startswith("https://") else None
 
             try:
-                async with httpx.AsyncClient(
-                    follow_redirects=False,
-                    timeout=self.settings.webhook_timeout_seconds,
-                ) as client:
-                    req = client.build_request(
+                async with (
+                    self._delivery_sem,
+                    httpx.AsyncClient(
+                        follow_redirects=False,
+                        timeout=self.settings.webhook_timeout_seconds,
+                    ) as client,
+                    client.stream(
                         "POST",
                         pinned_url,
                         content=body_bytes,
                         headers=headers,
                         extensions=extensions,
-                    )
-                    resp = await client.send(req)
+                    ) as resp,
+                ):
+                    # Stream response headers only; never buffer unbounded response bodies (P2-16)
                     last_status = resp.status_code
                     if 200 <= resp.status_code < 300:
                         return True, resp.status_code, None, attempt
@@ -313,6 +366,15 @@ class WebhookDispatcher:
     def dispatch_job_event(self, job: JobRecord, event_type: str) -> None:
         """Schedule non-blocking webhook fan-out for a terminal job event."""
         payload = build_job_event_payload(job, event_type)
+        task = asyncio.create_task(self._fanout(event_type, payload))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def dispatch_endpoint_event(
+        self, ep: ModelEndpointRecord, event_type: str = "endpoint.state_changed"
+    ) -> None:
+        """Schedule non-blocking webhook fan-out for an endpoint state change."""
+        payload = build_endpoint_event_payload(ep, event_type)
         task = asyncio.create_task(self._fanout(event_type, payload))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)

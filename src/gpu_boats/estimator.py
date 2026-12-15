@@ -54,6 +54,66 @@ ACCELERATOR_SPECS: tuple[AcceleratorSpec, ...] = (
     AcceleratorSpec("H100", 80.0, 22.00, supports_fp8=True, supports_bf16=True),
 )
 
+# Single Source of Truth CU rate registry shared by estimator, templates, jobs, and endpoints.
+ESTIMATED_CU_PER_HOUR: dict[str, float] = {
+    "CPU": 0.10,
+    "MPS": 0.20,
+    "T4": 1.96,
+    "L4": 4.82,
+    "A10G": 4.50,
+    "RTX3090": 4.50,
+    "RTX4090": 6.50,
+    "A40": 7.50,
+    "L40S": 8.50,
+    "G4": 10.50,
+    "A100": 11.77,
+    "PRO6000": 14.00,
+    "RTXPRO6000": 14.00,
+    "H100": 22.00,
+    "H200": 28.00,
+    "V5E1": 3.50,
+    "V6E1": 6.00,
+    "TPU_V5E8": 10.00,
+    "TPU_V6E8": 16.00,
+}
+
+_NO_FP8_ACCELERATORS: frozenset[str] = frozenset(
+    {
+        "CPU",
+        "MPS",
+        "T4",
+        "A10G",
+        "A40",
+        "RTX3090",
+        "A100",
+        "V5E1",
+        "V6E1",
+        "TPU_V5E8",
+        "TPU_V6E8",
+    }
+)
+
+
+def get_cu_rate_per_hour(accelerator: str) -> float:
+    """Return authoritative hourly CU rate; refuse unknown accelerators (no silent low fallback)."""
+    key = accelerator.strip().upper()
+    if key not in ESTIMATED_CU_PER_HOUR:
+        raise ValueError(f"No trusted CU rate configured for accelerator '{accelerator}'")
+    return ESTIMATED_CU_PER_HOUR[key]
+
+
+def validate_accelerator_quantization(accelerator: str, quantization: str | None) -> None:
+    """Reject deterministic GPU-quantization incompatibilities (e.g. FP8 on T4 or A100)."""
+    if not quantization:
+        return
+    q = quantization.strip().lower()
+    acc = accelerator.strip().upper()
+    if q == "fp8" and acc in _NO_FP8_ACCELERATORS:
+        raise ValueError(
+            f"Accelerator '{acc}' does not support native FP8 quantization; "
+            "use L4, G4, L40S, RTX4090, H100, or H200 instead (or choose bf16/awq/auto)."
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class _PresetSpec:

@@ -129,6 +129,10 @@ export const AltchaWidget: React.FC<AltchaWidgetProps> = ({
   const workerUrlRef = useRef<string | null>(null);
   const expiryTimerRef = useRef<number | null>(null);
   const runIdRef = useRef(0);
+  const lastFetchedRef = useRef<{ username: string | undefined; resetKey: number } | null>(null);
+  const verifiedRef = useRef<{ payload: string; expiresAtMs: number | null; resetKey: number } | null>(
+    null
+  );
   const onVerifiedRef = useRef(onVerified);
   onVerifiedRef.current = onVerified;
 
@@ -147,79 +151,106 @@ export const AltchaWidget: React.FC<AltchaWidgetProps> = ({
     }
   }, []);
 
-  const startSolve = useCallback(async () => {
-    cleanup();
-    const myRun = ++runIdRef.current;
-    setStatus('fetching');
-    setErrMsg(null);
-    setElapsedMs(null);
-    onVerifiedRef.current(null);
-
-    let challenge: AltchaChallengeResponse;
-    try {
-      challenge = await client.getAuthChallenge(username);
-    } catch (err) {
-      if (runIdRef.current !== myRun) return;
-      setStatus('error');
-      setErrMsg(
-        err instanceof Error
-          ? err.message
-          : locale === 'zh'
-            ? '无法获取安全验证挑战'
-            : 'Unable to fetch challenge'
-      );
-      return;
-    }
-
-    if (runIdRef.current !== myRun) return;
-    setStatus('solving');
-
-    const blob = new Blob([ALTCHA_WORKER_SOURCE], { type: 'application/javascript' });
-    const url = URL.createObjectURL(blob);
-    workerUrlRef.current = url;
-    const worker = new Worker(url);
-    workerRef.current = worker;
-
-    worker.onmessage = (ev: MessageEvent<{ ok: boolean; payload?: string; took?: number; error?: string }>) => {
-      if (runIdRef.current !== myRun) return;
-      cleanup();
-      if (ev.data.ok && ev.data.payload) {
+  const startSolve = useCallback(
+    async (force = false) => {
+      const normalizedUser = username?.trim() || undefined;
+      const curVerified = verifiedRef.current;
+      // Reuse valid unexpired challenge when only resetKey did not change and not forced (P2-03)
+      if (
+        !force &&
+        curVerified &&
+        curVerified.resetKey === resetKey &&
+        (curVerified.expiresAtMs === null || curVerified.expiresAtMs - Date.now() > 15_000) &&
+        lastFetchedRef.current?.username === normalizedUser
+      ) {
         setStatus('verified');
-        setElapsedMs(ev.data.took ?? null);
-        onVerifiedRef.current(ev.data.payload);
-
-        const expMs = parseSaltExpiryMs(challenge.salt);
-        if (expMs !== null) {
-          const msLeft = Math.max(1000, expMs - Date.now() - 3000);
-          expiryTimerRef.current = window.setTimeout(() => {
-            if (runIdRef.current !== myRun) return;
-            setStatus('expired');
-            onVerifiedRef.current(null);
-          }, msLeft);
-        }
-      } else {
-        setStatus('error');
-        setErrMsg(ev.data.error ?? 'Verification failed');
-        onVerifiedRef.current(null);
+        onVerifiedRef.current(curVerified.payload);
+        return;
       }
-    };
 
-    worker.onerror = (ev) => {
-      if (runIdRef.current !== myRun) return;
       cleanup();
-      setStatus('error');
-      setErrMsg(ev.message || 'Worker error');
+      const myRun = ++runIdRef.current;
+      lastFetchedRef.current = { username: normalizedUser, resetKey };
+      verifiedRef.current = null;
+      setStatus('fetching');
+      setErrMsg(null);
+      setElapsedMs(null);
       onVerifiedRef.current(null);
-    };
 
-    worker.postMessage(challenge);
-  }, [cleanup, client, locale, username]);
+      let challenge: AltchaChallengeResponse;
+      try {
+        challenge = await client.getAuthChallenge(normalizedUser);
+      } catch (err) {
+        if (runIdRef.current !== myRun) return;
+        setStatus('error');
+        setErrMsg(
+          err instanceof Error
+            ? err.message
+            : locale === 'zh'
+              ? '无法获取安全验证挑战'
+              : 'Unable to fetch challenge'
+        );
+        return;
+      }
+
+      if (runIdRef.current !== myRun) return;
+      setStatus('solving');
+
+      const blob = new Blob([ALTCHA_WORKER_SOURCE], { type: 'application/javascript' });
+      const url = URL.createObjectURL(blob);
+      workerUrlRef.current = url;
+      const worker = new Worker(url);
+      workerRef.current = worker;
+
+      worker.onmessage = (
+        ev: MessageEvent<{ ok: boolean; payload?: string; took?: number; error?: string }>
+      ) => {
+        if (runIdRef.current !== myRun) return;
+        cleanup();
+        if (ev.data.ok && ev.data.payload) {
+          const expMs = parseSaltExpiryMs(challenge.salt);
+          verifiedRef.current = { payload: ev.data.payload, expiresAtMs: expMs, resetKey };
+          setStatus('verified');
+          setElapsedMs(ev.data.took ?? null);
+          onVerifiedRef.current(ev.data.payload);
+
+          if (expMs !== null) {
+            const msLeft = Math.max(1000, expMs - Date.now() - 3000);
+            expiryTimerRef.current = window.setTimeout(() => {
+              if (runIdRef.current !== myRun) return;
+              verifiedRef.current = null;
+              setStatus('expired');
+              onVerifiedRef.current(null);
+            }, msLeft);
+          }
+        } else {
+          verifiedRef.current = null;
+          setStatus('error');
+          setErrMsg(ev.data.error ?? 'Verification failed');
+          onVerifiedRef.current(null);
+        }
+      };
+
+      worker.onerror = (ev) => {
+        if (runIdRef.current !== myRun) return;
+        cleanup();
+        verifiedRef.current = null;
+        setStatus('error');
+        setErrMsg(ev.message || 'Worker error');
+        onVerifiedRef.current(null);
+      };
+
+      worker.postMessage(challenge);
+    },
+    [cleanup, client, locale, resetKey, username]
+  );
 
   useEffect(() => {
     if (autoStart) {
-      void startSolve();
+      void startSolve(false);
     } else {
       cleanup();
+      verifiedRef.current = null;
       setStatus('idle');
       onVerifiedRef.current(null);
     }
@@ -247,7 +278,7 @@ export const AltchaWidget: React.FC<AltchaWidgetProps> = ({
         <button
           type="button"
           disabled={!interactive}
-          onClick={() => void startSolve()}
+          onClick={() => void startSolve(true)}
           className={`flex items-center gap-2.5 text-left min-w-0 flex-1 ${
             interactive ? 'cursor-pointer' : 'cursor-default'
           }`}

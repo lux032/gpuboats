@@ -13,10 +13,30 @@ from gpu_boats.providers.base import ExecResult
 from gpu_boats.security import LogSanitizer
 
 _MAX_LINE_BUFFER = 65_536
+_OVERLAP_CHARS = 512
 _MAX_CAPTURE_CHARS = 262_144
 _MAX_RAW_CAPTURE_CHARS = 4 * 1024 * 1024  # 4 MB cap for structured machine JSON channels
 _MAX_LOG_FILE_BYTES = 20 * 1024 * 1024
 _BASE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR")
+
+
+def _split_complete_utf8(data: bytearray) -> tuple[bytes, bytearray]:
+    """Keep any trailing incomplete UTF-8 multibyte sequence in the buffer."""
+    if not data:
+        return b"", bytearray()
+    trim = 0
+    for i in range(1, min(4, len(data)) + 1):
+        b = data[-i]
+        if (b & 0x80) == 0:
+            break
+        if (b & 0xC0) == 0xC0:
+            expected = 2 if (b & 0xE0) == 0xC0 else (3 if (b & 0xF0) == 0xE0 else 4)
+            if i < expected:
+                trim = i
+            break
+    if trim:
+        return bytes(data[:-trim]), bytearray(data[-trim:])
+    return bytes(data), bytearray()
 
 
 def build_isolated_env(
@@ -73,7 +93,8 @@ async def run_sanitized_subprocess(
         log_path = log_dir / f"{job_id}.log"
         if log_path.exists():
             log_written = log_path.stat().st_size
-        log_fp = log_path.open("a", encoding="utf-8")
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        log_fp = os.fdopen(fd, "a", encoding="utf-8")
 
     proc: asyncio.subprocess.Process | None = None
     io_tasks: asyncio.Future[list[Any]] | None = None
@@ -95,9 +116,8 @@ async def run_sanitized_subprocess(
         "err": LogSanitizer(combined_secrets),
     }
 
-    def _emit_line(line: str, bucket: list[str], prefix: str, key: str) -> None:
+    def _emit_clean(clean: str, bucket: list[str], prefix: str, key: str) -> None:
         nonlocal log_written, log_truncated
-        clean = stream_sanitizers[key].sanitize_line(line)
         if capture_sizes[key] < _MAX_CAPTURE_CHARS:
             rem = _MAX_CAPTURE_CHARS - capture_sizes[key]
             piece = clean[:rem]
@@ -114,6 +134,10 @@ async def run_sanitized_subprocess(
                 log_fp.write(out_line)
                 log_fp.flush()
                 log_written += encoded_len
+
+    def _emit_line(line: str, bucket: list[str], prefix: str, key: str) -> None:
+        clean = stream_sanitizers[key].sanitize_line(line)
+        _emit_clean(clean, bucket, prefix, key)
 
     async def _pump(
         stream: asyncio.StreamReader | None, bucket: list[str], prefix: str, key: str
@@ -146,11 +170,28 @@ async def run_sanitized_subprocess(
                     del buf[: nl + 1]
                     _emit_line(raw_line.decode("utf-8", errors="replace"), bucket, prefix, key)
                 elif len(buf) >= _MAX_LINE_BUFFER:
-                    # Retain a 256-byte overlap so tokens spanning the buffer boundary are caught
-                    cut = _MAX_LINE_BUFFER - 256
-                    raw_part = bytes(buf[:cut])
-                    del buf[:cut]
-                    _emit_line(raw_part.decode("utf-8", errors="replace"), bucket, prefix, key)
+                    # Sanitize the entire window FIRST, then emit only the confirmed-safe
+                    # prefix while retaining the trailing _OVERLAP_CHARS so secrets spanning
+                    # chunk boundaries are NEVER split unredacted (P1-15).
+                    complete_bytes, utf8_tail = _split_complete_utf8(buf)
+                    window_text = complete_bytes.decode("utf-8", errors="replace")
+                    sanitized_window = stream_sanitizers[key].sanitize_line(window_text)
+                    if len(sanitized_window) > _OVERLAP_CHARS:
+                        emit_len = len(sanitized_window) - _OVERLAP_CHARS
+                        # Avoid splitting right inside a "[REDACTED]" marker
+                        marker = "[REDACTED]"
+                        win_start = max(0, emit_len - len(marker))
+                        m_idx = sanitized_window.find(marker, win_start, emit_len + len(marker))
+                        if m_idx != -1 and m_idx < emit_len < m_idx + len(marker):
+                            emit_len = m_idx
+                        if emit_len > 0:
+                            _emit_clean(sanitized_window[:emit_len], bucket, prefix, key)
+                        retained = sanitized_window[emit_len:].encode("utf-8", errors="replace")
+                        buf = bytearray(retained) + utf8_tail
+                    else:
+                        buf = bytearray(sanitized_window.encode("utf-8", errors="replace"))
+                        buf.extend(utf8_tail)
+                        break
                 else:
                     break
         if buf:
@@ -188,12 +229,14 @@ async def run_sanitized_subprocess(
         stdin_pipe = (
             asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL
         )
+        # Default to minimal whitelisted env so Control Plane secrets never leak to children (P2-13)
+        effective_env = env if env is not None else build_isolated_env()
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=stdin_pipe,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
+            env=effective_env,
             cwd=str(cwd) if cwd is not None else None,
             start_new_session=True,
         )

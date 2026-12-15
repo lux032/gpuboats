@@ -10,6 +10,7 @@ from typing import Any
 import jsonschema
 import yaml
 
+from gpu_boats.estimator import get_cu_rate_per_hour
 from gpu_boats.models import TemplateInfo
 
 MAX_MANIFEST_BYTES = 65_536
@@ -52,7 +53,10 @@ class LoadedTemplate:
                 f"Accelerator '{acc}' is not configured with a CU rate in template "
                 f"'{self.info.name}'"
             )
-        rate = self.info.estimated_cu_per_hour[acc]
+        try:
+            rate = get_cu_rate_per_hour(acc)
+        except ValueError as exc:
+            raise TemplateValidationError(str(exc)) from exc
         raw_estimated = rate * (timeout_seconds / 3600.0)
         if raw_estimated > max_cu_budget:
             raise TemplateBudgetError(

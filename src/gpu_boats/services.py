@@ -16,7 +16,12 @@ from typing import Any
 
 from gpu_boats.config import Settings
 from gpu_boats.endpoints import EndpointError, EndpointManager
-from gpu_boats.estimator import estimate_model_fit, list_model_presets
+from gpu_boats.estimator import (
+    estimate_model_fit,
+    get_cu_rate_per_hour,
+    list_model_presets,
+    validate_accelerator_quantization,
+)
 from gpu_boats.models import (
     ROLE_SCOPES,
     AccountRecord,
@@ -48,6 +53,7 @@ from gpu_boats.models import (
     EstimateFitRequest,
     EstimateFitResponse,
     JobRecord,
+    JobStatus,
     ModelEndpointRecord,
     ModelPresetInfo,
     RunTemplateRequest,
@@ -67,6 +73,7 @@ from gpu_boats.providers import (
     ComputeProvider,
     ProviderCapabilities,
     ProviderRegistry,
+    ensure_runpod_ssh_keypair,
     validate_autodl_credentials,
     validate_compshare_credentials,
     validate_kaggle_credentials,
@@ -116,17 +123,6 @@ _CREDENTIAL_VALIDATORS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "compshare": validate_compshare_credentials,
     "kaggle": validate_kaggle_credentials,
     "modal": validate_modal_credentials,
-}
-
-ESTIMATED_CU_PER_HOUR: dict[str, float] = {
-    "CPU": 0.10,
-    "T4": 1.96,
-    "L4": 4.82,
-    "G4": 5.50,
-    "A100": 11.77,
-    "H100": 22.00,
-    "V5E1": 3.50,
-    "V6E1": 6.00,
 }
 
 
@@ -348,11 +344,10 @@ class ControlPlaneServices:
         token, created = self._load_or_create_setup_token(self.settings.setup_token_path)
         self._setup_token = token
         logger.warning(
-            "Initial admin setup required (%s). One-time setup token saved (0600) at %s. "
-            "Setup Token: %s",
+            "Initial admin setup required (%s). One-time setup token saved (mode 0600) at %s. "
+            "Read this file directly on the host/container to complete initial setup.",
             "new token generated" if created else "reusing existing token",
             self.settings.setup_token_path,
-            token,
         )
 
     @property
@@ -431,6 +426,11 @@ class ControlPlaneServices:
                 f"Accelerator '{req.accelerator}' is not supported by provider '{acc.provider}'",
                 status_code=422,
             )
+        try:
+            get_cu_rate_per_hour(req.accelerator)
+            validate_accelerator_quantization(req.accelerator, req.quantization)
+        except ValueError as exc:
+            raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
         existing = await self.storage.get_endpoint(req.id)
         if existing is not None:
             raise ServiceError("CONFLICT", f"Endpoint '{req.id}' already exists", status_code=409)
@@ -449,14 +449,23 @@ class ControlPlaneServices:
             max_daily_cu=req.max_daily_cu,
         )
 
+    @staticmethod
+    def _service_error_from_endpoint(exc: EndpointError) -> ServiceError:
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+        return ServiceError(
+            exc.error_code,
+            exc.message,
+            status_code=exc.status_code,
+            retryable=exc.retry_after is not None or exc.status_code >= 500,
+            headers=headers,
+        )
+
     async def delete_endpoint(self, endpoint_id: str) -> None:
         mgr = self._require_endpoints()
         try:
             await mgr.delete_endpoint(endpoint_id)
         except EndpointError as exc:
-            raise ServiceError(
-                exc.error_code, exc.message, status_code=exc.status_code, retryable=True
-            ) from exc
+            raise self._service_error_from_endpoint(exc) from exc
 
     async def wake_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
         ep = await self.storage.get_endpoint(endpoint_id)
@@ -466,13 +475,13 @@ class ControlPlaneServices:
         try:
             return await self._require_endpoints().wake(endpoint_id)
         except EndpointError as exc:
-            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+            raise self._service_error_from_endpoint(exc) from exc
 
     async def sleep_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
         try:
             return await self._require_endpoints().sleep(endpoint_id)
         except EndpointError as exc:
-            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+            raise self._service_error_from_endpoint(exc) from exc
 
     async def invoke_endpoint_embeddings(
         self, endpoint_id: str, req: EndpointEmbeddingsRequest
@@ -484,7 +493,7 @@ class ControlPlaneServices:
         try:
             return await self._require_endpoints().invoke_embeddings(endpoint_id, req)
         except EndpointError as exc:
-            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+            raise self._service_error_from_endpoint(exc) from exc
 
     async def invoke_endpoint_rerank(
         self, endpoint_id: str, req: EndpointRerankRequest
@@ -496,7 +505,7 @@ class ControlPlaneServices:
         try:
             return await self._require_endpoints().invoke_rerank(endpoint_id, req)
         except EndpointError as exc:
-            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+            raise self._service_error_from_endpoint(exc) from exc
 
     async def invoke_endpoint_chat(
         self, endpoint_id: str, req: EndpointChatRequest
@@ -508,7 +517,7 @@ class ControlPlaneServices:
         try:
             return await self._require_endpoints().invoke_chat(endpoint_id, req)
         except EndpointError as exc:
-            raise ServiceError(exc.error_code, exc.message, status_code=exc.status_code) from exc
+            raise self._service_error_from_endpoint(exc) from exc
 
     def _require_webhooks(self) -> WebhookDispatcher:
         if self.webhooks is None:
@@ -598,11 +607,13 @@ class ControlPlaneServices:
         return revoked
 
     @staticmethod
-    def _redact_job(job: JobRecord) -> JobRecord:
+    def _redact_job(job: JobRecord, *, strip_script: bool = False) -> JobRecord:
         payload = dict(job.payload)
         raw_env = payload.get("env_vars")
         if isinstance(raw_env, dict) and raw_env:
             payload["env_vars"] = {str(k): "[REDACTED]" for k in raw_env}
+        if strip_script and "script_content" in payload:
+            payload["script_content"] = "[REDACTED]"
         return job.model_copy(update={"payload": payload})
 
     async def _check_monthly_budget(self, acc: AccountRecord, estimated_cu: float) -> None:
@@ -862,7 +873,7 @@ class ControlPlaneServices:
             )
             raise ServiceError(
                 "SETUP_TOKEN_INVALID",
-                "Valid one-time Setup Token (from server logs or $DATA_DIR/.setup_token) "
+                "Valid one-time Setup Token (from $DATA_DIR/.setup_token) "
                 "or an existing admin Bearer API key is required for initial setup",
                 status_code=403,
             )
@@ -1303,11 +1314,17 @@ class ControlPlaneServices:
                 f"Provider '{req.provider}' requires credentials on account creation",
                 status_code=422,
             )
-        if req.credentials is not None:
+        creds_to_store: dict[str, Any] | None = req.credentials
+        if creds_to_store is not None:
+            if req.provider == "runpod":
+                try:
+                    creds_to_store = ensure_runpod_ssh_keypair(creds_to_store)
+                except (TypeError, ValueError) as exc:
+                    raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
             validator = _CREDENTIAL_VALIDATORS.get(req.provider)
             if validator is not None:
                 try:
-                    validator(req.credentials)
+                    validator(creds_to_store)
                 except (TypeError, ValueError) as exc:
                     raise ServiceError("INVALID_CREDENTIALS", str(exc), status_code=422) from exc
             if self.vault is None:
@@ -1329,10 +1346,10 @@ class ControlPlaneServices:
                     "ACCOUNT_EXISTS", f"Account '{req.id}' already exists", status_code=409
                 ) from exc
             raise
-        if req.credentials is not None and self.vault is not None:
+        if creds_to_store is not None and self.vault is not None:
             try:
                 self.vault.save_account_secret_json(
-                    req.id, req.provider, req.credentials, overwrite=False
+                    req.id, req.provider, creds_to_store, overwrite=False
                 )
             except Exception:
                 await self.storage.delete_account(req.id)
@@ -1485,14 +1502,42 @@ class ControlPlaneServices:
         )
         try:
             validated_params = tpl.validate_params(req.params)
+            quant_param = validated_params.get("quantization") or validated_params.get("dtype")
+            if isinstance(quant_param, str):
+                validate_accelerator_quantization(req.accelerator, quant_param)
             estimated_cu = tpl.estimate_cu(req.accelerator, timeout_s, req.max_cu_budget)
         except TemplateBudgetError as exc:
             raise ServiceError("BUDGET_EXCEEDED", str(exc), status_code=422) from exc
         except TemplateValidationError as exc:
             raise ServiceError("TEMPLATE_INVALID_PARAMS", str(exc), status_code=422) from exc
+        except ValueError as exc:
+            raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
 
-        await self._check_monthly_budget(acc, estimated_cu)
+        # Strict template input whitelist (P0-01): reject undeclared, duplicate, or extra files,
+        # and ALWAYS derive remote_path exclusively from trusted template.yaml declarations.
+        if len(set(req.input_artifact_ids)) != len(req.input_artifact_ids):
+            raise ServiceError(
+                "DUPLICATE_INPUT_FILE",
+                "Duplicate input_artifact_ids are not allowed",
+                status_code=422,
+            )
+        expected_inputs = tpl.info.expected_inputs
+        if not expected_inputs and req.input_artifact_ids:
+            raise ServiceError(
+                "UNEXPECTED_INPUT_FILE",
+                f"Template '{tpl.info.name}' does not accept input files",
+                status_code=422,
+            )
+        if len(req.input_artifact_ids) > len(expected_inputs):
+            raise ServiceError(
+                "UNEXPECTED_INPUT_FILE",
+                f"Template '{tpl.info.name}' accepts at most {len(expected_inputs)} input file(s)",
+                status_code=422,
+            )
 
+        expected_by_name = {
+            str(e["filename"]): str(e["remote_path"]) for e in expected_inputs
+        }
         input_bindings: list[dict[str, str]] = []
         matched_expected_names: set[str] = set()
         for art_id in req.input_artifact_ids:
@@ -1504,27 +1549,37 @@ class ControlPlaneServices:
                     "ARTIFACT_NOT_FOUND", f"Input artifact '{art_id}' not found", status_code=404
                 )
             await self._assert_artifact_access(art, principal)
-            remote_path = f"/content/{art.filename}"
-            for expected in tpl.info.expected_inputs:
-                if expected.get("filename") == art.filename:
-                    remote_path = expected["remote_path"]
-                    matched_expected_names.add(art.filename)
-                    break
+            if art.filename in expected_by_name:
+                if art.filename in matched_expected_names:
+                    raise ServiceError(
+                        "DUPLICATE_INPUT_FILE",
+                        f"Input '{art.filename}' was bound more than once",
+                        status_code=422,
+                    )
+                expected_name = art.filename
+                remote_path = expected_by_name[art.filename]
+                matched_expected_names.add(expected_name)
+            elif len(expected_inputs) == 1 and len(req.input_artifact_ids) == 1:
+                only_expected = expected_inputs[0]
+                expected_name = str(only_expected["filename"])
+                remote_path = str(only_expected["remote_path"])
+                matched_expected_names.add(expected_name)
             else:
-                if len(tpl.info.expected_inputs) == 1 and len(req.input_artifact_ids) == 1:
-                    only_expected = tpl.info.expected_inputs[0]
-                    remote_path = only_expected["remote_path"]
-                    matched_expected_names.add(str(only_expected["filename"]))
+                raise ServiceError(
+                    "UNEXPECTED_INPUT_FILE",
+                    f"Input file '{art.filename}' is not declared by template '{tpl.info.name}'",
+                    status_code=422,
+                )
             input_bindings.append(
                 {
-                    "filename": art.filename,
+                    "filename": expected_name,
                     "rel_path": art.rel_path,
                     "remote_path": remote_path,
                     "sha256": art.sha256,
                 }
             )
 
-        required_names = {str(e["filename"]) for e in tpl.info.expected_inputs}
+        required_names = {str(e["filename"]) for e in expected_inputs}
         missing_inputs = sorted(required_names - matched_expected_names)
         if missing_inputs:
             raise ServiceError(
@@ -1853,7 +1908,10 @@ class ControlPlaneServices:
                 status_code=422,
             )
 
-        rate = ESTIMATED_CU_PER_HOUR.get(req.accelerator, 2.0)
+        try:
+            rate = get_cu_rate_per_hour(req.accelerator)
+        except ValueError as exc:
+            raise ServiceError("UNSUPPORTED_ACCELERATOR", str(exc), status_code=422) from exc
         estimated_cu = round(rate * (req.timeout_seconds / 3600.0), 4)
         if estimated_cu > req.max_cu_budget:
             raise ServiceError(
@@ -1861,7 +1919,6 @@ class ControlPlaneServices:
                 f"Estimated CU ({estimated_cu}) exceeds max_cu_budget ({req.max_cu_budget})",
                 status_code=422,
             )
-        await self._check_monthly_budget(acc, estimated_cu)
 
         payload = {
             "accelerator": req.accelerator,
@@ -1976,12 +2033,16 @@ class ControlPlaneServices:
         self, job_id: str, *, principal: AuthPrincipal | None = None
     ) -> JobRecord:
         existing = await self.get_job(job_id, principal=principal)
+        strip_script = principal is not None and not principal.has_scope("jobs:read")
         updated = await self.storage.request_cancel(job_id)
         if updated is None:
-            return existing
+            return self._redact_job(existing, strip_script=strip_script)
         self.scheduler.notify_cancel(job_id)
         await self.storage.append_event(job_id, "cancel_requested", {})
-        return self._redact_job(updated)
+        # Emit job.cancelled immediately for queued jobs that transition synchronously
+        if updated.status == JobStatus.CANCELLED and self.webhooks is not None:
+            self.webhooks.dispatch_job_event(updated, "job.cancelled")
+        return self._redact_job(updated, strip_script=strip_script)
 
     def read_job_logs(
         self, job_id: str, offset: int = 0, limit_bytes: int = 65_536
@@ -2035,17 +2096,62 @@ class ControlPlaneServices:
                     "Stopping this runtime requires admin scope or ownership of the associated job",
                     status_code=403,
                 )
+        current_mode = "mock" if self.settings.provider_mode == "mock" else "live"
+        if rt.provider_mode != current_mode:
+            await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+            raise ServiceError(
+                "CROSS_MODE_RELEASE_BLOCKED",
+                f"Refusing to stop '{rt.provider_mode}' runtime while Control Plane is in "
+                f"'{current_mode}' mode",
+                status_code=502,
+            )
         acc = await self.storage.get_account(rt.account_id)
         prov = self._resolve_provider(acc.provider if acc is not None else "colab")
         target = rt.provider_runtime_id or rt.attempt_token
-        res = await prov.stop_runtime(rt.account_id, target, job_id=rt.job_id)
+        try:
+            res = await prov.stop_runtime(rt.account_id, target, job_id=rt.job_id)
+        except Exception as exc:
+            await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+            raise ServiceError(
+                "STOP_RUNTIME_FAILED",
+                f"Failed to stop runtime '{target}': {exc}",
+                status_code=502,
+                retryable=True,
+            ) from exc
         if res.returncode != 0:
+            await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
             raise ServiceError(
                 "STOP_RUNTIME_FAILED",
                 f"Failed to stop runtime '{target}': {res.stderr}",
                 status_code=502,
                 retryable=True,
             )
+        # Fail-closed remote absence verification identical to scheduler cleanup (P1-09)
+        if prov.capabilities().supports_session_list:
+            try:
+                sessions = await prov.list_sessions(rt.account_id)
+            except Exception as exc:
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                raise ServiceError(
+                    "RUNTIME_RELEASE_UNCONFIRMED",
+                    f"stop_runtime succeeded but list_sessions verification failed: {exc}",
+                    status_code=502,
+                    retryable=True,
+                ) from exc
+            still_present = any(
+                (rt.provider_runtime_id and s.endpoint_id == rt.provider_runtime_id)
+                or s.endpoint_id == target
+                or s.local_name == rt.attempt_token
+                for s in sessions
+            )
+            if still_present:
+                await self.storage.update_runtime_state(rt.id, RuntimeState.UNKNOWN)
+                raise ServiceError(
+                    "RUNTIME_RELEASE_UNCONFIRMED",
+                    f"Remote runtime '{target}' still reported active after stop_runtime",
+                    status_code=502,
+                    retryable=True,
+                )
         await self.storage.update_runtime_state(rt.id, RuntimeState.STOPPED, stopped=True)
         updated = await self.storage.get_runtime(runtime_id)
         assert updated is not None

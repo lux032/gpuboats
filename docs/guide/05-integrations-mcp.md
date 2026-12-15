@@ -14,14 +14,14 @@ GPU.Boats 将“网页控制台登录态（Cookie + CSRF + ALTCHA）”与“程
 | :--- | :--- | :--- |
 | `endpoints:invoke` | 调用已发布模型端点的 `/embeddings`、`/rerank`、`/chat/completions` | 外部网站、RAG 服务、Dify、独立站后端 |
 | `jobs:read` | 查看任务状态、脱敏日志与下载输出产物 | 只读监控看板、外部状态查询 |
-| `jobs:write` | 取消任务或提交计算作业 | CI/CD 流水线、AI 编程助手 |
-| `templates:run` | 上传输入文件并按预设模板运行任务 | 批处理数据管道、MCP 自动化调度 |
+| `jobs:write` | 提交原始自定义 Python 脚本或取消工作区任务（**注意**：原始脚本与普通 `env_vars` 会持久化存储在 SQLite 中，请勿通过普通 `env_vars` 传递第三方敏感密钥） | 受信任 CI/CD 流水线 |
+| `templates:run` | 上传声明数据文件并按预设模板运行任务（不能提交自定义脚本，也不能越权取消他人任务） | 批处理数据管道、MCP 自动化调度 |
 | `endpoints:manage` | 创建/删除/手动唤醒/手动休眠模型端点 | 运维脚本 |
 | `webhooks:manage` | 创建/测试/删除 Webhook 订阅 | 自动化通知编排 |
 | `admin` | 管理算力平台、团队成员、API Key 与任意运行实例（高危，切勿下发给业务应用） | 仅限管理员运维与受控部署脚本 |
 
 > [!CAUTION]
-> 严禁将包含 `admin` 作用域的密钥硬编码到前端代码、公开仓库或低信任外部应用中。例如 RAG 检索服务通常只需勾选 `endpoints:invoke`（可选加 `jobs:read`）。
+> 严禁将包含 `admin` 作用域的密钥硬编码到前端代码、公开仓库或低信任外部应用中。遵循最小权限原则：外部推理接入默认仅需勾选 **`endpoints:invoke`**；AI 助手（MCP）默认建议仅勾选 **`endpoints:invoke` + `jobs:read` + `templates:run`**，按需再显式开启 `jobs:write` 或 `endpoints:manage`。
 
 ---
 
@@ -91,23 +91,40 @@ GPU.Boats 严禁通过 `verify=False` 降级 TLS 校验。若控制平面使用�
 
 ### 接收端 HMAC-SHA256 验签示例（Python）
 
-每次推送都会携带 `X-GpuBoats-Signature` 请求头（格式 `sha256=<hex>`），请使用创建 Webhook 时返回的 `signing_secret` 校验完整性与来源真实性：
+每次推送都会携带 `X-GpuBoats-Timestamp`（Unix 秒级时间戳）与 `X-GpuBoats-Signature`（格式 `sha256=<hex>`，签名原文为 `f"{timestamp}.".encode() + raw_body`）。请使用创建 Webhook 时返回的 `signing_secret` 校验时间戳窗口与签名，并按响应体中的 `event_id` 执行幂等去重：
 
 ```python
 import hashlib
 import hmac
+import time
 
-def verify_gpuboats_webhook(raw_body: bytes, signature_header: str, secret: str) -> bool:
+
+def verify_gpuboats_webhook(
+    raw_body: bytes,
+    timestamp_header: str,
+    signature_header: str,
+    secret: str,
+) -> bool:
+    try:
+        timestamp = int(timestamp_header)
+    except (TypeError, ValueError):
+        return False
+
+    # 拒绝超过 5 分钟的时间戳以防重放攻击
+    if abs(int(time.time()) - timestamp) > 300:
+        return False
+
+    message = f"{timestamp}.".encode() + raw_body
     expected = "sha256=" + hmac.new(
-        secret.encode("utf-8"), raw_body, hashlib.sha256
+        secret.encode("utf-8"), message, hashlib.sha256
     ).hexdigest()
-    return hmac.compare_digest(expected, signature_header.strip())
+    return hmac.compare_digest(expected.encode(), signature_header.strip().encode())
 ```
 
 ### 内置 SSRF 安全策略
 
-- **默认严格公网 HTTPS**：拒绝 `http://`、回环地址（`127.0.0.0/8`、`::1`）、内网地址（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT（`100.64.0.0/10`）以及 IPv4 映射 IPv6 地址（`::ffff:127.0.0.1`），投递时重新解析 DNS 固定目标 IP 且**禁止跟随 301/302 重定向**（触发 `redirect_blocked`）。
-- **云厂商元数据永久封禁**：即使为了内网联调在 `.env` 中开启了 `GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=true`，云元数据地址 **`169.254.169.254`**、**`[::ffff:169.254.169.254]`** 与 **`100.100.100.200`** 仍会被永久拦截返回 `400`。
+- **默认严格公网 HTTPS**：拒绝 `http://`、回环地址（`127.0.0.0/8`、`::1`）、内网地址（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT（`100.64.0.0/10`）以及 IPv4 映射 IPv6 地址（`::ffff:127.0.0.1`），投递前在有界超时内异步重解析 DNS 固定目标 IP、采用流式读取响应头且**禁止跟随 301/302 重定向**（触发 `redirect_blocked`）。
+- **云厂商元数据永久封禁**：即使为了内网联调在 `.env` 中开启了 `GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS=true`，IPv4 链路本地（`169.254.0.0/16`）、IPv6 链路本地（`fe80::/10`）、阿里云元数据（`100.100.100.200`）以及 **AWS IPv6 IMDS（`fd00:ec2::254`）** 仍会被永久拦截返回 `400`。
 
 ---
 

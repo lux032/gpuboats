@@ -9,7 +9,7 @@ import {
   TerminalWindow,
   WarningCircle,
 } from '@phosphor-icons/react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   type ApiClient,
   ApiError,
@@ -45,7 +45,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   // Shared fields
   const [username, setUsername] = useState(isSetup ? 'admin' : '');
+  const [settledUsername, setSettledUsername] = useState(isSetup ? 'admin' : '');
   const [displayName, setDisplayName] = useState(isSetup ? 'Administrator' : '');
+
+  // Debounce username changes so ALTCHA never spams /api/v1/auth/challenge per keystroke (P2-03)
+  useEffect(() => {
+    if (isSetup) return;
+    const timer = window.setTimeout(() => {
+      setSettledUsername(username.trim());
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [username, isSetup]);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [setupToken, setSetupToken] = useState('');
@@ -69,8 +79,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (status.setup_requires_token && !setupToken.trim()) {
         setErrorMsg(
           zh
-            ? '请先填入服务端启动日志或 $DATA_DIR/.setup_token 中的一次性初始化令牌'
-            : 'Please enter the one-time Setup Token from server logs or $DATA_DIR/.setup_token'
+            ? '请先填入 $DATA_DIR/.setup_token 文件中的一次性初始化令牌'
+            : 'Please enter the one-time Setup Token from $DATA_DIR/.setup_token'
         );
         return;
       }
@@ -129,8 +139,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             break;
           case 'SETUP_TOKEN_INVALID':
             friendly = zh
-              ? '初始化 Setup Token 无效，请核对服务端日志或 $DATA_DIR/.setup_token'
-              : 'Invalid Setup Token; verify server startup logs or $DATA_DIR/.setup_token';
+              ? '初始化 Setup Token 无效，请核对 $DATA_DIR/.setup_token 文件内容'
+              : 'Invalid Setup Token; verify the contents of $DATA_DIR/.setup_token';
             break;
           case 'SETUP_ALREADY_COMPLETED':
             friendly = zh
@@ -247,8 +257,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
               <p className="leading-relaxed">
                 {zh
-                  ? '为防止公网抢注管理员，首次启动已在服务端日志打印并保存 0600 权限文件 $DATA_DIR/.setup_token，初始化完成后将自动销毁。'
-                  : 'Printed once in server startup logs and saved (0600) at $DATA_DIR/.setup_token. Automatically destroyed after setup completes.'}
+                  ? '为防止公网抢注管理员，首次启动已在宿主机/容器内生成 0600 权限文件 $DATA_DIR/.setup_token（不会输出到日志），初始化完成后将自动销毁。'
+                  : 'Saved with 0600 permissions at $DATA_DIR/.setup_token (never printed to logs). Automatically destroyed after setup completes.'}
               </p>
             </div>
           )}
@@ -304,6 +314,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   disabled={blockedByHttp || submitting}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
+                  onBlur={() => {
+                    if (!isSetup) setSettledUsername(username.trim());
+                  }}
                   placeholder={isSetup ? 'admin' : zh ? '输入用户名' : 'Enter username'}
                   autoComplete="username"
                   className="w-full rounded-xl border border-hairline bg-canvas px-3.5 py-2 text-sm text-ink placeholder:text-muted/70 focus:border-brand focus:outline-none"
@@ -415,7 +428,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               <AltchaWidget
                 client={client}
                 locale={locale}
-                username={!isSetup ? username : undefined}
+                username={!isSetup ? settledUsername || undefined : undefined}
                 resetKey={altchaResetKey}
                 onVerified={setAltchaPayload}
               />

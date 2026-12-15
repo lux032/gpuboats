@@ -131,7 +131,9 @@ async def test_bug003_bug006_bug009_metering_stop_runtime_auth_and_offset_bound(
                 )
             ).status_code == 201
 
-            # Wake + invoke 1 -> increments CU; invoke 2 -> exceeds 0.075 -> 422 AND auto-sleeps!
+            # Wake + wall-clock metering (P2-09): immediate invoke does NOT charge phantom 10s fee;
+            # after advancing wall clock so remaining cap < reserve, next invoke returns 422
+            # without committing unexecuted reserve AND puts endpoint to sleep!
             w = await client.post("/api/v1/endpoints/ep-cap-1/wake", headers=adm_h)
             assert w.status_code == 200
             cu0 = w.json()["daily_estimated_cu"]
@@ -144,9 +146,19 @@ async def test_bug003_bug006_bug009_metering_stop_runtime_auth_and_offset_bound(
             assert r1.status_code == 200
             eps1 = (await client.get("/api/v1/endpoints", headers=adm_h)).json()
             cu1 = next(e["daily_estimated_cu"] for e in eps1 if e["id"] == "ep-cap-1")
-            assert cu1 > cu0, "BUG-003: warm invocation must accrue daily_estimated_cu"
+            assert cu1 >= cu0 and (cu1 - cu0) < 0.002, (
+                "Wall-clock metering must NOT add phantom 10s minimum per rapid request"
+            )
 
-            # Next invocation crosses 0.075 cap -> must return 422 AND put endpoint to sleep!
+            # Advance wall clock by 15s (~0.0082 CU -> ~0.0735/0.075, remaining < 10s reserve)
+            await app.state.services.storage.atomic_accrue_idle_warm_cu(
+                "ep-cap-1", rate_per_hr=1.96, now_ts=now_ms() + 15_000
+            )
+            eps_mid = (await client.get("/api/v1/endpoints", headers=adm_h)).json()
+            cu_mid = next(e["daily_estimated_cu"] for e in eps_mid if e["id"] == "ep-cap-1")
+            assert cu_mid > cu1
+
+            # Next invocation cannot fit reserve -> 422 AND auto-sleeps without adding reserve CU
             r2 = await client.post(
                 "/api/v1/endpoints/ep-cap-1/embeddings",
                 headers=adm_h,
@@ -156,6 +168,9 @@ async def test_bug003_bug006_bug009_metering_stop_runtime_auth_and_offset_bound(
             eps2 = (await client.get("/api/v1/endpoints", headers=adm_h)).json()
             ep_after = next(e for e in eps2 if e["id"] == "ep-cap-1")
             assert ep_after["state"] == "sleeping", "Over-budget endpoint must auto-sleep"
+            assert ep_after["daily_estimated_cu"] <= 0.075, (
+                "Rejected over-budget request must not commit phantom reserve CU"
+            )
 
             # BUG-006: non-admin jobs:write API key CANNOT stop arbitrary runtime
             jw_key = (
@@ -189,6 +204,7 @@ async def test_bug003_bug006_bug009_metering_stop_runtime_auth_and_offset_bound(
                 worker_id="worker-test",
                 lease_epoch=claimed.lease_epoch,
                 accelerator="CPU",
+                provider_mode="mock",
             )
             await app.state.services.storage.bind_provider_runtime_id(
                 rt.id, "mock-rt-1", worker_id="worker-test", lease_epoch=claimed.lease_epoch
@@ -657,6 +673,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
         remote_path: str,
         *,
         job_id: str,
+        _allow_exec_dir: bool = False,
     ) -> ExecResult:
         uploaded_names.append(remote_path)
         return ExecResult(returncode=0, stdout="", stderr="")
@@ -686,7 +703,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
     )
     assert r1.returncode == 0 and r2.returncode == 0
     assert len(uploaded_names) == 2 and uploaded_names[0] != uploaded_names[1]
-    assert all(re.match(r"^run-[0-9a-f]{12}\.py$", n) for n in uploaded_names)
+    assert all(re.match(r"^\.gb_exec/run-[0-9a-f]{12}\.py$", n) for n in uploaded_names)
     assert len(ssh_cmds) == 2 and ssh_cmds[0] != ssh_cmds[1]
     assert ".pgids/ep-sess-1/" in ssh_cmds[0] and ".pgids/ep-sess-1/" in ssh_cmds[1]
 
@@ -981,17 +998,32 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
         assert used_day2 == pytest.approx(1.96, abs=0.02)
 
         # Also verify atomic_touch_and_meter_warm_endpoint splits across midnight identically
+        # (use a dedicated fresh endpoint so P1-12 monotonic UTC date guard is never violated)
+        await storage.create_endpoint(
+            endpoint_id="ep-utc-touch",
+            name="UTC Rollover Touch",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-utc",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=900,
+            max_session_seconds=3600,
+            max_daily_cu=3.0,
+        )
         ep2 = await storage.atomic_finalize_endpoint_wake(
-            "ep-utc",
-            provider_runtime_id="mock-rt-utc",
-            session_name="ep-utc-sess",
+            "ep-utc-touch",
+            provider_runtime_id="mock-rt-utc-2",
+            session_name="ep-utc-sess-2",
             startup_cu=0.0,
             now_ts=day1_23h,
         )
         assert ep2 is not None
         st, used_touch, _cap2 = await storage.atomic_touch_and_meter_warm_endpoint(
-            "ep-utc",
-            expected_runtime_id="mock-rt-utc",
+            "ep-utc-touch",
+            expected_runtime_id="mock-rt-utc-2",
             rate_per_hr=1.96,
             min_delta_cu=0.005,
             now_ts=day2_01h,

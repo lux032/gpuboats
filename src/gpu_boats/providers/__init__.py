@@ -12,10 +12,14 @@ from gpu_boats.providers.base import (
 from gpu_boats.providers.colab import ColabProvider
 from gpu_boats.providers.compshare import CompShareProvider, validate_compshare_credentials
 from gpu_boats.providers.kaggle import KaggleProvider, validate_kaggle_credentials
-from gpu_boats.providers.mock import MockProvider
+from gpu_boats.providers.mock import MockIsolatedProvider, MockProvider
 from gpu_boats.providers.modal_provider import ModalProvider, validate_modal_credentials
 from gpu_boats.providers.registry import ProviderNotFoundError, ProviderRegistry
-from gpu_boats.providers.runpod import RunPodProvider, validate_runpod_credentials
+from gpu_boats.providers.runpod import (
+    RunPodProvider,
+    ensure_runpod_ssh_keypair,
+    validate_runpod_credentials,
+)
 from gpu_boats.providers.ssh import SSHProvider, validate_ssh_credentials
 
 __all__ = [
@@ -25,6 +29,7 @@ __all__ = [
     "ComputeProvider",
     "ExecResult",
     "KaggleProvider",
+    "MockIsolatedProvider",
     "MockProvider",
     "ModalProvider",
     "ProviderCapabilities",
@@ -35,6 +40,7 @@ __all__ = [
     "SSHProvider",
     "UsageInfo",
     "WhoamiInfo",
+    "ensure_runpod_ssh_keypair",
     "validate_autodl_credentials",
     "validate_compshare_credentials",
     "validate_kaggle_credentials",

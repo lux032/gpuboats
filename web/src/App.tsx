@@ -794,20 +794,38 @@ export const App: React.FC = () => {
     setUserMenuOpen(false);
     try {
       await client.logout();
-    } catch {
-      // always clear local state even if session was already expired
+      await handleSessionExpired();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        await handleSessionExpired();
+        return;
+      }
+      notify(
+        'danger',
+        locale === 'zh'
+          ? '退出登录请求失败，服务端会话可能仍然有效；请检查网络后重试。'
+          : 'Sign-out request failed and your server session may still be active. Please retry.'
+      );
     }
-    await handleSessionExpired();
   };
 
   const handleLogoutAll = async () => {
     setUserMenuOpen(false);
     try {
       await client.logoutAll();
-    } catch {
-      // ignore
+      await handleSessionExpired();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        await handleSessionExpired();
+        return;
+      }
+      notify(
+        'danger',
+        locale === 'zh'
+          ? '全部设备下线请求失败，其他设备会话可能尚未吊销；请检查网络后重试。'
+          : 'Failed to revoke all device sessions on server. Please check your connection and retry.'
+      );
     }
-    await handleSessionExpired();
   };
 
   const handleA2UIAction = async (ev: A2UIActionEvent) => {

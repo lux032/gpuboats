@@ -18,6 +18,7 @@ from gpu_boats.providers import (
     ProviderRegistry,
     RunPodProvider,
     SSHProvider,
+    ensure_runpod_ssh_keypair,
     validate_runpod_credentials,
     validate_ssh_credentials,
 )
@@ -142,6 +143,19 @@ async def test_runpod_provider_end_to_end_mock_transport(tmp_path: Path) -> None
     assert who.provider == "runpod"
     assert who.email == "ops@example.com"
 
+    # P1-16: creating a billed Pod without an SSH keypair MUST fail closed before allocation!
+    with pytest.raises(RuntimeError, match="RUNPOD_EXEC_UNCONFIGURED"):
+        await rp.create_runtime("acc-rp-1", "casa-rp-01", "L4", job_id="job-rp-1")
+    assert pods == {}
+
+    # Provision auto-generated ed25519 keypair into vault -> create_runtime now succeeds
+    full_creds = ensure_runpod_ssh_keypair(
+        {"api_key": "rpa_testkey9876543210", "cloud_type": "SECURE"}
+    )
+    assert "PRIVATE KEY-----" in full_creds["ssh_private_key_pem"]
+    assert full_creds["ssh_public_key"].startswith("ssh-ed25519 ")
+    vault.save_account_secret_json("acc-rp-1", "runpod", full_creds, overwrite=True)
+
     pod_id = await rp.create_runtime("acc-rp-1", "casa-rp-01", "L4", job_id="job-rp-1")
     assert pod_id == "pod-abc123"
 
@@ -152,13 +166,6 @@ async def test_runpod_provider_end_to_end_mock_transport(tmp_path: Path) -> None
     usage = await rp.get_usage("acc-rp-1")
     assert usage.cu_balance == 42.5
     assert usage.active_assignments == 1
-
-    script = tmp_path / "job.py"
-    script.write_text("print('hi')\n", encoding="utf-8")
-    # RunPod direct GraphQL execution must fail closed (never fake success)
-    ex = await rp.execute_script("acc-rp-1", "casa-rp-01", script, job_id="job-rp-1")
-    assert ex.returncode == 1
-    assert "RUNPOD_EXEC_UNCONFIGURED" in ex.stderr
 
     stop = await rp.stop_runtime("acc-rp-1", "casa-rp-01", job_id="job-rp-1")
     assert stop.returncode == 0
@@ -241,7 +248,7 @@ def test_multi_provider_rest_routing_and_vault_encryption(tmp_path: Path) -> Non
     registry.register("runpod", RunPodProvider(vault, cfg.log_dir))
 
     app = create_app(cfg, providers=registry, start_scheduler=False)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         hdr = {"Authorization": f"Bearer {admin_key}"}
         r_prov = client.get("/api/v1/providers", headers=hdr)
         assert r_prov.status_code == 200

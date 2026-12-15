@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import os
 import re
+import secrets
 import shlex
 import time
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from gpu_boats.providers._exec import run_sanitized_subprocess
 from gpu_boats.providers.base import (
@@ -66,6 +69,61 @@ class RunPodConfig:
     ssh_known_hosts: str | None = None
     remote_root: str = "/workspace/gpu-boats"
     python_bin: str = "python3"
+
+
+def ensure_runpod_ssh_keypair(raw: dict[str, Any]) -> dict[str, Any]:
+    """Ensure RunPod credentials include an SSH keypair (auto-generating ed25519 if omitted)."""
+    merged = dict(raw)
+    raw_priv = merged.get("ssh_private_key_pem")
+    raw_pub = merged.get("ssh_public_key")
+    priv_str = str(raw_priv).strip() if raw_priv is not None and str(raw_priv).strip() else None
+    pub_str = str(raw_pub).strip() if raw_pub is not None and str(raw_pub).strip() else None
+
+    if priv_str is None and pub_str is None:
+        key = ed25519.Ed25519PrivateKey.generate()
+        merged["ssh_private_key_pem"] = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.OpenSSH,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        merged["ssh_public_key"] = (
+            key.public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.OpenSSH,
+                format=serialization.PublicFormat.OpenSSH,
+            )
+            .decode("utf-8")
+            + " gpu-boats-runpod"
+        )
+    elif priv_str is not None and pub_str is None:
+        priv_bytes = priv_str.encode("utf-8")
+        try:
+            loaded: Any = serialization.load_ssh_private_key(priv_bytes, password=None)
+        except Exception:
+            try:
+                loaded = serialization.load_pem_private_key(priv_bytes, password=None)
+            except Exception as exc:
+                raise ValueError(
+                    "Unable to derive ssh_public_key from ssh_private_key_pem; "
+                    "provide both keys or an unencrypted OpenSSH/PEM private key"
+                ) from exc
+        if not isinstance(
+            loaded,
+            (ed25519.Ed25519PrivateKey, rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey),
+        ):
+            raise ValueError("Unsupported RunPod SSH private key type; use ed25519, RSA, or ECDSA")
+        merged["ssh_public_key"] = (
+            loaded.public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.OpenSSH,
+                format=serialization.PublicFormat.OpenSSH,
+            )
+            .decode("utf-8")
+            + " gpu-boats-runpod"
+        )
+    elif priv_str is None and pub_str is not None:
+        raise ValueError("RunPod ssh_private_key_pem is required when ssh_public_key is specified")
+    return merged
 
 
 def validate_runpod_credentials(raw: dict[str, Any]) -> RunPodConfig:
@@ -144,14 +202,32 @@ def _validate_session_name(name: str) -> str:
     return cleaned
 
 
-def _map_remote_path(session_dir: str, remote_path: str) -> str:
+_BLOCKED_EXEC_ENV_KEYS = frozenset(
+    {
+        "GPUBOATS_WORKDIR",
+        "PYTHONSAFEPATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    }
+)
+
+
+def _map_remote_path(
+    session_dir: str, remote_path: str, *, allow_exec_dir: bool = False
+) -> str:
     rel = remote_path.strip()
     if rel.startswith("/content/"):
         rel = rel[len("/content/") :]
     rel = rel.lstrip("/")
-    if not rel or ".." in rel or "\x00" in rel:
+    parts = [p for p in rel.split("/") if p]
+    if not parts or ".." in parts or "\x00" in rel:
         raise ValueError(f"Invalid remote file path: {remote_path!r}")
-    return f"{session_dir}/{rel}"
+    if not allow_exec_dir and parts[0] in {".gb_exec", ".pgids"}:
+        raise ValueError(f"Reserved internal directory in remote path: {remote_path!r}")
+    return f"{session_dir}/{'/'.join(parts)}"
 
 
 def _scp_host(ip: str) -> str:
@@ -433,9 +509,16 @@ class RunPodProvider:
             account_id,
             "query { myself { pods { id name desiredStatus machine { gpuDisplayName } } } }",
         )
-        pods = (data.get("myself") or {}).get("pods") or []
+        myself = data.get("myself")
+        if not isinstance(myself, dict) or "pods" not in myself:
+            raise RuntimeError("RunPod list_sessions payload missing 'myself.pods'")
+        pods = myself["pods"]
+        if not isinstance(pods, list):
+            raise RuntimeError("RunPod list_sessions payload 'myself.pods' is not an array")
         sessions: list[RemoteSession] = []
         for pod in pods:
+            if not isinstance(pod, dict):
+                raise RuntimeError("RunPod list_sessions entry is not an object")
             if str(pod.get("desiredStatus", "")).upper() == "TERMINATED":
                 continue
             gpu_name = str((pod.get("machine") or {}).get("gpuDisplayName") or "GPU")
@@ -464,9 +547,15 @@ class RunPodProvider:
         if gpu_type_id is None:
             raise ValueError(f"Unsupported RunPod accelerator: {accelerator}")
         cfg = self._load_config(account_id)
-        env_list: list[dict[str, str]] = []
-        if cfg.ssh_public_key:
-            env_list.append({"key": "PUBLIC_KEY", "value": cfg.ssh_public_key})
+        # Fail closed BEFORE creating any billed Pod if SSH execution keys are absent (P1-16)
+        if not cfg.ssh_private_key_pem or not cfg.ssh_public_key:
+            raise RuntimeError(
+                "RUNPOD_EXEC_UNCONFIGURED: RunPod account is missing ssh_private_key_pem/"
+                "ssh_public_key; refusing to allocate a billed Pod that cannot execute scripts"
+            )
+        env_list: list[dict[str, str]] = [
+            {"key": "PUBLIC_KEY", "value": cfg.ssh_public_key}
+        ]
 
         mutation = """
         mutation($input: PodFindAndDeployOnDemandInput!) {
@@ -508,6 +597,7 @@ class RunPodProvider:
         job_id: str,
         timeout_seconds: int = 180,
         cancel_event: asyncio.Event | None = None,
+        _allow_exec_dir: bool = False,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         if not cfg.ssh_private_key_pem:
@@ -523,12 +613,17 @@ class RunPodProvider:
         safe_session = _validate_session_name(session_name)
         pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        target_remote = _map_remote_path(session_dir, remote_path)
+        target_remote = _map_remote_path(
+            session_dir, remote_path, allow_exec_dir=_allow_exec_dir
+        )
         parent_remote = target_remote.rsplit("/", 1)[0]
+        mkdir_cmd = f"mkdir -p {shlex.quote(parent_remote)}"
+        if _allow_exec_dir:
+            mkdir_cmd += f" && chmod 700 {shlex.quote(parent_remote)}"
         mk_res = await self._run_pod_ssh(
             account_id,
             pod_id,
-            f"mkdir -p {shlex.quote(parent_remote)}",
+            mkdir_cmd,
             job_id=job_id,
             timeout_seconds=max(1, int(deadline - time.monotonic())),
             cancel_event=cancel_event,
@@ -594,14 +689,17 @@ class RunPodProvider:
             return ExecResult(returncode=1, stdout="", stderr=msg)
 
         deadline = time.monotonic() + max(1, timeout_seconds)
+        inv_id = secrets.token_hex(6)
+        remote_script_rel = f".gb_exec/run-{inv_id}.py"
         up = await self.upload(
             account_id,
             session_name,
             local_script,
-            "run.py",
+            remote_script_rel,
             job_id=job_id,
             timeout_seconds=max(1, int(deadline - time.monotonic())),
             cancel_event=cancel_event,
+            _allow_exec_dir=True,
         )
         if up.returncode != 0:
             return up
@@ -609,18 +707,26 @@ class RunPodProvider:
         safe_session = _validate_session_name(session_name)
         pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        env_assignments: list[str] = [f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}"]
+        remote_script_abs = f"{session_dir}/{remote_script_rel}"
+        env_assignments: list[str] = [
+            f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
+            "PYTHONSAFEPATH=1",
+        ]
         for k, v in (env_vars or {}).items():
             if not _SAFE_ENV_KEY_RE.match(k):
                 raise ValueError(f"Unsafe environment variable key for RunPod execution: {k!r}")
-            if k == "GPUBOATS_WORKDIR":
+            if k in _BLOCKED_EXEC_ENV_KEYS:
                 continue
             env_assignments.append(f"{k}={shlex.quote(v)}")
-        env_prefix = "env " + " ".join(env_assignments) + " "
+        env_prefix = "env " + " ".join(env_assignments)
+        py_q = shlex.quote(cfg.python_bin)
+        sc_q = shlex.quote(remote_script_abs)
         remote_cmd = (
             f"cd {shlex.quote(session_dir)} && "
-            f"exec {env_prefix}{shlex.quote(cfg.python_bin)} -u "
-            f"{shlex.quote(f'{session_dir}/run.py')}"
+            f"sh -c 'sc=\"$1\"; py=\"$2\"; shift 2; "
+            f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
+            f'else "$@" "$py" -u "$sc"; fi; '
+            f'rc=$?; rm -f -- "$sc"; exit $rc\' _ {sc_q} {py_q} {env_prefix}'
         )
         return await self._run_pod_ssh(
             account_id,

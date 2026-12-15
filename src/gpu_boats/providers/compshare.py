@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import re
+import secrets
 import shlex
 import shutil
 import tempfile
@@ -33,6 +34,17 @@ from gpu_boats.security import CredentialVault, LogSanitizer
 
 _SAFE_TOKEN_RE = re.compile(r"^[a-zA-Z0-9._:/-]{1,128}$")
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_BLOCKED_EXEC_ENV_KEYS = frozenset(
+    {
+        "GPUBOATS_WORKDIR",
+        "PYTHONSAFEPATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    }
+)
 
 COMPSHARE_GPU_MAP: dict[str, str] = {
     "RTX4090": "RTX4090",
@@ -121,18 +133,24 @@ def _extract_json_payload(stdout: str) -> Any:
         raise
 
 
-def _extract_items(payload: Any) -> list[dict[str, Any]]:
+def _extract_items(payload: Any, *, strict: bool = False) -> list[dict[str, Any]]:
     if isinstance(payload, list):
+        if strict and any(not isinstance(x, dict) for x in payload):
+            raise RuntimeError("CompShare list payload contains non-object entry")
         return [x for x in payload if isinstance(x, dict)]
     if isinstance(payload, dict):
         for key in ("data", "instances", "items", "list", "UHostSet", "DataSet"):
-            val = payload.get(key)
+            if key not in payload:
+                continue
+            val = payload[key]
             if isinstance(val, list):
+                if strict and any(not isinstance(x, dict) for x in val):
+                    raise RuntimeError(f"CompShare '{key}' list contains non-object entry")
                 return [x for x in val if isinstance(x, dict)]
             if isinstance(val, dict):
-                nested = _extract_items(val)
-                if nested:
-                    return nested
+                return _extract_items(val, strict=strict)
+    if strict:
+        raise RuntimeError("CompShare instance list payload has unrecognized schema")
     return []
 
 
@@ -273,7 +291,7 @@ class CompShareProvider:
                 f"CompShare instance list failed (rc={res.returncode}): {res.stderr[:300]}"
             )
         payload = _extract_json_payload(res.stdout)
-        items = _extract_items(payload)
+        items = _extract_items(payload, strict=True)
         sessions: list[RemoteSession] = []
         for item in items:
             state = str(
@@ -418,17 +436,24 @@ class CompShareProvider:
         remote_path: str,
         *,
         job_id: str,
+        _allow_exec_dir: bool = False,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         safe_session = validate_session_name(session_name)
         inst_id = await self._resolve_instance_id(account_id, safe_session)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        dest = map_remote_path(session_dir, remote_path)
+        dest = map_remote_path(session_dir, remote_path, allow_exec_dir=_allow_exec_dir)
         parent = dest.rsplit("/", 1)[0]
 
+        mk_cmd = (
+            ["instance", "ssh", inst_id, "--", "sh", "-c",
+             f"mkdir -p {shlex.quote(parent)} && chmod 700 {shlex.quote(parent)}"]
+            if _allow_exec_dir
+            else ["instance", "ssh", inst_id, "--", "mkdir", "-p", parent]
+        )
         mk = await self._run_cli(
             account_id,
-            ["instance", "ssh", inst_id, "--", "mkdir", "-p", parent],
+            mk_cmd,
             job_id=job_id,
             timeout_seconds=45,
             capture_raw_stdout=False,
@@ -462,8 +487,16 @@ class CompShareProvider:
         inst_id = await self._resolve_instance_id(account_id, safe_session)
         session_dir = f"{cfg.remote_root}/{safe_session}"
 
+        inv_id = secrets.token_hex(6)
+        remote_script_rel = f".gb_exec/run-{inv_id}.py"
+        remote_script_abs = f"{session_dir}/{remote_script_rel}"
         up = await self.upload(
-            account_id, safe_session, local_script, "_gpuboats_script.py", job_id=job_id
+            account_id,
+            safe_session,
+            local_script,
+            remote_script_rel,
+            job_id=job_id,
+            _allow_exec_dir=True,
         )
         if up.returncode != 0:
             return up
@@ -473,18 +506,26 @@ class CompShareProvider:
             merged_env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
             merged_env.setdefault("MODELSCOPE_CACHE", "/workspace/.cache/modelscope")
 
-        env_assignments = [f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}"]
+        env_assignments = [
+            f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
+            "PYTHONSAFEPATH=1",
+        ]
         for k, v in merged_env.items():
             if not _SAFE_ENV_KEY_RE.match(k):
                 raise ValueError(f"Unsafe environment variable key for CompShare: {k!r}")
-            if k == "GPUBOATS_WORKDIR":
+            if k in _BLOCKED_EXEC_ENV_KEYS:
                 continue
             env_assignments.append(f"{k}={shlex.quote(v)}")
 
+        env_prefix = "env " + " ".join(env_assignments)
+        py_q = shlex.quote(cfg.python_bin)
+        sc_q = shlex.quote(remote_script_abs)
         remote_shell = (
             f"cd {shlex.quote(session_dir)} && "
-            f"exec env {' '.join(env_assignments)} "
-            f"{shlex.quote(cfg.python_bin)} -u _gpuboats_script.py"
+            f"sh -c 'sc=\"$1\"; py=\"$2\"; shift 2; "
+            f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
+            f'else "$@" "$py" -u "$sc"; fi; '
+            f'rc=$?; rm -f -- "$sc"; exit $rc\' _ {sc_q} {py_q} {env_prefix}'
         )
         return await self._run_cli(
             account_id,

@@ -36,7 +36,7 @@
 | :---: | :--- | :--- |
 | **01** | [安装部署与首次安全初始化](01-installation.md) | 首次搭建 Docker Compose 生产环境，或通过 Zero-Docker `uv` 在本机体验 |
 | **02** | [算力平台接入指南](02-compute-platforms.md) | 接入 Google Colab、国内云 GPU（优云智算/AutoDL）、海外云或自有 SSH 节点 |
-| **03** | [快速开始：3 步跑通 60+ 开源模型](03-quick-start.md) | 浏览模型库、使用显存安全体检与 15 分钟 CU 预估、查看 SSE 脱敏日志与 SHA-256 产物 |
+| **03** | [快速开始：3 步跑通 60+ 开源模型](03-quick-start.md) | 浏览模型库、使用显存安全体检与 15 分钟 CU 预估、查看脱敏日志与 SHA-256 产物 |
 | **04** | [Scale-to-Zero 按需模型端点](04-model-endpoints.md) | 一句话发布 Chat / Embedding / Rerank 兼容接口、外部 SDK 接入与每日预算保护 |
 | **05** | [接入外部项目、AI 助手（MCP）与 CLI](05-integrations-mcp.md) | 签发 Scoped API Key、配置 Antigravity/Claude Code/Codex MCP、Webhook HMAC 验签与 CLI 速查 |
 | **06** | [团队协作、对象存储与运维恢复](06-team-security.md) | 团队 2 级 RBAC 权限管理、S3/R2/MinIO 产物存储、`/data` 备份红线、离线密码重置与排障 FAQ |

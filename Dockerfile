@@ -6,7 +6,7 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Debian 13 (OpenSSL 3.5 LTS PQC) + Python 3.15.3 + google-colab-cli 0.8.1
+# Stage 2: Debian 13 (OpenSSL 3.5 LTS PQC) + Python 3.15.3 + locked provider CLIs/SDKs
 FROM debian:trixie-slim AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
@@ -22,7 +22,11 @@ ENV PATH="/home/boats/.local/bin:${PATH}"
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && uv python install 3.15.3 \
-    && uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 google-colab-cli==0.8.1
+    && uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 google-colab-cli==0.8.1 \
+    && uv tool install --python 3.15.3 compshare-cli==0.5.9 \
+    && uv tool install --python 3.15.3 kaggle==2.2.5 \
+    && uv venv --python 3.15.3 /home/boats/.local/modal-venv \
+    && uv pip install --python /home/boats/.local/modal-venv/bin/python modal==1.7.0
 
 COPY --chown=boats:boats pyproject.toml uv.lock README.md PROJECT_PLAN.md ./
 COPY --chown=boats:boats src ./src
@@ -35,6 +39,7 @@ ENV GPU_BOATS_DATA_DIR=/data
 ENV GPU_BOATS_RUN_ROOT=/dev/shm/gpu-boats-run
 ENV GPU_BOATS_HOST=0.0.0.0
 ENV GPU_BOATS_PORT=8000
+ENV GPU_BOATS_MODAL_PYTHON_BIN=/home/boats/.local/modal-venv/bin/python
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

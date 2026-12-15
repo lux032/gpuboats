@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import shutil
-import signal
 from pathlib import Path
 
+from gpu_boats.providers._exec import run_sanitized_subprocess
 from gpu_boats.providers.base import (
     ExecResult,
     ProviderCapabilities,
@@ -64,101 +63,16 @@ class ColabProvider:
         self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.log_dir, 0o700)
         sanitizer = LogSanitizer()
-        log_path = self.log_dir / f"{job_id}.log" if job_id else None
 
         async with self.vault.isolated_env(account_id) as (_run_dir, env):
-            proc = await asyncio.create_subprocess_exec(
-                exe,
-                "--auth",
-                "oauth2",
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            return await run_sanitized_subprocess(
+                [exe, "--auth", "oauth2", *args],
+                sanitizer=sanitizer,
+                log_dir=self.log_dir,
+                job_id=job_id,
+                timeout_seconds=max(1, int(cmd_timeout)),
+                cancel_event=cancel_event,
                 env=env,
-                start_new_session=True,
-            )
-
-            stdout_lines: list[str] = []
-            stderr_lines: list[str] = []
-
-            async def _pump(
-                stream: asyncio.StreamReader | None, sink: list[str], prefix: str
-            ) -> None:
-                if stream is None:
-                    return
-                buf = ""
-                total_chars = 0
-                max_capture = 1_048_576
-                while True:
-                    chunk = await stream.read(8192)
-                    if not chunk:
-                        break
-                    buf += chunk.decode("utf-8", errors="replace")
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        clean = sanitizer.sanitize_line(line + "\n")
-                        if total_chars < max_capture:
-                            sink.append(clean)
-                            total_chars += len(clean)
-                        if log_path is not None:
-                            fd = os.open(
-                                log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
-                            )
-                            try:
-                                os.write(fd, f"[{prefix}] {clean}".encode())
-                            finally:
-                                os.close(fd)
-                if buf:
-                    clean = sanitizer.sanitize_line(buf)
-                    if total_chars < max_capture:
-                        sink.append(clean)
-                    if log_path is not None:
-                        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                        try:
-                            os.write(fd, f"[{prefix}] {clean}\n".encode())
-                        finally:
-                            os.close(fd)
-
-            pump_task = asyncio.gather(
-                _pump(proc.stdout, stdout_lines, "OUT"),
-                _pump(proc.stderr, stderr_lines, "ERR"),
-                proc.wait(),
-            )
-
-            cancelled = False
-            timed_out = False
-
-            async def _watch_cancel() -> None:
-                if cancel_event is None:
-                    return
-                await cancel_event.wait()
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-
-            cancel_watcher = asyncio.create_task(_watch_cancel()) if cancel_event else None
-            try:
-                await asyncio.wait_for(pump_task, timeout=cmd_timeout)
-            except TimeoutError:
-                timed_out = True
-            finally:
-                if proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    with contextlib.suppress(Exception):
-                        await proc.wait()
-                if cancel_watcher is not None:
-                    cancel_watcher.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await cancel_watcher
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-
-            return ExecResult(
-                returncode=124 if timed_out else (proc.returncode or 0),
-                stdout="".join(stdout_lines),
-                stderr="".join(stderr_lines),
-                timed_out=timed_out,
-                cancelled=cancelled,
             )
 
     async def whoami(self, account_id: str) -> WhoamiInfo:

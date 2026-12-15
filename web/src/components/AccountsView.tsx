@@ -1787,8 +1787,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                         />
                         <p className="text-xs text-muted">
                           {locale === 'zh'
-                            ? '后端接收后立即用 AES-256-GCM 加密写入本机 Vault，不进 SQLite，也不会再返回浏览器。'
-                            : 'Encrypted immediately with AES-256-GCM into local Vault; never stored in SQLite.'}
+                            ? '后端接收后会自动生成一对独立的 ed25519 SSH 执行密钥，并与 API Key 一起通过 AES-256-GCM 加密写入本机 Vault（创建 Pod 时自动注入公钥，不进 SQLite，也不会再返回浏览器）。'
+                            : 'Backend auto-generates a dedicated ed25519 SSH execution keypair, encrypts it alongside your API Key with AES-256-GCM into local Vault, and injects the public key on Pod creation.'}
                         </p>
                       </label>
                     )}

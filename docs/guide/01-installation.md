@@ -9,7 +9,7 @@
 | 项目 | 生产环境（Docker Compose） | 本机零容器（Zero-Docker） |
 | :--- | :--- | :--- |
 | 操作系统 | Linux（Debian 13 / Ubuntu 24.04 等） | Linux / macOS |
-| 容器或运行时 | Docker Engine 27+ & Compose v2/v5 | `uv` + Python `3.15.3` |
+| 容器或运行时 | Docker Engine 27+ & Compose v2/v5 | `uv` + Python `3.15.3` + Node.js `26 LTS`（源码构建前端） |
 | 推荐资源 | 2 vCPU / 2 GB RAM / 20 GB 磁盘 | 2 vCPU / 2 GB RAM |
 | 公网证书 | 80 & 443 端口（Caddy 自动签发 Let's Encrypt + TLS 1.3 PQC） | 默认仅监听 `127.0.0.1:8000` |
 
@@ -88,26 +88,32 @@ openssl s_client -connect gpu.example.com:443 -servername gpu.example.com \
 
 ## 方式 B：Zero-Docker 本机零容器快速体验
 
-如果你不想安装 Docker，只需安装 [`uv`](https://docs.astral.sh/uv/) 即可单命令拉起完整控制台：
+如果你不想安装 Docker，只需安装 [`uv`](https://docs.astral.sh/uv/) 与 Node.js 26 LTS，即可从源码构建前端并单命令拉起完整控制台：
 
 ```bash
 git clone https://github.com/web-casa/gpuboats.git
 cd gpuboats
 
-# 安装锁定运行时依赖（不含开发工具）
+# 1. 构建前端控制台静态产物（源码检出首次必跑；未构建时访问首页将返回 404）
+(cd web && npm ci --no-audit --no-fund && npm run build)
+
+# 2. 安装锁定运行时依赖（不含开发工具）
 uv sync --python 3.15.3 --locked --no-dev
 
-# 环境自检（检查 Python 3.15.3、/dev/shm、OpenSSH、colab CLI）
+# 3. 环境自检（检查 Python 3.15.3、/dev/shm、OpenSSH、各平台 CLI、前端产物）
 uv run --no-dev gpu-boats doctor
 
-# 启动本地控制台（演示体验可用 mock，真实使用 Google Colab 用 colab）
+# 4. 启动本地控制台（演示体验可用 mock，真实使用 Google Colab 用 colab）
 uv run --no-dev gpu-boats up --provider-mode mock --host 127.0.0.1 --port 8000 --no-open
 ```
 
-- **如需对接 Google Colab**，请按 `doctor` 提示将官方 CLI 安装到独立工具环境：
+- **如需对接云平台 CLI / SDK**，请按 `gpu-boats doctor` 提示安装对应依赖：
   ```bash
   uv tool install --python 3.15.3 --with keyrings.alt==5.0.2 google-colab-cli==0.8.1
+  uv tool install --python 3.15.3 compshare-cli==0.5.9
+  uv tool install --python 3.15.3 kaggle==2.2.5
   ```
+  （Docker 生产镜像已默认预装并锁定以上全部 CLI 及 Modal SDK 独立虚拟环境。）
 - **如果你在远程 Linux 服务器上以 Zero-Docker 启动**：`gpu-boats up` 默认仅绑定 `127.0.0.1:8000`（防止无 TLS 暴露明文认证）。请在本机通过 SSH 端口转发安全访问，不要直接暴露 `0.0.0.0:8000` 到公网：
   ```bash
   ssh -N -L 8000:127.0.0.1:8000 your-user@your-server
@@ -120,7 +126,7 @@ uv run --no-dev gpu-boats up --provider-mode mock --host 127.0.0.1 --port 8000 -
 
 ### 1. 读取一次性 Setup Token
 
-为防止公网部署后被陌生人抢注首位管理员，如果 `.env` 中未预设 `GPU_BOATS_ADMIN_USERNAME/PASSWORD`，服务首次启动会自动生成高熵一次性令牌并写入权限为 `0600` 的 `/data/.setup_token` 文件（初始化成功后自动销毁）：
+为防止公网部署后被陌生人抢注首位管理员，如果 `.env` 中未预设 `GPU_BOATS_ADMIN_USERNAME/PASSWORD`，服务首次启动会自动生成高熵一次性令牌并写入权限为 `0600` 的 `/data/.setup_token` 文件（**绝不打印明文令牌到服务端日志或 stdout**，初始化成功后自动销毁）：
 
 ```bash
 # Docker 部署读取方式

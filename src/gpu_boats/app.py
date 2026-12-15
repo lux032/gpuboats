@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 
-from gpu_boats.api import router, service_error_handler
+from gpu_boats.api import request_validation_error_handler, router, service_error_handler
 from gpu_boats.config import Settings
 from gpu_boats.endpoints import EndpointManager
 from gpu_boats.object_store import build_artifact_store
@@ -19,6 +21,7 @@ from gpu_boats.providers import (
     CompShareProvider,
     ComputeProvider,
     KaggleProvider,
+    MockIsolatedProvider,
     MockProvider,
     ModalProvider,
     ProviderRegistry,
@@ -31,6 +34,13 @@ from gpu_boats.services import ControlPlaneServices, ServiceError
 from gpu_boats.storage import Storage
 from gpu_boats.templates import TemplateRegistry
 from gpu_boats.webhooks import WebhookDispatcher
+
+
+def _app_version() -> str:
+    try:
+        return importlib.metadata.version("gpu-boats")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.2.1"
 
 
 def create_app(
@@ -71,44 +81,54 @@ def create_app(
                     )
 
             def _register_builtin_cloud_providers(reg: ProviderRegistry) -> None:
+                is_mock_mode = cfg.provider_mode == "mock"
+
+                def _maybe_isolate(prov_obj: ComputeProvider) -> ComputeProvider:
+                    return MockIsolatedProvider(prov_obj) if is_mock_mode else prov_obj
+
                 if not reg.has("ssh"):
-                    reg.register("ssh", SSHProvider(vault, cfg.log_dir))
+                    reg.register("ssh", _maybe_isolate(SSHProvider(vault, cfg.log_dir)))
                 if not reg.has("runpod"):
-                    reg.register("runpod", RunPodProvider(vault, cfg.log_dir))
+                    reg.register("runpod", _maybe_isolate(RunPodProvider(vault, cfg.log_dir)))
                 if not reg.has("autodl"):
                     reg.register(
                         "autodl",
-                        AutoDLProvider(vault, cfg.log_dir, installation_id=installation_id),
+                        _maybe_isolate(
+                            AutoDLProvider(vault, cfg.log_dir, installation_id=installation_id)
+                        ),
                     )
                 if not reg.has("compshare"):
                     reg.register(
                         "compshare",
-                        CompShareProvider(
-                            vault,
-                            cfg.log_dir,
-                            compshare_bin=cfg.compshare_bin,
-                            installation_id=installation_id,
+                        _maybe_isolate(
+                            CompShareProvider(
+                                vault,
+                                cfg.log_dir,
+                                compshare_bin=cfg.compshare_bin,
+                                installation_id=installation_id,
+                            )
                         ),
                     )
                 if not reg.has("kaggle"):
-                    reg.register(
-                        "kaggle",
-                        KaggleProvider(
-                            vault,
-                            cfg.log_dir,
-                            cfg.staging_dir,
-                            kaggle_bin=cfg.kaggle_bin,
-                            installation_id=installation_id,
-                        ),
+                    kaggle_prov = KaggleProvider(
+                        vault,
+                        cfg.log_dir,
+                        cfg.staging_dir,
+                        kaggle_bin=cfg.kaggle_bin,
+                        installation_id=installation_id,
                     )
+                    kaggle_prov.cleanup_stale_staging_dirs()
+                    reg.register("kaggle", _maybe_isolate(kaggle_prov))
                 if not reg.has("modal"):
                     reg.register(
                         "modal",
-                        ModalProvider(
-                            vault,
-                            cfg.log_dir,
-                            modal_python_bin=cfg.modal_python_bin,
-                            installation_id=installation_id,
+                        _maybe_isolate(
+                            ModalProvider(
+                                vault,
+                                cfg.log_dir,
+                                modal_python_bin=cfg.modal_python_bin,
+                                installation_id=installation_id,
+                            )
                         ),
                     )
 
@@ -138,7 +158,14 @@ def create_app(
 
             artifact_store = build_artifact_store(cfg)
             webhooks = WebhookDispatcher(cfg, storage, vault)
-            endpoints = EndpointManager(cfg, storage, registry)
+            endpoints = EndpointManager(
+                cfg,
+                storage,
+                registry,
+                on_state_change=lambda ep: webhooks.dispatch_endpoint_event(
+                    ep, "endpoint.state_changed"
+                ),
+            )
             scheduler = Scheduler(
                 cfg,
                 storage,
@@ -178,8 +205,11 @@ def create_app(
             await storage.close()
             lock.release()
 
-    fastapi_app = FastAPI(title="GPU.Boats Control Plane", version="0.1.0", lifespan=lifespan)
+    fastapi_app = FastAPI(
+        title="GPU.Boats Control Plane", version=_app_version(), lifespan=lifespan
+    )
     fastapi_app.add_exception_handler(ServiceError, service_error_handler)
+    fastapi_app.add_exception_handler(RequestValidationError, request_validation_error_handler)
     fastapi_app.include_router(router)
 
     web_dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"

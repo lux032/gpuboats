@@ -90,6 +90,7 @@ class JobRecord(BaseModel):
     timeout_seconds: int
     max_cu_budget: float
     estimated_cu: float
+    actual_cu: float | None = None
     error_code: str | None = None
     error_message: str | None = None
     created_at: int
@@ -107,6 +108,7 @@ class RuntimeRecord(BaseModel):
     lease_epoch: int
     accelerator: str
     state: RuntimeState
+    provider_mode: str = "live"
     created_at: int
     last_seen_at: int
     stopped_at: int | None = None
@@ -383,7 +385,7 @@ class WebhookTestResponse(BaseModel):
 
 EndpointCapability = Literal["embedding", "rerank", "llm"]
 EndpointEngine = Literal["auto", "vllm", "strata", "magnitude"]
-EndpointState = Literal["sleeping", "warming", "warm", "stopping", "error"]
+EndpointState = Literal["sleeping", "warming", "warm", "draining", "stopping", "error"]
 
 
 class ModelEndpointRecord(BaseModel):
@@ -405,6 +407,7 @@ class ModelEndpointRecord(BaseModel):
     lease_epoch: int = 0
     provider_runtime_id: str | None = None
     session_name: str | None = None
+    provider_mode: str = "live"
     worker_port: int = 18491
     warmed_at: int | None = None
     last_invoked_at: int | None = None

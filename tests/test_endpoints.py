@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -230,8 +232,18 @@ async def test_strata_and_magnitude_tiered_endpoint_support(tmp_path: Path) -> N
             ep_rec = await app.state.services.storage.get_endpoint("ep-qwen4-strata")
             assert ep_rec is not None
             script = _build_remote_worker_script(ep_rec)
-            assert 'ENGINE = "strata"' in script
+            assert '"engine": "strata"' in script
+            assert "MODEL_REV = null" not in script
             assert "127.0.0.1:8080/v1" in script
+            # Verify generated config bootstrap executes cleanly in Python with model_revision=None
+            cfg_body = script.split("_WORKER_CFG = ", 1)[1].split(
+                "PORT = int(_WORKER_CFG['port'])", 1
+            )[0]
+            cfg_exec = f"_WORKER_CFG = {cfg_body}PORT = int(_WORKER_CFG['port'])\n"
+            ns: dict[str, Any] = {"json": json}
+            exec(compile(cfg_exec, "<worker>", "exec"), ns)  # noqa: S102
+            assert ns["ENGINE"] == "strata"
+            assert ns["MODEL_REV"] is None
 
             chat = await client.post(
                 "/api/v1/endpoints/ep-qwen4-strata/chat/completions",

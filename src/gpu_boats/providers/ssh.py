@@ -85,15 +85,33 @@ def _validate_session_name(name: str) -> str:
     return cleaned
 
 
-def _map_remote_path(session_dir: str, remote_path: str) -> str:
+_BLOCKED_EXEC_ENV_KEYS = frozenset(
+    {
+        "GPUBOATS_WORKDIR",
+        "PYTHONSAFEPATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    }
+)
+
+
+def _map_remote_path(
+    session_dir: str, remote_path: str, *, allow_exec_dir: bool = False
+) -> str:
     """Map /content/<rel> or relative paths strictly inside the isolated session_dir."""
     rel = remote_path.strip()
     if rel.startswith("/content/"):
         rel = rel[len("/content/") :]
     rel = rel.lstrip("/")
-    if not rel or ".." in rel or "\x00" in rel:
+    parts = [p for p in rel.split("/") if p]
+    if not parts or ".." in parts or "\x00" in rel:
         raise ValueError(f"Invalid remote file path: {remote_path!r}")
-    return f"{session_dir}/{rel}"
+    if not allow_exec_dir and parts[0] in {".gb_exec", ".pgids"}:
+        raise ValueError(f"Reserved internal directory in remote path: {remote_path!r}")
+    return f"{session_dir}/{'/'.join(parts)}"
 
 
 class SSHProvider:
@@ -285,14 +303,20 @@ class SSHProvider:
         remote_path: str,
         *,
         job_id: str,
+        _allow_exec_dir: bool = False,
     ) -> ExecResult:
         cfg = self._load_config(account_id)
         safe_session = _validate_session_name(session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        target_remote = _map_remote_path(session_dir, remote_path)
+        target_remote = _map_remote_path(
+            session_dir, remote_path, allow_exec_dir=_allow_exec_dir
+        )
         parent_remote = target_remote.rsplit("/", 1)[0]
+        mkdir_cmd = f"mkdir -p {shlex.quote(parent_remote)}"
+        if _allow_exec_dir:
+            mkdir_cmd += f" && chmod 700 {shlex.quote(parent_remote)}"
         mk_res = await self._run_ssh(
-            account_id, f"mkdir -p {shlex.quote(parent_remote)}", job_id=job_id, timeout_seconds=30
+            account_id, mkdir_cmd, job_id=job_id, timeout_seconds=30
         )
         if mk_res.returncode != 0:
             return mk_res
@@ -323,31 +347,44 @@ class SSHProvider:
         cancel_event: asyncio.Event | None = None,
     ) -> ExecResult:
         inv_id = secrets.token_hex(6)
-        remote_script_name = f"run-{inv_id}.py"
+        remote_script_name = f".gb_exec/run-{inv_id}.py"
         up = await self.upload(
-            account_id, session_name, local_script, remote_script_name, job_id=job_id
+            account_id,
+            session_name,
+            local_script,
+            remote_script_name,
+            job_id=job_id,
+            _allow_exec_dir=True,
         )
         if up.returncode != 0:
             return up
         cfg = self._load_config(account_id)
         safe_session = _validate_session_name(session_name)
         session_dir = f"{cfg.remote_root}/{safe_session}"
-        env_assignments: list[str] = [f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}"]
+        remote_script_abs = f"{session_dir}/{remote_script_name}"
+        env_assignments: list[str] = [
+            f"GPUBOATS_WORKDIR={shlex.quote(session_dir)}",
+            "PYTHONSAFEPATH=1",
+        ]
         for k, v in (env_vars or {}).items():
             if not _SAFE_ENV_KEY_RE.match(k):
                 raise ValueError(f"Unsafe environment variable key for SSH execution: {k!r}")
-            if k == "GPUBOATS_WORKDIR":
+            if k in _BLOCKED_EXEC_ENV_KEYS:
                 continue
             env_assignments.append(f"{k}={shlex.quote(v)}")
         env_prefix = "env " + " ".join(env_assignments) + " "
         pgid_dir = f"{cfg.remote_root}/.pgids/{safe_session}"
         pgid_file = f"{pgid_dir}/{inv_id}.pgid"
+        py_q = shlex.quote(cfg.python_bin)
+        script_q = shlex.quote(remote_script_abs)
         remote_cmd = (
             f"mkdir -p {shlex.quote(pgid_dir)} && chmod 700 {shlex.quote(pgid_dir)} && "
             f"cd {shlex.quote(session_dir)} && "
-            f"setsid sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' _ "
-            f"{shlex.quote(pgid_file)} {env_prefix}{shlex.quote(cfg.python_bin)} -u "
-            f"{shlex.quote(f'{session_dir}/{remote_script_name}')}"
+            f"setsid sh -c 'echo $$ > \"$1\"; sc=\"$2\"; py=\"$3\"; shift 3; "
+            f'if "$py" -P -c "" 2>/dev/null; then "$@" "$py" -P -u "$sc"; '
+            f'else "$@" "$py" -u "$sc"; fi; '
+            f'rc=$?; rm -f -- "$sc"; exit $rc\' _ '
+            f"{shlex.quote(pgid_file)} {script_q} {py_q} {env_prefix.rstrip()}"
         )
         return await self._run_ssh(
             account_id,

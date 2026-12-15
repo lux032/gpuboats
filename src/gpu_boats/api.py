@@ -11,7 +11,9 @@ from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
 from gpu_boats.models import (
@@ -466,6 +468,99 @@ def require_web_session(*, verify_csrf: bool = False) -> Any:
     return Depends(_dep)
 
 
+def require_job_or_owner_action(
+    *,
+    api_key_scope: str,
+    member_session_scope: str,
+) -> Any:
+    """Enforce strict scope for API keys while allowing owner-scoped member sessions."""
+
+    async def _dep(
+        request: Request,
+        services: Annotated[ControlPlaneServices, Depends(get_services)],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> AuthPrincipal:
+        if authorization is not None:
+            if not authorization.lower().startswith("bearer "):
+                raise ServiceError(
+                    "UNAUTHORIZED",
+                    "Unsupported Authorization scheme; expected Bearer API key",
+                    status_code=401,
+                )
+            token = authorization[7:].strip()
+            if not token:
+                raise ServiceError("UNAUTHORIZED", "Missing Bearer API key", status_code=401)
+            return await services.authenticate_api_key_principal(
+                token, required_scope=api_key_scope
+            )
+
+        raw_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if not raw_cookie:
+            raise ServiceError("UNAUTHORIZED", "Authentication required", status_code=401)
+
+        principal = await services.authenticate_session(
+            raw_cookie, required_scope=member_session_scope
+        )
+
+        if request.method.upper() in _WRITE_METHODS:
+            csrf_hdr = request.headers.get("x-csrf-token")
+            if (
+                not csrf_hdr
+                or not principal.csrf_token
+                or not hmac.compare_digest(csrf_hdr, principal.csrf_token)
+            ):
+                raise ServiceError(
+                    "CSRF_FAILED", "Missing or invalid X-CSRF-Token header", status_code=403
+                )
+            _ip, is_https, _loopback, peer_trusted = _extract_client_context(request, services)
+            _verify_origin_and_fetch_site(
+                request, services, is_https=is_https, peer_trusted=peer_trusted
+            )
+            _require_json_content_type(request, allow_empty_body=True)
+
+        return principal
+
+    return Depends(_dep)
+
+
+def _format_safe_validation_error(exc: Exception) -> str:
+    """Format validation errors with field names and types only (never echo input)."""
+    if isinstance(exc, (ValidationError, RequestValidationError)):
+        parts: list[str] = []
+        for err in exc.errors():
+            loc_items = [str(item) for item in err.get("loc", ()) if str(item) != "body"]
+            field = ".".join(loc_items) or "payload"
+            err_type = str(err.get("type", "invalid"))
+            parts.append(f"{field} ({err_type})")
+        if parts:
+            return "Invalid request fields: " + ", ".join(parts[:8])
+    return "Invalid request payload"
+
+
+async def request_validation_error_handler(
+    _request: Request, exc: Exception
+) -> JSONResponse:
+    """Return sanitized 422 JSON that never echoes sensitive input values (passwords/keys)."""
+    assert isinstance(exc, RequestValidationError)
+    safe_details = [
+        {
+            "loc": list(err.get("loc", ())),
+            "type": str(err.get("type", "invalid")),
+            "msg": str(err.get("msg", "Invalid value")),
+        }
+        for err in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error_code": "INVALID_REQUEST",
+            "message": _format_safe_validation_error(exc),
+            "retryable": False,
+            "detail": safe_details,
+        },
+    )
+
+
 async def service_error_handler(_request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ServiceError)
     body = ErrorResponse(
@@ -525,7 +620,7 @@ async def auth_setup(
         req = AuthSetupRequest.model_validate(raw_json)
     except Exception as exc:
         raise ServiceError(
-            "INVALID_REQUEST", f"Invalid setup payload: {exc}", status_code=422
+            "INVALID_REQUEST", _format_safe_validation_error(exc), status_code=422
         ) from exc
 
     bearer_token: str | None = None
@@ -565,7 +660,7 @@ async def auth_login(
         req = AuthLoginRequest.model_validate(raw_json)
     except Exception as exc:
         raise ServiceError(
-            "INVALID_REQUEST", f"Invalid login payload: {exc}", status_code=422
+            "INVALID_REQUEST", _format_safe_validation_error(exc), status_code=422
         ) from exc
 
     me, raw_token, cookie_max_age = await services.auth_login(
@@ -631,6 +726,7 @@ async def auth_change_password(
     auth: Annotated[AuthPrincipal, require_web_session(verify_csrf=True)],
 ) -> AuthMeResponse:
     client_ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+    _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
     me, raw_token, max_age = await services.auth_change_password(
         auth,
         req,
@@ -656,10 +752,13 @@ async def list_users(
 
 @router.post("/api/v1/users", response_model=UserRecord, status_code=201)
 async def create_user(
+    request: Request,
     req: CreateUserRequest,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("admin")],
 ) -> UserRecord:
+    _ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+    _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
     return await services.create_user(req)
 
 
@@ -675,11 +774,14 @@ async def update_user(
 
 @router.post("/api/v1/users/{user_id}/reset-password", response_model=UserRecord)
 async def admin_reset_user_password(
+    request: Request,
     user_id: str,
     req: AdminResetPasswordRequest,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("admin")],
 ) -> UserRecord:
+    _ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+    _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
     return await services.admin_reset_user_password(user_id, req)
 
 
@@ -734,10 +836,14 @@ async def revoke_api_key(
 
 @router.post("/api/v1/accounts", response_model=AccountRecord, status_code=201)
 async def create_account(
+    request: Request,
     req: CreateAccountRequest,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("admin")],
 ) -> AccountRecord:
+    if req.credentials:
+        _ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+        _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
     return await services.create_account(req)
 
 
@@ -1000,7 +1106,12 @@ async def get_job(
 async def cancel_job(
     job_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
-    auth: Annotated[AuthPrincipal, require_scope("templates:run")],
+    auth: Annotated[
+        AuthPrincipal,
+        require_job_or_owner_action(
+            api_key_scope="jobs:write", member_session_scope="templates:run"
+        ),
+    ],
 ) -> JobRecord:
     return await services.cancel_job(job_id, principal=auth)
 
@@ -1031,7 +1142,7 @@ async def stream_job_logs(
         offset = 0
         current_auth = auth
         while not await request.is_disconnected():
-            # Live session/user/key revocation check on every poll tick (P1-6)
+            # Live session/user/key revocation check before EVERY bounded log chunk (P2-01)
             try:
                 current_auth = await services.revalidate_auth_principal(
                     current_auth, required_scope="jobs:read"
@@ -1041,22 +1152,31 @@ async def stream_job_logs(
                 yield {"event": "revoked", "data": exc.error_code}
                 break
 
-            while True:
-                content, next_offset = services.read_job_logs(job_id, offset=offset)
-                if not content:
-                    break
+            content, next_offset = services.read_job_logs(job_id, offset=offset)
+            if content:
                 offset = next_offset
                 yield {"event": "log", "data": content}
+                continue
 
             if job.status in TERMINAL_JOB_STATUSES:
-                # Drain any remaining tail written right before terminal transition
-                while True:
-                    content, next_offset = services.read_job_logs(job_id, offset=offset)
-                    if not content:
+                # Re-verify auth on each remaining tail chunk before emitting done
+                revoked = False
+                while not await request.is_disconnected():
+                    try:
+                        current_auth = await services.revalidate_auth_principal(
+                            current_auth, required_scope="jobs:read"
+                        )
+                    except ServiceError as exc:
+                        yield {"event": "revoked", "data": exc.error_code}
+                        revoked = True
                         break
-                    offset = next_offset
-                    yield {"event": "log", "data": content}
-                yield {"event": "done", "data": job.status.value}
+                    tail, tail_next = services.read_job_logs(job_id, offset=offset)
+                    if not tail:
+                        break
+                    offset = tail_next
+                    yield {"event": "log", "data": tail}
+                if not revoked:
+                    yield {"event": "done", "data": job.status.value}
                 break
             await asyncio.sleep(0.25)
 
@@ -1076,7 +1196,12 @@ async def list_runtimes(
 async def stop_runtime(
     runtime_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
-    auth: Annotated[AuthPrincipal, require_scope("jobs:write")],
+    auth: Annotated[
+        AuthPrincipal,
+        require_job_or_owner_action(
+            api_key_scope="jobs:write", member_session_scope="templates:run"
+        ),
+    ],
 ) -> RuntimeRecord:
     return await services.stop_runtime(runtime_id, principal=auth)
 

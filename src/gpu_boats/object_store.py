@@ -127,6 +127,8 @@ class S3ArtifactStore:
             config=BotoConfig(
                 signature_version="s3v4",
                 retries={"max_attempts": 3, "mode": "standard"},
+                # Prevent external AWS_ENDPOINT_URL / shared config from bypassing HTTPS check
+                ignore_configured_endpoint_urls=True,
             ),
         )
 

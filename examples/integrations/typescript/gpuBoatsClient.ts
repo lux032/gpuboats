@@ -12,26 +12,40 @@ export interface RerankResult {
 export class GpuBoatsClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
+  private readonly maxRetryMs: number;
 
-  constructor(baseUrl: string, apiKey: string) {
+  constructor(baseUrl: string, apiKey: string, opts: { maxRetryMs?: number } = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.apiKey = apiKey;
+    this.maxRetryMs = Math.max(0, opts.maxRetryMs ?? 180_000);
   }
 
   private async postJson<T>(path: string, body: unknown): Promise<T> {
-    const resp = await fetch(`${this.baseUrl}${path}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(`GPU.Boats HTTP ${resp.status}: ${text}`);
+    const deadline = Date.now() + this.maxRetryMs;
+    while (true) {
+      const resp = await fetch(`${this.baseUrl}${path}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (resp.status === 503 && Date.now() < deadline) {
+        const retryHdr = resp.headers.get('retry-after');
+        const waitSec = retryHdr && Number.isFinite(Number(retryHdr)) ? Number(retryHdr) : 5;
+        const sleepMs = Math.min(Math.max(1000, waitSec * 1000), Math.max(0, deadline - Date.now()));
+        if (sleepMs > 0) {
+          await new Promise((r) => setTimeout(r, sleepMs));
+          continue;
+        }
+      }
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`GPU.Boats HTTP ${resp.status}: ${text}`);
+      }
+      return (await resp.json()) as T;
     }
-    return (await resp.json()) as T;
   }
 
   /** Invoke an OpenAI-compatible Scale-to-Zero embedding endpoint. */

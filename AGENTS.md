@@ -55,7 +55,7 @@
 ## 3. 不可违背的架构与安全红线
 
 1. **禁止绕过 Service 层**：REST API、CLI、FastMCP 必须调用统一的 `services` 层，禁止各自重复实现业务逻辑或直接调用 `ColabAdapter`。
-2. **禁止 `shell=True`**：所有子进程必须使用 `asyncio.create_subprocess_exec` 参数列表并开启 `start_new_session=True`。
+2. **禁止 `shell=True`**：所有后台与 Provider 子进程必须使用 `asyncio.create_subprocess_exec` 参数列表并开启 `start_new_session=True`；交互式 CLI 存在两项明确受控例外：`gpu-boats accounts auth` 保留终端控制以读取用户粘贴的 OAuth 授权码，`gpu-boats up` 使用 `subprocess.Popen(..., start_new_session=True)` 并在收到 `SIGINT`/`KeyboardInterrupt` 时向子进程组转发 `SIGTERM`。
 3. **日志必须先脱敏再落盘**：严禁将未经过 `LogSanitizer` 过滤的子进程输出写入磁盘。
 4. **凭证严禁入库或入日志**：OAuth Token 只能以 AES-256-GCM 密文存于独立 vault，严禁写入 SQLite、`job_events`、API 响应或前端。
 5. **TLS 1.3 PQC 不得降级**：严禁在 `httpx` 或 `ssl` 中禁用证书校验（`verify=False`）或人为限制禁用 `X25519MLKEM768`。
