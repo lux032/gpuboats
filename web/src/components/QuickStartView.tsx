@@ -1790,6 +1790,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         [key]: value,
       },
     }));
+    rotateIdempotencyKey();
     setLaunchError(null);
   };
 
@@ -2033,6 +2034,13 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     if (uploadingFile) {
       items.push(locale === 'zh' ? '输入文件正在上传中，请稍候' : 'Input file upload in progress');
     }
+    if (estimating || estimateStale) {
+      items.push(
+        locale === 'zh'
+          ? '正在等待最新显存与 CU 体检结果，请稍候片刻'
+          : 'Waiting for up-to-date VRAM & CU preflight check'
+      );
+    }
     if (blockedAccelerators.has(accelerator)) {
       items.push(
         locale === 'zh'
@@ -2064,6 +2072,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     selectedRecipe,
     currentInput.artifactId,
     uploadingFile,
+    estimating,
+    estimateStale,
     blockedAccelerators,
     accelerator,
     budgetExceeded,

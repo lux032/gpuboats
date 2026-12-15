@@ -142,6 +142,8 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   const [createdWhSecret, setCreatedWhSecret] = useState<string | null>(null);
   const [creatingWh, setCreatingWh] = useState(false);
   const [testingWhId, setTestingWhId] = useState<string | null>(null);
+  const [revokingKeyIds, setRevokingKeyIds] = useState<Set<string>>(() => new Set());
+  const [deletingWhIds, setDeletingWhIds] = useState<Set<string>>(() => new Set());
 
   const keysQ = useQuery({
     queryKey: ['api-keys', sessionKey],
@@ -186,8 +188,12 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
 
   const pickScenario = (chosen: 'api' | 'mcp' | 'webhook') => {
     if (chosen === 'webhook') {
+      setCreatedKeyPlaintext(null);
       setActiveTab('webhooks');
       return;
+    }
+    if (chosen !== scenario) {
+      setCreatedKeyPlaintext(null);
     }
     setScenario(chosen);
     setCustomScopesOpen(false);
@@ -1066,7 +1072,13 @@ console.log(data);`;
                           variant="ghost"
                           size="sm"
                           className="text-danger"
+                          disabled={revokingKeyIds.has(k.id)}
                           onClick={async () => {
+                            setRevokingKeyIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(k.id);
+                              return next;
+                            });
                             try {
                               await client.revokeApiKey(k.id);
                               onNotify(
@@ -1079,6 +1091,12 @@ console.log(data);`;
                                 'danger',
                                 err instanceof Error ? err.message : String(err)
                               );
+                            } finally {
+                              setRevokingKeyIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(k.id);
+                                return next;
+                              });
                             }
                           }}
                         >
@@ -1345,7 +1363,13 @@ console.log(data);`;
                             <Button
                               variant="ghost"
                               size="sm"
+                              disabled={deletingWhIds.has(wh.id)}
                               onClick={async () => {
+                                setDeletingWhIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(wh.id);
+                                  return next;
+                                });
                                 try {
                                   await client.deleteWebhook(wh.id);
                                   onNotify('ok', `Deleted webhook ${wh.name}`);
@@ -1355,6 +1379,12 @@ console.log(data);`;
                                     'danger',
                                     err instanceof Error ? err.message : String(err)
                                   );
+                                } finally {
+                                  setDeletingWhIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.delete(wh.id);
+                                    return next;
+                                  });
                                 }
                               }}
                             >

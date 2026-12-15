@@ -430,8 +430,8 @@ export const App: React.FC = () => {
   const hasAdminScope = authScopes.includes('admin');
   const canWriteJobs = hasAdminScope || authScopes.includes('jobs:write');
   // Members can stop their OWN job-associated runtimes (backend enforces ownership — P2-06)
-  const canStopVisibleRuntime =
-    canWriteJobs || authScopes.includes('templates:run') || Boolean(authUser);
+  const canStopVisibleRuntime = canWriteJobs || authScopes.includes('templates:run');
+  const a2uiDispatchRef = useRef<{ sig: string; key: string } | null>(null);
   const enabled = authPhase === 'authenticated' && Boolean(authUser);
 
   // Proactively wipe any legacy browser API key and un-namespaced draft left from older builds
@@ -864,14 +864,24 @@ export const App: React.FC = () => {
               ? chosenAcc
               : (matchedTpl.recommended_accelerators[0] ?? Object.keys(matchedTpl.estimated_cu_per_hour)[0])
             : chosenAcc;
+        const rawMaxCu = Number(ev.dataModel.maxCu);
+        const safeMaxCu = Number.isFinite(rawMaxCu) && rawMaxCu > 0 ? rawMaxCu : 1.0;
+        const dispatchSig = JSON.stringify([primaryAcc, tplName, validAcc, safeMaxCu, params]);
+        if (a2uiDispatchRef.current?.sig !== dispatchSig) {
+          a2uiDispatchRef.current = {
+            sig: dispatchSig,
+            key: `ui-${crypto.randomUUID().slice(0, 12)}`,
+          };
+        }
         const created = await client.runTemplate(tplName, {
           account_id: primaryAcc,
-          idempotency_key: `ui-${Date.now()}`,
+          idempotency_key: a2uiDispatchRef.current.key,
           accelerator: validAcc,
           params,
           timeout_seconds: 180,
-          max_cu_budget: Number(ev.dataModel.maxCu ?? 1.0),
+          max_cu_budget: safeMaxCu,
         });
+        a2uiDispatchRef.current = null;
         notify('ok', `Job ${created.id.slice(0, 8)} queued`);
         setSelectedJobId(created.id);
         await refreshAll();

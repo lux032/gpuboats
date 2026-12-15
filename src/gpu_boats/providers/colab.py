@@ -11,8 +11,13 @@ import secrets
 import shutil
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
+
 from gpu_boats.providers._exec import run_sanitized_subprocess
-from gpu_boats.providers._ssh_transport import enforce_local_file_max_bytes
+from gpu_boats.providers._ssh_transport import (
+    enforce_local_file_max_bytes,
+    parse_remote_byte_size,
+)
 from gpu_boats.providers.base import (
     ExecResult,
     PreCreateValidationError,
@@ -31,6 +36,7 @@ from gpu_boats.security import CredentialVault, LogSanitizer
 
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SAFE_SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SAFE_REMOTE_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,255}$")
 _COLAB_ALLOWED_ACCELERATORS = frozenset(
     {"CPU", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"}
 )
@@ -47,13 +53,39 @@ _BLOCKED_EXEC_ENV_KEYS = frozenset(
 )
 
 
+def _validate_colab_remote_path(remote_path: str) -> str:
+    cleaned = remote_path.strip()
+    if not cleaned or "\x00" in cleaned or cleaned.startswith("-"):
+        raise ValueError(f"Invalid Colab remote path: {remote_path!r}")
+    is_abs = cleaned.startswith("/")
+    rel = cleaned.lstrip("/")
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise ValueError(f"Invalid Colab remote path: {remote_path!r}")
+    if any(not _SAFE_REMOTE_SEG_RE.match(p) or p.startswith("-") for p in parts):
+        raise ValueError(f"Unsafe characters in Colab remote path: {remote_path!r}")
+    return f"/{'/'.join(parts)}" if is_abs else "/".join(parts)
+
+
+def _write_ephemeral_colab_script(run_root: Path, prefix: str, source: str) -> Path:
+    run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(run_root, 0o700)
+    tmp_path = run_root / f"{prefix}-{secrets.token_hex(8)}.py"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(source)
+    except Exception:
+        _wipe_colab_wrapper(tmp_path)
+        raise
+    return tmp_path
+
+
 def _write_colab_env_wrapper(
     run_root: Path, local_script: Path, clean_env: dict[str, str]
 ) -> Path:
     orig_src = local_script.read_text(encoding="utf-8")
-    run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(run_root, 0o700)
-    tmp_wrapper = run_root / f"colab-exec-{secrets.token_hex(8)}.py"
     env_json = json.dumps(clean_env, ensure_ascii=False)
     wrapper_src = (
         "import json as _gb_json, os as _gb_os\n"
@@ -63,10 +95,18 @@ def _write_colab_env_wrapper(
         f"exec(compile(_gb_src, {local_script.name!r}, 'exec'), "
         f"{{'__name__': '__main__', '__file__': {local_script.name!r}}})\n"
     )
-    fd = os.open(tmp_wrapper, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fp:
-        fp.write(wrapper_src)
-    return tmp_wrapper
+    return _write_ephemeral_colab_script(run_root, "colab-exec", wrapper_src)
+
+
+def _write_colab_stat_probe(run_root: Path, remote_path: str) -> Path:
+    probe_src = (
+        "import os, sys\n"
+        f"_p = {remote_path!r}\n"
+        "if not os.path.isfile(_p):\n"
+        "    sys.exit(2)\n"
+        "print(os.path.getsize(_p), flush=True)\n"
+    )
+    return _write_ephemeral_colab_script(run_root, "colab-stat", probe_src)
 
 
 def _wipe_colab_wrapper(tmp_wrapper: Path) -> None:
@@ -177,9 +217,14 @@ class ColabProvider:
         elif acc in ("V5E1", "V6E1"):
             args.extend(["--tpu", acc])
 
-        res = await self._run_cli(
-            account_id, args, job_id=job_id, cmd_timeout=180.0, cancel_event=cancel_event
-        )
+        try:
+            res = await self._run_cli(
+                account_id, args, job_id=job_id, cmd_timeout=180.0, cancel_event=cancel_event
+            )
+        except (FileNotFoundError, PermissionError, InvalidTag) as exc:
+            raise PreCreateValidationError(
+                f"Colab CLI or vault unavailable before runtime creation: {exc}"
+            ) from exc
         if res.cancelled:
             raise ColabProviderError("create_runtime cancelled")
         if res.returncode != 0:
@@ -207,9 +252,10 @@ class ColabProvider:
         *,
         job_id: str,
     ) -> ExecResult:
+        safe_remote = _validate_colab_remote_path(remote_path)
         return await self._run_cli(
             account_id,
-            ["upload", "--session", session_name, str(local_path), remote_path],
+            ["upload", "--session", session_name, str(local_path), safe_remote],
             job_id=job_id,
             cmd_timeout=120.0,
         )
@@ -278,10 +324,69 @@ class ColabProvider:
         job_id: str,
         max_bytes: int | None = None,
     ) -> ExecResult:
-        local_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_remote = _validate_colab_remote_path(remote_path)
+        if max_bytes is not None:
+            if max_bytes < 0:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=f"ARTIFACT_TOO_LARGE: invalid negative max_bytes={max_bytes}",
+                )
+            probe_path: Path | None = None
+            try:
+                probe_path = await asyncio.to_thread(
+                    _write_colab_stat_probe, self.vault.run_root, safe_remote
+                )
+                sz_res = await self._run_cli(
+                    account_id,
+                    [
+                        "exec",
+                        "--session",
+                        session_name,
+                        "--file",
+                        str(probe_path),
+                        "--timeout",
+                        "30.0",
+                    ],
+                    job_id=job_id,
+                    cmd_timeout=45.0,
+                )
+            finally:
+                if probe_path is not None:
+                    await asyncio.to_thread(_wipe_colab_wrapper, probe_path)
+            if sz_res.returncode != 0:
+                return ExecResult(
+                    returncode=sz_res.returncode,
+                    stdout="",
+                    stderr=(
+                        "ARTIFACT_SIZE_CHECK_FAILED: unable to verify remote Colab file size "
+                        f"before download: {sz_res.stderr[:240]}"
+                    ),
+                )
+            remote_size = parse_remote_byte_size(sz_res.stdout)
+            if remote_size is None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        "ARTIFACT_SIZE_CHECK_FAILED: unparseable remote Colab file size "
+                        "before download"
+                    ),
+                )
+            if remote_size > max_bytes:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: remote file ({remote_size} bytes) "
+                        f"exceeds max_bytes={max_bytes}"
+                    ),
+                )
+
+        local_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         res = await self._run_cli(
             account_id,
-            ["download", "--session", session_name, remote_path, str(local_path)],
+            ["download", "--session", session_name, safe_remote, str(local_path)],
             job_id=job_id,
             cmd_timeout=120.0,
         )

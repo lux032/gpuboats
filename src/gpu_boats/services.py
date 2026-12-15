@@ -2320,7 +2320,7 @@ class ControlPlaneServices:
             q=query,
             owner_user_id=owner_filter,
         )
-        return [self._redact_job(j) for j in jobs], total
+        return [self._redact_job(j, strip_script=True) for j in jobs], total
 
     async def cancel_job(
         self, job_id: str, *, principal: AuthPrincipal | None = None

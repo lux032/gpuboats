@@ -347,9 +347,14 @@ class SSHProvider:
             raise PreCreateValidationError(str(exc)) from exc
         session_dir = f"{cfg.remote_root}/{safe_session}"
         cmd = f"mkdir -p {shlex.quote(session_dir)}"
-        res = await self._run_ssh(
-            account_id, cmd, job_id=job_id, timeout_seconds=60, cancel_event=cancel_event
-        )
+        try:
+            res = await self._run_ssh(
+                account_id, cmd, job_id=job_id, timeout_seconds=60, cancel_event=cancel_event
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise PreCreateValidationError(
+                f"SSH binary unavailable before runtime creation: {exc}"
+            ) from exc
         if res.returncode != 0:
             raise RuntimeError(f"SSH create_runtime failed: {res.stderr.strip()}")
         return f"ssh:{cfg.host}:{safe_session}"

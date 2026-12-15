@@ -234,8 +234,13 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
               placeholder={placeholder}
               onChange={(e) => {
                 if (fieldType === 'number') {
-                  const num = Number(e.target.value);
-                  onDataChange(bindKey, Number.isNaN(num) ? '' : num);
+                  const rawVal = e.target.value.trim();
+                  if (rawVal === '') {
+                    onDataChange(bindKey, '');
+                  } else {
+                    const num = Number(rawVal);
+                    onDataChange(bindKey, Number.isFinite(num) ? num : '');
+                  }
                 } else {
                   onDataChange(bindKey, e.target.value);
                 }

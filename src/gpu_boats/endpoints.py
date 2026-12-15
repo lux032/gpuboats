@@ -17,6 +17,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ValidationError
+
 from gpu_boats.config import Settings
 from gpu_boats.estimator import get_cu_rate_per_hour
 from gpu_boats.models import (
@@ -342,8 +344,9 @@ class EndpointManager:
         self._inflight_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
-    async def shutdown(self) -> None:
-        """Cancel and drain ALL background, in-flight, and newly spawned cleanup tasks (P2-06)."""
+    async def shutdown(self, *, timeout_seconds: float = 30.0) -> None:
+        """Cancel and drain ALL background, in-flight, and cleanup tasks within a bounded cap."""
+        deadline = time.monotonic() + max(1.0, timeout_seconds)
         for _ in range(10):
             bg_tasks = [t for t in list(self._bg_tasks) if not t.done()]
             inflight_tasks = [
@@ -357,7 +360,32 @@ class EndpointManager:
                 break
             for task in [*bg_tasks, *inflight_tasks]:
                 task.cancel()
-            await asyncio.gather(*bg_tasks, *inflight_tasks, *cleanup_tasks, return_exceptions=True)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                for task in cleanup_tasks:
+                    task.cancel()
+                logger.warning(
+                    "EndpointManager shutdown timed out after %.1fs with %d pending task(s)",
+                    timeout_seconds,
+                    len(bg_tasks) + len(inflight_tasks) + len(cleanup_tasks),
+                )
+                break
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *bg_tasks, *inflight_tasks, *cleanup_tasks, return_exceptions=True
+                    ),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                for task in [*bg_tasks, *inflight_tasks, *cleanup_tasks]:
+                    if not task.done():
+                        task.cancel()
+                logger.warning(
+                    "EndpointManager shutdown exceeded %.1fs deadline; cancelled remaining tasks",
+                    timeout_seconds,
+                )
+                break
         self._bg_tasks.clear()
         self._drain_tasks.clear()
         self._inflight_tasks.clear()
@@ -1083,11 +1111,30 @@ class EndpointManager:
             self._emit_state_change(updated)
             return updated
 
+    @asynccontextmanager
+    async def _bounded_lock_for(
+        self, endpoint_id: str, *, timeout_seconds: float = 30.0
+    ) -> AsyncGenerator[None]:
+        lock = self._lock_for(endpoint_id)
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                await lock.acquire()
+        except TimeoutError as exc:
+            raise EndpointError(
+                "ENDPOINT_BUSY",
+                f"Endpoint '{endpoint_id}' is busy (e.g. cold-starting); retry shortly",
+                status_code=409,
+            ) from exc
+        try:
+            yield
+        finally:
+            lock.release()
+
     async def sleep(self, endpoint_id: str) -> ModelEndpointRecord:
         """Fail-closed stop of remote runtime; only marks sleeping once release is confirmed."""
         orig_epoch: int | None = None
         orig_rt_id: str | None = None
-        async with self._lock_for(endpoint_id):
+        async with self._bounded_lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
                 raise EndpointError(
@@ -1098,7 +1145,12 @@ class EndpointManager:
             orig_epoch = ep.lease_epoch
             orig_rt_id = ep.provider_runtime_id
             if ep.state == "warm":
-                draining_ep = await self.storage.update_endpoint_state(ep.id, state="draining")
+                draining_ep = await self.storage.update_endpoint_state(
+                    ep.id,
+                    state="draining",
+                    expected_state="warm",
+                    expected_epoch=orig_epoch,
+                )
                 self._emit_state_change(draining_ep)
             # Always arm hard-bounded drain owner so caller timeout/disconnect NEVER strands
             # the endpoint in 'draining' forever (R-09 P1-A, G-07).
@@ -1107,7 +1159,7 @@ class EndpointManager:
             )
         # Wait for in-flight requests OUTSIDE _lock_for so concurrent invokes fail fast (503)
         await self._wait_inflight_drain(endpoint_id, max_wait_seconds=self._max_drain_seconds)
-        async with self._lock_for(endpoint_id):
+        async with self._bounded_lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
                 raise EndpointError(
@@ -1125,7 +1177,7 @@ class EndpointManager:
         needs_drain = False
         orig_epoch: int | None = None
         orig_rt_id: str | None = None
-        async with self._lock_for(endpoint_id):
+        async with self._bounded_lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
                 raise EndpointError(
@@ -1137,7 +1189,10 @@ class EndpointManager:
                 needs_drain = True
                 if ep.state == "warm":
                     draining_ep = await self.storage.update_endpoint_state(
-                        ep.id, state="draining"
+                        ep.id,
+                        state="draining",
+                        expected_state="warm",
+                        expected_epoch=orig_epoch,
                     )
                     self._emit_state_change(draining_ep)
                 self._schedule_drain_sleep(
@@ -1145,7 +1200,8 @@ class EndpointManager:
                 )
         if needs_drain:
             await self._wait_inflight_drain(endpoint_id, max_wait_seconds=self._max_drain_seconds)
-        async with self._lock_for(endpoint_id):
+        lock_obj = self._lock_for(endpoint_id)
+        async with self._bounded_lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
                 raise EndpointError(
@@ -1186,54 +1242,44 @@ class EndpointManager:
             self._worker_tokens.pop(endpoint_id, None)
             self._inflight.pop(endpoint_id, None)
             self._inflight_zero.pop(endpoint_id, None)
+        if self._locks.get(endpoint_id) is lock_obj and not lock_obj.locked():
+            self._locks.pop(endpoint_id, None)
 
     async def _record_worker_failure(self, ep: ModelEndpointRecord, err_code: str) -> None:
-        """Increment endpoint health_failures; trip circuit breaker to draining at threshold."""
-        latest = await self.storage.get_endpoint(ep.id)
-        if latest is None or latest.state != "warm" or latest.lease_epoch != ep.lease_epoch:
-            return
-        next_failures = latest.health_failures + 1
-        ts = now_ms()
-        if next_failures >= _MAX_HEALTH_FAILURES:
-            draining = await self.storage.update_endpoint_state(
-                ep.id,
-                state="draining",
-                health_failures=next_failures,
-                last_health_at=ts,
-                last_error=(
-                    f"CIRCUIT_BREAKER_TRIPPED: {next_failures} consecutive worker failures "
-                    f"({err_code}); draining runtime to 0 CU"
-                )[:500],
-            )
-            self._emit_state_change(draining)
+        """Atomically increment health_failures under CAS; trip circuit breaker at threshold."""
+        updated, tripped = await self.storage.atomic_record_endpoint_worker_failure(
+            ep.id,
+            expected_epoch=ep.lease_epoch,
+            threshold=_MAX_HEALTH_FAILURES,
+            err_code=err_code,
+        )
+        if tripped and updated is not None:
+            self._emit_state_change(updated)
             self._schedule_drain_sleep(
                 ep.id,
-                expected_epoch=latest.lease_epoch,
-                expected_rt_id=latest.provider_runtime_id,
-            )
-        else:
-            await self.storage.update_endpoint_state(
-                ep.id,
-                state="warm",
-                health_failures=next_failures,
-                last_health_at=ts,
-                last_error=f"WORKER_FAILURE ({err_code}, {next_failures}/{_MAX_HEALTH_FAILURES})",
+                expected_epoch=updated.lease_epoch,
+                expected_rt_id=updated.provider_runtime_id,
             )
 
     async def _record_worker_success(self, ep: ModelEndpointRecord) -> None:
-        latest = await self.storage.get_endpoint(ep.id)
-        if (
-            latest is not None
-            and latest.state == "warm"
-            and latest.lease_epoch == ep.lease_epoch
-            and latest.health_failures > 0
-        ):
-            await self.storage.update_endpoint_state(
-                ep.id,
-                state="warm",
-                health_failures=0,
-                last_health_at=now_ms(),
-            )
+        await self.storage.atomic_reset_endpoint_worker_failures(
+            ep.id, expected_epoch=ep.lease_epoch
+        )
+
+    async def _validate_remote_response[T: BaseModel](
+        self, ep: ModelEndpointRecord, model_cls: type[T], raw: dict[str, Any]
+    ) -> T:
+        try:
+            validated = model_cls.model_validate(raw)
+        except ValidationError as exc:
+            await self._record_worker_failure(ep, "ENDPOINT_INVALID_RESPONSE")
+            raise EndpointError(
+                "ENDPOINT_INVALID_RESPONSE",
+                "Remote runtime returned malformed response schema",
+                status_code=502,
+            ) from exc
+        await self._record_worker_success(ep)
+        return validated
 
     async def _invoke_remote_json(
         self,
@@ -1344,8 +1390,18 @@ class EndpointManager:
                         f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
                         status_code=502,
                     )
-                parsed = dict(json.loads(local_resp.read_text(encoding="utf-8")))
-                await self._record_worker_success(ep)
+                try:
+                    raw_obj = json.loads(local_resp.read_text(encoding="utf-8"))
+                    if not isinstance(raw_obj, dict):
+                        raise TypeError("Remote worker JSON root must be an object")
+                    parsed = dict(raw_obj)
+                except (ValueError, TypeError, OSError) as exc:
+                    await self._record_worker_failure(ep, "ENDPOINT_INVALID_RESPONSE")
+                    raise EndpointError(
+                        "ENDPOINT_INVALID_RESPONSE",
+                        "Remote runtime returned invalid JSON response",
+                        status_code=502,
+                    ) from exc
                 return parsed
             finally:
                 # Track remote JSON cleanup with its OWN self-contained temp directory so outer
@@ -1674,7 +1730,7 @@ class EndpointManager:
             raw = await self._invoke_remote_json(
                 ep, "/embeddings", {"input": texts, "normalize": req.normalize}
             )
-            return EndpointEmbeddingsResponse.model_validate(raw)
+            return await self._validate_remote_response(ep, EndpointEmbeddingsResponse, raw)
 
     async def invoke_rerank(
         self, endpoint_id: str, req: EndpointRerankRequest
@@ -1712,7 +1768,7 @@ class EndpointManager:
                     "return_documents": req.return_documents,
                 },
             )
-            return EndpointRerankResponse.model_validate(raw)
+            return await self._validate_remote_response(ep, EndpointRerankResponse, raw)
 
     async def invoke_chat(
         self, endpoint_id: str, req: EndpointChatRequest
@@ -1753,7 +1809,7 @@ class EndpointManager:
                     "temperature": req.temperature,
                 },
             )
-            return EndpointChatResponse.model_validate(raw)
+            return await self._validate_remote_response(ep, EndpointChatResponse, raw)
 
     async def reap_stale_endpoints(
         self, *, now: int | None = None, include_warming: bool = False

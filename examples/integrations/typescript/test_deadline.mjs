@@ -181,3 +181,47 @@ await withServer(
     console.log(`[PASS] TS SDK maxRetryMs=0 timeoutMs bounded in ${dt.toFixed(1)}ms`);
   }
 );
+
+// 7. maxResponseBytes rejects oversized Content-Length before reading body (Pi P2-12)
+await withServer(
+  (_req, res) => {
+    const payload = JSON.stringify({ data: [{ index: 0, embedding: new Array(200).fill(1) }] });
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(payload)),
+    });
+    res.end(payload);
+  },
+  async (baseUrl) => {
+    const client = new GpuBoatsClient(baseUrl, 'gb_test', {
+      maxRetryMs: 0,
+      maxResponseBytes: 128,
+    });
+    await assert.rejects(
+      () => client.embeddings('ep-1', ['hi']),
+      /maxResponseBytes/
+    );
+    console.log('[PASS] TS SDK rejected oversized Content-Length via maxResponseBytes');
+  }
+);
+
+// 8. maxResponseBytes rejects oversized chunked stream without Content-Length (Pi P2-12)
+await withServer(
+  (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.write('{"data":[{"index":0,"embedding":[');
+    res.write('1,'.repeat(200));
+    res.end('1]}]}');
+  },
+  async (baseUrl) => {
+    const client = new GpuBoatsClient(baseUrl, 'gb_test', {
+      maxRetryMs: 0,
+      maxResponseBytes: 128,
+    });
+    await assert.rejects(
+      () => client.embeddings('ep-1', ['hi']),
+      /maxResponseBytes/
+    );
+    console.log('[PASS] TS SDK rejected oversized chunked stream via maxResponseBytes');
+  }
+);

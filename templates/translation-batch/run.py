@@ -27,12 +27,16 @@ target_lang = os.environ.get("GPUBOATS_TARGET_LANG", "zh")
 quantization = os.environ.get("GPUBOATS_QUANTIZATION", "auto")
 max_tokens = int(os.environ.get("GPUBOATS_MAX_TOKENS", "1024"))
 
+pip_timeout = min(240, max(60, timeout_s // 2))
 t0 = time.time()
 try:
     import vllm  # noqa: F401
 except ImportError:
-    print("Installing vllm for high-throughput batch translation ...", flush=True)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm"])
+    print("Installing pinned vllm==0.8.5 for high-throughput batch translation ...", flush=True)
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", "-q", "vllm==0.8.5"],
+        timeout=pip_timeout,
+    )
 
 from vllm import LLM, SamplingParams
 

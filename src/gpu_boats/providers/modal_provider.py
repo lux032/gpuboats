@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import re
@@ -17,12 +16,14 @@ from typing import Any
 
 from gpu_boats.providers._exec import build_isolated_env, run_sanitized_subprocess
 from gpu_boats.providers._ssh_transport import (
+    enforce_local_file_max_bytes,
     map_remote_path,
     validate_python_bin,
     validate_remote_root,
     validate_session_name,
 )
 from gpu_boats.providers.base import (
+    CreateRolledBackError,
     ExecResult,
     PreCreateValidationError,
     ProviderCapabilities,
@@ -197,6 +198,7 @@ class ModalProvider:
         raise_on_timeout_or_cancel: bool = True,
         extra_secrets: list[str] | None = None,
         require_exec_params: bool = True,
+        allow_stream_error: bool = False,
     ) -> tuple[dict[str, Any], ExecResult]:
         cfg = self._load_config(account_id, require_exec_params=require_exec_params)
         all_secrets = [cfg.token_id, cfg.token_secret, *(extra_secrets or [])]
@@ -233,6 +235,8 @@ class ModalProvider:
                 f"Modal bridge invalid JSON response (rc={res.returncode}): {exc}; {clean_err}"
             ) from exc
         if res.returncode != 0 or not parsed.get("ok"):
+            if allow_stream_error and parsed.get("stream_error"):
+                return parsed, res
             err_msg = sanitizer.sanitize_line(
                 str(parsed.get("error") or res.stderr or f"rc={res.returncode}")
             )[:400]
@@ -357,29 +361,44 @@ class ModalProvider:
             raise PreCreateValidationError(str(exc)) from exc
         # Dynamic timeout respects cfg.max_timeout_seconds (up to 7500s+) instead of 3600s cap
         sandbox_timeout = max(cfg.max_timeout_seconds, cfg.idle_timeout_seconds + 300)
-        data, res = await self._call_bridge(
-            account_id,
-            {
-                "action": "create_runtime",
-                "app_name": cfg.app_name,
-                "environment": cfg.environment,
-                "default_image": cfg.default_image,
-                "gpu": MODAL_GPU_MAP[acc_upper],
-                "accelerator": acc_upper,
-                "timeout": sandbox_timeout,
-                "idle_timeout": cfg.idle_timeout_seconds,
-                "installation_id": self.installation_id,
-                "account_id": account_id,
-                "session_name": safe_session,
-            },
-            job_id=job_id,
-            timeout_seconds=180,
-            cancel_event=cancel_event,
-            raise_on_timeout_or_cancel=False,
-        )
+        try:
+            data, res = await self._call_bridge(
+                account_id,
+                {
+                    "action": "create_runtime",
+                    "app_name": cfg.app_name,
+                    "environment": cfg.environment,
+                    "default_image": cfg.default_image,
+                    "gpu": MODAL_GPU_MAP[acc_upper],
+                    "accelerator": acc_upper,
+                    "timeout": sandbox_timeout,
+                    "idle_timeout": cfg.idle_timeout_seconds,
+                    "installation_id": self.installation_id,
+                    "account_id": account_id,
+                    "session_name": safe_session,
+                },
+                job_id=job_id,
+                timeout_seconds=180,
+                cancel_event=cancel_event,
+                raise_on_timeout_or_cancel=False,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise PreCreateValidationError(
+                f"Modal Python interpreter unavailable before Sandbox creation: {exc}"
+            ) from exc
         if res.cancelled or res.timed_out:
-            await self._cleanup_by_session_name(account_id, safe_session, job_id=job_id)
+            rolled_back = False
+            try:
+                rolled_back = await asyncio.shield(
+                    self._cleanup_by_session_name(account_id, safe_session, job_id=job_id)
+                )
+            except BaseException:
+                rolled_back = False
             kind = "Cancelled" if res.cancelled else "Timed out"
+            if rolled_back:
+                raise CreateRolledBackError(
+                    f"{kind} during Modal Sandbox creation (remote rollback confirmed)"
+                )
             raise RuntimeError(f"{kind} during Modal Sandbox creation")
         sb_id = str(data.get("sandbox_id") or "").strip()
         if not sb_id:
@@ -389,12 +408,27 @@ class ModalProvider:
 
     async def _cleanup_by_session_name(
         self, account_id: str, safe_session: str, *, job_id: str
-    ) -> None:
-        with contextlib.suppress(Exception):
+    ) -> bool:
+        """Terminate any materialized sandbox for safe_session; return True only if confirmed."""
+        try:
             sessions = await self.list_sessions(account_id)
-            for s in sessions:
-                if s.local_name == safe_session:
-                    await self.stop_runtime(account_id, s.endpoint_id, job_id=job_id)
+        except Exception:
+            return False
+        matched = [s for s in sessions if s.local_name == safe_session]
+        if not matched:
+            return False
+        for s in matched:
+            try:
+                stop_res = await self.stop_runtime(account_id, s.endpoint_id, job_id=job_id)
+            except Exception:
+                return False
+            if stop_res.returncode != 0:
+                return False
+        try:
+            after = await self.list_sessions(account_id)
+        except Exception:
+            return False
+        return not any(s.local_name == safe_session for s in after)
 
     async def _resolve_sandbox_id(self, account_id: str, session_name: str) -> str:
         cached = self._session_sandbox_ids.get((account_id, session_name))
@@ -476,6 +510,7 @@ class ModalProvider:
                 cancel_event=cancel_event,
                 raise_on_timeout_or_cancel=False,
                 extra_secrets=env_secrets,
+                allow_stream_error=True,
             )
         except Exception as exc:
             return ExecResult(returncode=1, stdout="", stderr=str(exc)[:400])
@@ -548,6 +583,18 @@ class ModalProvider:
                 job_id=job_id,
                 timeout_seconds=180,
             )
+            oversized = await asyncio.to_thread(
+                enforce_local_file_max_bytes, local_path, effective_max
+            )
+            if oversized is not None:
+                return ExecResult(
+                    returncode=1,
+                    stdout="",
+                    stderr=(
+                        f"ARTIFACT_TOO_LARGE: downloaded file ({oversized} bytes) "
+                        f"exceeds max_bytes={effective_max}"
+                    ),
+                )
             return ExecResult(returncode=0, stdout=f"downloaded:{src}", stderr="")
         except Exception as exc:
             msg = str(exc)[:400]

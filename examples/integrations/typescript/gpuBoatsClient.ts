@@ -15,16 +15,19 @@ const RETRYABLE_503_CODES = new Set([
   'ENDPOINT_NOT_READY',
 ]);
 
+const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024; // 32 MiB cap (Pi P2-12)
+
 export class GpuBoatsClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly maxRetryMs: number;
   private readonly timeoutMs: number;
+  private readonly maxResponseBytes: number;
 
   constructor(
     baseUrl: string,
     apiKey: string,
-    opts: { maxRetryMs?: number; timeoutMs?: number } = {}
+    opts: { maxRetryMs?: number; timeoutMs?: number; maxResponseBytes?: number } = {}
   ) {
     const cleaned = baseUrl.replace(/\/+$/, '');
     const parsed = new URL(cleaned);
@@ -35,6 +38,53 @@ export class GpuBoatsClient {
     this.apiKey = apiKey;
     this.maxRetryMs = Math.max(0, opts.maxRetryMs ?? 180_000);
     this.timeoutMs = Math.max(1, opts.timeoutMs ?? 180_000);
+    this.maxResponseBytes = Math.max(1, Math.floor(opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES));
+  }
+
+  private async readBoundedText(resp: Response): Promise<string> {
+    const rawCl = resp.headers.get('content-length');
+    if (rawCl !== null) {
+      const cl = Number(rawCl.trim());
+      if (Number.isFinite(cl) && cl > this.maxResponseBytes) {
+        await resp.body?.cancel();
+        throw new Error(
+          `GPU.Boats response Content-Length (${cl}) exceeds maxResponseBytes (${this.maxResponseBytes})`
+        );
+      }
+    }
+    if (!resp.body) {
+      const text = await resp.text();
+      if (new TextEncoder().encode(text).byteLength > this.maxResponseBytes) {
+        throw new Error(
+          `GPU.Boats response exceeded maxResponseBytes (${this.maxResponseBytes})`
+        );
+      }
+      return text;
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    let out = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > this.maxResponseBytes) {
+            await reader.cancel('Response exceeded maxResponseBytes');
+            throw new Error(
+              `GPU.Boats response exceeded maxResponseBytes (${this.maxResponseBytes})`
+            );
+          }
+          out += decoder.decode(value, { stream: true });
+        }
+      }
+      out += decoder.decode();
+      return out;
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   private async postJson<T>(path: string, body: unknown): Promise<T> {
@@ -59,7 +109,7 @@ export class GpuBoatsClient {
         signal: AbortSignal.timeout(reqTimeoutMs),
       });
       if (resp.status === 503) {
-        const errText = await resp.text();
+        const errText = await this.readBoundedText(resp);
         let errCode = '';
         try {
           const parsed = JSON.parse(errText) as { error_code?: unknown };
@@ -85,10 +135,10 @@ export class GpuBoatsClient {
         throw new Error(`GPU.Boats HTTP 503: ${errText}`);
       }
       if (!resp.ok) {
-        const text = await resp.text();
+        const text = await this.readBoundedText(resp);
         throw new Error(`GPU.Boats HTTP ${resp.status}: ${text}`);
       }
-      return (await resp.json()) as T;
+      return JSON.parse(await this.readBoundedText(resp)) as T;
     }
   }
 

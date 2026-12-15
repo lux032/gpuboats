@@ -354,7 +354,7 @@ export const AltchaWidget: React.FC<AltchaWidgetProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => void startSolve()}
+            onClick={() => void startSolve(true)}
             aria-label={locale === 'zh' ? '刷新安全挑战' : 'Refresh challenge'}
             title={locale === 'zh' ? '刷新安全挑战' : 'Refresh challenge'}
             className="rounded-lg p-1 text-muted hover:bg-surface hover:text-ink transition-colors cursor-pointer"

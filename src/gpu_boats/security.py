@@ -382,7 +382,9 @@ class CredentialVault:
             self._secure_rmtree(run_dir)
 
     @asynccontextmanager
-    async def isolated_env(self, account_id: str) -> AsyncGenerator[tuple[Path, dict[str, str]]]:
+    async def isolated_env(
+        self, account_id: str, *, lock_timeout_seconds: float = 60.0
+    ) -> AsyncGenerator[tuple[Path, dict[str, str]]]:
         """Serialize per-account CLI calls; materialize keyring in tmpfs and re-encrypt on exit."""
         async with self._get_account_lock(account_id):
             self.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -392,12 +394,18 @@ class CredentialVault:
             lock_fp = self._account_lock_file(account_id).open("a+", encoding="utf-8")
             acquired = False
             try:
+                lock_deadline = time.monotonic() + max(0.1, lock_timeout_seconds)
                 while True:
                     try:
                         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                         acquired = True
                         break
                     except BlockingIOError:
+                        if time.monotonic() >= lock_deadline:
+                            raise TimeoutError(
+                                f"Timed out after {lock_timeout_seconds:.1f}s waiting for "
+                                f"account vault lock '{account_id}'"
+                            ) from None
                         await asyncio.sleep(0.02)
 
                 safe_acc = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)

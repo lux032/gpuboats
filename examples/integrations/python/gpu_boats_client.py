@@ -5,11 +5,14 @@ Drop this single file into any Python project (requires only `httpx` or standard
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
+import io
 import json
 import math
 import time
+import warnings
 from typing import Any
 from urllib import error as urlerror
 from urllib import parse as urlparse
@@ -18,6 +21,8 @@ from urllib import request
 _RETRYABLE_503_CODES = frozenset(
     {"ENDPOINT_WARMING", "ENDPOINT_DRAINING", "ENDPOINT_NOT_READY"}
 )
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB hard response cap (Pi P2-12)
 
 
 class _NoRedirectHandler(request.HTTPRedirectHandler):
@@ -42,6 +47,16 @@ class _NoRedirectHandler(request.HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER = request.build_opener(_NoRedirectHandler)
+
+
+def _enforce_no_redirect_opener(opener: Any) -> Any:
+    """Strip any HTTPRedirectHandler from injected OpenerDirector and pin _NoRedirectHandler."""
+    if isinstance(opener, request.OpenerDirector):
+        safe_handlers = [
+            h for h in opener.handlers if not isinstance(h, request.HTTPRedirectHandler)
+        ]
+        return request.build_opener(*safe_handlers, _NoRedirectHandler())
+    return opener
 
 
 def _extract_raw_socket(obj: Any) -> Any:
@@ -71,16 +86,28 @@ class GpuBoatsClient:
         *,
         timeout: float = 180.0,
         max_retry_seconds: float = 180.0,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         opener: Any | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         parsed = urlparse.urlparse(self.base_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"base_url must use http:// or https:// (got {base_url!r})")
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme == "http" and host not in _LOOPBACK_HOSTS:
+            warnings.warn(
+                f"GpuBoatsClient configured with plaintext http:// for non-loopback host "
+                f"'{host}'; use https:// in production to protect Bearer API keys.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.api_key = api_key
         self.timeout = timeout
         self.max_retry_seconds = max(0.0, max_retry_seconds)
-        self._opener = opener if opener is not None else _NO_REDIRECT_OPENER
+        self.max_response_bytes = max(1, int(max_response_bytes))
+        self._opener = (
+            _enforce_no_redirect_opener(opener) if opener is not None else _NO_REDIRECT_OPENER
+        )
 
     def __enter__(self) -> GpuBoatsClient:
         return self
@@ -98,15 +125,33 @@ class GpuBoatsClient:
 
     @staticmethod
     def _read_body_with_deadline(
-        resp: Any, deadline: float | None, *, per_read_timeout: float = 180.0
+        resp: Any,
+        deadline: float | None,
+        *,
+        per_read_timeout: float = 180.0,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
     ) -> bytes:
-        """Read full response body while strictly enforcing a monotonic wall-clock deadline.
+        """Read full response body enforcing monotonic wall-clock deadline and byte cap.
 
         Uses single-recv `read1()` whenever available and caps socket timeout to
-        `min(per_read_timeout, remaining)` so a slow trickling server can NEVER bypass
-        total deadline or amplify per-call socket timeout (P2-05, F-14, Pi P2-1).
+        `min(per_read_timeout, remaining)` so a slow trickling or oversized server can NEVER
+        bypass total deadline or exhaust client memory (P2-05, F-14, Pi P2-1/P2-12).
         """
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_cl = headers.get("Content-Length")
+            if raw_cl is not None:
+                try:
+                    if int(str(raw_cl).strip()) > max_response_bytes:
+                        raise ValueError(
+                            f"GPU.Boats response Content-Length exceeds max_response_bytes "
+                            f"({max_response_bytes})"
+                        )
+                except ValueError as exc:
+                    if "max_response_bytes" in str(exc):
+                        raise
         chunks: list[bytes] = []
+        total_bytes = 0
         raw_sock = _extract_raw_socket(resp)
         read1 = getattr(resp, "read1", None)
         while True:
@@ -115,7 +160,16 @@ class GpuBoatsClient:
                 if rem <= 0:
                     raise TimeoutError("GPU.Boats response read exceeded total deadline")
                 if raw_sock is not None and hasattr(raw_sock, "settimeout"):
-                    raw_sock.settimeout(min(per_read_timeout, rem))
+                    sock_closed = bool(getattr(raw_sock, "_closed", False))
+                    if not sock_closed and hasattr(raw_sock, "fileno"):
+                        try:
+                            if raw_sock.fileno() < 0:
+                                sock_closed = True
+                        except OSError:
+                            sock_closed = True
+                    if not sock_closed:
+                        with contextlib.suppress(OSError):
+                            raw_sock.settimeout(min(per_read_timeout, rem))
             try:
                 if callable(read1):
                     chunk = read1(65_536)
@@ -125,6 +179,12 @@ class GpuBoatsClient:
                     except TypeError:
                         chunk = resp.read()
                         if chunk:
+                            total_bytes += len(chunk)
+                            if total_bytes > max_response_bytes:
+                                raise ValueError(
+                                    f"GPU.Boats response exceeded max_response_bytes "
+                                    f"({max_response_bytes})"
+                                ) from None
                             chunks.append(chunk)
                         if deadline is not None and time.monotonic() > deadline:
                             raise TimeoutError(
@@ -139,6 +199,11 @@ class GpuBoatsClient:
                 raise
             if not chunk:
                 break
+            total_bytes += len(chunk)
+            if total_bytes > max_response_bytes:
+                raise ValueError(
+                    f"GPU.Boats response exceeded max_response_bytes ({max_response_bytes})"
+                )
             chunks.append(chunk)
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError("GPU.Boats response read exceeded total deadline")
@@ -167,17 +232,24 @@ class GpuBoatsClient:
             try:
                 with self._open(req, timeout=req_timeout) as resp:
                     raw = self._read_body_with_deadline(
-                        resp, deadline, per_read_timeout=self.timeout
+                        resp,
+                        deadline,
+                        per_read_timeout=self.timeout,
+                        max_response_bytes=self.max_response_bytes,
                     )
                     return dict(json.loads(raw.decode("utf-8")))
             except urlerror.HTTPError as exc:
                 if exc.code != 503:
                     raise
                 err_code = ""
+                raw_body = b""
                 try:
                     raw_body = (
                         self._read_body_with_deadline(
-                            exc, deadline, per_read_timeout=self.timeout
+                            exc,
+                            deadline,
+                            per_read_timeout=self.timeout,
+                            max_response_bytes=self.max_response_bytes,
                         )
                         if exc.fp is not None
                         else b""
@@ -186,16 +258,26 @@ class GpuBoatsClient:
                     if isinstance(parsed_err, dict):
                         err_code = str(parsed_err.get("error_code") or "")
                 except TimeoutError:
+                    exc.close()
                     raise
                 except Exception:
                     err_code = ""
+                finally:
+                    # Always close underlying HTTP socket immediately to prevent leaks (Pi P2-12)
+                    with contextlib.suppress(Exception):
+                        exc.close()
+
+                replay_err = urlerror.HTTPError(
+                    exc.url, exc.code, exc.msg, exc.hdrs, io.BytesIO(raw_body)
+                )
+
                 if err_code not in _RETRYABLE_503_CODES:
-                    raise
+                    raise replay_err from exc
                 if not has_budget:
-                    raise
+                    raise replay_err from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise
+                    raise replay_err from exc
                 raw_retry = exc.headers.get("Retry-After") if exc.headers else None
                 try:
                     wait_s = float(raw_retry) if raw_retry is not None else 5.0
@@ -205,10 +287,10 @@ class GpuBoatsClient:
                     wait_s = 5.0
                 sleep_s = min(max(1.0, wait_s), remaining)
                 if sleep_s <= 0:
-                    raise
+                    raise replay_err from exc
                 time.sleep(sleep_s)
                 if time.monotonic() >= deadline:
-                    raise
+                    raise replay_err from exc
 
     def embeddings(
         self,

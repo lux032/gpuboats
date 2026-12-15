@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import re
 import secrets
@@ -28,6 +27,7 @@ from gpu_boats.providers._ssh_transport import (
     validate_session_name,
 )
 from gpu_boats.providers.base import (
+    CreateRolledBackError,
     ExecResult,
     PreCreateValidationError,
     ProviderCapabilities,
@@ -390,21 +390,39 @@ class CompShareProvider:
         if cfg.max_price is not None:
             args.extend(["--max-price", str(cfg.max_price)])
 
-        res = await self._run_cli(
-            account_id,
-            args,
-            job_id=job_id,
-            timeout_seconds=self.ready_timeout_seconds + 30,
-            cancel_event=cancel_event,
-            capture_raw_stdout=True,
-        )
-        if res.cancelled:
-            await self._cleanup_by_session_name(account_id, safe_session, job_id=job_id)
-            raise RuntimeError("Cancelled during CompShare instance creation")
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"CompShare instance create failed (rc={res.returncode}): {res.stderr[:300]}"
+        try:
+            res = await self._run_cli(
+                account_id,
+                args,
+                job_id=job_id,
+                timeout_seconds=self.ready_timeout_seconds + 30,
+                cancel_event=cancel_event,
+                capture_raw_stdout=True,
             )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise PreCreateValidationError(
+                f"CompShare CLI unavailable before instance creation: {exc}"
+            ) from exc
+        if res.cancelled or res.timed_out or res.returncode != 0:
+            rolled_back = False
+            try:
+                rolled_back = await asyncio.shield(
+                    self._cleanup_by_session_name(account_id, safe_session, job_id=job_id)
+                )
+            except BaseException:
+                rolled_back = False
+            if res.cancelled:
+                detail = "Cancelled during CompShare instance creation"
+            elif res.timed_out:
+                detail = f"Timed out after {self.ready_timeout_seconds}s during CompShare creation"
+            else:
+                detail = (
+                    f"CompShare instance create failed (rc={res.returncode}): "
+                    f"{res.stderr[:300]}"
+                )
+            if rolled_back:
+                raise CreateRolledBackError(f"{detail} (remote rollback confirmed)")
+            raise RuntimeError(detail)
 
         payload = _extract_json_payload(res.stdout)
         inst_id = self._extract_created_id(payload)
@@ -440,12 +458,27 @@ class CompShareProvider:
 
     async def _cleanup_by_session_name(
         self, account_id: str, safe_session: str, *, job_id: str
-    ) -> None:
-        with contextlib.suppress(Exception):
+    ) -> bool:
+        """Stop any materialized instance for safe_session; return True ONLY if confirmed gone."""
+        try:
             sessions = await self.list_sessions(account_id)
-            for s in sessions:
-                if s.local_name == safe_session:
-                    await self.stop_runtime(account_id, s.endpoint_id, job_id=job_id)
+        except Exception:
+            return False
+        matched = [s for s in sessions if s.local_name == safe_session]
+        if not matched:
+            return False
+        for s in matched:
+            try:
+                stop_res = await self.stop_runtime(account_id, s.endpoint_id, job_id=job_id)
+            except Exception:
+                return False
+            if stop_res.returncode != 0:
+                return False
+        try:
+            after = await self.list_sessions(account_id)
+        except Exception:
+            return False
+        return not any(s.local_name == safe_session for s in after)
 
     async def _resolve_instance_id(self, account_id: str, session_name: str) -> str:
         cached = self._session_instance_ids.get((account_id, session_name))

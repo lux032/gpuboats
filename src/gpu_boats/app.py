@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -133,6 +134,9 @@ class _BodySizeLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+logger = logging.getLogger(__name__)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -146,6 +150,15 @@ def create_app(
     async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None]:
         lock = SingleInstanceLock(cfg.lock_file_path)
         lock.acquire()
+
+        if cfg.host not in {"127.0.0.1", "::1", "localhost"} and not cfg.trust_proxy_headers:
+            logger.warning(
+                "GPU.Boats bound to non-loopback host '%s' with "
+                "GPU_BOATS_TRUST_PROXY_HEADERS=false; behind a reverse proxy all clients "
+                "share one rate-limit IP bucket unless GPU_BOATS_TRUST_PROXY_HEADERS=true "
+                "and GPU_BOATS_TRUSTED_PROXY_CIDRS are configured.",
+                cfg.host,
+            )
 
         storage = Storage(cfg.db_path)
         services: ControlPlaneServices | None = None

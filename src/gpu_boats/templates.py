@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,19 @@ class TemplateBudgetError(ValueError):
     """Raised when estimated CU exceeds max_cu_budget."""
 
 
+def _assert_finite_values(obj: Any, path: str = "params") -> None:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise TemplateValidationError(
+            f"Non-finite floating-point value (NaN/Infinity) is not allowed at '{path}'"
+        )
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_finite_values(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _assert_finite_values(item, f"{path}[{idx}]")
+
+
 @dataclass(frozen=True, slots=True)
 class LoadedTemplate:
     info: TemplateInfo
@@ -31,6 +45,7 @@ class LoadedTemplate:
     script_content: str
 
     def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        _assert_finite_values(params)
         if params.get("trust_remote_code") is True:
             raise TemplateValidationError(
                 "trust_remote_code=True is prohibited by default security policy"
@@ -105,6 +120,10 @@ class TemplateRegistry:
             if not manifest_path.exists():
                 continue
             tpl = self._load_one(manifest_path)
+            if tpl.info.name in loaded:
+                raise TemplateValidationError(
+                    f"Duplicate template name '{tpl.info.name}' found in {manifest_path}"
+                )
             loaded[tpl.info.name] = tpl
         self._templates = loaded
         return len(loaded)
@@ -133,6 +152,17 @@ class TemplateRegistry:
         script_bytes = script_path.read_bytes()
         digest = hashlib.sha256(raw_bytes + b"\n---\n" + script_bytes).hexdigest()
 
+        raw_rates = dict(raw["estimated_cu_per_hour"])
+        canonical_rates: dict[str, float] = {}
+        for k in raw_rates:
+            acc = str(k).upper()
+            try:
+                canonical_rates[acc] = get_cu_rate_per_hour(acc)
+            except ValueError as exc:
+                raise TemplateValidationError(
+                    f"Unknown accelerator '{acc}' in template manifest {manifest_path}"
+                ) from exc
+
         info = TemplateInfo(
             name=str(raw["name"]),
             version=str(raw["version"]),
@@ -140,9 +170,7 @@ class TemplateRegistry:
             recommended_accelerators=[str(a).upper() for a in raw["recommended_accelerators"]],
             default_timeout_seconds=int(raw["default_timeout_seconds"]),
             max_timeout_seconds=int(raw["max_timeout_seconds"]),
-            estimated_cu_per_hour={
-                str(k).upper(): float(v) for k, v in dict(raw["estimated_cu_per_hour"]).items()
-            },
+            estimated_cu_per_hour=canonical_rates,
             parameters_schema=dict(raw["parameters"]),
             expected_inputs=[dict(i) for i in raw.get("inputs", [])],
             expected_outputs=[dict(o) for o in raw.get("outputs", [])],

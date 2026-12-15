@@ -235,8 +235,11 @@ class WebhookDispatcher:
         self._event_queue: asyncio.Queue[tuple[str, dict[str, Any]]] | None = None
         self._workers: list[asyncio.Task[None]] = []
         self._dropped_events: int = 0
+        self._closing: bool = False
 
     def _ensure_workers(self) -> asyncio.Queue[tuple[str, dict[str, Any]]]:
+        if self._closing:
+            raise RuntimeError("WebhookDispatcher is shutting down")
         if self._event_queue is None:
             self._event_queue = asyncio.Queue(maxsize=_MAX_WEBHOOK_QUEUE_SIZE)
         live_workers = [w for w in self._workers if not w.done()]
@@ -257,17 +260,28 @@ class WebhookDispatcher:
             finally:
                 self._event_queue.task_done()
 
-    async def shutdown(self) -> None:
-        """Cancel and await bounded webhook worker pool before closing storage (§4.6)."""
-        workers = list(self._workers)
-        for w in workers:
-            if not w.done():
-                w.cancel()
-        if workers:
-            await asyncio.gather(*workers, return_exceptions=True)
-        self._workers.clear()
-        self._bg_tasks.clear()
-        self._event_queue = None
+    async def shutdown(self, *, timeout_seconds: float = 3.0) -> None:
+        """Stop accepting events, gracefully drain pending queue, then cancel workers."""
+        self._closing = True
+        q = self._event_queue
+        try:
+            if q is not None and self._workers:
+                try:
+                    await asyncio.wait_for(q.join(), timeout=max(0.1, timeout_seconds))
+                except TimeoutError:
+                    logger.warning(
+                        "Webhook shutdown timed out draining %d pending event(s)", q.qsize()
+                    )
+        finally:
+            workers = list(self._workers)
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
+            self._workers.clear()
+            self._bg_tasks.clear()
+            self._event_queue = None
 
     async def create_webhook(
         self, *, name: str, url: str, events: list[str]
@@ -283,12 +297,16 @@ class WebhookDispatcher:
             {"secret": signing_secret},
             overwrite=True,
         )
-        record = await self.storage.create_webhook(
-            webhook_id=webhook_id,
-            name=name,
-            url=normalized_url,
-            events=events,
-        )
+        try:
+            record = await self.storage.create_webhook(
+                webhook_id=webhook_id,
+                name=name,
+                url=normalized_url,
+                events=events,
+            )
+        except Exception:
+            self.vault.delete_account_secret_json(webhook_id, WEBHOOK_VAULT_NAMESPACE)
+            raise
         return CreateWebhookResponse(webhook=record, signing_secret=signing_secret)
 
     async def delete_webhook(self, webhook_id: str) -> bool:
@@ -328,6 +346,7 @@ class WebhookDispatcher:
         last_err_class: str | None = None
 
         for attempt in range(1, max_attempts + 1):
+            retry_after_hint: float | None = None
             async with self._delivery_sem:
                 try:
                     norm_url, ips = await validate_webhook_url_async(
@@ -380,13 +399,27 @@ class WebhookDispatcher:
                             and resp.status_code not in (408, 425, 429)
                         ):
                             return False, resp.status_code, last_err_class, attempt
+                        raw_ra = resp.headers.get("retry-after")
+                        if raw_ra is not None:
+                            try:
+                                parsed_ra = float(raw_ra.strip())
+                                if 0.0 < parsed_ra <= 30.0:
+                                    retry_after_hint = parsed_ra
+                            except ValueError:
+                                retry_after_hint = None
                 except httpx.TimeoutException:
                     last_err_class = "timeout"
                 except httpx.HTTPError:
                     last_err_class = "network_error"
 
             if attempt < max_attempts:
-                await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
+                base_delay = (
+                    retry_after_hint
+                    if retry_after_hint is not None
+                    else 0.5 * (2 ** (attempt - 1))
+                )
+                jitter = secrets.randbelow(200) / 1000.0
+                await asyncio.sleep(min(30.0, base_delay + jitter))
 
         return False, last_status, last_err_class, max_attempts
 
@@ -427,7 +460,10 @@ class WebhookDispatcher:
                 logger.warning("Webhook background fanout failed: %s", exc)
 
     def _enqueue_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        """Enqueue event onto bounded backlog queue; drop explicitly when saturated (§4.6)."""
+        """Enqueue event onto bounded backlog queue; drop explicitly when saturated/closing."""
+        if self._closing:
+            self._dropped_events += 1
+            return
         try:
             q = self._ensure_workers()
             q.put_nowait((event_type, payload))

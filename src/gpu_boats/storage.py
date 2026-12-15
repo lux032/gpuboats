@@ -1951,7 +1951,7 @@ class Storage:
                 and cur_owner != release_owner
             ):
                 return None
-            await conn.execute(
+            u1 = await conn.execute(
                 """
                 UPDATE runtimes
                 SET state = 'stopped',
@@ -1963,8 +1963,9 @@ class Storage:
                 """,
                 (ts, ts, runtime_id),
             )
+            await u1.close()
             if job_id is not None:
-                await conn.execute(
+                u2 = await conn.execute(
                     """
                     UPDATE jobs
                     SET runtime_cleanup_state = 'released',
@@ -1978,18 +1979,23 @@ class Storage:
                     """,
                     (actual_cu, actual_cu, ts, ts, ts, job_id),
                 )
+                await u2.close()
                 if audit_note:
-                    await conn.execute(
+                    u3 = await conn.execute(
                         """
                         INSERT INTO job_events (job_id, event_type, detail_json, created_at)
                         VALUES (?, 'runtime_manually_confirmed_stopped', ?, ?)
                         """,
                         (
                             job_id,
-                            json.dumps({"runtime_id": runtime_id, "note": audit_note[:300]}),
+                            _safe_truncate_json(
+                                json.dumps({"runtime_id": runtime_id, "note": audit_note[:300]}),
+                                4096,
+                            ),
                             ts,
                         ),
                     )
+                    await u3.close()
             await conn.commit()
         return await self.get_runtime(runtime_id)
 
@@ -3377,6 +3383,8 @@ class Storage:
         last_error: str | None = None,
         clear_error: bool = False,
         bump_epoch: bool = False,
+        expected_state: EndpointState | None = None,
+        expected_epoch: int | None = None,
     ) -> ModelEndpointRecord | None:
         now = now_ms()
         async with self._write_tx() as conn:
@@ -3409,6 +3417,8 @@ class Storage:
                     END,
                     updated_at = ?
                 WHERE id = ?
+                  AND (? IS NULL OR state = ?)
+                  AND (? IS NULL OR lease_epoch = ?)
                 """,
                 (
                     state,
@@ -3427,11 +3437,106 @@ class Storage:
                     last_error,
                     now,
                     endpoint_id,
+                    expected_state,
+                    expected_state,
+                    expected_epoch,
+                    expected_epoch,
                 ),
             )
             await cur.close()
             await conn.commit()
         return await self.get_endpoint(endpoint_id)
+
+    async def atomic_record_endpoint_worker_failure(
+        self,
+        endpoint_id: str,
+        *,
+        expected_epoch: int,
+        threshold: int,
+        err_code: str,
+    ) -> tuple[ModelEndpointRecord | None, bool]:
+        """Atomically increment health_failures under CAS; never advance last_health_at (P1-1)."""
+        now = now_ms()
+        tripped = False
+        updated = False
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                SELECT state, lease_epoch, health_failures, provider_runtime_id
+                FROM model_endpoints
+                WHERE id = ?
+                """,
+                (endpoint_id,),
+            )
+            row = await cur.fetchone()
+            await cur.close()
+            if row is None:
+                return (None, False)
+            cur_state = str(row[0])
+            cur_epoch = int(row[1])
+            cur_failures = int(row[2])
+            cur_rt = row[3]
+            if cur_state != "warm" or cur_epoch != expected_epoch or cur_rt is None:
+                return (None, False)
+            next_failures = cur_failures + 1
+            tripped = next_failures >= threshold
+            next_state = "draining" if tripped else "warm"
+            err_msg = (
+                (
+                    f"CIRCUIT_BREAKER_TRIPPED: {next_failures} consecutive worker failures "
+                    f"({err_code}); draining runtime to 0 CU"
+                )[:500]
+                if tripped
+                else f"WORKER_FAILURE ({err_code}, {next_failures}/{threshold})"[:500]
+            )
+            upd = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET health_failures = health_failures + 1,
+                    state = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND state = 'warm'
+                  AND lease_epoch = ?
+                  AND provider_runtime_id IS NOT NULL
+                """,
+                (next_state, err_msg, now, endpoint_id, expected_epoch),
+            )
+            updated = upd.rowcount > 0
+            await upd.close()
+            await conn.commit()
+        if not updated:
+            return (None, False)
+        rec = await self.get_endpoint(endpoint_id)
+        return (rec, tripped)
+
+    async def atomic_reset_endpoint_worker_failures(
+        self,
+        endpoint_id: str,
+        *,
+        expected_epoch: int,
+    ) -> bool:
+        """Atomically clear health_failures on warm epoch without touching state/last_health_at."""
+        now = now_ms()
+        async with self._write_tx() as conn:
+            upd = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET health_failures = 0,
+                    updated_at = ?
+                WHERE id = ?
+                  AND state = 'warm'
+                  AND lease_epoch = ?
+                  AND provider_runtime_id IS NOT NULL
+                  AND health_failures > 0
+                """,
+                (now, endpoint_id, expected_epoch),
+            )
+            changed = upd.rowcount > 0
+            await upd.close()
+            await conn.commit()
+        return changed
 
     async def atomic_touch_and_meter_warm_endpoint(
         self,

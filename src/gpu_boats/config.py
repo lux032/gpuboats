@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_run_root() -> Path:
+    shm = Path("/dev/shm")  # noqa: S108 - checked writable tmpfs mount; 0700 subdir created below
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        return shm / "gpu-boats-run"
+    # Fallback for macOS / non-shm platforms (Pi P2-13)
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return base / f"gpu-boats-run-{uid}"
 
 
 def _default_templates_dir() -> Path:
@@ -20,7 +33,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="GPU_BOATS_", env_file=".env", extra="ignore")
 
     data_dir: Path = Path.home() / ".local" / "share" / "gpu-boats"
-    run_root: Path = Path("/dev/shm/gpu-boats-run")  # noqa: S108 - strict 0700 tmpfs subdir
+    run_root: Path = Field(default_factory=_default_run_root)
     host: str = "127.0.0.1"
     port: int = 8000
     provider_mode: str = "colab"  # "colab" | "mock"

@@ -17,6 +17,7 @@ import uuid
 import webbrowser
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote, urlparse
 
 import httpx
 import typer
@@ -46,9 +47,37 @@ app.add_typer(endpoints_app, name="endpoints")
 app.add_typer(mcp_app, name="mcp")
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _safe_path_seg(value: str, field: str) -> str:
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or any(ch in cleaned for ch in ("/", "\\", "?", "#", "\x00"))
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        typer.echo(f"Invalid {field}: {value!r}", err=True)
+        raise typer.Exit(code=2)
+    return quote(cleaned, safe="")
+
+
 def _client(base_url: str, api_key: str) -> httpx.Client:
+    cleaned = base_url.rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        typer.echo(f"Invalid --base-url: {base_url!r} (expected http:// or https://)", err=True)
+        raise typer.Exit(code=2)
+    host = (parsed.hostname or "").lower()
+    if api_key and parsed.scheme == "http" and host not in _LOOPBACK_HOSTS:
+        typer.echo(
+            f"Warning: sending API key over plaintext http:// to non-loopback host '{host}'. "
+            "Use https:// for remote Control Plane servers.",
+            err=True,
+        )
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    return httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=30.0)
+    return httpx.Client(base_url=cleaned, headers=headers, timeout=30.0)
 
 
 def _default_url() -> str:
@@ -128,7 +157,8 @@ def unfreeze_account(
 ) -> None:
     """Unfreeze a frozen account after confirming no orphan remote GPU remains."""
     with _client(base_url, api_key) as c:
-        _handle_response(c.post(f"/api/v1/accounts/{account_id}/unfreeze"), as_json)
+        seg = _safe_path_seg(account_id, "account_id")
+        _handle_response(c.post(f"/api/v1/accounts/{seg}/unfreeze"), as_json)
 
 
 @accounts_app.command("auth")
@@ -186,8 +216,9 @@ def run_template(
         raise typer.Exit(code=2) from exc
     idem = idempotency_key or str(uuid.uuid4())
     with _client(base_url, api_key) as c:
+        seg = _safe_path_seg(name, "template name")
         resp = c.post(
-            f"/api/v1/templates/{name}/run",
+            f"/api/v1/templates/{seg}/run",
             json={
                 "account_id": account_id,
                 "idempotency_key": idem,
@@ -249,7 +280,8 @@ def job_status(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     with _client(base_url, api_key) as c:
-        _handle_response(c.get(f"/api/v1/jobs/{job_id}"), as_json)
+        seg = _safe_path_seg(job_id, "job_id")
+        _handle_response(c.get(f"/api/v1/jobs/{seg}"), as_json)
 
 
 @jobs_app.command("cancel")
@@ -260,7 +292,8 @@ def cancel_job(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     with _client(base_url, api_key) as c:
-        _handle_response(c.post(f"/api/v1/jobs/{job_id}/cancel"), as_json)
+        seg = _safe_path_seg(job_id, "job_id")
+        _handle_response(c.post(f"/api/v1/jobs/{seg}/cancel"), as_json)
 
 
 @jobs_app.command("logs")
@@ -271,7 +304,8 @@ def job_logs(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     with _client(base_url, api_key) as c:
-        resp = c.get(f"/api/v1/jobs/{job_id}/logs")
+        seg = _safe_path_seg(job_id, "job_id")
+        resp = c.get(f"/api/v1/jobs/{seg}/logs")
         if as_json or resp.is_error:
             _handle_response(resp, as_json)
             return
@@ -311,7 +345,8 @@ def wake_endpoint(
 ) -> None:
     """Wake a sleeping model endpoint."""
     with _client(base_url, api_key) as c:
-        _handle_response(c.post(f"/api/v1/endpoints/{endpoint_id}/wake"), as_json)
+        seg = _safe_path_seg(endpoint_id, "endpoint_id")
+        _handle_response(c.post(f"/api/v1/endpoints/{seg}/wake"), as_json)
 
 
 @endpoints_app.command("sleep")
@@ -323,7 +358,8 @@ def sleep_endpoint(
 ) -> None:
     """Put a warm model endpoint to sleep (releases GPU)."""
     with _client(base_url, api_key) as c:
-        _handle_response(c.post(f"/api/v1/endpoints/{endpoint_id}/sleep"), as_json)
+        seg = _safe_path_seg(endpoint_id, "endpoint_id")
+        _handle_response(c.post(f"/api/v1/endpoints/{seg}/sleep"), as_json)
 
 
 @mcp_app.command("serve")
@@ -555,6 +591,14 @@ def launch_local(
             "google-colab-cli==0.8.1\n"
             "  2) Run isolated vault login: gpu-boats accounts auth <account_id> "
             "or use --provider-mode mock to try UI."
+        )
+
+    if not report["shm_writable"]:
+        typer.echo(
+            "Warning: /dev/shm is not writable on this host (e.g. macOS or restricted container). "
+            "CredentialVault will use the platform temp run_root fallback; set GPU_BOATS_RUN_ROOT "
+            "to a RAM-backed tmpfs directory if available.",
+            err=True,
         )
 
     if not report["web_ui"]["ready"]:
@@ -804,8 +848,9 @@ def users_reset_password(
         password_stdin=password_stdin, prompt="New password: ", confirm=True
     )
     with _client(base_url, api_key) as c:
+        seg = _safe_path_seg(user_id, "user_id")
         resp = c.post(
-            f"/api/v1/users/{user_id}/reset-password",
+            f"/api/v1/users/{seg}/reset-password",
             json={"new_password": new_password},
         )
         _handle_response(resp, as_json)

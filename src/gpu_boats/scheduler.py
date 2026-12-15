@@ -106,13 +106,19 @@ class Scheduler:
             self._usage_sync_loop(), name="boats-usage-syncer"
         )
 
-    async def stop(self) -> None:
+    async def stop(self, *, timeout_seconds: float = 15.0) -> None:
         self._stop_event.set()
-        for task in (self._worker_task, self._reconcile_task, self._usage_task):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        tasks = [
+            t for t in (self._worker_task, self._reconcile_task, self._usage_task) if t is not None
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=max(1.0, timeout_seconds),
+                )
 
     async def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -708,47 +714,58 @@ class Scheduler:
     ) -> CleanupState:
         """Stop confirmed remote session (up to 3 retries) under single release ownership."""
         owns_claim = already_claimed
-        if rt_id is not None:
-            rt_rec = await self.storage.get_runtime(rt_id)
-            if rt_rec is not None and rt_rec.state == RuntimeState.STOPPED:
-                return CleanupState.RELEASED
-            if rt_rec is not None and rt_rec.provider_mode != self._current_provider_mode():
-                # Never confirm release across execution modes (e.g. live runtime in mock mode)
-                await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
-                return CleanupState.CLEANUP_UNKNOWN
-            if release_owner is not None and not already_claimed:
-                c_status, _crt = await self.storage.claim_runtime_release(
-                    rt_id, owner=release_owner
-                )
-                if c_status == "already_stopped":
-                    return CleanupState.RELEASED
-                if c_status != "claimed":
-                    return CleanupState.CLEANUP_PENDING
-                owns_claim = True
-
-        async def _mark_unknown_and_release() -> CleanupState:
-            if rt_id is not None:
-                if release_owner is not None and owns_claim:
-                    await self.storage.release_runtime_claim(
-                        rt_id, owner=release_owner, new_state=RuntimeState.UNKNOWN
-                    )
-                else:
-                    await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
-            return CleanupState.CLEANUP_UNKNOWN
-
-        try:
-            prov = await self._provider_for_account(account_id)
-        except Exception:
-            return await _mark_unknown_and_release()
+        resolved_prov: ComputeProvider | None = None
 
         async def _cleanup_local() -> None:
-            cleanup_fn = getattr(prov, "cleanup_local_staging", None)
+            nonlocal resolved_prov
+            if resolved_prov is None:
+                with contextlib.suppress(Exception):
+                    resolved_prov = await self._provider_for_account(account_id)
+            if resolved_prov is None:
+                return
+            cleanup_fn = getattr(resolved_prov, "cleanup_local_staging", None)
             if callable(cleanup_fn):
                 with contextlib.suppress(Exception):
                     await cleanup_fn(account_id, endpoint_id or attempt_token)
 
         confirmed_released = False
         try:
+            if rt_id is not None:
+                rt_rec = await self.storage.get_runtime(rt_id)
+                if rt_rec is not None and rt_rec.state == RuntimeState.STOPPED:
+                    confirmed_released = True
+                    return CleanupState.RELEASED
+                if rt_rec is not None and rt_rec.provider_mode != self._current_provider_mode():
+                    # Never confirm release across execution modes (e.g. live runtime in mock mode)
+                    await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
+                    return CleanupState.CLEANUP_UNKNOWN
+                if release_owner is not None and not already_claimed:
+                    c_status, _crt = await self.storage.claim_runtime_release(
+                        rt_id, owner=release_owner
+                    )
+                    if c_status == "already_stopped":
+                        confirmed_released = True
+                        return CleanupState.RELEASED
+                    if c_status != "claimed":
+                        return CleanupState.CLEANUP_PENDING
+                    owns_claim = True
+
+            async def _mark_unknown_and_release() -> CleanupState:
+                if rt_id is not None:
+                    if release_owner is not None and owns_claim:
+                        await self.storage.release_runtime_claim(
+                            rt_id, owner=release_owner, new_state=RuntimeState.UNKNOWN
+                        )
+                    else:
+                        await self.storage.update_runtime_state(rt_id, RuntimeState.UNKNOWN)
+                return CleanupState.CLEANUP_UNKNOWN
+
+            try:
+                prov = await self._provider_for_account(account_id)
+                resolved_prov = prov
+            except Exception:
+                return await _mark_unknown_and_release()
+
             caps = prov.capabilities()
             # When endpoint_id is KNOWN, NEVER skip stop_runtime on a single empty list_sessions
             # (R-03); directly execute stop_runtime and verify absence afterward.
@@ -819,7 +836,7 @@ class Scheduler:
             if not confirmed_released and rt_id is not None and release_owner and owns_claim:
                 with contextlib.suppress(Exception):
                     await self.storage.release_runtime_claim(rt_id, owner=release_owner)
-            # Always clean up local plaintext staging (e.g. Kaggle) even on provider errors (R-11)
+            # Always clean up local plaintext staging (e.g. Kaggle) even on early returns/errors
             await _cleanup_local()
 
     @staticmethod

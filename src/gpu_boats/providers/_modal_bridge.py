@@ -134,9 +134,19 @@ def _handle_download(modal: Any, req: dict[str, Any]) -> dict[str, Any]:
     sb = modal.Sandbox.from_id(str(req["sandbox_id"]))
     remote_path = str(req["remote_path"])
     local_path = str(req["local_path"])
-    max_bytes = int(req.get("max_bytes") or (256 * 1024 * 1024))
+    raw_max = req.get("max_bytes")
+    max_bytes = int(raw_max) if raw_max is not None else (256 * 1024 * 1024)
+    if max_bytes < 0:
+        raise ValueError(f"Invalid negative max_bytes: {max_bytes}")
     st = sb.filesystem.stat(remote_path)
-    size = int(getattr(st, "size", 0) or 0)
+    raw_size = getattr(st, "size", None)
+    if raw_size is None:
+        raise ValueError(
+            f"ARTIFACT_TOO_LARGE: unable to determine remote size for '{remote_path}'"
+        )
+    size = int(raw_size)
+    if size < 0:
+        raise ValueError(f"Invalid negative remote file size ({size}B) for '{remote_path}'")
     if size > max_bytes:
         raise ValueError(f"Remote file '{remote_path}' ({size}B) exceeds max_bytes ({max_bytes}B)")
     sb.filesystem.copy_to_local(remote_path, local_path)
@@ -183,23 +193,50 @@ def _truncate_to_json_bytes(text: str, max_bytes: int) -> str:
 def _drain_stream(stream: Any, dest: list[str], state: dict[str, Any]) -> None:
     total_bytes = 0
     try:
-        for line in stream:
-            text = str(line)
-            if total_bytes < _MAX_STREAM_CAPTURE_BYTES:
-                line_bytes = _json_encoded_bytes(text)
-                remaining = _MAX_STREAM_CAPTURE_BYTES - total_bytes
-                if line_bytes <= remaining:
-                    dest.append(text)
-                    total_bytes += line_bytes
+        read_fn = getattr(stream, "read", None)
+        if callable(read_fn):
+            while True:
+                chunk = read_fn(65_536)
+                if not chunk:
+                    break
+                text = (
+                    chunk.decode("utf-8", errors="replace")
+                    if isinstance(chunk, (bytes, bytearray))
+                    else str(chunk)
+                )
+                if total_bytes < _MAX_STREAM_CAPTURE_BYTES:
+                    chunk_bytes = _json_encoded_bytes(text)
+                    remaining = _MAX_STREAM_CAPTURE_BYTES - total_bytes
+                    if chunk_bytes <= remaining:
+                        dest.append(text)
+                        total_bytes += chunk_bytes
+                    else:
+                        piece = _truncate_to_json_bytes(text, remaining)
+                        if piece:
+                            dest.append(piece)
+                            total_bytes += _json_encoded_bytes(piece)
+                        total_bytes = _MAX_STREAM_CAPTURE_BYTES
+                        state["truncated"] = True
                 else:
-                    piece = _truncate_to_json_bytes(text, remaining)
-                    if piece:
-                        dest.append(piece)
-                        total_bytes += _json_encoded_bytes(piece)
-                    total_bytes = _MAX_STREAM_CAPTURE_BYTES
                     state["truncated"] = True
-            else:
-                state["truncated"] = True
+        else:
+            for line in stream:
+                text = str(line)
+                if total_bytes < _MAX_STREAM_CAPTURE_BYTES:
+                    line_bytes = _json_encoded_bytes(text)
+                    remaining = _MAX_STREAM_CAPTURE_BYTES - total_bytes
+                    if line_bytes <= remaining:
+                        dest.append(text)
+                        total_bytes += line_bytes
+                    else:
+                        piece = _truncate_to_json_bytes(text, remaining)
+                        if piece:
+                            dest.append(piece)
+                            total_bytes += _json_encoded_bytes(piece)
+                        total_bytes = _MAX_STREAM_CAPTURE_BYTES
+                        state["truncated"] = True
+                else:
+                    state["truncated"] = True
     except Exception as exc:
         state["error"] = f"{type(exc).__name__}: {exc}"
 

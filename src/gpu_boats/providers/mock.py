@@ -10,6 +10,7 @@ from pathlib import Path
 from gpu_boats.providers.base import (
     ComputeProvider,
     ExecResult,
+    PreCreateValidationError,
     ProviderCapabilities,
     RemoteSession,
     UsageInfo,
@@ -105,7 +106,7 @@ class MockProvider:
         if cancel_event is not None:
             try:
                 await asyncio.wait_for(cancel_event.wait(), timeout=self.create_delay)
-                raise RuntimeError("create_runtime cancelled")
+                raise PreCreateValidationError("create_runtime cancelled")
             except TimeoutError:
                 pass
         else:

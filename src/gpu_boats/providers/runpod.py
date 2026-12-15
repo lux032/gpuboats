@@ -165,20 +165,16 @@ def validate_runpod_credentials(
         raise ValueError(
             "RunPod endpoint_url must use https:// on an allowlisted RunPod host (api.runpod.io)"
         )
-    if cloud_type not in {"COMMUNITY", "SECURE", "ALL"}:
-        raise ValueError("RunPod cloud_type must be COMMUNITY, SECURE, or ALL")
-    if not default_image:
-        raise ValueError("RunPod default_image cannot be empty")
 
     if not require_ssh_keypair:
         # Full control-plane decoupling (P2-02): GraphQL management operations (list_sessions,
         # stop_runtime, whoami, get_usage) ONLY depend on API key & endpoint and MUST NOT be
-        # blocked by historical corrupted/unrelated SSH execution fields.
+        # blocked by historical corrupted/unrelated execution fields.
         return RunPodConfig(
             api_key=api_key,
             endpoint_url=endpoint_url,
-            default_image=default_image,
-            cloud_type=cloud_type,
+            default_image=default_image or DEFAULT_RUNPOD_IMAGE,
+            cloud_type=cloud_type if cloud_type in {"COMMUNITY", "SECURE", "ALL"} else "COMMUNITY",
             ssh_private_key_pem=None,
             ssh_public_key=None,
             ssh_user="root",
@@ -186,6 +182,11 @@ def validate_runpod_credentials(
             remote_root="/workspace/gpu-boats",
             python_bin="python3",
         )
+
+    if cloud_type not in {"COMMUNITY", "SECURE", "ALL"}:
+        raise ValueError("RunPod cloud_type must be COMMUNITY, SECURE, or ALL")
+    if not default_image:
+        raise ValueError("RunPod default_image cannot be empty")
 
     raw_priv = raw.get("ssh_private_key_pem")
     ssh_private_key_pem = str(raw_priv) if raw_priv is not None and str(raw_priv).strip() else None
@@ -260,6 +261,9 @@ _BLOCKED_EXEC_ENV_KEYS = frozenset(
 )
 
 
+_SAFE_REMOTE_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,255}$")
+
+
 def _map_remote_path(
     session_dir: str, remote_path: str, *, allow_exec_dir: bool = False
 ) -> str:
@@ -270,6 +274,8 @@ def _map_remote_path(
     parts = [p for p in rel.split("/") if p]
     if not parts or any(p in {".", ".."} for p in parts) or "\x00" in rel:
         raise ValueError(f"Invalid remote file path: {remote_path!r}")
+    if any(not _SAFE_REMOTE_SEG_RE.match(p) or p.startswith("-") for p in parts):
+        raise ValueError(f"Unsafe characters in remote file path: {remote_path!r}")
     if not allow_exec_dir and parts[0] in {".gb_exec", ".pgids"}:
         raise ValueError(f"Reserved internal directory in remote path: {remote_path!r}")
     return f"{session_dir}/{'/'.join(parts)}"
@@ -656,7 +662,7 @@ class RunPodProvider:
         pod_id = str(pod.get("id") or "")
         if not pod_id:
             raise RuntimeError("RunPod podFindAndDeployOnDemand returned empty pod id")
-        self._session_pod_ids[(account_id, session_name)] = pod_id
+        self._session_pod_ids[(account_id, safe_session)] = pod_id
         return pod_id
 
     async def upload(
@@ -683,7 +689,7 @@ class RunPodProvider:
             )
         deadline = time.monotonic() + max(1, timeout_seconds)
         safe_session = _validate_session_name(session_name)
-        pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
+        pod_id = self._session_pod_ids.get((account_id, safe_session), safe_session)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         target_remote = _map_remote_path(
             session_dir, remote_path, allow_exec_dir=_allow_exec_dir
@@ -794,7 +800,7 @@ class RunPodProvider:
             return up
 
         safe_session = _validate_session_name(session_name)
-        pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
+        pod_id = self._session_pod_ids.get((account_id, safe_session), safe_session)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         remote_script_abs = f"{session_dir}/{remote_script_rel}"
         remote_cmd, env_stdin, secret_vals = build_stdin_env_runner_cmd(
@@ -835,7 +841,7 @@ class RunPodProvider:
                 ),
             )
         safe_session = _validate_session_name(session_name)
-        pod_id = self._session_pod_ids.get((account_id, session_name), session_name)
+        pod_id = self._session_pod_ids.get((account_id, safe_session), safe_session)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         src_remote = _map_remote_path(session_dir, remote_path)
         if max_bytes is not None:

@@ -400,8 +400,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   // Step 3 & ledger states
   const [createdAccount, setCreatedAccount] = useState<AccountRecord | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [syncingId, setSyncingId] = useState<string | null>(null);
-  const [unfreezingId, setUnfreezingId] = useState<string | null>(null);
+  const [syncingIds, setSyncingIds] = useState<Set<string>>(() => new Set());
+  const [unfreezingIds, setUnfreezingIds] = useState<Set<string>>(() => new Set());
   const [usageSnapshots, setUsageSnapshots] = useState<Record<string, UsageSnapshot>>({});
   const [expandedAuthAccId, setExpandedAuthAccId] = useState<string | null>(null);
   const [copiedTag, setCopiedTag] = useState<string | null>(null);
@@ -474,6 +474,14 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
           ? '请填写优云智算 Public Key 与 Private Key'
           : 'Enter CompShare Public & Private keys';
       }
+      if (csMaxPrice.trim()) {
+        const parsedPrice = Number(csMaxPrice.trim());
+        if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+          return locale === 'zh'
+            ? '最高小时单价必须为大于 0 的数字'
+            : 'Max hourly price must be a positive number';
+        }
+      }
     }
     if (selectedProvider === 'autodl') {
       if (autodlToken.trim().length < 8) {
@@ -505,6 +513,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     runpodKey,
     csPublicKey,
     csPrivateKey,
+    csMaxPrice,
     autodlToken,
     autodlSshPem,
     kaggleUsername,
@@ -526,7 +535,10 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         prefer_modelscope_mirror: csPreferMirror,
       };
       if (csMaxPrice.trim()) {
-        payload.max_price = Number(csMaxPrice.trim());
+        const parsedPrice = Number(csMaxPrice.trim());
+        if (Number.isFinite(parsedPrice) && parsedPrice > 0) {
+          payload.max_price = parsedPrice;
+        }
       }
       return payload;
     }
@@ -620,7 +632,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   };
 
   const handleSyncUsage = async (acc: AccountRecord) => {
-    setSyncingId(acc.id);
+    setSyncingIds((prev) => {
+      const next = new Set(prev);
+      next.add(acc.id);
+      return next;
+    });
     try {
       const snap = await client.syncUsage(acc.id);
       setUsageSnapshots((prev) => ({ ...prev, [acc.id]: snap }));
@@ -650,12 +666,20 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
-      setSyncingId(null);
+      setSyncingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(acc.id);
+        return next;
+      });
     }
   };
 
   const handleUnfreeze = async (accountIdToUnfreeze: string) => {
-    setUnfreezingId(accountIdToUnfreeze);
+    setUnfreezingIds((prev) => {
+      const next = new Set(prev);
+      next.add(accountIdToUnfreeze);
+      return next;
+    });
     try {
       await client.unfreezeAccount(accountIdToUnfreeze);
       onNotify(
@@ -668,7 +692,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
-      setUnfreezingId(null);
+      setUnfreezingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(accountIdToUnfreeze);
+        return next;
+      });
     }
   };
 
@@ -941,11 +969,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                             <Button
                               variant="secondary"
                               size="sm"
-                              disabled={syncingId === acc.id}
+                              disabled={syncingIds.has(acc.id)}
                               onClick={() => void handleSyncUsage(acc)}
                             >
                               <ArrowsClockwise
-                                className={`h-3.5 w-3.5 ${syncingId === acc.id ? 'animate-spin text-brand' : ''}`}
+                                className={`h-3.5 w-3.5 ${syncingIds.has(acc.id) ? 'animate-spin text-brand' : ''}`}
                               />
                               {canQueryBalance
                                 ? locale === 'zh'
@@ -960,7 +988,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                               <Button
                                 variant="primary"
                                 size="sm"
-                                disabled={unfreezingId === acc.id}
+                                disabled={unfreezingIds.has(acc.id)}
                                 onClick={() => void handleUnfreeze(acc.id)}
                               >
                                 <ShieldCheck className="h-3.5 w-3.5" />
@@ -2195,11 +2223,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   <Button
                     variant="primary"
                     data-testid="acc-step3-sync-btn"
-                    disabled={syncingId === liveCreatedAccount.id}
+                    disabled={syncingIds.has(liveCreatedAccount.id)}
                     onClick={() => void handleSyncUsage(liveCreatedAccount)}
                   >
                     <ArrowsClockwise
-                      className={`h-4 w-4 ${syncingId === liveCreatedAccount.id ? 'animate-spin' : ''}`}
+                      className={`h-4 w-4 ${syncingIds.has(liveCreatedAccount.id) ? 'animate-spin' : ''}`}
                     />
                     {liveCreatedAccount.provider === 'colab'
                       ? locale === 'zh'

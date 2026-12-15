@@ -631,6 +631,22 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
   const handleCreate = async () => {
     const cleanId = sanitizeSlug(epId);
+    if (!cleanId) {
+      onNotify(
+        'danger',
+        locale === 'zh' ? '请输入有效的端点标识（Slug）。' : 'Please provide a valid endpoint slug.'
+      );
+      return;
+    }
+    if (slugAlreadyExists) {
+      onNotify(
+        'danger',
+        locale === 'zh'
+          ? `端点标识 "${cleanId}" 已存在，请换一个标识。`
+          : `Endpoint slug "${cleanId}" already exists.`
+      );
+      return;
+    }
     if (!hasAdminScope) {
       onNotify(
         'danger',
@@ -1495,7 +1511,14 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   <Button
                     variant="primary"
                     data-testid="ep-create-submit"
-                    disabled={creating || !hasAdminScope || !activeAcc || !sanitizeSlug(epId) || !modelName.trim()}
+                    disabled={
+                      creating ||
+                      !hasAdminScope ||
+                      !activeAcc ||
+                      !sanitizeSlug(epId) ||
+                      slugAlreadyExists ||
+                      !modelName.trim()
+                    }
                     onClick={() => void handleCreate()}
                     className="h-11 px-6 text-sm"
                   >

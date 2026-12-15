@@ -72,10 +72,21 @@ class LocalArtifactStore:
         target = safe_resolve_under(self.base_dir, _validate_object_key(rel_path))
 
         def _read() -> bytes:
-            size = target.stat().st_size
-            if size > max_bytes:
-                raise ValueError(f"Object exceeds max_bytes ({size} > {max_bytes})")
-            return target.read_bytes()
+            with target.open("rb") as fp:
+                st_size = os.fstat(fp.fileno()).st_size
+                if st_size > max_bytes:
+                    raise ValueError(f"Object exceeds max_bytes ({st_size} > {max_bytes})")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = fp.read(65_536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"Object exceeds max_bytes ({total} > {max_bytes})")
+                    chunks.append(chunk)
+                return b"".join(chunks)
 
         return await asyncio.to_thread(_read)
 

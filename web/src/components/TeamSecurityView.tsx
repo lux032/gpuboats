@@ -12,9 +12,10 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ApiClient, AuthMeResponse, UserRecord, UserRole } from '../lib/api';
 import type { Locale } from '../lib/i18n';
+import { useFocusTrap } from '../lib/useFocusTrap';
 import { Pagination, TABLE_PAGE_SIZES, useClientPagination } from './ui/Pagination';
 import { Badge, Button, Card, EmptyState } from './ui/primitives';
 
@@ -75,6 +76,19 @@ export const TeamSecurityView: React.FC<TeamSecurityViewProps> = ({
   const [resetPasswordVal, setResetPasswordVal] = useState('');
   const [resettingPw, setResettingPw] = useState(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const resetModalRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(resetModalRef, Boolean(resetTarget));
+
+  useEffect(() => {
+    if (!resetTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setResetTarget(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [resetTarget]);
 
   const usersQ = useQuery({
     queryKey: ['team-users', currentUser.id],
@@ -648,6 +662,7 @@ export const TeamSecurityView: React.FC<TeamSecurityViewProps> = ({
       {/* Admin Reset Member Password Modal */}
       {resetTarget && (
         <div
+          ref={resetModalRef}
           role="dialog"
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px] p-4"

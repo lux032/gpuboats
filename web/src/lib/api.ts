@@ -331,11 +331,22 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
   }
 
   const rawRetryAfter = resp.headers.get('Retry-After');
-  const parsedRetryAfter = rawRetryAfter !== null ? Number(rawRetryAfter) : NaN;
-  const retryAfterSeconds =
-    Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0
-      ? Math.ceil(parsedRetryAfter)
-      : null;
+  let retryAfterSeconds: number | null = null;
+  if (rawRetryAfter !== null) {
+    const trimmed = rawRetryAfter.trim();
+    const numeric = Number(trimmed);
+    if (trimmed !== '' && Number.isFinite(numeric) && numeric > 0) {
+      retryAfterSeconds = Math.ceil(numeric);
+    } else {
+      const parsedMs = Date.parse(trimmed);
+      if (Number.isFinite(parsedMs)) {
+        const deltaSec = Math.ceil((parsedMs - Date.now()) / 1000);
+        if (deltaSec > 0) {
+          retryAfterSeconds = deltaSec;
+        }
+      }
+    }
+  }
 
   return new ApiError(message, {
     status: resp.status,
@@ -377,13 +388,16 @@ export class ApiClient {
 
   /**
    * Centralized same-origin Cookie + CSRF fetch pipeline used across ALL
-   * JSON, multipart upload, binary download, and DELETE requests (P2-1).
+   * JSON, multipart upload, binary download, and DELETE requests (P2-1, Pi P1-8).
+   * Keeps AbortController timeout & external abort listener active until body
+   * reading completes so slow/half-open response streams cannot hang forever.
    */
-  private async rawFetch(
+  private async fetchAndRead<T>(
     path: string,
-    init?: RequestInit,
+    init: RequestInit | undefined,
+    reader: (resp: Response) => Promise<T>,
     opts?: { isMultipart?: boolean; networkErrorMessage?: string; timeoutMs?: number }
-  ): Promise<Response> {
+  ): Promise<T> {
     const method = (init?.method ?? 'GET').toUpperCase();
     const headers = new Headers(init?.headers);
 
@@ -414,37 +428,61 @@ export class ApiClient {
           }, timeoutMs)
         : null;
 
-    let resp: Response;
     try {
-      resp = await fetch(path, {
-        ...init,
-        method,
-        headers,
-        credentials: 'same-origin',
-        signal: controller.signal,
-      });
-    } catch (err) {
-      if (timedOut) {
-        throw new ApiError(`请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒未响应），请重试`, {
-          status: 0,
-          errorCode: 'REQUEST_TIMEOUT',
-          isNetworkError: true,
+      let resp: Response;
+      try {
+        resp = await fetch(path, {
+          ...init,
+          method,
+          headers,
+          credentials: 'same-origin',
+          signal: controller.signal,
         });
+      } catch (err) {
+        if (timedOut) {
+          throw new ApiError(`请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒未响应），请重试`, {
+            status: 0,
+            errorCode: 'REQUEST_TIMEOUT',
+            isNetworkError: true,
+          });
+        }
+        throw new ApiError(
+          err instanceof Error
+            ? `${opts?.networkErrorMessage ?? '无法连接控制平面'}（${err.message}）`
+            : opts?.networkErrorMessage ?? '无法连接控制平面，请检查服务是否运行',
+          { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
+        );
       }
-      throw new ApiError(
-        err instanceof Error
-          ? `${opts?.networkErrorMessage ?? '无法连接控制平面'}（${err.message}）`
-          : opts?.networkErrorMessage ?? '无法连接控制平面，请检查服务是否运行',
-        { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
-      );
+      if (!resp.ok) {
+        throw await parseErrorResponse(resp);
+      }
+      try {
+        return await reader(resp);
+      } catch (err) {
+        if (err instanceof ApiError) {
+          throw err;
+        }
+        if (timedOut) {
+          throw new ApiError(`响应读取超时（超过 ${Math.round(timeoutMs / 1000)} 秒），请重试`, {
+            status: 0,
+            errorCode: 'REQUEST_TIMEOUT',
+            isNetworkError: true,
+          });
+        }
+        throw err;
+      }
     } finally {
       if (timer !== null) globalThis.clearTimeout(timer);
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     }
-    if (!resp.ok) {
-      throw await parseErrorResponse(resp);
-    }
-    return resp;
+  }
+
+  private async rawFetch(
+    path: string,
+    init?: RequestInit,
+    opts?: { isMultipart?: boolean; networkErrorMessage?: string; timeoutMs?: number }
+  ): Promise<Response> {
+    return this.fetchAndRead(path, init, async (resp) => resp, opts);
   }
 
   private async requestWithResponse<T>(
@@ -452,15 +490,24 @@ export class ApiClient {
     init?: RequestInit,
     opts?: { timeoutMs?: number }
   ): Promise<{ data: T; headers: Headers }> {
-    const resp = await this.rawFetch(path, init, opts);
-    try {
-      return { data: (await resp.json()) as T, headers: resp.headers };
-    } catch {
-      throw new ApiError('服务端返回非 JSON 响应', {
-        status: resp.status,
-        errorCode: 'INVALID_RESPONSE',
-      });
-    }
+    return this.fetchAndRead(
+      path,
+      init,
+      async (resp) => {
+        try {
+          return { data: (await resp.json()) as T, headers: resp.headers };
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            throw err;
+          }
+          throw new ApiError('服务端返回非 JSON 响应', {
+            status: resp.status,
+            errorCode: 'INVALID_RESPONSE',
+          });
+        }
+      },
+      opts
+    );
   }
 
   private async request<T>(
@@ -711,32 +758,32 @@ export class ApiClient {
   async uploadStagedInput(file: File): Promise<ArtifactRecord> {
     const form = new FormData();
     form.append('file', file);
-    const resp = await this.rawFetch(
+    return this.fetchAndRead(
       '/api/v1/uploads',
       { method: 'POST', body: form },
+      async (resp) => (await resp.json()) as ArtifactRecord,
       { isMultipart: true, networkErrorMessage: '上传失败', timeoutMs: 120_000 }
     );
-    return (await resp.json()) as ArtifactRecord;
   }
 
   async downloadArtifact(artifactId: string, filename: string): Promise<void> {
-    const resp = await this.rawFetch(
+    const blob = await this.fetchAndRead(
       `/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`,
       { method: 'GET' },
+      (resp) => resp.blob(),
       { networkErrorMessage: '下载失败', timeoutMs: 180_000 }
     );
-    const blob = await resp.blob();
     const url = URL.createObjectURL(blob);
-    try {
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    } finally {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    // Defer object URL revocation so browsers finish initiating the download cleanly (Pi P2-14)
+    globalThis.setTimeout(() => {
       URL.revokeObjectURL(url);
-    }
+    }, 60_000);
   }
 
   listRuntimes(): Promise<RuntimeRecord[]> {

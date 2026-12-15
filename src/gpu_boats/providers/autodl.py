@@ -129,11 +129,6 @@ def validate_autodl_credentials(
     if len(api_token) < 8:
         raise ValueError("AutoDL api_token is required (min 8 characters)")
 
-    if raw.get("root_password") or raw.get("ssh_password"):
-        raise ValueError(
-            "AutoDL password authentication is forbidden; configure ssh_private_key_pem"
-        )
-
     base_url = str(raw.get("base_url", DEFAULT_AUTODL_BASE_URL)).strip().rstrip("/")
     parsed = urlparse(base_url)
     host = (parsed.hostname or "").lower()
@@ -149,6 +144,11 @@ def validate_autodl_credentials(
             api_token=api_token,
             ssh_private_key_pem=ssh_private_key_pem,
             base_url=base_url,
+        )
+
+    if raw.get("root_password") or raw.get("ssh_password"):
+        raise ValueError(
+            "AutoDL password authentication is forbidden; configure ssh_private_key_pem"
         )
 
     if "PRIVATE KEY-----" not in ssh_private_key_pem:
@@ -730,6 +730,19 @@ class AutoDLProvider:
         instance_uuid = self._session_instance_ids.get(
             (account_id, session_or_endpoint), session_or_endpoint
         )
+        candidate_names = {session_or_endpoint, self._tagged_name(session_or_endpoint)}
+
+        def _find_match(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+            for item in items:
+                uid = str(item.get("uuid") or item.get("instance_uuid") or "").strip()
+                if uid and uid == instance_uuid:
+                    return item
+            for item in items:
+                name = str(item.get("name") or item.get("instance_name") or "").strip()
+                if name and name in candidate_names:
+                    return item
+            return None
+
         terminal_statuses = {"released", "deleted", "terminated"}
         off_statuses = {"shutdown", "stopped", "power_off"}
         already_off = False
@@ -743,6 +756,7 @@ class AutoDLProvider:
             )
         except Exception as exc:
             # Verify via authoritative list whether instance was already stopped/released (P1-4)
+            # OR if caller passed a bare session_name after process restart (Pi P2-8).
             try:
                 instances = await self._list_raw_instances(account_id)
             except Exception:
@@ -751,27 +765,40 @@ class AutoDLProvider:
                     stdout="",
                     stderr=f"AUTODL_POWER_OFF_FAILED: {exc}",
                 )
-            match = next(
-                (
-                    i
-                    for i in instances
-                    if str(i.get("uuid") or i.get("instance_uuid") or "") == instance_uuid
-                ),
-                None,
-            )
+            match = _find_match(instances)
             if match is None:
                 self._clear_local_state(account_id, instance_uuid)
                 return ExecResult(
                     returncode=0, stdout=f"already_released:{instance_uuid}", stderr=""
                 )
+            resolved_uid = str(match.get("uuid") or match.get("instance_uuid") or "").strip()
             status = str(match.get("status") or "").lower()
             if status in terminal_statuses:
-                self._clear_local_state(account_id, instance_uuid)
+                self._clear_local_state(account_id, resolved_uid or instance_uuid)
                 return ExecResult(
-                    returncode=0, stdout=f"already_released:{instance_uuid}", stderr=""
+                    returncode=0,
+                    stdout=f"already_released:{resolved_uid or instance_uuid}",
+                    stderr="",
                 )
             if status in off_statuses:
+                if resolved_uid:
+                    instance_uuid = resolved_uid
                 already_off = True
+            elif resolved_uid and resolved_uid != instance_uuid:
+                # Resolved bare session_name -> actual AutoDL UUID; execute power_off now.
+                instance_uuid = resolved_uid
+                try:
+                    await self._post_api(
+                        account_id,
+                        "/api/v1/dev/instance/pro/power_off",
+                        {"instance_uuid": instance_uuid},
+                    )
+                except Exception as retry_exc:
+                    return ExecResult(
+                        returncode=1,
+                        stdout="",
+                        stderr=f"AUTODL_POWER_OFF_FAILED: {retry_exc}",
+                    )
             else:
                 return ExecResult(
                     returncode=1,

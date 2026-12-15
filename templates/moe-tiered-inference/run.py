@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -11,6 +14,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -49,26 +53,84 @@ for idx, line in enumerate(input_path.read_text(encoding="utf-8").splitlines(), 
         records.append({"id": f"row-{idx}", "prompt": s})
 
 
-def _ensure_engine_binary(name: str) -> str:
-    existing = shutil.which(name)
-    if existing:
-        return existing
-    home_bin = Path.home() / ".local" / "bin" / name
-    if home_bin.exists():
-        return str(home_bin)
+_ALLOWED_INSTALLER_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "releases.githubusercontent.com",
+        "magnitude.dev",
+    }
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-    installer_url = (
-        "https://github.com/Niko1221/Strata/releases/latest/download/install.sh"
-        if name == "strata"
-        else "https://magnitude.dev/install.sh"
-    )
-    print(f"Installing {name} runtime from {installer_url} ...", flush=True)
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(  # type: ignore[override]
+        self, req: object, fp: object, code: int, msg: str, headers: object, newurl: str
+    ) -> None:
+        raise urllib.error.HTTPError(
+            str(getattr(req, "full_url", "")),
+            code,
+            f"HTTP {code} redirect blocked for pinned installer download",
+            headers,  # type: ignore[arg-type]
+            fp,  # type: ignore[arg-type]
+        )
+
+
+def _ensure_engine_binary(name: str) -> str:
+    for candidate in (
+        shutil.which(name),
+        str(Path.home() / ".local" / "bin" / name),
+        str(Path.home() / ".cargo" / "bin" / name),
+        f"/usr/local/bin/{name}",
+    ):
+        if candidate and Path(candidate).exists():
+            return candidate
+
+    # Fail closed by default (Pi P1-3): NEVER execute unverified mutable `releases/latest`
+    # install scripts. Only allow bootstrap when operator explicitly pins an immutable HTTPS URL
+    # AND exact 64-hex SHA-256 checksum via env vars.
+    pinned_url = os.environ.get("GPUBOATS_TIERED_INSTALLER_URL", "").strip()
+    expected_sha = os.environ.get("GPUBOATS_TIERED_INSTALLER_SHA256", "").strip().lower()
+    if not pinned_url or not expected_sha:
+        raise RuntimeError(
+            f"Pre-installed '{name}' binary not found on runtime. "
+            "Unverified remote install.sh execution is disabled for supply-chain safety; "
+            "pre-install the binary in the runtime image or explicitly provide pinned "
+            "GPUBOATS_TIERED_INSTALLER_URL + GPUBOATS_TIERED_INSTALLER_SHA256."
+        )
+    if not _SHA256_RE.match(expected_sha):
+        raise ValueError("GPUBOATS_TIERED_INSTALLER_SHA256 must be a 64-char lowercase hex SHA-256")
+    parsed = urllib.parse.urlparse(pinned_url)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme.lower() != "https"
+        or host not in _ALLOWED_INSTALLER_HOSTS
+        or "/releases/latest" in parsed.path
+    ):
+        raise ValueError(
+            "GPUBOATS_TIERED_INSTALLER_URL must be an immutable https:// URL on an allowlisted "
+            "host and must not reference '/releases/latest'"
+        )
+
+    print(f"Downloading SHA-256 pinned installer for {name} ...", flush=True)
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    req = urllib.request.Request(pinned_url, headers={"User-Agent": "gpu-boats/1.0"})
+    with opener.open(req, timeout=60) as resp:
+        script_bytes = resp.read(2 * 1024 * 1024 + 1)
+    if len(script_bytes) > 2 * 1024 * 1024:
+        raise ValueError("Pinned installer script exceeds 2 MiB safety limit")
+    actual_sha = hashlib.sha256(script_bytes).hexdigest()
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        raise RuntimeError(
+            f"Installer SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+        )
+
     with tempfile.NamedTemporaryFile(suffix=".sh", delete=False) as tf:
         installer_path = tf.name
+        tf.write(script_bytes)
     try:
-        req = urllib.request.Request(installer_url, headers={"User-Agent": "gpu-boats/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            Path(installer_path).write_bytes(resp.read())
+        os.chmod(installer_path, 0o600)
         subprocess.run(["sh", installer_path], check=True)
     finally:
         Path(installer_path).unlink(missing_ok=True)
@@ -81,7 +143,7 @@ def _ensure_engine_binary(name: str) -> str:
     ):
         if candidate and Path(candidate).exists():
             return candidate
-    raise RuntimeError(f"Failed to locate '{name}' binary after installation")
+    raise RuntimeError(f"Failed to locate '{name}' binary after verified installation")
 
 
 def _wait_ready(url: str, deadline: float) -> None:
