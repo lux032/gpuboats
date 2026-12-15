@@ -710,6 +710,8 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "gc = subprocess.Popen(\n"
         f"    [sys.executable, '-c', {gc_snippet!r}],\n"
+        "    env={},  # Scrubbed environment: must still be caught via /proc/<pid>/cwd!\n"
+        f"    cwd={str(sess_abc)!r},\n"
         "    start_new_session=True,\n"
         ")\n"
         f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
@@ -722,6 +724,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
         "-c",
         stubborn_code,
         env=env_abc,
+        cwd=str(sess_abc),
         start_new_session=True,
     )
     proc_abc2 = await asyncio.create_subprocess_exec(
@@ -729,6 +732,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
         "-c",
         "import time; time.sleep(60)",
         env=env_abc2,
+        cwd=str(sess_abc2),
         start_new_session=True,
     )
     try:
@@ -830,8 +834,8 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
         ep_after_c = await storage.get_endpoint("ep-utc")
         assert ep_after_c is not None and ep_after_c.state == "error"
         assert ep_after_c.provider_runtime_id is None
-        # Only one startup fee (~0.0653) added on top of ~0.98 (no second startup charge)
-        assert ep_after_c.daily_estimated_cu < 1.10
+        # Exactly one T4 min startup fee (~0.0653 CU) recorded on current UTC day (no double-bill)
+        assert ep_after_c.daily_estimated_cu == pytest.approx(0.0653, abs=0.005)
 
         # 3) 2026-12-20 23:00:00 UTC -> 2026-12-21 01:00:00 UTC (2h total, ONLY 1h in new UTC day!)
         day1_23h = 1797807600 * 1000  # 2026-12-20T23:00:00Z

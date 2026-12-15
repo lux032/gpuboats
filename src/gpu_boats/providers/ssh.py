@@ -390,19 +390,24 @@ class SSHProvider:
     def _build_stop_python_script() -> str:
         """Return a self-contained Python cleanup script run on the remote SSH host.
 
-        Identifies session processes strictly via NUL-delimited `GPUBOATS_WORKDIR=<session_dir>`
-        in `/proc/<pid>/environ` or exact `<session_dir>/` path boundary in `/proc/<pid>/cmdline`,
-        preventing both `/sessions/abc` vs `/sessions/abc2` prefix collisions and reused-PGID
-        collateral kills while guaranteeing `SIGTERM`-ignoring or `setsid()` grandchildren are
-        terminated before reporting success.
+        Identifies session processes strictly per-PID via:
+        1. NUL-delimited `GPUBOATS_WORKDIR=<session_dir>` in `/proc/<pid>/environ`, OR
+        2. exact `<session_dir>` / `<session_dir>/...` boundary in `/proc/<pid>/cwd`, OR
+        3. exact `<session_dir>/` path boundary in `/proc/<pid>/cmdline`.
+
+        Never signals an unverified process group (`killpg`), preventing collateral kills on
+        shared or reused PGIDs and `/sessions/abc` vs `/sessions/abc2` prefix collisions while
+        reliably terminating `SIGTERM`-ignoring and scrubbed-env `setsid()` grandchildren.
         """
         return (
             "import os, pathlib, shutil, signal, sys, time\n"
             "session_dir, pgid_dir, pgid_legacy = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "norm_dir = session_dir.rstrip('/')\n"
             "uid = os.getuid()\n"
             "self_pids = {os.getpid(), os.getppid()}\n"
-            "env_needle = b'\\x00GPUBOATS_WORKDIR=' + session_dir.encode('utf-8') + b'\\x00'\n"
-            "path_prefix = (session_dir.rstrip('/') + '/').encode('utf-8')\n"
+            "env_needle = b'\\x00GPUBOATS_WORKDIR=' + norm_dir.encode('utf-8') + b'\\x00'\n"
+            "path_prefix = (norm_dir + '/').encode('utf-8')\n"
+            "cwd_prefix = norm_dir + '/'\n"
             "def find_pids():\n"
             "    found = set()\n"
             "    for ent in os.listdir('/proc'):\n"
@@ -419,6 +424,10 @@ class SSHProvider:
             "            if env_needle in env_raw:\n"
             "                found.add(pid)\n"
             "                continue\n"
+            "            cwd = os.readlink(str(pdir / 'cwd'))\n"
+            "            if cwd == norm_dir or cwd.startswith(cwd_prefix):\n"
+            "                found.add(pid)\n"
+            "                continue\n"
             "            cmd_raw = (pdir / 'cmdline').read_bytes()\n"
             "            args = [a for a in cmd_raw.split(b'\\x00') if a]\n"
             "            if any(\n"
@@ -430,33 +439,21 @@ class SSHProvider:
             "        except OSError:\n"
             "            continue\n"
             "    return found\n"
-            "def signal_all(pids, sig):\n"
-            "    pgids = set()\n"
+            "def signal_pids(pids, sig):\n"
             "    for pid in pids:\n"
-            "        try:\n"
-            "            pg = os.getpgid(pid)\n"
-            "            if pg != os.getpgid(0):\n"
-            "                pgids.add(pg)\n"
-            "        except OSError:\n"
-            "            pass\n"
             "        try:\n"
             "            os.kill(pid, sig)\n"
             "        except OSError:\n"
             "            pass\n"
-            "    for pg in pgids:\n"
-            "        try:\n"
-            "            os.killpg(pg, sig)\n"
-            "        except OSError:\n"
-            "            pass\n"
             "pids = find_pids()\n"
             "if pids:\n"
-            "    signal_all(pids, signal.SIGTERM)\n"
+            "    signal_pids(pids, signal.SIGTERM)\n"
             "    deadline = time.monotonic() + 1.0\n"
             "    while time.monotonic() < deadline and find_pids():\n"
             "        time.sleep(0.05)\n"
             "    rem = find_pids()\n"
             "    if rem:\n"
-            "        signal_all(rem, signal.SIGKILL)\n"
+            "        signal_pids(rem, signal.SIGKILL)\n"
             "        deadline2 = time.monotonic() + 1.0\n"
             "        while time.monotonic() < deadline2 and find_pids():\n"
             "            time.sleep(0.05)\n"
