@@ -345,7 +345,8 @@ class SSHProvider:
         remote_cmd = (
             f"mkdir -p {shlex.quote(pgid_dir)} && chmod 700 {shlex.quote(pgid_dir)} && "
             f"cd {shlex.quote(session_dir)} && "
-            f"setsid sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' _ "
+            f"setsid sh -c 'pf=\"$1\"; shift; trap \"rm -f \\\"$pf\\\"\" EXIT; "
+            f"echo $$ > \"$pf\"; \"$@\"; rc=$?; rm -f \"$pf\"; exit $rc' _ "
             f"{shlex.quote(pgid_file)} {env_prefix}{shlex.quote(cfg.python_bin)} -u "
             f"{shlex.quote(f'{session_dir}/{remote_script_name}')}"
         )
@@ -403,21 +404,36 @@ class SSHProvider:
         qpat = shlex.quote(f"{escaped_dir}/([r]un(-[0-9a-f]+)?\\.py|[g]puboats_ep_worker\\.py)")
         qpgid_dir = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}")
         qpgid_legacy = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}.pgid")
+        # Verify PGID still belongs to this session_dir before signalling (prevents PID/PGID reuse
+        # from killing unrelated processes).
         cmd = (
+            f"pgid_matches() {{ "
+            f"  ps -eo pgid=,args= 2>/dev/null | "
+            f"  awk -v g=\"$1\" -v d={qdir} "
+            f"  '$1 == g && index($0, d) > 0 && index($0, \"pgid_matches\") == 0 "
+            f"  && index($0, \"awk -v g=\") == 0 {{ found=1; exit 0 }} "
+            f"  END {{ exit(found ? 0 : 1) }}'; "
+            f"}}; "
             f"for pf in {qpgid_legacy} {qpgid_dir}/*.pgid; do "
             f"  [ -f \"$pf\" ] || continue; "
             f"  pgid=$(cat \"$pf\"); "
-            f"  [ -n \"$pgid\" ] || continue; "
-            f"  kill -TERM -\"$pgid\" 2>/dev/null || true; "
+            f"  case \"$pgid\" in ''|*[!0-9]*) rm -f \"$pf\"; continue ;; esac; "
+            f"  if pgid_matches \"$pgid\"; then "
+            f"    kill -TERM -\"$pgid\" 2>/dev/null || true; "
+            f"  else "
+            f"    rm -f \"$pf\"; "
+            f"  fi; "
             f"done; "
             f"sleep 1; "
             f"for pf in {qpgid_legacy} {qpgid_dir}/*.pgid; do "
             f"  [ -f \"$pf\" ] || continue; "
             f"  pgid=$(cat \"$pf\"); "
-            f"  [ -n \"$pgid\" ] || continue; "
-            f"  kill -KILL -\"$pgid\" 2>/dev/null || true; "
-            f"  if kill -0 -\"$pgid\" 2>/dev/null; then "
-            f"    echo 'REMOTE_PGID_STILL_ALIVE' >&2; exit 1; "
+            f"  case \"$pgid\" in ''|*[!0-9]*) rm -f \"$pf\"; continue ;; esac; "
+            f"  if pgid_matches \"$pgid\"; then "
+            f"    kill -KILL -\"$pgid\" 2>/dev/null || true; "
+            f"    if pgid_matches \"$pgid\"; then "
+            f"      echo 'REMOTE_PGID_STILL_ALIVE' >&2; exit 1; "
+            f"    fi; "
             f"  fi; "
             f"done; "
             f"pkill -TERM -u $(id -u) -f {qpat} 2>/dev/null || true; "

@@ -2213,6 +2213,9 @@ class Storage:
                 return ("not_warm", daily_cu, max_cu)
             used_today = daily_cu if daily_date == today else 0.0
             last_meter_ms = last_health or warmed_at or ts
+            if daily_date != today:
+                day_start_ms = (ts // 86_400_000) * 86_400_000
+                last_meter_ms = max(last_meter_ms, day_start_ms)
             elapsed_cu = max(0.0, (ts - last_meter_ms) / 3_600_000.0) * rate_per_hr
             delta = round(max(min_delta_cu, elapsed_cu), 6)
             if used_today >= max_cu:
@@ -2279,6 +2282,9 @@ class Storage:
                 return (False, daily_cu, max_cu)
             used_today = daily_cu if daily_date == today else 0.0
             last_meter_ms = last_health or warmed_at or ts
+            if daily_date != today:
+                day_start_ms = (ts // 86_400_000) * 86_400_000
+                last_meter_ms = max(last_meter_ms, day_start_ms)
             delta = round(max(0.0, (ts - last_meter_ms) / 3_600_000.0) * rate_per_hr, 6)
             new_used = round(used_today + delta, 6)
             if delta > 0.0 or daily_date != today:
@@ -2327,6 +2333,56 @@ class Storage:
         rows = await cur.fetchall()
         await cur.close()
         return [self._row_to_endpoint(r) for r in rows]
+
+    async def atomic_finalize_endpoint_wake(
+        self,
+        endpoint_id: str,
+        *,
+        provider_runtime_id: str,
+        session_name: str,
+        startup_cu: float,
+        now_ts: int,
+    ) -> ModelEndpointRecord | None:
+        """Atomically mark endpoint warm and record startup CU in a single SQLite commit."""
+        today = time.strftime("%Y-%m-%d", time.gmtime(now_ts / 1000.0))
+        async with self._write_lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET state = 'warm',
+                    provider_runtime_id = ?,
+                    session_name = ?,
+                    warmed_at = ?,
+                    last_invoked_at = ?,
+                    last_health_at = ?,
+                    health_failures = 0,
+                    last_error = NULL,
+                    daily_estimated_cu = CASE
+                        WHEN daily_cu_date <> ? THEN ?
+                        ELSE daily_estimated_cu + ?
+                    END,
+                    daily_cu_date = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    provider_runtime_id,
+                    session_name,
+                    now_ts,
+                    now_ts,
+                    now_ts,
+                    today,
+                    startup_cu,
+                    startup_cu,
+                    today,
+                    now_ts,
+                    endpoint_id,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return await self.get_endpoint(endpoint_id)
 
     async def add_endpoint_daily_cu(self, endpoint_id: str, delta_cu: float) -> float:
         """Atomically reset daily CU on UTC date rollover and add delta_cu."""

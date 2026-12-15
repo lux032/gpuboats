@@ -500,20 +500,16 @@ class EndpointManager:
             now = now_ms()
             elapsed_startup_cu = max(0.0, (now - wake_started_ms) / 3_600_000.0) * rate
             startup_cu = round(max(min_startup_cu, elapsed_startup_cu), 6)
-            new_used = await self.storage.add_endpoint_daily_cu(ep.id, startup_cu)
-            updated = await self.storage.update_endpoint_state(
+            updated = await self.storage.atomic_finalize_endpoint_wake(
                 ep.id,
-                state="warm",
                 provider_runtime_id=provider_rt_id,
                 session_name=session_name,
-                warmed_at=now,
-                last_invoked_at=now,
-                last_health_at=now,
-                health_failures=0,
-                clear_error=True,
+                startup_cu=startup_cu,
+                now_ts=now,
             )
             if updated is None:
                 raise RuntimeError("Endpoint disappeared during wake")
+            new_used = updated.daily_estimated_cu
         except BaseException as exc:
             self._worker_tokens.pop(ep.id, None)
             if provider_rt_id is not None:

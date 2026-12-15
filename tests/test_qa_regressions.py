@@ -688,6 +688,7 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
     assert all(re.match(r"^run-[0-9a-f]{12}\.py$", n) for n in uploaded_names)
     assert len(ssh_cmds) == 2 and ssh_cmds[0] != ssh_cmds[1]
     assert ".pgids/ep-sess-1/" in ssh_cmds[0] and ".pgids/ep-sess-1/" in ssh_cmds[1]
+    assert 'trap "rm -f' in ssh_cmds[0], "execute_script must delete .pgid file on normal exit"
 
     # Verify stop_runtime regex never self-matches its own bash command yet kills all targets
     ssh_cmds.clear()
@@ -698,3 +699,71 @@ async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_r
     assert re.search(pattern, stop_cmd) is None
     assert re.search(pattern, f"python3 -u {session_dir}/{uploaded_names[0]}") is not None
     assert re.search(pattern, f"python3 -u {session_dir}/gpuboats_ep_worker.py") is not None
+    assert "pgid_matches" in stop_cmd, "stop_runtime must verify PGID identity before signalling"
+
+
+@pytest.mark.asyncio
+async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+    )
+    app = create_app(cfg, provider=MockProvider(cfg.log_dir), start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        storage = app.state.services.storage
+        await storage.create_account(account_id="acc-utc", provider="mock", label="UTC")
+        await storage.create_endpoint(
+            endpoint_id="ep-utc",
+            name="UTC Rollover",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-utc",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=900,
+            max_session_seconds=3600,
+            max_daily_cu=3.0,
+        )
+        # 2026-12-15 23:00:00 UTC -> 2026-12-16 01:00:00 UTC (2h total, ONLY 1h in new UTC day!)
+        day1_23h = 1797375600 * 1000  # 2026-12-15T23:00:00Z
+        day2_01h = day1_23h + 7_200_000  # 2026-12-16T01:00:00Z
+        ep = await storage.atomic_finalize_endpoint_wake(
+            "ep-utc",
+            provider_runtime_id="mock-rt-utc",
+            session_name="ep-utc-sess",
+            startup_cu=0.0653,
+            now_ts=day1_23h,
+        )
+        assert ep is not None
+        assert ep.state == "warm"
+        assert ep.daily_estimated_cu == pytest.approx(0.0653, abs=1e-4)
+        assert ep.last_health_at == day1_23h
+
+        # Accrue across UTC midnight -> new day must receive ONLY 1.0h (~1.96 CU), NOT 2.0h (~3.92)
+        exhausted, used_day2, _cap = await storage.atomic_accrue_idle_warm_cu(
+            "ep-utc", rate_per_hr=1.96, now_ts=day2_01h
+        )
+        assert not exhausted
+        assert used_day2 == pytest.approx(1.96, abs=0.02)
+
+        # Also verify atomic_touch_and_meter_warm_endpoint splits across midnight identically
+        ep2 = await storage.atomic_finalize_endpoint_wake(
+            "ep-utc",
+            provider_runtime_id="mock-rt-utc",
+            session_name="ep-utc-sess",
+            startup_cu=0.0,
+            now_ts=day1_23h,
+        )
+        assert ep2 is not None
+        st, used_touch, _cap2 = await storage.atomic_touch_and_meter_warm_endpoint(
+            "ep-utc",
+            expected_runtime_id="mock-rt-utc",
+            rate_per_hr=1.96,
+            min_delta_cu=0.005,
+            now_ts=day2_01h,
+        )
+        assert st == "ok"
+        assert used_touch == pytest.approx(1.96, abs=0.02)
