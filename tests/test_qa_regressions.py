@@ -511,3 +511,190 @@ async def test_codex_budget_sleep_accrual_wake_cap_and_inflight_race(
         slept_race = await asyncio.wait_for(sleep_task, timeout=5.0)
         assert slept_race.state == "sleeping"
         assert race_rt in prov.stopped
+
+
+class _CancelAndFailStopProvider(_FakeRemoteProvider):
+    """Provider that pauses bootstrap for cancel testing and can fail stop_runtime."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.boot_entered = asyncio.Event()
+        self.fail_stop = False
+
+    async def execute_script(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult:
+        if "boot" in job_id:
+            self.boot_entered.set()
+            await asyncio.sleep(30)
+        return ExecResult(returncode=0, stdout="WORKER_READY\n", stderr="")
+
+    async def stop_runtime(
+        self, account_id: str, session_or_endpoint: str, *, job_id: str | None = None
+    ) -> ExecResult:
+        if self.fail_stop:
+            return ExecResult(returncode=1, stdout="", stderr="simulated stop failure")
+        return await super().stop_runtime(account_id, session_or_endpoint, job_id=job_id)
+
+
+@pytest.mark.asyncio
+async def test_codex_gate3_wake_cancel_rollback_orphan_warming_and_error_billing(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+    )
+    prov = _CancelAndFailStopProvider()
+    app = create_app(cfg, provider=prov, start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        storage = app.state.services.storage
+        mgr = app.state.services.endpoints
+        await storage.create_account(account_id="acc-c3", provider="colab", label="Remote3")
+
+        # 1) Cancelling wake() mid-bootstrap rolls back created runtime instead of leaving warming
+        await storage.create_endpoint(
+            endpoint_id="ep-cancel",
+            name="Cancel Wake",
+            capability="embedding",
+            engine="auto",
+            account_id="acc-c3",
+            model_name="google/embeddinggemma-2",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="T4",
+            idle_ttl_seconds=300,
+            max_session_seconds=1800,
+            max_daily_cu=5.0,
+        )
+        wake_task = asyncio.create_task(mgr.wake("ep-cancel"))
+        await asyncio.wait_for(prov.boot_entered.wait(), timeout=5.0)
+        wake_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wake_task
+        assert prov.created == ["m-s-1"]
+        assert prov.stopped == ["m-s-1"], "Cancelled wake must fail-closed stop created runtime"
+        ep_c = await storage.get_endpoint("ep-cancel")
+        assert ep_c is not None and ep_c.state == "error" and ep_c.provider_runtime_id is None
+
+        # 2) Orphaned 'warming' row in DB is reaped even with default include_warming=False
+        await storage.update_endpoint_state(
+            "ep-cancel",
+            state="warming",
+            provider_runtime_id="m-s-orphan",
+            session_name="ep-orphan-sess",
+            last_health_at=now_ms() - 600_000,
+        )
+        reaped_orphan = await mgr.reap_stale_endpoints(include_warming=False)
+        assert reaped_orphan == 1
+        assert "m-s-orphan" in prov.stopped
+
+        # 3) Failed stop leaves 'error' with runtime ID; subsequent retry MUST accrue elapsed CU
+        await storage.update_endpoint_state(
+            "ep-cancel",
+            state="warm",
+            provider_runtime_id="m-s-stuck",
+            session_name="ep-stuck-sess",
+            warmed_at=now_ms(),
+            last_health_at=now_ms(),
+        )
+        prov.fail_stop = True
+        with pytest.raises(EndpointError) as exc_stop:
+            await mgr.sleep("ep-cancel")
+        assert exc_stop.value.error_code == "ENDPOINT_CLEANUP_UNKNOWN"
+        ep_err = await storage.get_endpoint("ep-cancel")
+        assert ep_err is not None and ep_err.state == "error"
+        cu_at_err = ep_err.daily_estimated_cu
+
+        # Simulate +30 min while runtime stays unreleased in 'error'; reaper retry accrues CU!
+        future_ts = now_ms() + 1_800_000
+        await mgr.reap_stale_endpoints(now=future_ts)
+        ep_err2 = await storage.get_endpoint("ep-cancel")
+        assert ep_err2 is not None
+        assert ep_err2.daily_estimated_cu > cu_at_err + 0.9, (
+            "Unreleased 'error' runtime must keep accruing wall-clock CU across retries"
+        )
+
+
+@pytest.mark.asyncio
+async def test_codex_gate3_ssh_concurrent_execute_script_isolation_and_cleanup_regex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "run")
+    vault.save_account_secret_json(
+        "acc-ssh-conc",
+        "ssh",
+        {
+            "host": "10.20.0.93",
+            "user": "qauser",
+            "port": 22,
+            "private_key_pem": (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n"
+            ),
+            "known_hosts": "10.20.0.93 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "remote_root": "/home/qauser/.cache/gpu-boats-sessions",
+            "python_bin": "python3",
+        },
+    )
+    prov = SSHProvider(vault, tmp_path / "logs")
+    uploaded_names: list[str] = []
+    ssh_cmds: list[str] = []
+
+    async def fake_upload(
+        account_id: str,
+        session_name: str,
+        local_path: Path,
+        remote_path: str,
+        *,
+        job_id: str,
+    ) -> ExecResult:
+        uploaded_names.append(remote_path)
+        return ExecResult(returncode=0, stdout="", stderr="")
+
+    async def fake_run_ssh(
+        account_id: str,
+        remote_cmd: str,
+        *,
+        job_id: str | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult:
+        ssh_cmds.append(remote_cmd)
+        return ExecResult(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(prov, "upload", fake_upload)
+    monkeypatch.setattr(prov, "_run_ssh", fake_run_ssh)
+
+    script_a = tmp_path / "a.py"
+    script_b = tmp_path / "b.py"
+    await asyncio.to_thread(script_a.write_text, "print('a')\n", "utf-8")
+    await asyncio.to_thread(script_b.write_text, "print('b')\n", "utf-8")
+
+    r1, r2 = await asyncio.gather(
+        prov.execute_script("acc-ssh-conc", "ep-sess-1", script_a, job_id="req-1"),
+        prov.execute_script("acc-ssh-conc", "ep-sess-1", script_b, job_id="req-2"),
+    )
+    assert r1.returncode == 0 and r2.returncode == 0
+    assert len(uploaded_names) == 2 and uploaded_names[0] != uploaded_names[1]
+    assert all(re.match(r"^run-[0-9a-f]{12}\.py$", n) for n in uploaded_names)
+    assert len(ssh_cmds) == 2 and ssh_cmds[0] != ssh_cmds[1]
+    assert ".pgids/ep-sess-1/" in ssh_cmds[0] and ".pgids/ep-sess-1/" in ssh_cmds[1]
+
+    # Verify stop_runtime regex never self-matches its own bash command yet kills all targets
+    ssh_cmds.clear()
+    await prov.stop_runtime("acc-ssh-conc", "ep-sess-1", job_id="stop-1")
+    stop_cmd = ssh_cmds[0]
+    session_dir = "/home/qauser/.cache/gpu-boats-sessions/ep-sess-1"
+    pattern = f"{re.escape(session_dir)}/([r]un(-[0-9a-f]+)?\\.py|[g]puboats_ep_worker\\.py)"
+    assert re.search(pattern, stop_cmd) is None
+    assert re.search(pattern, f"python3 -u {session_dir}/{uploaded_names[0]}") is not None
+    assert re.search(pattern, f"python3 -u {session_dir}/gpuboats_ep_worker.py") is not None

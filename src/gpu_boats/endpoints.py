@@ -514,14 +514,9 @@ class EndpointManager:
             )
             if updated is None:
                 raise RuntimeError("Endpoint disappeared during wake")
-        except Exception as exc:
+        except BaseException as exc:
             self._worker_tokens.pop(ep.id, None)
             if provider_rt_id is not None:
-                elapsed_fail_cu = round(
-                    max(0.0, (now_ms() - wake_started_ms) / 3_600_000.0) * rate, 6
-                )
-                if elapsed_fail_cu > 0.0:
-                    await self.storage.add_endpoint_daily_cu(ep.id, elapsed_fail_cu)
                 stopped, stop_err = await self._stop_and_verify_runtime(
                     provider,
                     ep,
@@ -529,12 +524,18 @@ class EndpointManager:
                     session_name,
                     job_id=f"ep-{ep.id}-rollback",
                 )
+                # Meter full wall-clock duration including rollback stop & verification.
+                await self.storage.atomic_accrue_idle_warm_cu(
+                    ep.id,
+                    rate_per_hr=rate,
+                    include_lifecycle_states=True,
+                )
                 if stopped:
                     await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         clear_runtime=True,
-                        last_error=f"bootstrap_failed_rolled_back: {exc}"[:500],
+                        last_error=f"bootstrap_failed_rolled_back: {exc!r}"[:500],
                     )
                 else:
                     # Fail closed: preserve provider_runtime_id & freeze account until confirmed
@@ -544,7 +545,7 @@ class EndpointManager:
                         provider_runtime_id=provider_rt_id,
                         session_name=session_name,
                         last_error=(
-                            f"CLEANUP_UNKNOWN: wake failed ({exc}); "
+                            f"CLEANUP_UNKNOWN: wake failed ({exc!r}); "
                             f"rollback failed ({stop_err})"
                         )[:500],
                     )
@@ -552,7 +553,7 @@ class EndpointManager:
                         ep.account_id, status=AccountStatus.FROZEN
                     )
             else:
-                # create_runtime itself failed/timed out; fail closed if we cannot
+                # create_runtime itself failed/cancelled; fail closed if we cannot
                 # positively confirm no remote runtime materialized.
                 confirmed_absent = False
                 stop_err: str | None = None
@@ -587,12 +588,17 @@ class EndpointManager:
                 else:
                     stop_err = "provider does not support session listing"
 
+                await self.storage.atomic_accrue_idle_warm_cu(
+                    ep.id,
+                    rate_per_hr=rate,
+                    include_lifecycle_states=True,
+                )
                 if confirmed_absent:
                     await self.storage.update_endpoint_state(
                         ep.id,
                         state="error",
                         clear_runtime=True,
-                        last_error=str(exc)[:500],
+                        last_error=repr(exc)[:500],
                     )
                 else:
                     await self.storage.update_endpoint_state(
@@ -601,13 +607,15 @@ class EndpointManager:
                         provider_runtime_id=matched_rt_id,
                         session_name=session_name,
                         last_error=(
-                            f"CLEANUP_UNKNOWN: create failed ({exc}); "
+                            f"CLEANUP_UNKNOWN: create failed ({exc!r}); "
                             f"verification/rollback failed ({stop_err})"
                         )[:500],
                     )
                     await self.storage.update_account_status(
                         ep.account_id, status=AccountStatus.FROZEN
                     )
+            if not isinstance(exc, Exception):
+                raise
             if isinstance(exc, EndpointError):
                 raise
             raise EndpointError(
@@ -703,8 +711,9 @@ class EndpointManager:
     ) -> ModelEndpointRecord:
         """Internal fail-closed stop executed while caller holds `_lock_for(ep.id)`."""
         await self._wait_inflight_drain(ep.id)
-        if ep.state in ("warm", "warming", "stopping"):
-            rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+        rate = _CU_RATE_PER_HR.get(ep.accelerator, 1.96)
+        has_runtime = bool(ep.provider_runtime_id or ep.session_name)
+        if ep.state in ("warm", "warming", "stopping") or (ep.state == "error" and has_runtime):
             await self.storage.atomic_accrue_idle_warm_cu(
                 ep.id,
                 rate_per_hr=rate,
@@ -765,6 +774,13 @@ class EndpointManager:
                     resolved_target,
                     ep.session_name,
                     job_id=f"ep-{ep.id}-sleep",
+                )
+                post_stop_ts = None if now_ts is None else max(now_ts, now_ms())
+                await self.storage.atomic_accrue_idle_warm_cu(
+                    ep.id,
+                    rate_per_hr=rate,
+                    now_ts=post_stop_ts,
+                    include_lifecycle_states=True,
                 )
                 if not stopped:
                     await self.storage.update_endpoint_state(
@@ -1100,7 +1116,7 @@ class EndpointManager:
         ts = now if now is not None else now_ms()
         stale = await self.storage.find_stale_endpoints(now=ts)
         needing_cleanup = await self.storage.find_endpoints_needing_cleanup(
-            include_warming=include_warming
+            include_warming=True
         )
         warm_eps = await self.storage.list_warm_endpoints()
         seen: set[str] = set()
@@ -1109,6 +1125,9 @@ class EndpointManager:
             if cand.id in seen:
                 continue
             seen.add(cand.id)
+            # If a live wake is actively holding this endpoint's lock, do not block the reaper.
+            if cand.state == "warming" and not include_warming and self._lock_for(cand.id).locked():
+                continue
             try:
                 async with self._lock_for(cand.id):
                     ep = await self.storage.get_endpoint(cand.id)
@@ -1131,10 +1150,11 @@ class EndpointManager:
                             and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ts
                         )
                         should_sleep = exhausted or max_sess_expired or idle_expired
-                    elif (
-                        ep.state in ("stopping", "error")
-                        or (include_warming and ep.state == "warming")
-                    ) and (ep.provider_runtime_id or ep.session_name):
+                    elif ep.state in ("warming", "stopping", "error") and (
+                        ep.provider_runtime_id or ep.session_name
+                    ):
+                        # Holding _lock_for(cand.id) guarantees no active wake is in progress,
+                        # so any 'warming' row seen here is orphaned and must be reaped.
                         if self._inflight.get(cand.id, 0) > 0:
                             continue
                         should_sleep = True

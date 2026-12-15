@@ -2247,16 +2247,18 @@ class Storage:
         now_ts: int | None = None,
         include_lifecycle_states: bool = False,
     ) -> tuple[bool, float, float]:
-        """Accrue wall-clock CU for an active endpoint; returns (exhausted, used, cap)."""
+        """Accrue wall-clock CU for active/unreleased endpoints; return (exhausted, used, cap)."""
         ts = now_ts if now_ts is not None else now_ms()
         today = time.strftime("%Y-%m-%d", time.gmtime(ts / 1000.0))
-        allowed_states = ("warm", "warming", "stopping") if include_lifecycle_states else ("warm",)
+        allowed_states = (
+            ("warm", "warming", "stopping", "error") if include_lifecycle_states else ("warm",)
+        )
         async with self._write_lock:
             conn = self._require_conn()
             cur = await conn.execute(
                 """
                 SELECT state, daily_estimated_cu, daily_cu_date, max_daily_cu,
-                       last_health_at, warmed_at
+                       last_health_at, warmed_at, provider_runtime_id, session_name
                 FROM model_endpoints
                 WHERE id = ?
                 """,
@@ -2266,11 +2268,15 @@ class Storage:
             await cur.close()
             if row is None or str(row[0]) not in allowed_states:
                 return (False, 0.0, 0.0)
+            state = str(row[0])
             daily_cu = float(row[1])
             daily_date = str(row[2] or "")
             max_cu = float(row[3])
             last_health = int(row[4]) if row[4] is not None else None
             warmed_at = int(row[5]) if row[5] is not None else None
+            has_runtime = row[6] is not None or row[7] is not None
+            if state == "error" and not has_runtime:
+                return (False, daily_cu, max_cu)
             used_today = daily_cu if daily_date == today else 0.0
             last_meter_ms = last_health or warmed_at or ts
             delta = round(max(0.0, (ts - last_meter_ms) / 3_600_000.0) * rate_per_hr, 6)
@@ -2284,7 +2290,7 @@ class Storage:
                             daily_cu_date = ?,
                             last_health_at = ?,
                             updated_at = ?
-                        WHERE id = ? AND state IN ('warm', 'warming', 'stopping')
+                        WHERE id = ? AND state IN ('warm', 'warming', 'stopping', 'error')
                         """,
                         (new_used, today, ts, ts, endpoint_id),
                     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import secrets
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -321,7 +322,11 @@ class SSHProvider:
         timeout_seconds: int = 300,
         cancel_event: asyncio.Event | None = None,
     ) -> ExecResult:
-        up = await self.upload(account_id, session_name, local_script, "run.py", job_id=job_id)
+        inv_id = secrets.token_hex(6)
+        remote_script_name = f"run-{inv_id}.py"
+        up = await self.upload(
+            account_id, session_name, local_script, remote_script_name, job_id=job_id
+        )
         if up.returncode != 0:
             return up
         cfg = self._load_config(account_id)
@@ -335,14 +340,14 @@ class SSHProvider:
                 continue
             env_assignments.append(f"{k}={shlex.quote(v)}")
         env_prefix = "env " + " ".join(env_assignments) + " "
-        pgid_dir = f"{cfg.remote_root}/.pgids"
-        pgid_file = f"{pgid_dir}/{safe_session}.pgid"
+        pgid_dir = f"{cfg.remote_root}/.pgids/{safe_session}"
+        pgid_file = f"{pgid_dir}/{inv_id}.pgid"
         remote_cmd = (
             f"mkdir -p {shlex.quote(pgid_dir)} && chmod 700 {shlex.quote(pgid_dir)} && "
             f"cd {shlex.quote(session_dir)} && "
             f"setsid sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' _ "
             f"{shlex.quote(pgid_file)} {env_prefix}{shlex.quote(cfg.python_bin)} -u "
-            f"{shlex.quote(f'{session_dir}/run.py')}"
+            f"{shlex.quote(f'{session_dir}/{remote_script_name}')}"
         )
         return await self._run_ssh(
             account_id,
@@ -392,23 +397,33 @@ class SSHProvider:
         safe_session = _validate_session_name(session_or_endpoint)
         session_dir = f"{cfg.remote_root}/{safe_session}"
         qdir = shlex.quote(session_dir)
-        # Regex-escape session_dir and bracket-escape '[r]un\.py' so the remote
+        # Regex-escape session_dir and bracket-escape '[r]un' / '[g]puboats' so the remote
         # `bash -c` cleanup command line NEVER self-matches `pkill -f` / `pgrep -f` (BUG-002).
         escaped_dir = re.escape(session_dir)
-        qpat = shlex.quote(f"{escaped_dir}/[r]un\\.py")
-        qpgid = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}.pgid")
+        qpat = shlex.quote(f"{escaped_dir}/([r]un(-[0-9a-f]+)?\\.py|[g]puboats_ep_worker\\.py)")
+        qpgid_dir = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}")
+        qpgid_legacy = shlex.quote(f"{cfg.remote_root}/.pgids/{safe_session}.pgid")
         cmd = (
-            f"if [ -f {qpgid} ]; then "
-            f"pgid=$(cat {qpgid}); "
-            f"kill -TERM -\"$pgid\" 2>/dev/null || true; sleep 1; "
-            f"kill -KILL -\"$pgid\" 2>/dev/null || true; "
-            f"if kill -0 -\"$pgid\" 2>/dev/null; then "
-            f"echo 'REMOTE_PGID_STILL_ALIVE' >&2; exit 1; fi; "
-            f"rm -f {qpgid}; fi; "
+            f"for pf in {qpgid_legacy} {qpgid_dir}/*.pgid; do "
+            f"  [ -f \"$pf\" ] || continue; "
+            f"  pgid=$(cat \"$pf\"); "
+            f"  [ -n \"$pgid\" ] || continue; "
+            f"  kill -TERM -\"$pgid\" 2>/dev/null || true; "
+            f"done; "
+            f"sleep 1; "
+            f"for pf in {qpgid_legacy} {qpgid_dir}/*.pgid; do "
+            f"  [ -f \"$pf\" ] || continue; "
+            f"  pgid=$(cat \"$pf\"); "
+            f"  [ -n \"$pgid\" ] || continue; "
+            f"  kill -KILL -\"$pgid\" 2>/dev/null || true; "
+            f"  if kill -0 -\"$pgid\" 2>/dev/null; then "
+            f"    echo 'REMOTE_PGID_STILL_ALIVE' >&2; exit 1; "
+            f"  fi; "
+            f"done; "
             f"pkill -TERM -u $(id -u) -f {qpat} 2>/dev/null || true; "
             f"pkill -KILL -u $(id -u) -f {qpat} 2>/dev/null || true; "
             f"if pgrep -u $(id -u) -f {qpat} >/dev/null 2>&1; then "
             f"echo 'REMOTE_PROCESS_STILL_ALIVE' >&2; exit 1; fi; "
-            f"rm -rf {qdir}"
+            f"rm -rf {qpgid_dir} {qpgid_legacy} {qdir}"
         )
         return await self._run_ssh(account_id, cmd, job_id=job_id, timeout_seconds=60)
