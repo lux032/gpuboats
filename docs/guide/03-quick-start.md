@@ -16,7 +16,7 @@
 
 ### 新增：实时多模态与主动交互模型（`实时多模态`）
 
-GPU.Boats 现已收录 6 款适合持续视觉感知、主动提醒（`Speak / Silence / Delegate`）与全双工语音视频交互的开源模型（`JoyAI-VL-Interaction`、`MiniCPM-o 4.5`、`MOSS-VL-Realtime`、`Realtime-Venus`、`Gander`、`Qwen3-Omni-30B-A3B`），并配套 **`omni-realtime-eval`** 离线帧流评测模板（输入 `frames.jsonl`，输出 `decisions.jsonl` 与 `manifest.json`）。
+GPU.Boats 现已收录 6 款适合持续视觉感知、主动提醒（`Speak / Silence / Delegate`）与全双工语音视频交互的开源模型（`JoyAI-VL-Interaction`、`Qwen3-Omni-30B-A3B`、`MiniCPM-o 4.5`、`MOSS-VL-Realtime`、`Realtime-Venus`、`Gander`）显存/CU 体检，并配套基于 `vLLM >= 0.11` 与模型原生多模态模板的 **`omni-realtime-eval`** 滑窗离线帧流评测模板（`JoyAI-VL-Interaction` 与 `Qwen3-Omni-30B-A3B` 可直接评测；需独立 `llama.cpp-omni` / `SGLang-Omni` / Harness 运行时的模型会在预检阶段拦截提示，避免误耗 GPU）。
 
 选中想要运行的模型后，点击右下角 **「下一步：检查显存与费用 →」**。
 

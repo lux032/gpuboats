@@ -31,7 +31,7 @@ Want **Antigravity**, **Claude Code**, **Codex**, **OpenCode**, or **Cursor** to
 ### 请按以下 5 步执行（写操作前先报计划让我确认）
 1. **只读环境预检**：确认我未填写的参数；检查目标主机 OS、内存/Swap（<2 GB 无 Swap 时提醒加 Swap）、可用磁盘、Docker/Compose；有域名时检查 80/443 端口与 DNS A 记录。
 2. **确认部署计划**：汇报预检结果、安装目录（默认 `/opt/gpu-boats`）与访问模式，等我确认后再动手。
-3. **执行部署**：优先下载并审阅 `install.sh`（`https://gpu.boats/install.sh` 或仓库根目录）以非交互参数执行：
+3. **执行部署**：优先下载并审阅 `install.sh`（`https://gpu.boats/install.sh` 或仓库根目录）以非交互参数执行（目录内已存在 `.env` 时会自动保留配置并转入含 SQLite 备份的 `--upgrade` 安全升级，除非显式传 `--overwrite-env`）：
    - 有域名：`bash install.sh --domain <域名> --mode <colab|mock> --install-docker --yes`
    - 无域名：`bash install.sh --local-tunnel --mode <colab|mock> --install-docker --yes`
 4. **端到端验收**：检查 `docker compose ps` (`healthy`)、`/healthz` HTTP 200、`/api/v1/auth/status`，有域名时用 `openssl s_client` 验证 TLS 1.3 证书链。
@@ -63,7 +63,7 @@ Please securely install, configure, and verify **GPU.Boats** (self-hosted GPU co
 ### Execute in 5 Structured Steps (Confirm Before Write Actions)
 1. **Read-Only Preflight**: Clarify missing parameters; check OS, RAM/swap (warn if <2 GB RAM without swap), disk space, Docker Engine & Compose v2; in domain mode, check ports 80/443 and DNS A record.
 2. **Confirm Plan**: Report preflight results, target directory (default `/opt/gpu-boats`), and access mode, then ask for confirmation before making changes.
-3. **Deploy**: Prefer downloading/inspecting `install.sh` (`https://gpu.boats/install.sh` or repo root) and running non-interactively:
+3. **Deploy**: Prefer downloading/inspecting `install.sh` (`https://gpu.boats/install.sh` or repo root) and running non-interactively (re-running on an existing `.env` preserves config and switches to safe `--upgrade` with SQLite backup unless `--overwrite-env` is passed):
    - Domain mode: `bash install.sh --domain <domain> --mode <colab|mock> --install-docker --yes`
    - Tunnel mode: `bash install.sh --local-tunnel --mode <colab|mock> --install-docker --yes`
 4. **End-to-End Verification**: Confirm `docker compose ps` (`healthy`), `/healthz` HTTP 200, `/api/v1/auth/status`, and `openssl s_client` TLS 1.3 verification in domain mode.

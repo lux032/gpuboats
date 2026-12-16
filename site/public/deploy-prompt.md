@@ -27,7 +27,7 @@ Please securely install, configure, and verify **GPU.Boats** (self-hosted GPU co
    - In domain mode, verify ports `80`/`443` are free and check whether the domain's DNS A record resolves to this VPS.
 2. **Confirm Plan**: Present preflight findings, target directory (default `/opt/gpu-boats`), and access mode, then ask for my confirmation before making changes.
 3. **Deploy**:
-   - Prefer downloading/inspecting `install.sh` (`https://gpu.boats/install.sh` or repo `install.sh`) and running it non-interactively:
+   - Prefer downloading/inspecting `install.sh` (`https://gpu.boats/install.sh` or repo `install.sh`) and running it non-interactively (re-running on an existing `.env` automatically preserves config and switches to safe `--upgrade` with SQLite backup unless `--overwrite-env` is explicitly passed):
      - Domain mode: `bash install.sh --domain <domain> --mode <colab|mock> --install-docker --yes`
      - Tunnel mode: `bash install.sh --local-tunnel --mode <colab|mock> --install-docker --yes`
    - Or configure `compose.yaml` + `0600` `.env` directly and wait until `gpu-boats` reports `healthy`.

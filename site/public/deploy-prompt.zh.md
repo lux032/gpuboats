@@ -27,7 +27,7 @@
    - 有域名时检查 `80`/`443` 端口是否被 Nginx/Apache 占用，并核对域名 DNS A 记录是否指向该 VPS。
 2. **确认部署计划**：向我汇报预检结果、将使用的安装目录（默认 `/opt/gpu-boats`）与访问模式，获得我同意后再动手。
 3. **执行部署**：
-   - 优先下载并审阅官方脚本 `install.sh`（支持 `https://gpu.boats/install.sh` 或仓库内 `install.sh`），以非交互参数执行：
+   - 优先下载并审阅官方脚本 `install.sh`（支持 `https://gpu.boats/install.sh` 或仓库内 `install.sh`），以非交互参数执行（若目标目录已存在 `.env`，默认会保留原配置并自动转入含 SQLite 备份的 `--upgrade` 安全升级，除非显式传入 `--overwrite-env`）：
      - 有域名：`bash install.sh --domain <域名> --mode <colab|mock> --install-docker --yes`
      - 无域名：`bash install.sh --local-tunnel --mode <colab|mock> --install-docker --yes`
    - 若本机无法访问 `install.sh`，则按仓库内 `compose.yaml` + `.env`（`chmod 600`）手工部署并等待 `gpu-boats` 变为 `healthy`。

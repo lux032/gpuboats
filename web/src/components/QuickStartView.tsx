@@ -72,6 +72,7 @@ interface RecipeCard {
   defaultQuant: 'fp16' | 'bf16' | 'awq-4bit' | 'fp8';
   icon: React.ElementType;
   tags: string[];
+  tagsEn?: string[];
   recommendedStarter?: boolean;
   titleZh: string;
   titleEn: string;
@@ -1293,18 +1294,15 @@ export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     released: '2026-06',
     logoKey: 'joyai',
     category: 'realtime_omni',
-    paramsLabel: '8B · FP8 ~9GB / INT4 ~5GB',
+    paramsLabel: '8B · FP8 ~12GB · vLLM',
     defaultQuant: 'fp8',
     preferredGpu: 'L4',
     t4Fit: true,
     gpuRating: 'T4 ★★★ · L4 ★★★★★',
     licenseNote: 'Apache 2.0',
     template: 'omni-realtime-eval',
-    endpointCap: 'llm',
-    endpointEngine: 'vllm',
-    endpointSlug: 'ep-joyai-vl-interaction',
-    descZh: '京东开源 8B 实时视觉交互模型（vLLM-Omni），每秒自主决策 Speak/Silence/Delegate，适合只读 Tutor 主动提醒（ASR/TTS 外置）。',
-    descEn: 'JD 8B Apache 2.0 streaming vision model on vLLM-Omni with per-second Speak/Silence/Delegate decisions for proactive read-only Tutors.',
+    descZh: '京东开源 8B 实时视觉交互模型（支持 vLLM 离线帧流评测与 vLLM-Omni 实时流式服务），每秒自主决策 Speak/Silence/Delegate（ASR/TTS 外置）。',
+    descEn: 'JD 8B Apache 2.0 streaming vision model (vLLM offline frame eval & vLLM-Omni live serving) with per-second Speak/Silence/Delegate decisions.',
   },
   {
     id: 'openbmb/MiniCPM-o-4_5',
@@ -1313,15 +1311,15 @@ export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     released: '2026-02',
     logoKey: 'openbmb',
     category: 'realtime_omni',
-    paramsLabel: '9B · Q4 ~5.5GB / BF16 ~19GB',
-    defaultQuant: 'awq-4bit',
-    preferredGpu: 'L4',
+    paramsLabel: '9B · BF16 ~25GB / GGUF ~12GB',
+    defaultQuant: 'bf16',
+    preferredGpu: 'A100',
     t4Fit: true,
-    gpuRating: 'T4 ★★★★ · L4 ★★★★★',
+    gpuRating: 'T4(GGUF) ★★★★ · L4/A100 ★★★★★',
     licenseNote: 'Apache 2.0',
     template: 'omni-realtime-eval',
-    descZh: '原生全双工实时音视频多模态（9B，Apache 2.0），支持 llama.cpp-omni / GGUF 12GB 量化与本地 Apple Silicon 部署；完整 PyTorch Demo 需 A100。',
-    descEn: '9B Apache 2.0 native full-duplex audio/video omni model; quantized GGUF runs on 12GB/T4/L4 via llama.cpp-omni, full PyTorch Demo needs A100.',
+    descZh: '原生全双工实时音视频多模态（9B，Apache 2.0）。基础 BF16 权重建议 A100；量化版 openbmb/MiniCPM-o-4_5-gguf 可经 llama.cpp-omni 跑在 12GB 显卡或 Apple Silicon（需独立实时后端，不走批处理 vLLM）。',
+    descEn: '9B Apache 2.0 native full-duplex audio/video omni model. Base BF16 repo targets A100; quantized -gguf runs on 12GB/Apple Silicon via llama.cpp-omni (requires external realtime runtime, not batch vLLM).',
   },
   {
     id: 'OpenMOSS-Team/MOSS-VL-Realtime',
@@ -1330,15 +1328,15 @@ export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     released: '2026-07',
     logoKey: 'openmoss',
     category: 'realtime_omni',
-    paramsLabel: '11.3B · FP8 ~12GB / NF4',
+    paramsLabel: '11.3B · FP8 ~16GB · SGLang-Omni',
     defaultQuant: 'fp8',
     preferredGpu: 'L4',
     t4Fit: false,
     gpuRating: 'L4 ★★★★★',
     licenseNote: 'Apache 2.0',
     template: 'omni-realtime-eval',
-    descZh: '复旦 OpenMOSS 11B 实时视觉交互模型，支持自主沉默、随新画面动态纠错与 SGLang-Omni 单张 24GB GPU 多会话并发（需 -SGLANG 权重）。',
-    descEn: 'OpenMOSS 11.3B Apache 2.0 streaming VLM with autonomous silence, live self-correction & SGLang-Omni multi-session serving on 24GB L4.',
+    descZh: '复旦 OpenMOSS 11B 实时视觉交互模型，支持自主沉默与动态纠错；需配合独立 SGLang-Omni 服务端及 -SGLANG 转换权重部署在单张 24GB L4（不走批处理 vLLM）。',
+    descEn: 'OpenMOSS 11.3B Apache 2.0 streaming VLM with autonomous silence & live self-correction; deploy via dedicated SGLang-Omni + -SGLANG checkpoint on 24GB L4 (not batch vLLM).',
   },
   {
     id: 'inclusionAI/Realtime-Venus',
@@ -1347,15 +1345,15 @@ export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     released: '2026-09',
     logoKey: 'ling',
     category: 'realtime_omni',
-    paramsLabel: '9B · BF16 ~19GB · A100',
+    paramsLabel: '9B · BF16 ~25GB · A100',
     defaultQuant: 'bf16',
     preferredGpu: 'A100',
     t4Fit: false,
     gpuRating: 'A100 ★★★★★',
     licenseNote: 'Apache 2.0',
     template: 'omni-realtime-eval',
-    descZh: '蚂蚁 × 清华 9B 原生全双工实时音视频模型，支持 40K 长视频记忆与后台 Harness 异步任务委派，官方在线 Demo 建议 A100 40GB。',
-    descEn: 'Ant x Tsinghua 9B Apache 2.0 full-duplex omni model with 40K long-video memory & async Harness delegation; A100 40GB recommended.',
+    descZh: '蚂蚁 × 清华 9B 原生全双工实时音视频模型，支持 40K 长视频记忆与后台 Harness 异步任务委派；需独立全双工 Harness 部署在 A100 40GB（不走批处理 vLLM）。',
+    descEn: 'Ant x Tsinghua 9B Apache 2.0 full-duplex omni model with 40K long-video memory & async Harness delegation; deploy via upstream full-duplex Harness on A100 40GB (not batch vLLM).',
   },
   {
     id: 'Gander-Omni/Gander',
@@ -1371,8 +1369,8 @@ export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     gpuRating: 'A100/G4 ★★★★',
     licenseNote: 'Apache 2.0',
     template: 'omni-realtime-eval',
-    descZh: '基于 MiniCPM-o 4.5 的大小脑双模型实时协作架构（Thinker/Talker/ASR 异步任务路由），官方默认三卡，单卡合并建议 A100 / G4。',
-    descEn: 'Brain+Cerebellum Thinker/Talker/ASR duplex agent built on MiniCPM-o 4.5 for async orchestration; A100/G4 recommended for single-GPU runs.',
+    descZh: '基于 MiniCPM-o 4.5 的大小脑双模型实时协作架构（Thinker/Talker/ASR 异步任务路由）；官方默认三卡，需独立 Omni-Interaction-Agent 运行时部署在 A100 / G4（不走批处理 vLLM）。',
+    descEn: 'Brain+Cerebellum Thinker/Talker/ASR duplex agent built on MiniCPM-o 4.5; deploy via upstream Omni-Interaction-Agent runtime on A100/G4 (not batch vLLM).',
   },
   {
     id: 'Qwen/Qwen3-Omni-30B-A3B-Instruct',
@@ -1381,18 +1379,15 @@ export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     released: '2025-09',
     logoKey: 'qwen',
     category: 'realtime_omni',
-    paramsLabel: '30B-A3B MoE · Q4 ~19GB',
-    defaultQuant: 'awq-4bit',
-    preferredGpu: 'A100',
+    paramsLabel: '30B-A3B MoE · FP8 ~44GB · G4',
+    defaultQuant: 'fp8',
+    preferredGpu: 'G4',
     t4Fit: false,
-    gpuRating: 'A100/G4 ★★★★★',
+    gpuRating: 'G4/H100 ★★★★★',
     licenseNote: 'Apache 2.0',
     template: 'omni-realtime-eval',
-    endpointCap: 'llm',
-    endpointEngine: 'vllm',
-    endpointSlug: 'ep-qwen3-omni-30b',
-    descZh: '通义 30B-A3B MoE 开源全模态模型（含视觉/音频塔约 35B），支持视频理解与原生语音输出，A100/G4 突发部署首选。',
-    descEn: 'Alibaba 30B-A3B MoE (~35B w/ audio-vision towers) Apache 2.0 omni model with video understanding & native speech output on A100/G4.',
+    descZh: '通义 30B-A3B MoE 开源全模态模型（含视觉/音频塔约 35B），支持视频理解与原生语音输出；未量化原版权重建议在 G4 96GB 通过 vLLM >= 0.11 运行 FP8/BF16。',
+    descEn: 'Alibaba 30B-A3B MoE (~35B w/ vision/audio towers) Apache 2.0 omni model; unquantized base checkpoint runs FP8/BF16 on G4 96GB via vLLM >= 0.11.',
   },
 ];
 
@@ -1443,6 +1438,7 @@ export const RECIPES: RecipeCard[] = [
     defaultQuant: 'awq-4bit',
     icon: Translate,
     tags: ['Hy-MT3-7B', '多语言站群', 'T4 / L4'],
+    tagsEn: ['Hy-MT3-7B', 'Multilingual Docs', 'T4 / L4'],
     titleZh: '多语言文档批量翻译 (Hy-MT3)',
     titleEn: 'Multilingual Batch Translation',
     descZh: '基于腾讯混元 Hy-MT3 批量翻译英文技术文档为中/德/韩/西语，保留 Markdown 格式。',
@@ -1478,11 +1474,12 @@ export const RECIPES: RecipeCard[] = [
     defaultModel: 'jdopensource/JoyAI-VL-Interaction',
     defaultQuant: 'fp8',
     icon: Eye,
-    tags: ['JoyAI / MiniCPM-o / MOSS-VL', 'Tutor 评测', 'L4 / A100'],
-    titleZh: '实时多模态帧流与主动决策评测',
-    titleEn: 'Realtime Omni Frame & Tutor Eval',
-    descZh: '离线回放屏幕帧流与语音转写，测试 JoyAI-VL、MiniCPM-o 4.5、MOSS-VL 等模型的 Speak/Silence/Delegate 决策与延迟。',
-    descEn: 'Replay frame/transcript streams offline to evaluate proactive Speak/Silence/Delegate decisions for JoyAI-VL, MiniCPM-o 4.5, and MOSS-VL.',
+    tags: ['vLLM >= 0.11', 'JoyAI / Qwen3-Omni', '滑窗帧流评测', 'L4 / G4'],
+    tagsEn: ['vLLM >= 0.11', 'JoyAI / Qwen3-Omni', 'Sliding-Window Eval', 'L4 / G4'],
+    titleZh: '实时多模态滑窗帧流评测',
+    titleEn: 'Realtime Omni Sliding-Window Eval',
+    descZh: '按序回放屏幕帧与转写并保留滑动上下文，通过 vLLM (>=0.11) 评测 JoyAI-VL、Qwen3-Omni 的 Speak/Silence/Delegate 决策与延迟。',
+    descEn: 'Sequentially replay frame/transcript streams with bounded sliding-window history via vLLM (>=0.11) to evaluate JoyAI-VL & Qwen3-Omni decisions.',
   },
   {
     template: 'ocr-pdf-parsing',
@@ -1533,6 +1530,7 @@ export const RECIPES: RecipeCard[] = [
     defaultQuant: 'fp16',
     icon: ImageIcon,
     tags: ['Qwen-Image / Z-Image / FLUX / SVG', '海报/UI', 'T4 / L4'],
+    tagsEn: ['Qwen-Image / Z-Image / FLUX / SVG', 'Poster / UI', 'T4 / L4'],
     titleZh: 'AI 设计、海报与 SVG 批量生图',
     titleEn: 'AI Design, Poster & SVG Generation',
     descZh: '支持 Qwen-Image-2.1、Z-Image-Turbo、FLUX Klein、HiDream、Ming-Image 与 Unlimited-SVG，Turbo 自动 8 步加速。',
@@ -1641,6 +1639,7 @@ export const RECIPES: RecipeCard[] = [
     defaultQuant: 'awq-4bit',
     icon: Scales,
     tags: ['A/B 评测', 'vLLM', 'L4 / A100'],
+    tagsEn: ['A/B Eval', 'vLLM', 'L4 / A100'],
     titleZh: '双模型 A/B 盲测对比 (Eval Arena)',
     titleEn: 'Side-by-Side LLM Eval Arena',
     descZh: '在同一批提示词上顺序评测两款开源大模型，自动输出 eval_report.md 对比报告。',
@@ -1655,6 +1654,7 @@ export const RECIPES: RecipeCard[] = [
     defaultQuant: 'fp16',
     icon: TerminalWindow,
     tags: ['免输入', '连通性烟测', 'CPU / T4'],
+    tagsEn: ['Zero-Input', 'Smoke Test', 'CPU / T4'],
     titleZh: '显卡与算力环境连通烟测',
     titleEn: 'GPU & Runtime Smoke Test',
     descZh: '无需上传任何文件，2 分钟内低成本验证远端 CPU/GPU 分配、CUDA 可用性与产物回传。',
@@ -1902,6 +1902,9 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     ) {
       managedKeys.add('quantization');
     }
+    if (selectedRecipe.template === 'omni-realtime-eval') {
+      managedKeys.add('dtype');
+    }
     if (selectedRecipe.template === 'whisper-transcription') {
       managedKeys.add('model_size');
     }
@@ -1922,6 +1925,20 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   }, [schemaProps, schemaRequired, selectedRecipe.template]);
 
   const currentExtraParams = extraParamsByTemplate[selectedRecipe.template] ?? {};
+  const effectiveContextLength = useMemo(() => {
+    const raw = currentExtraParams.max_model_len ?? schemaProps.max_model_len?.default;
+    const parsed =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw)
+          : NaN;
+    if (Number.isFinite(parsed) && parsed >= 128) {
+      return Math.max(128, Math.min(131_072, Math.trunc(parsed)));
+    }
+    return 4096;
+  }, [currentExtraParams.max_model_len, schemaProps.max_model_len?.default]);
+
   const setExtraParam = (key: string, value: unknown) => {
     setExtraParamsByTemplate((prev) => ({
       ...prev,
@@ -1930,6 +1947,10 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         [key]: value,
       },
     }));
+    if (key === 'max_model_len' || key === 'history_turns') {
+      invalidateEstimate();
+      return;
+    }
     rotateIdempotencyKey();
     setLaunchError(null);
   };
@@ -2080,7 +2101,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             model_id: modelId.trim() || undefined,
             quantization: quant,
             task_type: 'llm',
-            context_length: 4096,
+            context_length: effectiveContextLength,
             estimated_minutes: minutes,
             fetch_hf: true,
           }),
@@ -2088,7 +2109,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
             model_id: modelBId.trim() || undefined,
             quantization: quant,
             task_type: 'llm',
-            context_length: 4096,
+            context_length: effectiveContextLength,
             estimated_minutes: minutes,
             fetch_hf: true,
           }),
@@ -2104,7 +2125,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           model_id: modelId.trim() || undefined,
           quantization: quant,
           task_type: selectedRecipe.taskType,
-          context_length: 4096,
+          context_length: effectiveContextLength,
           estimated_minutes: minutes,
           fetch_hf: true,
         });
@@ -2195,6 +2216,40 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
           : `Preflight estimate (${backendEstCu} CU) exceeds hard budget cap (${maxCu.toFixed(1)} CU)`
       );
     }
+    if (selectedRecipe.template === 'omni-realtime-eval') {
+      const lowModel = modelId.trim().toLowerCase();
+      const externalRuntimeHints: Record<string, { zh: string; en: string }> = {
+        'openbmb/minicpm-o-4_5': {
+          zh: 'MiniCPM-o 4.5 需独立 llama.cpp-omni (GGUF) 或自定义代码环境，不支持在 omni-realtime-eval (vLLM 批处理) 中直接运行；当前仍可在此查看显存与 CU 体检。',
+          en: 'MiniCPM-o 4.5 requires llama.cpp-omni (GGUF) or custom code and cannot run in batch vLLM omni-realtime-eval; use Step 2 for VRAM/CU sizing only.',
+        },
+        'openmoss-team/moss-vl-realtime': {
+          zh: 'MOSS-VL-Realtime 需独立 SGLang-Omni 服务端与 -SGLANG 转换权重，不支持直接提交到批处理 vLLM 模板。',
+          en: 'MOSS-VL-Realtime requires a dedicated SGLang-Omni server with the -SGLANG checkpoint and cannot run in batch vLLM.',
+        },
+        'inclusionai/realtime-venus': {
+          zh: 'Realtime-Venus 需官方全双工 Harness 运行时，不支持直接提交到批处理 vLLM 模板。',
+          en: 'Realtime-Venus requires its upstream full-duplex Harness runtime and cannot run in batch vLLM.',
+        },
+        'gander-omni/gander': {
+          zh: 'Gander 需独立 Omni-Interaction-Agent 双模型运行时（Thinker/Talker/ASR），不支持直接提交到批处理 vLLM 模板。',
+          en: 'Gander requires the upstream Omni-Interaction-Agent dual-model runtime and cannot run in batch vLLM.',
+        },
+      };
+      if (lowModel in externalRuntimeHints) {
+        items.push(
+          locale === 'zh'
+            ? externalRuntimeHints[lowModel].zh
+            : externalRuntimeHints[lowModel].en
+        );
+      } else if (quant === 'awq-4bit' && !lowModel.includes('awq')) {
+        items.push(
+          locale === 'zh'
+            ? '所选精度 AWQ 4-bit 需要 AWQ 量化权重仓库；当前未量化模型请改选 FP8、BF16 或 FP16。'
+            : 'AWQ 4-bit requires an AWQ-quantized checkpoint repo; choose FP8, BF16, or FP16 for unquantized checkpoints.'
+        );
+      }
+    }
     for (const f of extraSchemaFields) {
       if (!f.required) continue;
       const raw = currentExtraParams[f.key] ?? f.spec.default;
@@ -2221,6 +2276,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     maxCu,
     extraSchemaFields,
     currentExtraParams,
+    modelId,
+    quant,
     locale,
   ]);
 
@@ -2233,7 +2290,19 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     }, 120);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, connected, estimate, estimateStale, modelId, modelBId, quant, minutes, whisperSize, ocrDpi]);
+  }, [
+    step,
+    connected,
+    estimate,
+    estimateStale,
+    modelId,
+    modelBId,
+    quant,
+    minutes,
+    whisperSize,
+    ocrDpi,
+    effectiveContextLength,
+  ]);
 
   // Esc in Step 2 smoothly returns to Step 1
   useEffect(() => {
@@ -2282,11 +2351,12 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       const params: Record<string, unknown> = {};
       if (snapTemplate === 'gpu-smoke-test') {
         // zero parameters required
-      } else if (
-        snapTemplate === 'llm-batch-inference' ||
-        snapTemplate === 'translation-batch' ||
-        snapTemplate === 'omni-realtime-eval'
-      ) {
+      } else if (snapTemplate === 'omni-realtime-eval') {
+        params.model_name = snapModelA;
+        params.quantization = llmQuant;
+        params.dtype =
+          snapQuant === 'bf16' ? 'bfloat16' : snapQuant === 'fp16' ? 'float16' : 'auto';
+      } else if (snapTemplate === 'llm-batch-inference' || snapTemplate === 'translation-batch') {
         params.model_name = snapModelA;
         params.quantization = llmQuant;
       } else if (snapTemplate === 'moe-tiered-inference') {
@@ -2439,7 +2509,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
         rec.descEn.toLowerCase().includes(q) ||
         CATEGORY_LABELS[rec.category].zh.toLowerCase().includes(q) ||
         CATEGORY_LABELS[rec.category].en.toLowerCase().includes(q) ||
-        rec.tags.some((tag) => tag.toLowerCase().includes(q))
+        rec.tags.some((tag) => tag.toLowerCase().includes(q)) ||
+        (rec.tagsEn?.some((tag) => tag.toLowerCase().includes(q)) ?? false)
       );
     });
   }, [allRecipes, recipeFilter, searchQuery]);

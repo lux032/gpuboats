@@ -1,11 +1,11 @@
 name: omni-realtime-eval
-version: "1.0.0"
-description: Offline frame-stream & proactive Tutor decision (Speak/Silence/Delegate) evaluation for real-time omni-modal models (JoyAI-VL-Interaction, MiniCPM-o 4.5, MOSS-VL-Realtime, Realtime-Venus, Gander, Qwen3-Omni).
+version: "1.1.0"
+description: Sequential sliding-window frame & transcript evaluation via vLLM (>=0.11) with model-native multimodal chat templates (JoyAI-VL-Interaction, Qwen3-Omni-30B-A3B, and compatible vLLM VLMs).
 entrypoint: run.py
 recommended_accelerators:
   - L4
-  - A100
   - G4
+  - A100
   - T4
 default_timeout_seconds: 900
 max_timeout_seconds: 3600
@@ -41,14 +41,19 @@ parameters:
       type: string
       enum: ["auto", "awq", "fp8", "none"]
       default: "auto"
-    runtime_profile:
+    dtype:
       type: string
-      enum: ["vllm-omni", "sglang-omni", "llama-cpp-omni", "transformers-omni"]
-      default: "vllm-omni"
+      enum: ["auto", "bfloat16", "float16"]
+      default: "auto"
     decision_mode:
       type: string
       enum: ["tutor_proactive", "qa_summary", "duplex_eval"]
       default: "tutor_proactive"
+    history_turns:
+      type: integer
+      minimum: 0
+      maximum: 8
+      default: 3
     max_frames:
       type: integer
       minimum: 1
@@ -58,7 +63,7 @@ parameters:
       type: integer
       minimum: 1024
       maximum: 131072
-      default: 16384
+      default: 8192
     max_tokens:
       type: integer
       minimum: 16

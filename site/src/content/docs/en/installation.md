@@ -36,7 +36,7 @@ curl -fsSL https://gpu.boats/install.sh | bash
 3. Supports **both access modes safely**:
    - **Domain HTTPS mode (Recommended)**: Pre-checks ports `80`/`443` and DNS A records, writes an exact `0600` `.env` (eliminating `403 CSRF_FAILED`), and starts Caddy with automatic TLS 1.3 + `X25519MLKEM768` PQC;
    - **No-Domain Safe SSH Tunnel mode**: Binds strictly to `127.0.0.1:8000` (never exposing plaintext HTTP auth publicly) and prints a ready-to-copy `ssh -N -L 8000:127.0.0.1:8000` command for your laptop.
-4. **Built-in day-2 operations**: Supports `--dry-run`, `--upgrade` (takes an online SQLite WAL snapshot before rebuilding), `--status`, and `--uninstall` (preserves `/data` & `master.key` by default):
+4. **Built-in day-2 operations & idempotent safety**: Re-running `install.sh` (including `--yes`) on an existing `.env` automatically preserves your configuration and routes to `--upgrade` unless `--overwrite-env` is explicitly passed (which saves a `0600` `.env.bak.<ts>` backup first). `--upgrade` takes an online SQLite WAL snapshot when running or a consistent offline `/data` volume backup when stopped, aborting fail-closed if backup fails. Also supports `--dry-run`, `--status`, and `--uninstall` (preserves `/data` & `master.key` by default):
    ```bash
    # Non-interactive install (domain HTTPS)
    bash install.sh --domain gpu.example.com --mode colab --install-docker --yes

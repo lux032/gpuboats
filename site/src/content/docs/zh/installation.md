@@ -36,7 +36,7 @@ curl -fsSL https://gpu.boats/install.sh | bash
 3. 支持 **双访问模式**：
    - **我有域名（推荐）**：自动检测 `80`/`443` 端口冲突与 DNS A 记录，写入严格对齐的 `.env`（`0600` 权限）并由 Caddy 自动签发 TLS 1.3 + `X25519MLKEM768` 抗量子证书；
    - **暂时没有域名**：自动切入 **安全 SSH 隧道模式**（仅绑定 `127.0.0.1:8000`，绝不向公网裸奔明文 HTTP），安装结束直接给出复制到自己电脑终端即可打开的 `ssh -N -L` 命令。
-4. **日常运维与无损升级**：同一脚本内置 `--dry-run`（纯预检不改文件）、`--upgrade`（先自动在线快照备份 SQLite WAL 再拉代码重建）、`--status` 与 `--uninstall`（默认保留 `/data` 卷与 `master.key`）：
+4. **日常运维、幂等防覆盖与无损升级**：对已存在 `.env` 的目录重复执行 `install.sh`（含 `--yes`）默认保留原配置并自动转入安全 `--upgrade`，仅在显式加 `--overwrite-env` 时才先保存 `0600` `.env.bak.<时间>` 备份再重建；`--upgrade` 在容器运行时做在线 SQLite WAL 快照、容器停止时通过 `/data` 卷执行一致性离线备份，备份失败则直接中止升级。同时内置 `--dry-run`、`--status` 与 `--uninstall`（默认保留 `/data` 卷与 `master.key`）：
    ```bash
    # 非交互一键部署（有域名）
    bash install.sh --domain gpu.example.com --mode colab --install-docker --yes

@@ -38,6 +38,26 @@ def _assert_finite_values(obj: Any, path: str = "params") -> None:
             _assert_finite_values(item, f"{path}[{idx}]")
 
 
+_OMNI_EXTERNAL_RUNTIME_MODELS: dict[str, str] = {
+    "openbmb/minicpm-o-4_5": (
+        "openbmb/MiniCPM-o-4_5 requires llama.cpp-omni (GGUF) or custom transformers code "
+        "(trust_remote_code=True), which is blocked by GPU.Boats default security policy."
+    ),
+    "openmoss-team/moss-vl-realtime": (
+        "OpenMOSS-Team/MOSS-VL-Realtime requires the dedicated SGLang-Omni server and the "
+        "converted OpenMOSS-Team/MOSS-VL-Realtime-SGLANG checkpoint."
+    ),
+    "inclusionai/realtime-venus": (
+        "inclusionAI/Realtime-Venus requires its dedicated full-duplex Harness runtime "
+        "(SigLIP2 + Whisper-Medium + streaming S3 speech decoder) rather than batch vLLM."
+    ),
+    "gander-omni/gander": (
+        "Gander-Omni/Gander requires the Omni-Interaction-Agent dual-model Thinker/Talker/ASR "
+        "runtime paired with openbmb/MiniCPM-o-4_5 and faster-whisper-large-v3."
+    ),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class LoadedTemplate:
     info: TemplateInfo
@@ -59,6 +79,20 @@ class LoadedTemplate:
             raise TemplateValidationError(
                 f"Invalid template parameter at '{path_str}' ({rule})"
             ) from exc
+        if self.info.name == "omni-realtime-eval":
+            model_name = str(params.get("model_name", "")).strip()
+            low = model_name.lower()
+            if low in _OMNI_EXTERNAL_RUNTIME_MODELS:
+                raise TemplateValidationError(
+                    f"Model '{model_name}' cannot run in omni-realtime-eval (vLLM batch): "
+                    f"{_OMNI_EXTERNAL_RUNTIME_MODELS[low]}"
+                )
+            quant = str(params.get("quantization", "auto")).strip().lower()
+            if quant == "awq" and "awq" not in low:
+                raise TemplateValidationError(
+                    "quantization='awq' requires an AWQ-quantized checkpoint repo; "
+                    "choose 'fp8', 'auto', or 'none' for unquantized checkpoints."
+                )
         return params
 
     def estimate_cu(self, accelerator: str, timeout_seconds: int, max_cu_budget: float) -> float:

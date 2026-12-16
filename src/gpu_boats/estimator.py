@@ -951,15 +951,16 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         display_name="MiniCPM-o 4.5 (9B Full-Duplex Omni)",
         category="realtime_omni",
         params_b=9.5,
-        default_quant="awq-4bit",
+        default_quant="bf16",
         num_layers=36,
         num_kv_heads=8,
         head_dim=128,
         recommended_template="omni-realtime-eval",
         notes=(
             "2026-02 OpenBMB 9B Apache-2.0 native full-duplex audio/video omni model "
-            "(SigLIP2 + Whisper-medium + CosyVoice2 + Qwen3-8B); Q4/GGUF via llama.cpp-omni "
-            "fits 12GB/T4/L4, full BF16 Web Demo needs ~28GB (A100)."
+            "(SigLIP2 + Whisper-medium + CosyVoice2 + Qwen3-8B). Base BF16 repo requires ~25-28GB "
+            "(A100); quantized GGUF (openbmb/MiniCPM-o-4_5-gguf via llama.cpp-omni) fits "
+            "12GB/T4/L4. Requires external llama.cpp-omni or custom runtime (not batch vLLM)."
         ),
     ),
     _PresetSpec(
@@ -1014,14 +1015,15 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         display_name="Qwen3-Omni-30B-A3B (MoE Video + Speech)",
         category="realtime_omni",
         params_b=35.0,
-        default_quant="awq-4bit",
+        default_quant="fp8",
         num_layers=48,
         num_kv_heads=4,
         head_dim=128,
         recommended_template="omni-realtime-eval",
         notes=(
             "2025-09 Alibaba Qwen 30B-A3B MoE (~35B incl. vision/audio towers) Apache-2.0 "
-            "omni-modal model with native speech output; Q4 on A100/G4 or FP8 on G4/H100."
+            "omni-modal model with native speech output; unquantized base repo runs FP8 on G4/H100 "
+            "(vLLM >= 0.11) or BF16 on G4 96GB."
         ),
     ),
     # --- Legacy Offline Fallback (compatibility) ---

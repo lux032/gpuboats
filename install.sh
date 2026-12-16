@@ -30,6 +30,7 @@ YES=0
 DRY_RUN=0
 INSTALL_DOCKER=0
 PURGE_DATA=0
+OVERWRITE_ENV=0
 UI_LANG=""
 
 # Auto-detect language unless overridden via --lang
@@ -143,7 +144,8 @@ GPU.Boats VPS 一键安装与运维脚本
   --install-docker        未检测到 Docker 时自动安装，不再二次询问
   --lang <zh|en>          强制指定界面语言（默认按系统 LANG 自动识别）
   --dry-run               仅执行预检并预览计划与 .env 配置，不写入文件、不启动容器
-  -y, --yes               非交互模式（需配合 --domain 或 --local-tunnel）
+  --overwrite-env         强制重建已有 .env（覆盖前自动 0600 备份为 .env.bak.<时间>）
+  -y, --yes               非交互模式（若已存在 .env 默认保留配置并转入安全升级）
   --purge-data            仅与 --uninstall 同用：彻底删除 /data 卷（危险操作）
   -h, --help              显示此帮助信息
 EOF
@@ -170,7 +172,8 @@ Options (also ideal for AI Harnesses / automation):
   --install-docker        Automatically install Docker Engine if missing
   --lang <zh|en>          Force output language (auto-detected from LANG by default)
   --dry-run               Run preflight checks and preview plan/.env without making changes
-  -y, --yes               Non-interactive mode (requires --domain or --local-tunnel)
+  --overwrite-env         Force regenerating an existing .env (backs up to 0600 .env.bak.<ts> first)
+  -y, --yes               Non-interactive mode (preserves existing .env & safely upgrades by default)
   --purge-data            Use with --uninstall only: permanently delete /data volume
   -h, --help              Show this help
 EOF
@@ -220,6 +223,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --install-docker) INSTALL_DOCKER=1; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
+    --overwrite-env)  OVERWRITE_ENV=1; shift ;;
     -y|--yes)         YES=1; shift ;;
     --upgrade)        ACTION="upgrade"; shift ;;
     --status)         ACTION="status"; shift ;;
@@ -514,8 +518,18 @@ EOF
     return
   fi
 
-  # Write .env atomically with 0600 permissions
+  # Write .env atomically with 0600 permissions (preserve a 0600 backup if overwriting)
   local env_file="${INSTALL_DIR}/.env"
+  if [[ -f "$env_file" ]]; then
+    local env_bak
+    env_bak="${INSTALL_DIR}/.env.bak.$(date -u +%Y%m%d-%H%M%S)"
+    (
+      umask 077
+      cp "$env_file" "$env_bak"
+    )
+    chmod 600 "$env_bak"
+    info "已备份现有配置至 ${env_bak} (0600)" "Backed up existing .env to ${env_bak} (0600)"
+  fi
   local env_tmp="${INSTALL_DIR}/.env.tmp.$$"
   (
     umask 077
@@ -653,15 +667,48 @@ action_upgrade() {
     return
   fi
 
-  local ts backup_path
+  local ts backup_path backup_script
   ts="$(date -u +%Y%m%d-%H%M%S)"
   backup_path="/data/pre-upgrade-${ts}.db"
+  backup_script="import os, sqlite3, sys
+src = '/data/gpu_boats.db'
+dst = '${backup_path}'
+if not os.path.exists(src):
+    print('NO_DB_YET')
+    sys.exit(0)
+s = sqlite3.connect(src)
+d = sqlite3.connect(dst)
+try:
+    s.backup(d)
+finally:
+    d.close()
+    s.close()
+os.chmod(dst, 0o600)
+if not os.path.exists(dst) or os.path.getsize(dst) == 0:
+    raise RuntimeError('SQLite backup file is empty or missing')
+print('BACKUP_OK')
+"
+  local backup_out=""
   if docker_cmd ps --format '{{.Names}}' | grep -qx 'gpu-boats'; then
     info "升级前正在执行 SQLite WAL 一致性在线备份 (${backup_path})..." \
          "Taking online SQLite WAL snapshot (${backup_path}) before upgrade..."
-    docker_cmd exec gpu-boats /app/.venv/bin/python -c \
-      "import sqlite3; s=sqlite3.connect('/data/gpu_boats.db'); d=sqlite3.connect('${backup_path}'); s.backup(d); d.close(); s.close()"
-    ok "在线备份已完成：${backup_path}" "Online backup saved: ${backup_path}"
+    if ! backup_out="$(docker_cmd exec gpu-boats /app/.venv/bin/python -c "$backup_script")"; then
+      die "升级前在线 SQLite 备份失败，已中止升级以保护 /data 数据。" \
+          "Online SQLite backup failed; aborting upgrade to protect /data."
+    fi
+  else
+    warn "未检测到运行中的 gpu-boats 容器，正在通过数据卷执行一致性离线 SQLite 备份 (${backup_path})..." \
+         "Container gpu-boats is not running; running consistent offline SQLite backup (${backup_path})..."
+    if ! backup_out="$(cd "$INSTALL_DIR" && docker_cmd compose run --rm --no-deps --entrypoint /app/.venv/bin/python gpu-boats -c "$backup_script")"; then
+      die "容器停止状态下的离线 SQLite 备份失败，已中止升级。请先检查 /data 数据卷或手工备份后再重试。" \
+          "Offline SQLite backup failed while container is stopped; aborting upgrade. Inspect /data volume or back up manually before retrying."
+    fi
+  fi
+  if [[ "$backup_out" == *"NO_DB_YET"* ]]; then
+    warn "未发现 /data/gpu_boats.db（尚未初始化数据库），跳过备份并继续升级。" \
+         "No /data/gpu_boats.db found yet (uninitialized volume); continuing upgrade."
+  else
+    ok "SQLite 一致性备份已完成：${backup_path}" "Consistent SQLite backup saved: ${backup_path}"
   fi
 
   clone_or_update_repo
@@ -703,12 +750,21 @@ action_install() {
   ensure_base_tools
   ensure_docker
 
-  # Check if already configured (idempotent protection)
+  # Check if already configured (idempotent protection for BOTH interactive & --yes modes)
   local reuse_env=0
-  if [[ -f "${INSTALL_DIR}/.env" && "$YES" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+  if [[ -f "${INSTALL_DIR}/.env" && "$OVERWRITE_ENV" -eq 0 ]]; then
     warn "检测到已有配置文件 ${INSTALL_DIR}/.env。" "Existing configuration detected at ${INSTALL_DIR}/.env."
-    if prompt_confirm "是否保留现有 .env 并直接升级重建（推荐，不覆盖你的配置）？" \
-                      "Keep existing .env and run an upgrade instead? (Recommended)" "Y"; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      info "[dry-run] 默认保留已有 .env 并走安全升级路径（如需重建 .env 请显式加 --overwrite-env）。" \
+           "[dry-run] Existing .env will be preserved via safe upgrade path (pass --overwrite-env to regenerate .env)."
+      action_upgrade
+      return
+    elif [[ "$YES" -eq 1 ]]; then
+      info "非交互模式下默认保留已有 .env 并自动转入安全升级（含 SQLite 备份）；如需覆盖配置请显式传 --overwrite-env。" \
+           "Preserving existing .env in --yes mode and routing to safe upgrade (with SQLite backup); pass --overwrite-env to regenerate .env."
+      reuse_env=1
+    elif prompt_confirm "是否保留现有 .env 并直接安全升级重建（推荐，不覆盖你的配置）？" \
+                        "Keep existing .env and run a safe upgrade instead? (Recommended)" "Y"; then
       reuse_env=1
     fi
   fi

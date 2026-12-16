@@ -29,16 +29,20 @@ The home console displays all **66 curated open-source models** across 8 categor
 
 ### New: Real-Time Omni-Modal & Proactive Tutor Models (`Realtime Omni`)
 
-The **Realtime Omni** category bundles 6 open-source continuous visual/audio interaction models alongside the dedicated `omni-realtime-eval` offline frame-stream evaluation template (`frames.jsonl` --> `decisions.jsonl` + `manifest.json`):
+The **Realtime Omni** category tracks 6 open-source continuous visual/audio interaction models with VRAM/CU preflight sizing, alongside the `omni-realtime-eval` sliding-window offline evaluation template (`frames.jsonl` --> `decisions.jsonl` + `manifest.json`) powered by `vLLM >= 0.11` with model-native multimodal chat templates (`trust_remote_code=False`).
 
-| Model | Params / License | Recommended GPU | Runtime Notes |
+| Model | Params / License | Recommended GPU | Runtime & Execution Scope |
 |---|---|---|---|
-| **JoyAI-VL-Interaction** (`jdopensource/JoyAI-VL-Interaction`) | 8B · Apache 2.0 | L4 24GB (FP8) / T4 tight (INT4) | `vLLM-Omni` (`vllm serve` compatible); per-second `Speak/Silence/Delegate` loop, also supports Scale-to-Zero `llm` endpoint |
-| **MiniCPM-o 4.5** (`openbmb/MiniCPM-o-4_5`) | 9B · Apache 2.0 | L4 24GB (Q4/GGUF) / A100 (full BF16) | Native full-duplex audio/video; `llama.cpp-omni` runs quantized on 12GB GPU / Apple Silicon |
-| **MOSS-VL-Realtime** (`OpenMOSS-Team/MOSS-VL-Realtime`) | 11.3B · Apache 2.0 | L4 24GB (FP8/NF4) | `SGLang-Omni` multi-session streaming with autonomous silence & live self-correction (use `-SGLANG` checkpoint) |
-| **Realtime-Venus** (`inclusionAI/Realtime-Venus`) | 9B · Apache 2.0 | A100 40GB (BF16) | Native full-duplex + 40K long-video memory + async Harness task delegation |
-| **Gander** (`Gander-Omni/Gander`) | 9B-class · Apache 2.0 | A100 / G4 (single-GPU) | Dual-model Brain+Cerebellum (`Thinker` + `Talker` + `faster-whisper` ASR) built on MiniCPM-o 4.5 |
-| **Qwen3-Omni-30B-A3B** (`Qwen/Qwen3-Omni-30B-A3B-Instruct`) | 30B-A3B MoE · Apache 2.0 | A100 40GB / G4 96GB | Video understanding + native speech output; supports `vLLM` Scale-to-Zero endpoint |
+| **JoyAI-VL-Interaction** (`jdopensource/JoyAI-VL-Interaction`) | 8B · Apache 2.0 | L4 24GB (FP8) | **Batch eval ready** (`omni-realtime-eval` via `vLLM >= 0.11`); live streaming uses `vLLM-Omni` + external ASR/TTS |
+| **Qwen3-Omni-30B-A3B** (`Qwen/Qwen3-Omni-30B-A3B-Instruct`) | 30B-A3B MoE · Apache 2.0 | G4 96GB / H100 (FP8/BF16) | **Batch eval ready** (`omni-realtime-eval` via `vLLM >= 0.11`); native video & speech output |
+| **MiniCPM-o 4.5** (`openbmb/MiniCPM-o-4_5`) | 9B · Apache 2.0 | A100 (BF16) / L4 or 12GB (GGUF) | **VRAM sizing + external runtime**: requires `llama.cpp-omni` (`-gguf`) or custom transformers code (blocked in batch vLLM) |
+| **MOSS-VL-Realtime** (`OpenMOSS-Team/MOSS-VL-Realtime`) | 11.3B · Apache 2.0 | L4 24GB (FP8/NF4) | **VRAM sizing + external runtime**: requires dedicated `SGLang-Omni` + `-SGLANG` checkpoint |
+| **Realtime-Venus** (`inclusionAI/Realtime-Venus`) | 9B · Apache 2.0 | A100 40GB (BF16) | **VRAM sizing + external runtime**: requires upstream full-duplex Harness runtime (40K video memory + async delegation) |
+| **Gander** (`Gander-Omni/Gander`) | 9B-class · Apache 2.0 | A100 / G4 (single-GPU) | **VRAM sizing + external runtime**: requires upstream `Omni-Interaction-Agent` dual-model Thinker/Talker/ASR runtime |
+
+> **NOTE**
+>
+> Scale-to-Zero endpoints (`/v1/chat/completions`, `/embeddings`, `/rerank`) currently serve **text-only** payloads and reject multimodal image/audio parts (`422`). Use `omni-realtime-eval` for offline frame-stream evaluation on vLLM-compatible models, or deploy the upstream streaming server for live full-duplex audio/video.
 
 ---
 

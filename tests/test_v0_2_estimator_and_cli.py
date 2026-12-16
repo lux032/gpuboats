@@ -123,7 +123,6 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
     for a100_omni_id, omni_quant in (
         ("inclusionAI/Realtime-Venus", "bf16"),
         ("Gander-Omni/Gander", "bf16"),
-        ("Qwen/Qwen3-Omni-30B-A3B-Instruct", "awq-4bit"),
     ):
         res_omni = await estimate_model_fit(
             EstimateFitRequest(
@@ -136,6 +135,18 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
         )
         assert res_omni.source == "preset"
         assert res_omni.recommended_accelerator == "A100"
+
+    res_q3_omni = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="Qwen/Qwen3-Omni-30B-A3B-Instruct",
+            quantization="fp8",
+            task_type="llm",
+            estimated_minutes=15,
+            fetch_hf=False,
+        )
+    )
+    assert res_q3_omni.source == "preset"
+    assert res_q3_omni.recommended_accelerator == "G4"
 
     # Burst A100 / G4 96GB recommendations
     res_g4_img = await estimate_model_fit(

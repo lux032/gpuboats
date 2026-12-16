@@ -25,16 +25,20 @@ updated: "2026-12-16"
 
 ### 新增：实时多模态与主动交互模型（`实时多模态`）
 
-GPU.Boats 现已收录 6 款适合持续视觉感知、主动提醒（`Speak / Silence / Delegate`）与全双工语音视频交互的开源模型，并配套 **`omni-realtime-eval`** 离线帧流评测模板（输入 `frames.jsonl`，输出 `decisions.jsonl` 与 `manifest.json`）：
+GPU.Boats 现已收录 6 款适合持续视觉感知、主动提醒（`Speak / Silence / Delegate`）与全双工语音视频交互的开源模型及显存/CU 体检模型，并配套基于 `vLLM >= 0.11` 与模型原生多模态 chat template 的 **`omni-realtime-eval`** 滑窗离线帧流评测模板（输入 `frames.jsonl`，输出 `decisions.jsonl` 与 `manifest.json`，全局强制 `trust_remote_code=False`）：
 
-| 模型 | 参数量 / 协议 | 推荐显卡 | 推理后端与适用说明 |
+| 模型 | 参数量 / 协议 | 推荐显卡 | 运行时与执行范围 |
 |---|---|---|---|
-| **JoyAI-VL-Interaction**（`jdopensource/JoyAI-VL-Interaction`） | 8B · Apache 2.0 | L4 24GB（FP8）/ T4 INT4 偏紧 | `vLLM-Omni`（原生兼容 `vllm serve`），每秒自主判断 `Speak/Silence/Delegate`，支持一键部署 Scale-to-Zero 端点（ASR/TTS 外置） |
-| **MiniCPM-o 4.5**（`openbmb/MiniCPM-o-4_5`） | 9B · Apache 2.0 | L4 24GB（Q4/GGUF）/ A100（完整 BF16） | 原生全双工实时音视频；`llama.cpp-omni` 量化版仅需 12GB 显存或 Apple Silicon，完整 PyTorch Web Demo 需 A100 |
-| **MOSS-VL-Realtime**（`OpenMOSS-Team/MOSS-VL-Realtime`） | 11.3B · Apache 2.0 | L4 24GB（FP8/NF4） | `SGLang-Omni` 服务端单卡多会话并发，支持自主沉默与随画面动态纠错（需使用 `-SGLANG` 转换权重） |
-| **Realtime-Venus**（`inclusionAI/Realtime-Venus`） | 9B · Apache 2.0 | A100 40GB（BF16） | 蚂蚁 × 清华原生全双工模型，支持 40K 长视频记忆与后台 Harness 异步任务委派 |
-| **Gander**（`Gander-Omni/Gander`） | 9B 级 · Apache 2.0 | A100 / G4（单卡合并） | 基于 MiniCPM-o 4.5 的大小脑双模型架构（Thinker/Talker/ASR），官方默认三卡，单卡建议 A100/G4 |
-| **Qwen3-Omni-30B-A3B**（`Qwen/Qwen3-Omni-30B-A3B-Instruct`） | 30B-A3B MoE · Apache 2.0 | A100 40GB / G4 96GB | 视频理解 + 原生语音输出，支持 `vLLM` Scale-to-Zero 按需端点 |
+| **JoyAI-VL-Interaction**（`jdopensource/JoyAI-VL-Interaction`） | 8B · Apache 2.0 | L4 24GB（FP8） | **支持滑窗帧流评测**（`omni-realtime-eval` / `vLLM >= 0.11`）；在线实时流式使用 `vLLM-Omni` + 外置 ASR/TTS |
+| **Qwen3-Omni-30B-A3B**（`Qwen/Qwen3-Omni-30B-A3B-Instruct`） | 30B-A3B MoE · Apache 2.0 | G4 96GB / H100（FP8/BF16） | **支持滑窗帧流评测**（`omni-realtime-eval` / `vLLM >= 0.11`）；未量化原版权重跑 FP8/BF16 |
+| **MiniCPM-o 4.5**（`openbmb/MiniCPM-o-4_5`） | 9B · Apache 2.0 | A100（BF16）/ L4 或 12GB（GGUF） | **显存体检 + 独立运行时**：需 `llama.cpp-omni`（`-gguf`）或自定义代码（批处理 vLLM 预检拦截） |
+| **MOSS-VL-Realtime**（`OpenMOSS-Team/MOSS-VL-Realtime`） | 11.3B · Apache 2.0 | L4 24GB（FP8/NF4） | **显存体检 + 独立运行时**：需独立 `SGLang-Omni` 服务端与 `-SGLANG` 转换权重（批处理 vLLM 预检拦截） |
+| **Realtime-Venus**（`inclusionAI/Realtime-Venus`） | 9B · Apache 2.0 | A100 40GB（BF16） | **显存体检 + 独立运行时**：需官方全双工 Harness 运行时（40K 长视频记忆 + 异步委派） |
+| **Gander**（`Gander-Omni/Gander`） | 9B 级 · Apache 2.0 | A100 / G4（单卡合并） | **显存体检 + 独立运行时**：需官方 `Omni-Interaction-Agent` 双模型 Thinker/Talker/ASR 运行时 |
+
+> **NOTE**
+>
+> 当前 Scale-to-Zero 按需端点（`/v1/chat/completions`、`/embeddings`、`/rerank`）仅处理**纯文本**请求，收到多模态图文消息会明确拒绝（`422`）。离线多模态帧流评测请使用 `omni-realtime-eval` 模板；实时全双工音视频交互请配合各模型上游专用流式运行时部署。
 
 选中想要运行的模型后，点击右下角 **「下一步：检查显存与费用 →」**。
 

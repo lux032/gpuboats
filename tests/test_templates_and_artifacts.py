@@ -95,14 +95,35 @@ def test_template_registry_and_security_guards() -> None:
         {
             "model_name": "jdopensource/JoyAI-VL-Interaction",
             "quantization": "fp8",
-            "runtime_profile": "vllm-omni",
+            "dtype": "bfloat16",
             "decision_mode": "tutor_proactive",
+            "history_turns": 3,
             "max_frames": 16,
+            "max_model_len": 8192,
         }
     )
     with pytest.raises(TemplateValidationError):
         omni.validate_params(
             {"model_name": "jdopensource/JoyAI-VL-Interaction", "trust_remote_code": True}
+        )
+    # P1-2: external-runtime models rejected fail-closed BEFORE GPU boot
+    for ext_model in (
+        "openbmb/MiniCPM-o-4_5",
+        "OpenMOSS-Team/MOSS-VL-Realtime",
+        "inclusionAI/Realtime-Venus",
+        "Gander-Omni/Gander",
+    ):
+        with pytest.raises(TemplateValidationError, match="cannot run in omni-realtime-eval"):
+            omni.validate_params({"model_name": ext_model})
+    # P2-2: AWQ quantization requires AWQ checkpoint repo
+    with pytest.raises(TemplateValidationError, match="AWQ-quantized"):
+        omni.validate_params(
+            {"model_name": "Qwen/Qwen3-Omni-30B-A3B-Instruct", "quantization": "awq"}
+        )
+    # Unimplemented runtime_profile field rejected by additionalProperties=false
+    with pytest.raises(TemplateValidationError):
+        omni.validate_params(
+            {"model_name": "jdopensource/JoyAI-VL-Interaction", "runtime_profile": "sglang-omni"}
         )
 
 
