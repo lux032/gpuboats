@@ -1,0 +1,81 @@
+---
+import type { Lang } from '../data/i18n';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+---
+
+<div
+  id="gb-lightbox"
+  role="dialog"
+  aria-modal="true"
+  aria-label={lang === 'zh' ? '图片预览' : 'Image preview'}
+  class="fixed inset-0 z-50 hidden items-center justify-center bg-black/80 p-4 sm:p-8"
+>
+  <button
+    type="button"
+    id="gb-lightbox-close"
+    aria-label={lang === 'zh' ? '关闭预览' : 'Close preview'}
+    class="fixed right-5 top-5 inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white hover:bg-black/80 cursor-pointer"
+  >
+    <Icon name="x" class="h-5 w-5" />
+  </button>
+  <figure class="max-h-[90vh] max-w-[92vw] space-y-3 text-center">
+    <img
+      id="gb-lightbox-img"
+      src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+      alt=""
+      class="mx-auto max-h-[82vh] max-w-full rounded-xl border border-white/15 object-contain shadow-2xl"
+    />
+    <figcaption id="gb-lightbox-cap" class="text-[13.5px] text-white/80"></figcaption>
+  </figure>
+</div>
+
+<script>
+  const lb = document.getElementById('gb-lightbox');
+  const lbImg = document.getElementById('gb-lightbox-img') as HTMLImageElement | null;
+  const lbCap = document.getElementById('gb-lightbox-cap');
+  const lbClose = document.getElementById('gb-lightbox-close');
+
+  if (lb && lbImg && lbCap) {
+    const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    const closeLb = () => {
+      lb.classList.add('hidden');
+      lb.classList.remove('flex');
+      lbImg.src = BLANK_GIF;
+      document.body.style.overflow = '';
+    };
+
+    const openLb = (src: string, alt: string) => {
+      lbImg.src = src;
+      lbImg.alt = alt;
+      lbCap.textContent = alt;
+      lb.classList.remove('hidden');
+      lb.classList.add('flex');
+      document.body.style.overflow = 'hidden';
+    };
+
+    document.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      const img = target.closest<HTMLImageElement>('[data-zoomable], .docs-prose img');
+      if (img && img.src) {
+        openLb(img.src, img.alt || '');
+      }
+    });
+
+    lbClose?.addEventListener('click', closeLb);
+    lb.addEventListener('click', (e) => {
+      if (e.target === lb) closeLb();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !lb.classList.contains('hidden')) {
+        closeLb();
+      }
+    });
+  }
+</script>

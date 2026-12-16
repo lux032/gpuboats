@@ -1,0 +1,317 @@
+---
+import { GITHUB_REPO_URL, localizePath, switchLangUrl, UI_COPY, type Lang } from '../data/i18n';
+import { getMegaMenuData } from '../data/megaMenuData';
+import BrandMark from './BrandMark.astro';
+import Icon from './Icon.astro';
+import MegaMenuM06Bento from './megamenu/MegaMenuM06Bento.astro';
+
+interface Props {
+  lang: Lang;
+  currentPath: string;
+}
+
+const { lang, currentPath } = Astro.props;
+const t = UI_COPY[lang];
+const zh = lang === 'zh';
+const homeUrl = localizePath(lang, '/');
+const otherLang: Lang = lang === 'en' ? 'zh' : 'en';
+const otherLangHref = switchLangUrl(currentPath, otherLang);
+const menuData = getMegaMenuData(lang);
+
+const isModels = currentPath.includes('/models');
+const isDocs = currentPath.includes('/docs');
+---
+
+<!-- Subtle page backdrop veil when the Bento MegaMenu is open -->
+<div
+  data-mm-backdrop
+  aria-hidden="true"
+  class="fixed inset-0 z-30 hidden bg-black/18 dark:bg-black/45 backdrop-blur-[1.5px] transition-opacity duration-200"
+></div>
+
+<header
+  data-site-header
+  class="sticky top-0 z-40 border-b border-hairline bg-canvas/94 backdrop-blur-md transition-colors duration-300"
+>
+  <div data-scroll-progress class="gb-scroll-progress" aria-hidden="true"></div>
+  <div class="mx-auto flex h-15 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
+    <div class="flex items-center gap-7 min-w-0">
+      <a href={homeUrl} class="shrink-0 focus-visible:rounded-lg">
+        <BrandMark size="sm" />
+      </a>
+      <nav aria-label={zh ? '主导航' : 'Primary'} class="hidden md:flex items-center gap-1" data-mm-nav>
+        {
+          menuData.triggers.map((tr) => {
+            const routeActive = (tr.key === 'models' && isModels) || (tr.key === 'docs' && isDocs);
+            return (
+              <button
+                type="button"
+                data-mm-trigger={tr.key}
+                aria-expanded="false"
+                aria-haspopup="true"
+                class:list={[
+                  'inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[14px] font-medium transition-colors cursor-pointer',
+                  routeActive
+                    ? 'bg-brand-soft text-brand'
+                    : 'text-secondary hover:bg-subtle hover:text-ink',
+                ]}
+              >
+                <span>{tr.label}</span>
+                <svg
+                  data-mm-chevron
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  class="h-3.5 w-3.5 opacity-65 transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)]"
+                  aria-hidden="true"
+                >
+                  <path d="m4 6 4 4 4-4" />
+                </svg>
+              </button>
+            );
+          })
+        }
+      </nav>
+    </div>
+
+    <div class="flex items-center gap-1.5 sm:gap-2">
+      <button
+        type="button"
+        data-open-search
+        aria-label={t.nav.search}
+        class="inline-flex h-8.5 items-center gap-2 rounded-lg border border-hairline bg-surface px-2.5 text-[13px] text-muted transition-colors hover:border-border-strong hover:text-ink cursor-pointer"
+      >
+        <Icon name="search" class="h-3.5 w-3.5" />
+        <span class="hidden sm:inline">{t.nav.search}</span>
+        <kbd class="hidden lg:inline-flex items-center rounded border border-hairline bg-subtle px-1.5 py-0.2 font-mono text-[11px] text-muted">
+          ⌘K
+        </kbd>
+      </button>
+
+      <a
+        href={otherLangHref}
+        hreflang={otherLang === 'zh' ? 'zh-CN' : 'en'}
+        class="inline-flex h-8.5 items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 text-[13px] font-medium text-secondary transition-colors hover:border-border-strong hover:text-ink"
+        title={otherLang === 'zh' ? '切换到中文' : 'Switch to English'}
+      >
+        <Icon name="globe" class="h-3.5 w-3.5 text-muted" />
+        <span>{otherLang === 'zh' ? '中文' : 'EN'}</span>
+      </a>
+
+      <button
+        type="button"
+        data-toggle-theme
+        aria-label={zh ? '切换亮色或深色主题' : 'Toggle color theme'}
+        class="inline-flex h-8.5 w-8.5 items-center justify-center rounded-lg border border-hairline bg-surface text-secondary transition-colors hover:border-border-strong hover:text-ink cursor-pointer"
+      >
+        <span class="dark:hidden"><Icon name="moon" class="h-4 w-4" /></span>
+        <span class="hidden dark:inline"><Icon name="sun" class="h-4 w-4" /></span>
+      </button>
+
+      <a
+        href={GITHUB_REPO_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="GitHub"
+        class="hidden sm:inline-flex h-8.5 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-2.5 text-[13px] font-medium text-secondary transition-colors hover:border-border-strong hover:text-ink"
+      >
+        <Icon name="github" class="h-4 w-4" />
+        <span class="hidden lg:inline">{t.nav.github}</span>
+      </a>
+
+      <a
+        href={localizePath(lang, '/docs/installation/')}
+        class="hidden sm:inline-flex h-8.5 items-center gap-1.5 rounded-lg bg-brand px-3 text-[13px] font-medium text-white shadow-cta transition-colors hover:bg-brand-hover"
+      >
+        <span>{t.nav.getStarted}</span>
+      </a>
+
+      <button
+        type="button"
+        data-mobile-menu-btn
+        aria-expanded="false"
+        aria-controls="mobile-nav-panel"
+        aria-label={zh ? '展开导航菜单' : 'Open navigation menu'}
+        class="inline-flex md:hidden h-8.5 w-8.5 items-center justify-center rounded-lg border border-hairline bg-surface text-secondary hover:text-ink cursor-pointer"
+      >
+        <Icon name="list" class="h-4 w-4" />
+      </button>
+    </div>
+  </div>
+
+  <!-- Production Bento Visual Showcase MegaMenu (M06) -->
+  <div class="hidden md:block">
+    <MegaMenuM06Bento lang={lang} data={menuData} />
+  </div>
+
+  <!-- Mobile Accordion Drawer -->
+  <div id="mobile-nav-panel" class="hidden md:hidden max-h-[80dvh] overflow-y-auto border-t border-hairline bg-surface px-4 py-3 space-y-2">
+    <details open class="rounded-xl border border-hairline bg-canvas px-3 py-2">
+      <summary class="flex items-center justify-between py-1 text-[14px] font-semibold text-ink cursor-pointer list-none">
+        <span>{menuData.triggers[0].label}</span>
+        <span class="font-mono text-[11px] text-muted">6</span>
+      </summary>
+      <div class="mt-2 space-y-1 border-t border-hairline pt-2">
+        {menuData.product.items.map((item) => (
+          <a href={item.href} class="block rounded-lg px-2 py-1.5 text-[13.5px] font-medium text-secondary hover:bg-subtle hover:text-ink">
+            {item.title}
+          </a>
+        ))}
+      </div>
+    </details>
+
+    <details class="rounded-xl border border-hairline bg-canvas px-3 py-2">
+      <summary class="flex items-center justify-between py-1 text-[14px] font-semibold text-ink cursor-pointer list-none">
+        <span>{menuData.triggers[1].label}</span>
+        <span class="font-mono text-[11px] text-muted">60</span>
+      </summary>
+      <div class="mt-2 space-y-1 border-t border-hairline pt-2">
+        <a href={menuData.models.allHref} class="block rounded-lg px-2 py-1.5 text-[13.5px] font-medium text-brand">
+          {menuData.models.allLabel}
+        </a>
+        <a href={menuData.models.calcHref} class="block rounded-lg px-2 py-1.5 text-[13.5px] font-medium text-secondary hover:bg-subtle hover:text-ink">
+          {menuData.models.calcLabel}
+        </a>
+        {menuData.models.categories.map((cat) => (
+          <a href={cat.href} class="flex items-center justify-between rounded-lg px-2 py-1.5 text-[13px] text-secondary hover:bg-subtle hover:text-ink">
+            <span>{cat.label}</span>
+            <span class="font-mono text-[11px] text-muted">{cat.count}</span>
+          </a>
+        ))}
+      </div>
+    </details>
+
+    <details class="rounded-xl border border-hairline bg-canvas px-3 py-2">
+      <summary class="flex items-center justify-between py-1 text-[14px] font-semibold text-ink cursor-pointer list-none">
+        <span>{menuData.triggers[2].label}</span>
+        <span class="font-mono text-[11px] text-muted">9</span>
+      </summary>
+      <div class="mt-2 space-y-1 border-t border-hairline pt-2">
+        {menuData.docs.groups.flatMap((g) => g.items).map((doc) => (
+          <a href={doc.href} class="flex items-baseline gap-2 rounded-lg px-2 py-1.5 text-[13px] text-secondary hover:bg-subtle hover:text-ink">
+            <span class="font-mono text-[10.5px] text-muted">{doc.chapter}</span>
+            <span>{doc.title}</span>
+          </a>
+        ))}
+      </div>
+    </details>
+
+    <div class="flex items-center gap-2 pt-2">
+      <a
+        href={localizePath(lang, '/docs/installation/')}
+        class="flex-1 inline-flex h-9 items-center justify-center rounded-lg bg-brand px-3 text-[13.5px] font-medium text-white"
+      >
+        {t.nav.getStarted}
+      </a>
+      <a
+        href={GITHUB_REPO_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-3 text-[13.5px] font-medium text-secondary"
+      >
+        <Icon name="github" class="h-4 w-4" />
+        GitHub
+      </a>
+    </div>
+  </div>
+</header>
+
+<script>
+  const header = document.querySelector<HTMLElement>('[data-site-header]');
+  const backdrop = document.querySelector<HTMLElement>('[data-mm-backdrop]');
+  const mobileBtn = document.querySelector<HTMLButtonElement>('[data-mobile-menu-btn]');
+  const mobilePanel = document.getElementById('mobile-nav-panel');
+
+  if (mobileBtn && mobilePanel) {
+    mobileBtn.addEventListener('click', () => {
+      const open = mobilePanel.classList.toggle('hidden') === false;
+      mobileBtn.setAttribute('aria-expanded', String(open));
+    });
+  }
+
+  if (header) {
+    const triggers = Array.from(header.querySelectorAll<HTMLButtonElement>('[data-mm-trigger]'));
+    const renderer = header.querySelector<HTMLElement>('[data-mm-renderer="m06"]');
+    const panels = renderer ? Array.from(renderer.querySelectorAll<HTMLElement>('[data-mm-panel]')) : [];
+
+    let activeKey: string | null = null;
+    let lastHoverOpenAt = 0;
+    let closeTimer = 0;
+
+    const closeMenu = () => {
+      window.clearTimeout(closeTimer);
+      activeKey = null;
+      renderer?.classList.add('hidden');
+      backdrop?.classList.add('hidden');
+      triggers.forEach((tr) => {
+        tr.setAttribute('aria-expanded', 'false');
+        tr.classList.remove('bg-subtle', 'text-ink');
+        tr.querySelector<SVGElement>('[data-mm-chevron]')?.classList.remove('rotate-180');
+      });
+    };
+
+    const openMenu = (key: string) => {
+      if (!renderer) return;
+      window.clearTimeout(closeTimer);
+      activeKey = key;
+      renderer.classList.remove('hidden');
+      panels.forEach((panel) => {
+        const show = panel.dataset.mmPanel === key;
+        panel.classList.toggle('hidden', !show);
+        panel.classList.toggle('grid', show);
+      });
+      backdrop?.classList.remove('hidden');
+      triggers.forEach((tr) => {
+        const on = tr.dataset.mmTrigger === key;
+        tr.setAttribute('aria-expanded', String(on));
+        tr.classList.toggle('bg-subtle', on);
+        tr.classList.toggle('text-ink', on);
+        tr.querySelector<SVGElement>('[data-mm-chevron]')?.classList.toggle('rotate-180', on);
+      });
+    };
+
+    const scheduleClose = () => {
+      window.clearTimeout(closeTimer);
+      closeTimer = window.setTimeout(closeMenu, 145);
+    };
+
+    triggers.forEach((tr) => {
+      const key = tr.dataset.mmTrigger!;
+      tr.addEventListener('pointerenter', (e) => {
+        if (e.pointerType === 'mouse') {
+          if (activeKey !== key) lastHoverOpenAt = performance.now();
+          openMenu(key);
+        }
+      });
+      tr.addEventListener('pointerleave', (e) => {
+        if (e.pointerType === 'mouse') scheduleClose();
+      });
+      tr.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (activeKey === key) {
+          if (performance.now() - lastHoverOpenAt > 400) closeMenu();
+        } else {
+          openMenu(key);
+        }
+      });
+    });
+
+    renderer?.addEventListener('pointerenter', () => window.clearTimeout(closeTimer));
+    renderer?.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'mouse') scheduleClose();
+    });
+
+    backdrop?.addEventListener('click', closeMenu);
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && activeKey) closeMenu();
+    });
+    header.querySelectorAll('[data-open-search]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (activeKey) closeMenu();
+      });
+    });
+  }
+</script>

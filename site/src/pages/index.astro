@@ -1,0 +1,29 @@
+---
+import HomePage from '../components/HomePage.astro';
+import { GITHUB_REPO_URL, SITE_ORIGIN } from '../data/i18n';
+import BaseLayout from '../layouts/BaseLayout.astro';
+
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'GPU.Boats',
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: 'Linux, macOS, Docker',
+  url: `${SITE_ORIGIN}/`,
+  downloadUrl: GITHUB_REPO_URL,
+  license: 'https://opensource.org/licenses/MIT',
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  description:
+    'Self-hosted, single-writer GPU compute control plane and Scale-to-Zero on-demand model serving platform for Google Colab, CompShare, AutoDL, Modal, RunPod, Kaggle, and SSH GPUs.',
+};
+---
+
+<BaseLayout
+  lang="en"
+  title="GPU.Boats — Self-Hosted GPU Compute Control Plane & Scale-to-Zero Model Endpoints"
+  description="Stop wasting idle GPU quotas. Unify Google Colab, CompShare, AutoDL, Modal, RunPod, Kaggle, and SSH GPUs with VRAM preflight checks, Scale-to-Zero OpenAI/Cohere APIs, and FastMCP 4."
+  canonicalPath="/"
+  jsonLd={jsonLd}
+>
+  <HomePage lang="en" />
+</BaseLayout>

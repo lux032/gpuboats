@@ -1,0 +1,418 @@
+---
+import { formatEst15MinCu } from '../data/estimator';
+import { CATEGORY_META, localizePath, type Lang } from '../data/i18n';
+import { MODEL_LOGO_MAP, SITE_MODELS, type ModelCategory } from '../data/models';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Lang;
+  previewLimit?: number; // undefined = full 60 models with search + pagination
+}
+
+const { lang, previewLimit } = Astro.props;
+const zh = lang === 'zh';
+
+const categories: Array<'all' | ModelCategory> = [
+  'all',
+  'llm',
+  'rag',
+  'translation',
+  'ocr_vision',
+  'image',
+  'audio',
+  'media',
+];
+
+const counts: Record<string, number> = { all: SITE_MODELS.length };
+for (const m of SITE_MODELS) {
+  counts[m.category] = (counts[m.category] ?? 0) + 1;
+}
+
+const initialSlice = previewLimit ? SITE_MODELS.slice(0, previewLimit) : SITE_MODELS;
+const modelsPageUrl = localizePath(lang, '/models/');
+---
+
+<div
+  class="gb-model-catalog space-y-5"
+  data-lang={lang}
+  data-preview-limit={previewLimit ?? 0}
+>
+  <!-- Filter bar -->
+  <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+    <div class="flex flex-wrap items-center gap-1.5" data-cat-group>
+      {
+        categories.map((cat) => (
+          <button
+            type="button"
+            data-cat={cat}
+            class:list={[
+              'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] font-medium transition-colors cursor-pointer',
+              cat === 'all'
+                ? 'border-brand bg-brand-soft text-brand'
+                : 'border-hairline bg-surface text-secondary hover:border-border-strong hover:text-ink',
+            ]}
+          >
+            <span>{CATEGORY_META[cat][lang]}</span>
+            <span class="font-mono text-[11px] opacity-75 tabular">{counts[cat] ?? 0}</span>
+          </button>
+        ))
+      }
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="inline-flex items-center rounded-lg border border-hairline bg-surface p-0.5 text-[12px]" data-gpu-group>
+        {
+          ['ALL', 'T4', 'L4', 'A100', 'G4'].map((gpu) => (
+            <button
+              type="button"
+              data-gpu={gpu}
+              class:list={[
+                'rounded-md px-2.5 py-1 font-mono font-medium transition-colors cursor-pointer',
+                gpu === 'ALL'
+                  ? 'bg-subtle text-ink'
+                  : 'text-muted hover:text-ink',
+              ]}
+            >
+              {gpu === 'ALL' ? (zh ? '全部卡' : 'Any') : gpu}
+            </button>
+          ))
+        }
+      </div>
+
+      {
+        !previewLimit && (
+          <div class="relative flex-1 sm:w-56 sm:flex-none">
+            <span class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted">
+              <Icon name="search" class="h-3.5 w-3.5" />
+            </span>
+            <input
+              type="text"
+              data-model-search
+              placeholder={zh ? '搜索模型名或厂商…' : 'Filter by model or vendor…'}
+              class="h-8.5 w-full rounded-lg border border-hairline bg-surface pl-8.5 pr-3 text-[13px] text-ink placeholder:text-muted focus:border-brand focus:outline-none"
+            />
+          </div>
+        )
+      }
+    </div>
+  </div>
+
+  <!-- Ledger table of models -->
+  <div class="overflow-hidden rounded-2xl border border-hairline bg-surface">
+    <div class="divide-y divide-hairline" data-model-list>
+      {
+        initialSlice.map((m) => {
+          const logo = MODEL_LOGO_MAP[m.logoKey] ?? MODEL_LOGO_MAP.huggingface;
+          const filterCls = logo.mono
+            ? 'logo-mono-invert'
+            : logo.blueLift
+              ? 'logo-blue-lift'
+              : '';
+          const cu15 = formatEst15MinCu(m.preferredGpu);
+          return (
+            <div
+              data-model-row
+              data-id={m.id}
+              data-cat={m.category}
+              data-gpu={m.preferredGpu}
+              data-t4={m.t4Fit ? '1' : '0'}
+              class="flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-subtle/50 sm:flex-row sm:items-center sm:justify-between sm:px-5"
+            >
+              <div class="flex items-start gap-3.5 min-w-0">
+                <span class="inline-flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-hairline bg-subtle mt-0.5">
+                  <img
+                    src={logo.file}
+                    alt={logo.alt}
+                    decoding="async"
+                    class:list={[
+                      logo.fullBleed ? 'h-full w-full object-cover' : 'h-5 w-5 object-contain',
+                      filterCls,
+                    ]}
+                  />
+                </span>
+                <div class="min-w-0 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-[14.5px] font-semibold text-ink">{m.shortName}</span>
+                    <span class="font-mono text-[11.5px] text-muted">{m.paramsLabel}</span>
+                    {m.endpointCap && (
+                      <span class="rounded-md bg-brand-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-brand">
+                        Scale-to-Zero {m.endpointCap}
+                      </span>
+                    )}
+                    {m.licenseWarn && m.licenseNote && (
+                      <span class="rounded-md bg-warn-soft px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+                        {m.licenseNote}
+                      </span>
+                    )}
+                  </div>
+                  <p class="text-[13px] text-secondary leading-snug">
+                    {zh ? m.descZh : m.descEn}
+                  </p>
+                  <div class="flex flex-wrap items-center gap-2 pt-0.5 font-mono text-[11px] text-muted">
+                    <span>{m.vendor}</span>
+                    <span>·</span>
+                    <span>{m.id}</span>
+                    <span>·</span>
+                    <span>{m.released}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="flex shrink-0 items-center justify-between gap-3 sm:justify-end">
+                <div class="text-left sm:text-right">
+                  <div class="font-mono text-[12.5px] font-semibold text-ink tabular">
+                    {m.preferredGpu} · {cu15}
+                  </div>
+                  <div class="font-mono text-[11px] text-muted">
+                    {CATEGORY_META[m.category][lang]}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-try-model={m.id}
+                  class="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-canvas px-2.5 text-[12px] font-medium text-secondary transition-colors hover:border-brand-border hover:bg-brand-soft hover:text-brand cursor-pointer"
+                >
+                  <span>{zh ? '测显存' : 'Estimate'}</span>
+                </button>
+              </div>
+            </div>
+          );
+        })
+      }
+    </div>
+    <div data-empty-msg class="hidden px-6 py-12 text-center text-[14px] text-muted">
+      {zh ? '当前筛选条件下没有匹配的模型，请尝试清除筛选条件。' : 'No models match these filters. Try clearing your search or GPU filter.'}
+    </div>
+  </div>
+
+  <!-- Footer bar (pagination on full page, CTA link on homepage preview) -->
+  <div class="flex flex-wrap items-center justify-between gap-3 text-[13px] text-muted">
+    <span data-result-count class="font-mono text-[12.5px] tabular"></span>
+    {
+      previewLimit ? (
+        <a
+          href={modelsPageUrl}
+          class="inline-flex items-center gap-1.5 font-medium text-brand hover:text-brand-hover"
+        >
+          <span>{zh ? `查看全部 ${SITE_MODELS.length} 款模型与体检器` : `Explore all ${SITE_MODELS.length} models & calculator`}</span>
+          <Icon name="arrow-right" class="h-3.5 w-3.5" />
+        </a>
+      ) : (
+        <div class="flex items-center gap-2" data-pager>
+          <button
+            type="button"
+            data-prev-page
+            class="h-8 rounded-lg border border-hairline bg-surface px-3 text-[12.5px] font-medium text-secondary hover:border-border-strong hover:text-ink disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            {zh ? '上一页' : 'Previous'}
+          </button>
+          <span data-page-info class="font-mono text-[12px] tabular"></span>
+          <button
+            type="button"
+            data-next-page
+            class="h-8 rounded-lg border border-hairline bg-surface px-3 text-[12.5px] font-medium text-secondary hover:border-border-strong hover:text-ink disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+          >
+            {zh ? '下一页' : 'Next'}
+          </button>
+        </div>
+      )
+    }
+  </div>
+</div>
+
+<script>
+  import { formatEst15MinCu } from '../data/estimator';
+  import { CATEGORY_META } from '../data/i18n';
+  import { MODEL_LOGO_MAP, SITE_MODELS, type SiteModelSpec } from '../data/models';
+
+  function escapeHtml(s: string): string {
+    return s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  document.querySelectorAll<HTMLElement>('.gb-model-catalog').forEach((root) => {
+    const lang = root.dataset.lang === 'zh' ? 'zh' : 'en';
+    const zh = lang === 'zh';
+    const previewLimit = Number(root.dataset.previewLimit || '0');
+    const pageSize = previewLimit > 0 ? previewLimit : 15;
+
+    const catBtns = root.querySelectorAll<HTMLButtonElement>('[data-cat]');
+    const gpuBtns = root.querySelectorAll<HTMLButtonElement>('[data-gpu]');
+    const searchInput = root.querySelector<HTMLInputElement>('[data-model-search]');
+    const listEl = root.querySelector<HTMLElement>('[data-model-list]')!;
+    const emptyEl = root.querySelector<HTMLElement>('[data-empty-msg]')!;
+    const countEl = root.querySelector<HTMLElement>('[data-result-count]')!;
+    const prevBtn = root.querySelector<HTMLButtonElement>('[data-prev-page]');
+    const nextBtn = root.querySelector<HTMLButtonElement>('[data-next-page]');
+    const pageInfo = root.querySelector<HTMLElement>('[data-page-info]');
+
+    let activeCat = 'all';
+    let activeGpu = 'ALL';
+    let query = '';
+    let page = 1;
+
+    function rowHtml(m: SiteModelSpec): string {
+      const logo = MODEL_LOGO_MAP[m.logoKey] ?? MODEL_LOGO_MAP.huggingface;
+      const filterCls = logo.mono
+        ? 'logo-mono-invert'
+        : logo.blueLift
+          ? 'logo-blue-lift'
+          : '';
+      const imgCls = logo.fullBleed ? 'h-full w-full object-cover' : 'h-5 w-5 object-contain';
+      const cu15 = formatEst15MinCu(m.preferredGpu);
+      const epBadge = m.endpointCap
+        ? `<span class="rounded-md bg-brand-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-brand">Scale-to-Zero ${escapeHtml(m.endpointCap)}</span>`
+        : '';
+      const licBadge =
+        m.licenseWarn && m.licenseNote
+          ? `<span class="rounded-md bg-warn-soft px-1.5 py-0.5 text-[10.5px] font-medium text-warn">${escapeHtml(m.licenseNote)}</span>`
+          : '';
+      const desc = zh ? m.descZh : m.descEn;
+      const catLabel = CATEGORY_META[m.category][lang];
+
+      return `
+        <div class="flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-subtle/50 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+          <div class="flex items-start gap-3.5 min-w-0">
+            <span class="inline-flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-hairline bg-subtle mt-0.5">
+              <img src="${escapeHtml(logo.file)}" alt="${escapeHtml(logo.alt)}" loading="lazy" decoding="async" class="${imgCls} ${filterCls}" />
+            </span>
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-[14.5px] font-semibold text-ink">${escapeHtml(m.shortName)}</span>
+                <span class="font-mono text-[11.5px] text-muted">${escapeHtml(m.paramsLabel)}</span>
+                ${epBadge}
+                ${licBadge}
+              </div>
+              <p class="text-[13px] text-secondary leading-snug">${escapeHtml(desc)}</p>
+              <div class="flex flex-wrap items-center gap-2 pt-0.5 font-mono text-[11px] text-muted">
+                <span>${escapeHtml(m.vendor)}</span>
+                <span>·</span>
+                <span>${escapeHtml(m.id)}</span>
+                <span>·</span>
+                <span>${escapeHtml(m.released)}</span>
+              </div>
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center justify-between gap-3 sm:justify-end">
+            <div class="text-left sm:text-right">
+              <div class="font-mono text-[12.5px] font-semibold text-ink tabular">${escapeHtml(m.preferredGpu)} · ${escapeHtml(cu15)}</div>
+              <div class="font-mono text-[11px] text-muted">${escapeHtml(catLabel)}</div>
+            </div>
+            <button type="button" data-try-model="${escapeHtml(m.id)}" class="inline-flex h-8 items-center gap-1 rounded-lg border border-hairline bg-canvas px-2.5 text-[12px] font-medium text-secondary transition-colors hover:border-brand-border hover:bg-brand-soft hover:text-brand cursor-pointer">
+              <span>${zh ? '测显存' : 'Estimate'}</span>
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    function render() {
+      const q = query.trim().toLowerCase();
+      const filtered = SITE_MODELS.filter((m) => {
+        if (activeCat !== 'all' && m.category !== activeCat) return false;
+        if (activeGpu !== 'ALL') {
+          if (activeGpu === 'T4') {
+            if (!m.t4Fit) return false;
+          } else if (m.preferredGpu !== activeGpu) {
+            return false;
+          }
+        }
+        if (q) {
+          const hay = `${m.shortName} ${m.id} ${m.vendor} ${m.descEn} ${m.descZh} ${m.template}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      if (page > totalPages) page = totalPages;
+      const start = (page - 1) * pageSize;
+      const visible = filtered.slice(start, start + pageSize);
+
+      if (visible.length === 0) {
+        listEl.innerHTML = '';
+        emptyEl.classList.remove('hidden');
+      } else {
+        emptyEl.classList.add('hidden');
+        listEl.innerHTML = visible.map(rowHtml).join('');
+      }
+
+      if (previewLimit > 0) {
+        countEl.textContent = zh
+          ? `当前展示 ${visible.length} / 匹配 ${filtered.length} 款（全量 ${SITE_MODELS.length} 款）`
+          : `Showing ${visible.length} of ${filtered.length} matching (${SITE_MODELS.length} total)`;
+      } else {
+        countEl.textContent = zh
+          ? `共 ${filtered.length} 款模型`
+          : `${filtered.length} models`;
+      }
+
+      if (prevBtn && nextBtn && pageInfo) {
+        prevBtn.disabled = page <= 1;
+        nextBtn.disabled = page >= totalPages;
+        pageInfo.textContent = `${page} / ${totalPages}`;
+      }
+    }
+
+    catBtns.forEach((b) =>
+      b.addEventListener('click', () => {
+        activeCat = b.dataset.cat || 'all';
+        page = 1;
+        catBtns.forEach((o) => {
+          const on = o.dataset.cat === activeCat;
+          o.classList.toggle('border-brand', on);
+          o.classList.toggle('bg-brand-soft', on);
+          o.classList.toggle('text-brand', on);
+          o.classList.toggle('border-hairline', !on);
+          o.classList.toggle('bg-surface', !on);
+          o.classList.toggle('text-secondary', !on);
+        });
+        render();
+      })
+    );
+
+    gpuBtns.forEach((b) =>
+      b.addEventListener('click', () => {
+        activeGpu = b.dataset.gpu || 'ALL';
+        page = 1;
+        gpuBtns.forEach((o) => {
+          const on = o.dataset.gpu === activeGpu;
+          o.classList.toggle('bg-subtle', on);
+          o.classList.toggle('text-ink', on);
+          o.classList.toggle('text-muted', !on);
+        });
+        render();
+      })
+    );
+
+    searchInput?.addEventListener('input', () => {
+      query = searchInput.value;
+      page = 1;
+      render();
+    });
+
+    prevBtn?.addEventListener('click', () => {
+      if (page > 1) {
+        page -= 1;
+        render();
+      }
+    });
+    nextBtn?.addEventListener('click', () => {
+      page += 1;
+      render();
+    });
+
+    listEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-try-model]');
+      if (!btn?.dataset.tryModel) return;
+      window.dispatchEvent(
+        new CustomEvent('gb:select-model', { detail: { modelId: btn.dataset.tryModel } })
+      );
+    });
+
+    render();
+  });
+</script>

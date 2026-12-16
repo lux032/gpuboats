@@ -1,0 +1,110 @@
+---
+import { docUrl } from '../data/docsNav';
+import { GITHUB_REPO_URL, localizePath, UI_COPY, type Lang } from '../data/i18n';
+import BrandMark from './BrandMark.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const t = UI_COPY[lang];
+---
+
+<footer class="mt-24 border-t border-hairline bg-surface/60">
+  <div class="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8">
+    <div class="grid gap-10 md:grid-cols-12">
+      <div class="md:col-span-5 space-y-3">
+        <a href={localizePath(lang, '/')} class="inline-block">
+          <BrandMark size="md" />
+        </a>
+        <p class="max-w-sm text-[14px] leading-relaxed text-muted">
+          {t.brandTagline}
+        </p>
+        <p class="font-mono text-[12px] text-muted">
+          https://gpu.boats
+        </p>
+      </div>
+
+      <div class="grid grid-cols-2 gap-8 sm:grid-cols-3 md:col-span-7">
+        <div class="space-y-3">
+          <h3 class="text-[13px] font-semibold text-ink">{t.footer.colProduct}</h3>
+          <ul class="space-y-2 text-[13.5px] text-muted">
+            <li>
+              <a href={`${localizePath(lang, '/')}#platforms`} class="transition-colors hover:text-ink">
+                {t.nav.platforms}
+              </a>
+            </li>
+            <li>
+              <a href={`${localizePath(lang, '/')}#calculator`} class="transition-colors hover:text-ink">
+                {t.nav.calculator}
+              </a>
+            </li>
+            <li>
+              <a href={localizePath(lang, '/models/')} class="transition-colors hover:text-ink">
+                {t.nav.models}
+              </a>
+            </li>
+            <li>
+              <a href={docUrl(lang, 'model-endpoints')} class="transition-colors hover:text-ink">
+                {lang === 'zh' ? 'Scale-to-Zero 端点' : 'Scale-to-Zero Endpoints'}
+              </a>
+            </li>
+          </ul>
+        </div>
+
+        <div class="space-y-3">
+          <h3 class="text-[13px] font-semibold text-ink">{t.footer.colDocs}</h3>
+          <ul class="space-y-2 text-[13.5px] text-muted">
+            <li>
+              <a href={docUrl(lang, 'installation')} class="transition-colors hover:text-ink">
+                {lang === 'zh' ? '安装部署' : 'Installation'}
+              </a>
+            </li>
+            <li>
+              <a href={docUrl(lang, 'quick-start')} class="transition-colors hover:text-ink">
+                {lang === 'zh' ? '快速开始' : 'Quick Start'}
+              </a>
+            </li>
+            <li>
+              <a href={docUrl(lang, 'api-sdk')} class="transition-colors hover:text-ink">
+                {lang === 'zh' ? 'API & SDK 速查' : 'API & SDK Reference'}
+              </a>
+            </li>
+            <li>
+              <a href={docUrl(lang, 'security-architecture')} class="transition-colors hover:text-ink">
+                {lang === 'zh' ? '安全架构' : 'Security Architecture'}
+              </a>
+            </li>
+          </ul>
+        </div>
+
+        <div class="space-y-3">
+          <h3 class="text-[13px] font-semibold text-ink">{t.footer.colResources}</h3>
+          <ul class="space-y-2 text-[13.5px] text-muted">
+            <li>
+              <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer" class="transition-colors hover:text-ink">
+                GitHub (web-casa/gpuboats)
+              </a>
+            </li>
+            <li>
+              <a href="/llms.txt" class="transition-colors hover:text-ink">
+                llms.txt
+              </a>
+            </li>
+            <li>
+              <a href={lang === 'zh' ? '/' : '/zh/'} class="transition-colors hover:text-ink">
+                {lang === 'zh' ? 'English Site' : '中文文档站'}
+              </a>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="mt-12 flex flex-col items-start justify-between gap-3 border-t border-hairline pt-6 text-[13px] text-muted sm:flex-row sm:items-center">
+      <p>{t.footer.license}</p>
+      <p class="font-mono text-[12px]">Single-Writer SQLite WAL · AES-256-GCM · TLS 1.3 PQC</p>
+    </div>
+  </div>
+</footer>

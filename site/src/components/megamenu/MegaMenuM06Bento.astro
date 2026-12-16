@@ -1,0 +1,184 @@
+---
+import type { Lang } from '../../data/i18n';
+import type { MegaMenuPayload } from '../../data/megaMenuData';
+import Icon from '../Icon.astro';
+
+interface Props {
+  lang: Lang;
+  data: MegaMenuPayload;
+}
+
+const { lang, data } = Astro.props;
+const zh = lang === 'zh';
+---
+
+<!-- M06: BENTO VISUAL SHOWCASE (ASYMMETRIC HARDWARE BENTO DROPDOWN) -->
+<div
+  data-mm-renderer="m06"
+  class="hidden pointer-events-none absolute left-0 right-0 top-full z-40 pt-3"
+>
+  <div class="mx-auto max-w-5xl px-4">
+    <div class="pointer-events-auto relative gb-bezel gb-spotlight !p-2 shadow-popover animate-hero-settle before:content-[''] before:absolute before:-top-4 before:inset-x-0 before:h-4">
+      <div class="gb-bezel-inner p-4">
+        <!-- PANEL: PRODUCT -->
+        <div data-mm-panel="product" class="hidden grid-cols-12 gap-3.5">
+          <!-- Featured Bento Spotlight Card -->
+          <a
+            href={data.product.items[1].href}
+            class="group col-span-5 flex flex-col justify-between rounded-2xl border border-hairline bg-band-alt p-4 transition-colors hover:border-brand-border"
+          >
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="rounded-full bg-ok-soft px-2 py-0.5 font-mono text-[10.5px] font-medium text-ok">
+                  0.00 CU Idle
+                </span>
+                <Icon name="arrow-up-right" class="h-4 w-4 text-muted group-hover:text-brand" />
+              </div>
+              <div class="text-[16px] font-semibold text-ink group-hover:text-brand">
+                {data.product.items[1].title}
+              </div>
+              <p class="text-[12.5px] leading-relaxed text-secondary">
+                {data.product.items[1].desc}
+              </p>
+            </div>
+            <div class="mt-4 overflow-hidden rounded-xl border border-hairline bg-surface">
+              <img
+                src="/screenshots/04-endpoints-wizard.png"
+                alt={data.product.items[1].title}
+                width="1440"
+                height="900"
+                class="block h-36 w-full object-cover object-top transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-[1.03]"
+              />
+            </div>
+          </a>
+
+          <!-- Right 2x2 Bento Feature Tiles + Quick Row -->
+          <div class="col-span-7 flex flex-col justify-between gap-3">
+            <div class="grid grid-cols-2 gap-3">
+              {
+                [data.product.items[0], data.product.items[2], data.product.items[3], data.product.items[4]].map((item) => (
+                  <a
+                    href={item.href}
+                    class="group rounded-2xl border border-hairline bg-canvas p-3.5 transition-colors hover:border-brand-border hover:bg-surface"
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-surface text-brand">
+                        <Icon name={item.icon} class="h-3.5 w-3.5" />
+                      </span>
+                      <span class="font-mono text-[10.5px] text-muted">{item.spec}</span>
+                    </div>
+                    <div class="mt-2.5 text-[13.5px] font-semibold text-ink group-hover:text-brand">
+                      {item.title}
+                    </div>
+                    <p class="mt-1 line-clamp-2 text-[12px] leading-snug text-secondary">
+                      {item.desc}
+                    </p>
+                  </a>
+                ))
+              }
+            </div>
+
+            <a
+              href={data.product.items[5].href}
+              class="group flex items-center justify-between gap-3 rounded-xl border border-hairline bg-subtle/60 px-4 py-2.5 transition-colors hover:border-brand-border"
+            >
+              <div class="flex items-center gap-2.5 min-w-0">
+                <Icon name="shield" class="h-4 w-4 shrink-0 text-brand" />
+                <span class="truncate text-[13px] font-medium text-ink group-hover:text-brand">
+                  {data.product.items[5].title}
+                </span>
+                <span class="hidden lg:inline truncate text-[12px] text-muted">
+                  — AES-256-GCM · ALTCHA · TLS 1.3 PQC
+                </span>
+              </div>
+              <Icon name="arrow-right" class="h-3.5 w-3.5 shrink-0 text-muted group-hover:text-brand" />
+            </a>
+          </div>
+        </div>
+
+        <!-- PANEL: MODELS -->
+        <div data-mm-panel="models" class="hidden grid-cols-12 gap-3.5">
+          <a
+            href={data.models.calcHref}
+            class="group col-span-5 flex flex-col justify-between rounded-2xl border border-hairline bg-band-alt p-4 transition-colors hover:border-brand-border"
+          >
+            <div class="space-y-2">
+              <span class="font-mono text-[11px] font-medium text-brand">VRAM & CU Preflight</span>
+              <div class="text-[16px] font-semibold text-ink group-hover:text-brand">
+                {data.models.calcLabel}
+              </div>
+              <p class="text-[12.5px] leading-relaxed text-secondary">
+                {data.models.subtitle}
+              </p>
+            </div>
+            <div class="mt-4 overflow-hidden rounded-xl border border-hairline bg-surface">
+              <img
+                src="/screenshots/03-vram-cu-preflight.png"
+                alt={data.models.calcLabel}
+                width="1440"
+                height="900"
+                class="block h-36 w-full object-cover object-top transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-[1.03]"
+              />
+            </div>
+          </a>
+
+          <div class="col-span-7 flex flex-col justify-between gap-3">
+            <div class="grid grid-cols-2 gap-2.5">
+              {
+                data.models.featured.slice(0, 4).map((m) => (
+                  <a
+                    href={m.href}
+                    class="group flex items-center gap-3 rounded-xl border border-hairline bg-canvas p-3 transition-colors hover:border-brand-border hover:bg-surface"
+                  >
+                    <span class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-hairline bg-surface">
+                      <img
+                        src={m.logo}
+                        alt={m.name}
+                        class:list={['h-4.5 w-4.5 object-contain', m.mono && 'logo-mono-invert', m.blueLift && 'logo-blue-lift']}
+                      />
+                    </span>
+                    <div class="min-w-0">
+                      <div class="truncate text-[13px] font-semibold text-ink group-hover:text-brand">{m.name}</div>
+                      <div class="font-mono text-[11px] text-muted">{m.gpu} · {m.cu15}</div>
+                    </div>
+                  </a>
+                ))
+              }
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-subtle/60 px-4 py-2.5 text-[12.5px]">
+              <span class="text-secondary">{zh ? '覆盖 LLM、向量精排、翻译、OCR、生图与语音' : 'LLM, Embeddings, Translation, OCR, Image & Audio'}</span>
+              <a href={data.models.allHref} class="inline-flex items-center gap-1 font-medium text-brand hover:text-brand-hover">
+                <span>{data.models.allLabel}</span>
+                <Icon name="arrow-right" class="h-3.5 w-3.5" />
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <!-- PANEL: DOCS -->
+        <div data-mm-panel="docs" class="hidden grid-cols-12 gap-3.5">
+          {
+            data.docs.groups.map((grp) => (
+              <div class="col-span-4 rounded-2xl border border-hairline bg-canvas p-4 space-y-2.5">
+                <div class="text-[12.5px] font-semibold text-ink">{grp.label}</div>
+                <ul class="space-y-1">
+                  {grp.items.map((item) => (
+                    <li>
+                      <a
+                        href={item.href}
+                        class="group flex items-baseline gap-2 rounded-lg px-2 py-1.5 text-[13px] text-secondary transition-colors hover:bg-surface hover:text-brand"
+                      >
+                        <span class="font-mono text-[10.5px] text-muted">{item.chapter}</span>
+                        <span class="truncate font-medium">{item.title}</span>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

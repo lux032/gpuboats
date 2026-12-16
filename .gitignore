@@ -7,9 +7,13 @@ __pycache__/
 .ruff_cache/
 .tach/
 
-# Frontend
+# Frontend & Docs Site
 web/node_modules/
 web/dist/
+site/node_modules/
+site/dist/
+site/.astro/
+site/.cloudflare/
 
 # Runtime data, secrets, and logs (NEVER commit)
 .env

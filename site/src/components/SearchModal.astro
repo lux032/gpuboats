@@ -1,0 +1,204 @@
+---
+import { UI_COPY, type Lang } from '../data/i18n';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const t = UI_COPY[lang];
+const indexUrl = lang === 'zh' ? '/search-index.zh.json' : '/search-index.en.json';
+---
+
+<div
+  id="gb-search-modal"
+  data-index-url={indexUrl}
+  data-lang={lang}
+  role="dialog"
+  aria-modal="true"
+  aria-label={t.nav.search}
+  class="fixed inset-0 z-50 hidden items-start justify-center bg-black/45 p-4 pt-[12vh]"
+>
+  <div class="w-full max-w-xl overflow-hidden rounded-2xl border border-hairline bg-surface shadow-popover">
+    <div class="flex items-center gap-2.5 border-b border-hairline px-4 py-3">
+      <Icon name="search" class="h-4.5 w-4.5 shrink-0 text-muted" />
+      <input
+        id="gb-search-input"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder={t.nav.searchPlaceholder}
+        class="w-full bg-transparent text-[15px] text-ink placeholder:text-muted focus:outline-none"
+      />
+      <button
+        type="button"
+        id="gb-search-close"
+        aria-label={lang === 'zh' ? '关闭搜索' : 'Close search'}
+        class="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted hover:bg-subtle hover:text-ink cursor-pointer"
+      >
+        <Icon name="x" class="h-4 w-4" />
+      </button>
+    </div>
+    <div id="gb-search-results" class="max-h-[56vh] overflow-y-auto p-2"></div>
+    <div class="flex items-center justify-between border-t border-hairline bg-subtle/60 px-4 py-2 text-[12px] text-muted">
+      <span>{lang === 'zh' ? '上下键选择，回车跳转' : 'Use arrow keys and Enter to open'}</span>
+      <span class="font-mono">ESC</span>
+    </div>
+  </div>
+</div>
+
+<script>
+  interface SearchEntry {
+    type: 'doc' | 'model';
+    title: string;
+    subtitle: string;
+    url: string;
+    keywords: string;
+    badge: string;
+  }
+
+  const modal = document.getElementById('gb-search-modal');
+  const input = document.getElementById('gb-search-input') as HTMLInputElement | null;
+  const resultsEl = document.getElementById('gb-search-results');
+  const closeBtn = document.getElementById('gb-search-close');
+
+  if (modal && input && resultsEl) {
+    const indexUrl = modal.dataset.indexUrl || '/search-index.en.json';
+    const lang = modal.dataset.lang || 'en';
+    let entries: SearchEntry[] | null = null;
+    let activeIdx = 0;
+    let currentMatches: SearchEntry[] = [];
+
+    async function ensureLoaded() {
+      if (entries !== null) return;
+      try {
+        const res = await fetch(indexUrl);
+        entries = (await res.json()) as SearchEntry[];
+      } catch {
+        entries = [];
+      }
+    }
+
+    function escapeHtml(s: string): string {
+      return s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function render(query: string) {
+      if (!entries) return;
+      const q = query.trim().toLowerCase();
+      const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+      const scored = entries
+        .map((item) => {
+          if (tokens.length === 0) {
+            return { item, score: item.type === 'doc' ? 10 : 1 };
+          }
+          const hayTitle = item.title.toLowerCase();
+          const haySub = item.subtitle.toLowerCase();
+          const hayKw = item.keywords.toLowerCase();
+          let score = 0;
+          for (const tok of tokens) {
+            if (hayTitle.includes(tok)) score += 12;
+            else if (haySub.includes(tok)) score += 6;
+            else if (hayKw.includes(tok)) score += 3;
+            else return { item, score: 0 };
+          }
+          return { item, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 12);
+
+      currentMatches = scored.map((s) => s.item);
+      if (activeIdx >= currentMatches.length) activeIdx = 0;
+
+      if (currentMatches.length === 0) {
+        resultsEl!.innerHTML = `<div class="px-4 py-8 text-center text-[13.5px] text-muted">${
+          lang === 'zh' ? '没有找到匹配的文档或模型' : 'No matching docs or models found'
+        }</div>`;
+        return;
+      }
+
+      resultsEl!.innerHTML = currentMatches
+        .map(
+          (item, i) => `
+          <a
+            href="${escapeHtml(item.url)}"
+            data-search-idx="${i}"
+            class="flex items-start justify-between gap-3 rounded-xl px-3 py-2.5 transition-colors ${
+              i === activeIdx ? 'bg-brand-soft text-ink' : 'hover:bg-subtle text-ink'
+            }"
+          >
+            <div class="min-w-0">
+              <div class="truncate text-[14px] font-medium text-ink">${escapeHtml(item.title)}</div>
+              <div class="truncate text-[12.5px] text-muted mt-0.5">${escapeHtml(item.subtitle)}</div>
+            </div>
+            <span class="shrink-0 rounded-md border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-muted">${escapeHtml(
+              item.badge
+            )}</span>
+          </a>
+        `
+        )
+        .join('');
+    }
+
+    async function openModal() {
+      modal!.classList.remove('hidden');
+      modal!.classList.add('flex');
+      document.body.style.overflow = 'hidden';
+      await ensureLoaded();
+      activeIdx = 0;
+      render(input!.value);
+      window.requestAnimationFrame(() => input!.focus());
+    }
+
+    function closeModal() {
+      modal!.classList.add('hidden');
+      modal!.classList.remove('flex');
+      document.body.style.overflow = '';
+    }
+
+    document.querySelectorAll('[data-open-search]').forEach((el) => {
+      el.addEventListener('click', () => void openModal());
+    });
+
+    closeBtn?.addEventListener('click', closeModal);
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closeModal();
+    });
+
+    input.addEventListener('input', () => {
+      activeIdx = 0;
+      render(input.value);
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (modal.classList.contains('hidden')) void openModal();
+        else closeModal();
+        return;
+      }
+      if (modal.classList.contains('hidden')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal();
+      } else if (e.key === 'ArrowDown' && currentMatches.length > 0) {
+        e.preventDefault();
+        activeIdx = (activeIdx + 1) % currentMatches.length;
+        render(input.value);
+      } else if (e.key === 'ArrowUp' && currentMatches.length > 0) {
+        e.preventDefault();
+        activeIdx = (activeIdx - 1 + currentMatches.length) % currentMatches.length;
+        render(input.value);
+      } else if (e.key === 'Enter' && currentMatches[activeIdx]) {
+        e.preventDefault();
+        window.location.href = currentMatches[activeIdx].url;
+      }
+    });
+  }
+</script>

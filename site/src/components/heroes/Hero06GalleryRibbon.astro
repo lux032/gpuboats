@@ -1,0 +1,165 @@
+---
+import { docUrl } from '../../data/docsNav';
+import { localizePath, UI_COPY, type Lang } from '../../data/i18n';
+import Icon from '../Icon.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const t = UI_COPY[lang];
+const zh = lang === 'zh';
+
+const dockerCmd = 'git clone https://github.com/web-casa/gpuboats && cd gpuboats && docker compose up -d';
+
+const ribbonVendors = [
+  { name: 'Google Gemma', src: '/logos/gemma-color.svg' },
+  { name: 'Alibaba Qwen', src: '/logos/qwen-color.svg', blueLift: true },
+  { name: 'Tencent Hunyuan', src: '/logos/hunyuan-color.svg' },
+  { name: 'Liquid AI', src: '/logos/liquid.svg', mono: true },
+  { name: 'SenseNova', src: '/logos/sensenova-color.svg' },
+  { name: 'OpenBMB', src: '/logos/openbmb-color.svg' },
+  { name: 'IBM Granite', src: '/logos/ibm.svg', mono: true },
+  { name: 'Microsoft Phi', src: '/logos/microsoft-color.svg' },
+  { name: 'Mistral AI', src: '/logos/mistral-color.svg' },
+  { name: 'Perplexity', src: '/logos/perplexity-color.svg' },
+  { name: 'BAAI BGE', src: '/logos/baai.svg', mono: true },
+  { name: 'Jina AI', src: '/logos/jina-color.svg' },
+  { name: 'AllenAI Molmo', src: '/logos/ai2-color.svg' },
+  { name: 'DeepSeek', src: '/logos/deepseek-color.svg' },
+];
+---
+
+<!-- H06: EDITORIAL GALLERY STAGE + WHISPERING VENDOR LOGO RIBBON -->
+<section class="pt-14 pb-24 sm:pt-20 sm:pb-32" data-hero-variant="h06">
+  <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+    <div class="space-y-9">
+      <h1 class="max-w-5xl text-[clamp(2.7rem,5.6vw,4.7rem)] font-semibold leading-[1.03] tracking-[-0.038em] text-ink [text-wrap:balance]">
+        {
+          zh ? (
+            <>
+              <span class="gb-line-mask"><span class="gb-line-rise">把闲置 GPU 变成</span></span>
+              <span class="gb-line-mask"><span class="gb-line-rise gb-delay-1 text-secondary">静默待命的私有算力。</span></span>
+            </>
+          ) : (
+            <>
+              <span class="gb-line-mask"><span class="gb-line-rise">Quiet infrastructure for</span></span>
+              <span class="gb-line-mask"><span class="gb-line-rise gb-delay-1 text-secondary">on-demand private GPUs.</span></span>
+            </>
+          )
+        }
+      </h1>
+
+      <!-- Refined 2-col Editorial Colophon Strip -->
+      <div class="grid gap-7 border-t border-hairline pt-7 md:grid-cols-12 md:items-start animate-hero-settle gb-delay-2">
+        <div class="min-w-0 md:col-span-6">
+          <p class="max-w-lg text-[16px] leading-[1.72] text-secondary [text-wrap:pretty]">
+            {t.hero.subtitle}
+          </p>
+        </div>
+
+        <div class="min-w-0 md:col-span-6 md:pl-6 space-y-4">
+          <div class="flex flex-wrap items-center gap-3.5">
+            <a href={docUrl(lang, 'installation')} class="gb-cta-kinetic" data-magnetic>
+              <span>{t.hero.ctaPrimary}</span>
+              <span class="gb-cta-orb" aria-hidden="true">
+                <span class="gb-arrow-a"><Icon name="arrow-right" class="h-4 w-4" /></span>
+                <span class="gb-arrow-b"><Icon name="arrow-right" class="h-4 w-4" /></span>
+              </span>
+            </a>
+            <a href={localizePath(lang, '/models/')} class="gb-cta-secondary">
+              <span>{t.hero.ctaSecondary}</span>
+            </a>
+          </div>
+
+          <div class="flex items-center justify-between gap-3 border-t border-hairline pt-3.5 font-mono text-[12px] text-muted" data-h06-copy-row>
+            <code class="min-w-0 truncate text-ink" data-h06-cmd>{dockerCmd}</code>
+            <button type="button" data-h06-copy-btn class="inline-flex shrink-0 items-center gap-1 text-brand hover:text-brand-hover cursor-pointer">
+              <Icon name="copy" class="h-3.5 w-3.5" />
+              <span data-h06-copy-lbl>{t.hero.copy}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Whisper-Quiet 14-Vendor Open-Weight Logo Ribbon -->
+    <div class="mt-12 border-y border-hairline py-4 gb-marquee-wrap overflow-hidden">
+      <div class="gb-marquee-mask overflow-hidden">
+        <div class="gb-marquee-track items-center gap-3">
+          {
+            [...ribbonVendors, ...ribbonVendors].map((v, idx) => (
+              <a
+                href={localizePath(lang, '/models/')}
+                aria-hidden={idx >= ribbonVendors.length ? 'true' : undefined}
+                tabindex={idx >= ribbonVendors.length ? -1 : undefined}
+                class="inline-flex shrink-0 items-center gap-2 rounded-full border border-hairline bg-surface px-3.5 py-1.5 text-[12.5px] font-medium text-secondary transition-colors hover:border-brand-border hover:text-ink"
+              >
+                <img
+                  src={v.src}
+                  alt={idx >= ribbonVendors.length ? '' : v.name}
+                  class:list={['h-4 w-4 shrink-0 object-contain', v.mono && 'logo-mono-invert', v.blueLift && 'logo-blue-lift']}
+                />
+                <span class="whitespace-nowrap">{v.name}</span>
+              </a>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+
+    <!-- Gallery-Matted Console Exhibition Plate -->
+    <figure class="mt-10 sm:mt-12 space-y-3.5 gb-stage-entrance">
+      <div class="rounded-[26px] border border-hairline bg-band-alt p-3 sm:p-8 lg:p-11">
+        <div class="overflow-hidden rounded-2xl border border-hairline bg-surface shadow-stage">
+          <img
+            src="/screenshots/00-hero-light.png"
+            alt={t.hero.captionLight}
+            width="1440"
+            height="900"
+            decoding="sync"
+            data-zoomable
+            class="block dark:hidden w-full h-auto cursor-zoom-in"
+          />
+          <img
+            src="/screenshots/00-hero-dark.png"
+            alt={t.hero.captionDark}
+            width="1440"
+            height="900"
+            decoding="sync"
+            data-zoomable
+            class="hidden dark:block w-full h-auto cursor-zoom-in"
+          />
+        </div>
+      </div>
+      <figcaption class="flex flex-wrap items-center justify-between gap-2 px-1 text-[13px] text-muted">
+        <span>
+          <span class="dark:hidden">{t.hero.captionLight}</span>
+          <span class="hidden dark:inline">{t.hero.captionDark}</span>
+        </span>
+        <span class="font-mono text-[12px]">Single-Writer SQLite WAL · MIT License</span>
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<script>
+  const row = document.querySelector<HTMLElement>('[data-h06-copy-row]');
+  if (row) {
+    const cmd = row.querySelector<HTMLElement>('[data-h06-cmd]');
+    const btn = row.querySelector<HTMLButtonElement>('[data-h06-copy-btn]');
+    const lbl = row.querySelector<HTMLElement>('[data-h06-copy-lbl]');
+    btn?.addEventListener('click', async () => {
+      if (!cmd?.textContent) return;
+      try {
+        await navigator.clipboard.writeText(cmd.textContent);
+        if (lbl) {
+          const orig = lbl.textContent;
+          lbl.textContent = document.documentElement.lang.startsWith('zh') ? '已复制' : 'Copied';
+          window.setTimeout(() => { lbl.textContent = orig; }, 1400);
+        }
+      } catch {}
+    });
+  }
+</script>

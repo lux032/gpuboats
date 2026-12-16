@@ -1,0 +1,303 @@
+---
+import type { MarkdownHeading } from 'astro';
+import Icon from '../components/Icon.astro';
+import { DOC_GROUPS, DOC_NAV_ITEMS, docUrl } from '../data/docsNav';
+import { GITHUB_REPO_URL, SITE_ORIGIN, UI_COPY, type Lang } from '../data/i18n';
+import BaseLayout from './BaseLayout.astro';
+
+interface Props {
+  lang: Lang;
+  slugKey: string;
+  title: string;
+  description: string;
+  headings: MarkdownHeading[];
+}
+
+const { lang, slugKey, title, description, headings } = Astro.props;
+const zh = lang === 'zh';
+const t = UI_COPY[lang];
+
+const canonicalPath = docUrl(lang, slugKey);
+const tocHeadings = headings.filter((h) => h.depth === 2 || h.depth === 3);
+
+const curIdx = DOC_NAV_ITEMS.findIndex((i) => i.slug === slugKey);
+const prevItem = curIdx > 0 ? DOC_NAV_ITEMS[curIdx - 1] : null;
+const nextItem = curIdx >= 0 && curIdx < DOC_NAV_ITEMS.length - 1 ? DOC_NAV_ITEMS[curIdx + 1] : null;
+
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'TechArticle',
+  headline: title,
+  description,
+  url: `${SITE_ORIGIN}${canonicalPath}`,
+  inLanguage: zh ? 'zh-CN' : 'en',
+  publisher: {
+    '@type': 'Organization',
+    name: 'GPU.Boats',
+    url: SITE_ORIGIN,
+  },
+};
+---
+
+<BaseLayout
+  lang={lang}
+  title={`${title} — GPU.Boats ${zh ? '文档' : 'Docs'}`}
+  description={description}
+  canonicalPath={canonicalPath}
+  jsonLd={jsonLd}
+>
+  <div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+    <!-- Mobile Chapter Switcher -->
+    <div class="lg:hidden border-b border-hairline py-3">
+      <details class="rounded-xl border border-hairline bg-surface">
+        <summary class="flex items-center justify-between gap-2 px-4 py-2.5 text-[14px] font-medium text-ink cursor-pointer select-none list-none">
+          <span class="inline-flex min-w-0 items-center gap-2">
+            <Icon name="book" class="h-4 w-4 shrink-0 text-brand" />
+            <span class="truncate">{t.docsUi.menuToggle}: {title}</span>
+          </span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4 shrink-0 text-muted" aria-hidden="true">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </summary>
+        <nav class="border-t border-hairline p-2 space-y-3">
+          {
+            DOC_GROUPS.map((grp) => (
+              <div class="space-y-1">
+                <div class="px-2.5 py-1 text-[11.5px] font-semibold text-muted">
+                  {zh ? grp.labelZh : grp.labelEn}
+                </div>
+                {DOC_NAV_ITEMS.filter((i) => i.group === grp.id).map((item) => {
+                  const active = item.slug === slugKey;
+                  return (
+                    <a
+                      href={docUrl(lang, item.slug)}
+                      class:list={[
+                        'flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13.5px]',
+                        active
+                          ? 'bg-brand-soft font-medium text-brand'
+                          : 'text-secondary hover:bg-subtle hover:text-ink',
+                      ]}
+                    >
+                      <span class="font-mono text-[11px] opacity-65">{item.chapter}</span>
+                      <span>{zh ? item.titleZh : item.titleEn}</span>
+                    </a>
+                  );
+                })}
+              </div>
+            ))
+          }
+        </nav>
+      </details>
+    </div>
+
+    <!-- 3-Column Read Mode Layout -->
+    <div class="grid lg:grid-cols-[240px_minmax(0,1fr)] xl:grid-cols-[248px_minmax(0,1fr)_220px] gap-10 py-10 sm:py-12">
+      <!-- Left Sidebar -->
+      <aside class="hidden lg:block">
+        <nav
+          aria-label={zh ? '文档章节导航' : 'Documentation chapters'}
+          class="sticky top-22 max-h-[calc(100vh-6.5rem)] overflow-y-auto pr-2 space-y-6"
+        >
+          {
+            DOC_GROUPS.map((grp) => (
+              <div class="space-y-1.5">
+                <div class="px-2.5 text-[12px] font-semibold text-ink">
+                  {zh ? grp.labelZh : grp.labelEn}
+                </div>
+                <ul class="space-y-0.5">
+                  {DOC_NAV_ITEMS.filter((i) => i.group === grp.id).map((item) => {
+                    const active = item.slug === slugKey;
+                    return (
+                      <li>
+                        <a
+                          href={docUrl(lang, item.slug)}
+                          aria-current={active ? 'page' : undefined}
+                          class:list={[
+                            'flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors',
+                            active
+                              ? 'bg-brand-soft font-medium text-brand'
+                              : 'text-secondary hover:bg-subtle hover:text-ink',
+                          ]}
+                        >
+                          <span class="font-mono text-[11px] opacity-65 tabular">{item.chapter}</span>
+                          <span class="truncate">{zh ? item.titleZh : item.titleEn}</span>
+                        </a>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))
+          }
+        </nav>
+      </aside>
+
+      <!-- Main Prose Column -->
+      <article class="min-w-0">
+        <div class="docs-prose">
+          <slot />
+        </div>
+
+        <!-- Chapter Footer: Source Link + Prev / Next -->
+        <div class="mt-14 max-w-[72ch] space-y-6 border-t border-hairline pt-6">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted">
+            <a
+              href={`${GITHUB_REPO_URL}/tree/main/site/src/content/docs/${lang}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 hover:text-ink"
+            >
+              <Icon name="github" class="h-4 w-4" />
+              <span>{t.docsUi.editOnGithub}</span>
+            </a>
+            <span class="font-mono text-[12px]">GPU.Boats Docs · {zh ? '中文' : 'EN'}</span>
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-2">
+            {
+              prevItem ? (
+                <a
+                  href={docUrl(lang, prevItem.slug)}
+                  class="group rounded-xl border border-hairline bg-surface p-4 transition-colors hover:border-border-strong"
+                >
+                  <div class="flex items-center gap-1 text-[12px] text-muted">
+                    <Icon name="arrow-left" class="h-3.5 w-3.5" />
+                    <span>{t.docsUi.previous}</span>
+                  </div>
+                  <div class="mt-1 text-[14.5px] font-semibold text-ink group-hover:text-brand">
+                    {prevItem.chapter} · {zh ? prevItem.titleZh : prevItem.titleEn}
+                  </div>
+                </a>
+              ) : (
+                <div></div>
+              )
+            }
+            {
+              nextItem && (
+                <a
+                  href={docUrl(lang, nextItem.slug)}
+                  class="group rounded-xl border border-hairline bg-surface p-4 text-right transition-colors hover:border-border-strong"
+                >
+                  <div class="flex items-center justify-end gap-1 text-[12px] text-muted">
+                    <span>{t.docsUi.next}</span>
+                    <Icon name="arrow-right" class="h-3.5 w-3.5" />
+                  </div>
+                  <div class="mt-1 text-[14.5px] font-semibold text-ink group-hover:text-brand">
+                    {nextItem.chapter} · {zh ? nextItem.titleZh : nextItem.titleEn}
+                  </div>
+                </a>
+              )
+            }
+          </div>
+        </div>
+      </article>
+
+      <!-- Right On-This-Page TOC -->
+      <aside class="hidden xl:block">
+        <div class="sticky top-22 max-h-[calc(100vh-6.5rem)] overflow-y-auto space-y-3">
+          <div class="text-[12px] font-semibold text-ink">{t.docsUi.onThisPage}</div>
+          {
+            tocHeadings.length > 0 ? (
+              <div class="relative">
+                <span
+                  data-toc-indicator
+                  aria-hidden="true"
+                  class="pointer-events-none absolute -left-px top-0 w-0.5 rounded-full bg-brand opacity-0 transition-all duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]"
+                  style="height: 20px; transform: translateY(0px);"
+                ></span>
+                <ul class="space-y-1.5 border-l border-hairline text-[12.5px]" data-toc-list>
+                {tocHeadings.map((h) => (
+                  <li>
+                    <a
+                      href={`#${h.slug}`}
+                      data-toc-link={h.slug}
+                      class:list={[
+                        'block border-l-2 border-transparent -ml-px py-0.5 transition-colors text-muted hover:text-ink',
+                        h.depth === 3 ? 'pl-5' : 'pl-3',
+                      ]}
+                    >
+                      {h.text}
+                    </a>
+                  </li>
+                ))}
+                </ul>
+              </div>
+            ) : (
+              <p class="text-[12.5px] text-muted">{t.docsUi.tocEmpty}</p>
+            )
+          }
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    // 1. Inject copy buttons on every documentation code block
+    const isZh = document.documentElement.lang.startsWith('zh');
+    document.querySelectorAll<HTMLPreElement>('.docs-prose pre').forEach((pre) => {
+      if (pre.parentElement?.classList.contains('gb-code-wrap')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'gb-code-wrap';
+      pre.parentNode?.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'gb-copy-btn';
+      btn.textContent = isZh ? '复制' : 'Copy';
+      btn.addEventListener('click', async () => {
+        const text = pre.querySelector('code')?.textContent || pre.textContent || '';
+        try {
+          await navigator.clipboard.writeText(text);
+          btn.textContent = isZh ? '已复制' : 'Copied';
+          window.setTimeout(() => {
+            btn.textContent = isZh ? '复制' : 'Copy';
+          }, 1500);
+        } catch {
+          // ignore
+        }
+      });
+      wrap.appendChild(btn);
+    });
+
+    // 2. Active heading scroll-spy + sliding rail indicator for right TOC
+    const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('[data-toc-link]'));
+    const tocIndicator = document.querySelector<HTMLElement>('[data-toc-indicator]');
+    if (tocLinks.length > 0) {
+      const ids = tocLinks.map((a) => a.dataset.tocLink!).filter(Boolean);
+      const targets = ids.map((id) => document.getElementById(id)).filter((el): el is HTMLElement => Boolean(el));
+
+      const setActive = (id: string) => {
+        let activeEl: HTMLAnchorElement | null = null;
+        tocLinks.forEach((a) => {
+          const on = a.dataset.tocLink === id;
+          if (on) activeEl = a;
+          a.classList.toggle('text-brand', on);
+          a.classList.toggle('font-medium', on);
+          a.classList.toggle('text-muted', !on);
+        });
+        if (tocIndicator && activeEl) {
+          const el = activeEl as HTMLAnchorElement;
+          tocIndicator.style.opacity = '1';
+          tocIndicator.style.height = `${Math.max(16, el.offsetHeight - 4)}px`;
+          tocIndicator.style.transform = `translateY(${el.offsetTop + 2}px)`;
+        }
+      };
+
+      setActive(ids[0]);
+
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              setActive(entry.target.id);
+              break;
+            }
+          }
+        },
+        { rootMargin: '-88px 0px -72% 0px', threshold: 0 }
+      );
+      targets.forEach((el) => observer.observe(el));
+    }
+  </script>
+</BaseLayout>

@@ -1,0 +1,36 @@
+---
+import Icon from '../components/Icon.astro';
+import BaseLayout from '../layouts/BaseLayout.astro';
+---
+
+<BaseLayout
+  lang="en"
+  title="Page Not Found — GPU.Boats"
+  description="The page you requested does not exist on GPU.Boats."
+  canonicalPath="/404/"
+>
+  <section class="mx-auto max-w-xl px-4 py-28 text-center space-y-5">
+    <p class="font-mono text-[13px] text-muted">404 · NOT FOUND</p>
+    <h1 class="text-[2rem] font-semibold tracking-[-0.025em] text-ink">
+      This route is asleep or does not exist.
+    </h1>
+    <p class="text-[15px] text-secondary">
+      Return to the GPU.Boats overview or jump straight into the documentation.
+    </p>
+    <div class="flex flex-wrap items-center justify-center gap-3 pt-2">
+      <a
+        href="/"
+        class="inline-flex h-10 items-center gap-1.5 rounded-xl bg-brand px-4 text-[14px] font-medium text-white shadow-cta hover:bg-brand-hover"
+      >
+        <span>Back to Home</span>
+        <Icon name="arrow-right" class="h-4 w-4" />
+      </a>
+      <a
+        href="/docs/"
+        class="inline-flex h-10 items-center gap-1.5 rounded-xl border border-hairline bg-surface px-4 text-[14px] font-medium text-ink hover:border-border-strong"
+      >
+        <span>Read Docs</span>
+      </a>
+    </div>
+  </section>
+</BaseLayout>

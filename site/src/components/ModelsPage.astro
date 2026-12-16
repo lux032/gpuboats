@@ -1,0 +1,51 @@
+---
+import { docUrl } from '../data/docsNav';
+import type { Lang } from '../data/i18n';
+import Icon from './Icon.astro';
+import ModelCatalog from './ModelCatalog.astro';
+import VramCalculator from './VramCalculator.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const zh = lang === 'zh';
+---
+
+<section class="pt-12 pb-16 sm:pt-16">
+  <div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-14">
+    <div class="max-w-3xl space-y-3">
+      <h1 class="text-[clamp(1.9rem,3.4vw,2.75rem)] font-semibold leading-[1.12] tracking-[-0.03em] text-ink [text-wrap:balance]">
+        {zh ? '60 款开源模型目录与显存 CU 体检器' : '60 Open-Source Models & VRAM Preflight Calculator'}
+      </h1>
+      <p class="text-[16px] leading-relaxed text-secondary">
+        {
+          zh
+            ? '点击下方任意模型右侧的「测显存」，即可自动带入上方体检器查看 T4 / L4 / A100 / G4 / H100 单卡兼容性、KV Cache 占比与 15 分钟 CU 预算。'
+            : 'Click Estimate on any model below to pre-load its exact parameter count, KV cache geometry, and 15-minute CU cost across T4, L4, A100, G4, and H100.'
+        }
+      </p>
+      <div class="pt-1">
+        <a
+          href={docUrl(lang, 'quick-start')}
+          class="inline-flex items-center gap-1.5 text-[14px] font-medium text-brand hover:text-brand-hover"
+        >
+          <span>{zh ? '了解如何在控制台 3 步一键开跑' : 'Learn how to run these models in 3 steps'}</span>
+          <Icon name="arrow-right" class="h-4 w-4" />
+        </a>
+      </div>
+    </div>
+
+    <div id="calculator" class="scroll-mt-20">
+      <VramCalculator lang={lang} />
+    </div>
+
+    <div id="catalog" class="space-y-4">
+      <h2 class="text-[20px] font-semibold tracking-[-0.02em] text-ink">
+        {zh ? '全量模型清单（7 大场景）' : 'Full Curated Directory (7 Categories)'}
+      </h2>
+      <ModelCatalog lang={lang} />
+    </div>
+  </div>
+</section>

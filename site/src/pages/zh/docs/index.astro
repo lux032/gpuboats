@@ -1,0 +1,19 @@
+---
+import { getCollection, render } from 'astro:content';
+import DocsLayout from '../../../layouts/DocsLayout.astro';
+
+const docs = await getCollection('docs', (e) => e.data.lang === 'zh' && e.data.slugKey === '');
+const entry = docs[0];
+if (!entry) throw new Error('Missing Chinese docs overview page');
+const { Content, headings } = await render(entry);
+---
+
+<DocsLayout
+  lang="zh"
+  slugKey=""
+  title={entry.data.title}
+  description={entry.data.description}
+  headings={headings}
+>
+  <Content />
+</DocsLayout>

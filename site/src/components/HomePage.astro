@@ -1,0 +1,254 @@
+---
+import { docUrl } from '../data/docsNav';
+import { GITHUB_REPO_URL, localizePath, UI_COPY, type Lang } from '../data/i18n';
+import { COMPUTE_PLATFORMS } from '../data/platforms';
+import EndpointCodeTabs from './EndpointCodeTabs.astro';
+import Hero06GalleryRibbon from './heroes/Hero06GalleryRibbon.astro';
+import Icon from './Icon.astro';
+import ModelCatalog from './ModelCatalog.astro';
+import VramCalculator from './VramCalculator.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const t = UI_COPY[lang];
+const zh = lang === 'zh';
+---
+
+<!-- FINALIZED HERO: H06 EDITORIAL GALLERY STAGE + 14-VENDOR LOGO RIBBON -->
+<Hero06GalleryRibbon lang={lang} />
+
+<!-- STICKY EDITORIAL THESIS + GALLERY PLATES -->
+<section id="features" class="scroll-mt-20 border-t border-hairline py-28 sm:py-36">
+  <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+    <div class="grid gap-14 lg:grid-cols-12 lg:gap-16">
+      <!-- Sticky Left Narrative Column -->
+      <div class="min-w-0 lg:col-span-4">
+        <div class="lg:sticky lg:top-28 space-y-6">
+          <h2 class="text-[clamp(1.9rem,3.2vw,2.65rem)] font-semibold leading-[1.12] tracking-[-0.032em] text-ink [text-wrap:balance]">
+            {t.workflowsSection.title}
+          </h2>
+          <p class="text-[15.5px] leading-[1.78] text-secondary">
+            {t.workflowsSection.subtitle}
+          </p>
+          <div class="border-t border-hairline pt-6 space-y-3 text-[13.5px]">
+            {
+              t.workflowsSection.items.map((item, idx) => (
+                <a
+                  href={`#plate-${idx + 1}`}
+                  class="flex items-baseline gap-3 text-secondary transition-colors hover:text-brand"
+                >
+                  <span class="font-mono text-[11.5px] text-muted tabular">0{idx + 1}</span>
+                  <span class="font-medium">{item.title}</span>
+                </a>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Exhibition Plates -->
+      <div class="min-w-0 lg:col-span-8 space-y-24 sm:space-y-32">
+        {
+          t.workflowsSection.items.map((item, idx) => (
+            <article id={`plate-${idx + 1}`} class="scroll-mt-28 space-y-7" data-reveal>
+              <div class="rounded-[24px] border border-hairline bg-band-alt p-3 sm:p-6">
+                <div class="overflow-hidden rounded-xl border border-hairline bg-surface shadow-stage">
+                  <img
+                    src={item.img}
+                    alt={item.imgAlt}
+                    width="1440"
+                    height="900"
+                    decoding="sync"
+                    data-zoomable
+                    class="block w-full h-auto cursor-zoom-in transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] hover:scale-[1.01]"
+                  />
+                </div>
+              </div>
+
+              <div class="grid gap-6 sm:grid-cols-12">
+                <div class="min-w-0 sm:col-span-7 space-y-3">
+                  <h3 class="text-[21px] sm:text-[23px] font-semibold leading-[1.24] tracking-[-0.025em] text-ink">
+                    {item.title}
+                  </h3>
+                  <p class="text-[15px] leading-[1.76] text-secondary">
+                    {item.body}
+                  </p>
+                  <div class="pt-1">
+                    <a
+                      href={item.linkHref}
+                      class="group inline-flex items-center gap-1.5 text-[14px] font-medium text-brand hover:text-brand-hover"
+                    >
+                      <span>{item.linkText}</span>
+                      <span class="transition-transform duration-200 group-hover:translate-x-0.5">
+                        <Icon name="arrow-right" class="h-4 w-4" />
+                      </span>
+                    </a>
+                  </div>
+                </div>
+                <ul class="min-w-0 sm:col-span-5 space-y-2.5 border-t border-hairline pt-4 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-6">
+                  {item.points.map((pt) => (
+                    <li class="text-[13.5px] leading-relaxed text-secondary">
+                      {pt}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </article>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- TYPOGRAPHIC 7-CLOUD INDEX (BORDERLESS RULE LEDGER) -->
+<section id="platforms" class="scroll-mt-20 border-t border-hairline bg-band-alt/55 py-28 sm:py-36">
+  <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 space-y-14" data-reveal>
+    <div class="grid gap-6 md:grid-cols-12 md:items-end">
+      <h2 class="md:col-span-7 text-[clamp(1.95rem,3.6vw,2.9rem)] font-semibold leading-[1.1] tracking-[-0.032em] text-ink [text-wrap:balance]">
+        {t.platformsSection.title}
+      </h2>
+      <p class="md:col-span-5 text-[15.5px] leading-[1.72] text-secondary">
+        {t.platformsSection.subtitle}
+      </p>
+    </div>
+
+    <div class="overflow-x-auto border-y border-hairline">
+      <table class="w-full min-w-[740px] border-collapse text-left">
+        <thead>
+          <tr class="border-b border-hairline text-[12px] font-medium text-muted">
+            <th class="py-4 pr-6">{t.platformsSection.colPlatform}</th>
+            <th class="py-4 pr-6">{t.platformsSection.colRegion}</th>
+            <th class="py-4 pr-6">{t.platformsSection.colGpus}</th>
+            <th class="py-4 pr-6">{t.platformsSection.colEndpoints}</th>
+            <th class="py-4">{t.platformsSection.colSecurity}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-hairline text-[14px]">
+          {
+            COMPUTE_PLATFORMS.map((p) => (
+              <tr class="transition-colors hover:bg-surface/80">
+                <td class="py-5 pr-6 align-top">
+                  <div class="font-semibold text-ink">{zh ? p.nameZh : p.nameEn}</div>
+                  <div class="mt-1 max-w-xs text-[13px] leading-relaxed text-muted">
+                    {zh ? p.summaryZh : p.summaryEn}
+                  </div>
+                </td>
+                <td class="py-5 pr-6 align-top whitespace-nowrap text-secondary">
+                  <div>{zh ? p.regionZh : p.regionEn}</div>
+                  <div class="mt-0.5 font-mono text-[11.5px] text-muted">{p.billing}</div>
+                </td>
+                <td class="py-5 pr-6 align-top font-mono text-[12.5px] text-ink">{p.gpus}</td>
+                <td class="py-5 pr-6 align-top whitespace-nowrap">
+                  {p.endpoints ? (
+                    <span class="font-mono text-[12px] font-medium text-ok">{t.platformsSection.yes}</span>
+                  ) : (
+                    <span class="font-mono text-[12px] text-muted">{t.platformsSection.batchOnly}</span>
+                  )}
+                </td>
+                <td class="py-5 align-top text-[13px] text-secondary">{zh ? p.authZh : p.authEn}</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- LIVE VRAM PREFLIGHT -->
+<section id="calculator" class="scroll-mt-20 border-t border-hairline py-28 sm:py-36">
+  <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 space-y-12" data-reveal>
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div class="max-w-2xl space-y-3.5">
+        <h2 class="text-[clamp(1.95rem,3.6vw,2.9rem)] font-semibold leading-[1.1] tracking-[-0.032em] text-ink [text-wrap:balance]">
+          {t.calculatorSection.title}
+        </h2>
+        <p class="text-[16px] leading-[1.72] text-secondary">{t.calculatorSection.subtitle}</p>
+      </div>
+      <a href={localizePath(lang, '/models/')} class="group inline-flex shrink-0 items-center gap-1.5 text-[14px] font-medium text-brand hover:text-brand-hover">
+        <span>{t.calculatorSection.openFullCatalog}</span>
+        <span class="transition-transform duration-200 group-hover:translate-x-0.5"><Icon name="arrow-right" class="h-4 w-4" /></span>
+      </a>
+    </div>
+    <VramCalculator lang={lang} />
+  </div>
+</section>
+
+<!-- SDK & 60-MODEL CATALOG -->
+<section class="border-t border-hairline bg-band-alt/55 py-28 sm:py-36">
+  <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 space-y-28">
+    <div class="grid items-start gap-12 lg:grid-cols-12" data-reveal>
+      <div class="min-w-0 lg:col-span-5 space-y-5">
+        <h2 class="text-[clamp(1.85rem,3.2vw,2.55rem)] font-semibold leading-[1.14] tracking-[-0.03em] text-ink [text-wrap:balance]">
+          {t.sdkSection.title}
+        </h2>
+        <p class="text-[15.5px] leading-[1.75] text-secondary">{t.sdkSection.subtitle}</p>
+        <a href={docUrl(lang, 'api-sdk')} class="group inline-flex items-center gap-1.5 text-[14px] font-medium text-brand hover:text-brand-hover">
+          <span>{t.sdkSection.docsLink}</span>
+          <span class="transition-transform duration-200 group-hover:translate-x-0.5"><Icon name="arrow-right" class="h-4 w-4" /></span>
+        </a>
+      </div>
+      <div class="min-w-0 lg:col-span-7">
+        <EndpointCodeTabs lang={lang} />
+      </div>
+    </div>
+
+    <div class="space-y-10 border-t border-hairline pt-24" data-reveal>
+      <div class="max-w-2xl space-y-3.5">
+        <h2 class="text-[clamp(1.95rem,3.6vw,2.9rem)] font-semibold leading-[1.1] tracking-[-0.032em] text-ink [text-wrap:balance]">
+          {t.catalogPreview.title}
+        </h2>
+        <p class="text-[16px] leading-[1.72] text-secondary">{t.catalogPreview.subtitle}</p>
+      </div>
+      <ModelCatalog lang={lang} previewLimit={8} />
+    </div>
+  </div>
+</section>
+
+<!-- QUIET EDITORIAL CLOSING -->
+<section class="border-t border-hairline py-28 sm:py-36">
+  <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 space-y-14" data-reveal>
+    <div class="max-w-3xl space-y-5">
+      <h2 class="text-[clamp(2.2rem,4.4vw,3.6rem)] font-semibold leading-[1.06] tracking-[-0.036em] text-ink [text-wrap:balance]">
+        {t.deployCta.title}
+      </h2>
+      <p class="max-w-xl text-[16.5px] leading-[1.75] text-secondary">
+        {t.deployCta.subtitle}
+      </p>
+      <div class="flex flex-wrap items-center gap-3.5 pt-2">
+        <a href={docUrl(lang, 'installation')} class="gb-cta-kinetic" data-magnetic>
+          <span>{t.deployCta.readInstall}</span>
+          <span class="gb-cta-orb" aria-hidden="true">
+            <span class="gb-arrow-a"><Icon name="arrow-right" class="h-4 w-4" /></span>
+            <span class="gb-arrow-b"><Icon name="arrow-right" class="h-4 w-4" /></span>
+          </span>
+        </a>
+        <a href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer" class="gb-cta-secondary">
+          <Icon name="github" class="h-4.5 w-4.5" />
+          <span>{t.deployCta.starGithub}</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="grid gap-10 border-t border-hairline pt-10 md:grid-cols-2">
+      <div class="min-w-0 space-y-3">
+        <h3 class="text-[16px] font-semibold text-ink">{t.deployCta.dockerTitle}</h3>
+        <p class="text-[14.5px] leading-relaxed text-secondary">{t.deployCta.dockerDesc}</p>
+        <pre class="overflow-x-auto rounded-xl border border-hairline bg-surface px-4 py-3.5 font-mono text-[12.5px] text-ink"><code>git clone https://github.com/web-casa/gpuboats.git
+cd gpuboats && cp .env.example .env
+docker compose up -d</code></pre>
+      </div>
+      <div class="min-w-0 space-y-3">
+        <h3 class="text-[16px] font-semibold text-ink">{t.deployCta.localTitle}</h3>
+        <p class="text-[14.5px] leading-relaxed text-secondary">{t.deployCta.localDesc}</p>
+        <pre class="overflow-x-auto rounded-xl border border-hairline bg-surface px-4 py-3.5 font-mono text-[12.5px] text-ink"><code>uv sync --python 3.15.3
+uv run gpu-boats up --provider-mode mock
+# Open http://127.0.0.1:8000</code></pre>
+      </div>
+    </div>
+  </div>
+</section>

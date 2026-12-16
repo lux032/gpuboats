@@ -1,0 +1,35 @@
+# GPU.Boats
+
+> Self-hosted, single-writer GPU compute control plane and Scale-to-Zero on-demand model serving platform. Unify Google Colab Compute Units, CompShare, AutoDL, Kaggle Kernels, Modal, RunPod, and SSH GPU hosts without Kubernetes or Redis.
+
+## Canonical Facts
+
+- **Website**: https://gpu.boats
+- **GitHub Repository**: https://github.com/web-casa/gpuboats
+- **License**: MIT
+- **Architecture**: Single-writer SQLite WAL + flock + FastAPI + Granian (`--workers 1`) + React 19 / Tailwind CSS v4 Console
+- **Supported Compute Platforms (7)**: Google Colab (`google-colab-cli`), CompShare (`compshare-cli`), AutoDL, Kaggle Kernels, Modal Sandboxes, RunPod, Self-hosted SSH GPU Hosts
+- **Built-in Catalog**: 60 curated open-source models across 7 categories (LLM/Agent, RAG Embedding & Rerank, Translation, OCR/Vision, Image/Design, Speech/Audio, Music/Video) + 14 declarative batch templates
+- **Scale-to-Zero Model Endpoints**: OpenAI-compatible `/embeddings` and `/chat/completions`, Cohere-compatible `/rerank`; auto-wake on request, idle auto-sleep to 0 CU, daily/monthly CU hard caps and health circuit breaker
+- **AI Agent Native**: Stateless FastMCP 4 forwarding server (`gpu-boats mcp serve --transport stdio`) for Antigravity, Claude Code, Codex, and OpenCode
+- **Security**: AES-256-GCM encrypted credential vault with `/dev/shm` tmpfs materialization, self-hosted ALTCHA SHA-256 PoW (zero third-party CAPTCHA), Argon2id password auth, 2-tier RBAC (`admin` / `member`), scoped API keys, HMAC-SHA256 webhooks with DNS-pinned SSRF protection, Caddy TLS 1.3 + X25519MLKEM768 PQC
+
+## Key Pages (English)
+
+- [Homepage](https://gpu.boats/): Product overview, interactive VRAM & CU preflight calculator, and architecture tour
+- [Model Catalog & VRAM Calculator](https://gpu.boats/models/): 60 open-source models with T4/L4/G4/A100/H100 compatibility and 15-minute CU estimates
+- [Documentation Overview](https://gpu.boats/docs/): 3-minute introduction and recommended quickstart paths
+- [01. Installation & First-Time Setup](https://gpu.boats/docs/installation/): Docker Compose + Caddy PQC and Zero-Docker `uv` setup
+- [02. Compute Platforms](https://gpu.boats/docs/compute-platforms/): Connecting Google Colab, CompShare, AutoDL, Kaggle, Modal, RunPod, and SSH nodes
+- [03. Quick Start & Templates](https://gpu.boats/docs/quick-start/): Running 60+ models and 14 batch templates with VRAM & CU preflight guards
+- [04. Scale-to-Zero Model Endpoints](https://gpu.boats/docs/model-endpoints/): Deploying on-demand Chat, Embedding, and Rerank APIs with auto-sleep
+- [05. Integrations, FastMCP 4 & CLI](https://gpu.boats/docs/integrations-mcp/): Scoped API keys, Python/TypeScript SDKs, MCP setup, Webhooks, and CLI reference
+- [06. Team RBAC, S3 Storage & Recovery](https://gpu.boats/docs/team-security/): Team members, S3/R2 artifacts, backups, and offline recovery
+- [07. API & SDK Reference](https://gpu.boats/docs/api-sdk/): Drop-in Python & TypeScript clients, endpoints, error codes, and 503 retry semantics
+- [08. Security Architecture](https://gpu.boats/docs/security-architecture/): Threat model, AES-256-GCM vault, ALTCHA PoW, SSRF pinning, and TLS 1.3 PQC
+
+## Key Pages (Chinese / 中文)
+
+- [中文首页](https://gpu.boats/zh/): 产品总览、交互式显存与 CU 体检试算器
+- [模型目录与显存体检器](https://gpu.boats/zh/models/): 60 款精选开源模型目录与 15 分钟 CU 试算
+- [中文用户手册](https://gpu.boats/zh/docs/): 3 分钟了解 GPU.Boats 与全部 8 篇实操文档

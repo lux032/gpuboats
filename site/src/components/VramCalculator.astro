@@ -1,0 +1,500 @@
+---
+import { CATEGORY_META, type Lang } from '../data/i18n';
+import { SITE_MODELS } from '../data/models';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Lang;
+  defaultModelId?: string;
+}
+
+const { lang, defaultModelId = 'google/embeddinggemma-2' } = Astro.props;
+const zh = lang === 'zh';
+
+const groupedOrder = ['rag', 'llm', 'translation', 'ocr_vision', 'image', 'audio', 'media'] as const;
+const groupedModels = groupedOrder.map((cat) => ({
+  cat,
+  label: CATEGORY_META[cat][lang],
+  models: SITE_MODELS.filter((m) => m.category === cat),
+}));
+---
+
+<div
+  class="gb-vram-calc gb-bezel gb-spotlight"
+  data-lang={lang}
+  data-default-model={defaultModelId}
+>
+  <div class="gb-bezel-inner grid lg:grid-cols-12">
+    <!-- Left Controls -->
+    <div class="min-w-0 lg:col-span-5 border-b lg:border-b-0 lg:border-r border-hairline p-5 sm:p-6 space-y-5">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[14px] font-semibold text-ink">
+          {zh ? '模型与运行参数' : 'Model & Workload'}
+        </span>
+        <div class="inline-flex rounded-lg border border-hairline bg-subtle p-0.5 text-[12px]">
+          <button
+            type="button"
+            data-mode-btn="preset"
+            class="rounded-md bg-surface px-2.5 py-1 font-medium text-ink shadow-xs transition-colors cursor-pointer"
+          >
+            {zh ? '内置 60 款' : '60 Presets'}
+          </button>
+          <button
+            type="button"
+            data-mode-btn="custom"
+            class="rounded-md px-2.5 py-1 font-medium text-muted transition-colors hover:text-ink cursor-pointer"
+          >
+            {zh ? '自定义参数量' : 'Custom Size'}
+          </button>
+        </div>
+      </div>
+
+      <!-- Preset Selector -->
+      <div data-panel="preset" class="space-y-1.5">
+        <label for="gb-calc-model" class="block text-[12.5px] font-medium text-muted">
+          {zh ? '选择开源模型' : 'Open-source model'}
+        </label>
+        <select
+          id="gb-calc-model"
+          data-calc-model
+          class="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 text-[13.5px] font-medium text-ink transition-colors hover:border-border-strong focus:border-brand focus:outline-none"
+        >
+          {
+            groupedModels.map((g) => (
+              <optgroup label={`${g.label} (${g.models.length})`}>
+                {g.models.map((m) => (
+                  <option value={m.id} selected={m.id === defaultModelId}>
+                    {m.shortName} · {m.paramsLabel}
+                  </option>
+                ))}
+              </optgroup>
+            ))
+          }
+        </select>
+        <p data-model-desc class="text-[12.5px] leading-relaxed text-muted pt-0.5"></p>
+      </div>
+
+      <!-- Custom ParamsB -->
+      <div data-panel="custom" class="hidden space-y-3">
+        <div class="flex items-center justify-between">
+          <label for="gb-calc-params" class="text-[12.5px] font-medium text-muted">
+            {zh ? '参数规模（Billion）' : 'Parameter count (B)'}
+          </label>
+          <span data-custom-params-val class="font-mono text-[13px] font-semibold text-ink tabular">7.0 B</span>
+        </div>
+        <input
+          id="gb-calc-params"
+          data-calc-params
+          type="range"
+          min="0.5"
+          max="72"
+          step="0.5"
+          value="7"
+          class="w-full accent-brand cursor-pointer"
+        />
+        <div class="flex justify-between font-mono text-[11px] text-muted tabular">
+          <span>0.5B</span>
+          <span>8B</span>
+          <span>27B</span>
+          <span>72B</span>
+        </div>
+      </div>
+
+      <!-- Quantization -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between">
+          <span class="text-[12.5px] font-medium text-muted">
+            {zh ? '权重精度 / 量化' : 'Precision / Quantization'}
+          </span>
+          <span data-quant-bpp class="font-mono text-[11.5px] text-muted tabular">2.0 B/param</span>
+        </div>
+        <div class="grid grid-cols-5 gap-1.5" data-quant-group>
+          {
+            [
+              { v: 'awq-4bit', label: 'AWQ 4b' },
+              { v: 'fp8', label: 'FP8' },
+              { v: 'fp16', label: 'FP16' },
+              { v: 'bf16', label: 'BF16' },
+              { v: 'fp32', label: 'FP32' },
+            ].map((q) => (
+              <button
+                type="button"
+                data-quant={q.v}
+                class="h-8.5 rounded-lg border border-hairline bg-canvas font-mono text-[12px] font-medium text-secondary transition-colors hover:border-border-strong hover:text-ink cursor-pointer"
+              >
+                {q.label}
+              </button>
+            ))
+          }
+        </div>
+      </div>
+
+      <!-- Context Length & Duration -->
+      <div class="grid grid-cols-2 gap-3">
+        <div class="space-y-1.5">
+          <label for="gb-calc-ctx" class="block text-[12.5px] font-medium text-muted">
+            {zh ? '上下文长度' : 'Context Length'}
+          </label>
+          <select
+            id="gb-calc-ctx"
+            data-calc-ctx
+            class="h-9.5 w-full rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-[13px] text-ink focus:border-brand focus:outline-none"
+          >
+            <option value="2048">2,048</option>
+            <option value="4096" selected>4,096</option>
+            <option value="8192">8,192</option>
+            <option value="16384">16,384</option>
+            <option value="32768">32,768</option>
+          </select>
+        </div>
+
+        <div class="space-y-1.5">
+          <label for="gb-calc-mins" class="block text-[12.5px] font-medium text-muted">
+            {zh ? '预计运行时长' : 'Run Duration'}
+          </label>
+          <select
+            id="gb-calc-mins"
+            data-calc-mins
+            class="h-9.5 w-full rounded-xl border border-hairline bg-canvas px-2.5 font-mono text-[13px] text-ink focus:border-brand focus:outline-none"
+          >
+            <option value="15" selected>{zh ? '15 分钟' : '15 min'}</option>
+            <option value="30">{zh ? '30 分钟' : '30 min'}</option>
+            <option value="60">{zh ? '60 分钟' : '60 min'}</option>
+            <option value="120">{zh ? '120 分钟' : '120 min'}</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- VRAM Breakdown Bar -->
+      <div class="rounded-xl border border-hairline bg-canvas p-3.5 space-y-2.5">
+        <div class="flex items-baseline justify-between gap-2">
+          <span class="text-[12.5px] font-medium text-muted">
+            {zh ? '预估显存需求（含 20% 碎片缓冲）' : 'Estimated VRAM (incl. 20% runtime headroom)'}
+          </span>
+          <span data-vram-total class="font-mono text-[16px] font-semibold text-ink tabular">-- GB</span>
+        </div>
+        <div class="flex h-2 w-full overflow-hidden rounded-full bg-subtle">
+          <div data-bar-weights class="h-full bg-brand transition-all duration-300" style="width: 60%"></div>
+          <div data-bar-kv class="h-full bg-ok transition-all duration-300" style="width: 15%"></div>
+          <div data-bar-overhead class="h-full bg-border-strong transition-all duration-300" style="width: 25%"></div>
+        </div>
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11.5px] text-muted tabular">
+          <span class="inline-flex items-center gap-1.5">
+            <span class="h-2 w-2 rounded-full bg-brand"></span>
+            <span data-lbl-weights>Weights -- GB</span>
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <span class="h-2 w-2 rounded-full bg-ok"></span>
+            <span data-lbl-kv>KV -- GB</span>
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <span class="h-2 w-2 rounded-full bg-border-strong"></span>
+            <span data-lbl-overhead>Runtime -- GB</span>
+          </span>
+        </div>
+        <p data-tiered-note class="hidden text-[12px] text-brand leading-relaxed"></p>
+      </div>
+    </div>
+
+    <!-- Right GPU Fit Ledger -->
+    <div class="min-w-0 lg:col-span-7 p-5 sm:p-6 flex flex-col justify-between gap-4">
+      <div class="space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Icon name="cpu" class="h-4 w-4 text-brand" />
+            <span class="text-[14px] font-semibold text-ink">
+              {zh ? '单卡兼容性与 CU 消耗对照' : 'Accelerator Fit & CU Budget Matrix'}
+            </span>
+          </div>
+          <span data-rec-badge class="inline-flex items-center gap-1.5 rounded-full bg-ok-soft px-2.5 py-0.5 font-mono text-[12px] font-medium text-ok">
+            --
+          </span>
+        </div>
+
+        <div data-gpu-rows class="divide-y divide-hairline rounded-xl border border-hairline bg-canvas"></div>
+
+        <div
+          data-suggestion-box
+          class="hidden rounded-xl border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-[13px] text-warn"
+        ></div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3.5 text-[12px] text-muted">
+        <span>
+          {
+            zh
+              ? '费率与架构拦截逻辑与 GPU.Boats 控制平面 100% 同步（CU 数值为估算参考，实际以平台账单为准）。'
+              : 'Uses the exact estimator formulas shipped in GPU.Boats Control Plane. CU rates are reference estimates.'
+          }
+        </span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  import { BYTES_PER_PARAM, estimateModelFit } from '../data/estimator';
+  import { SITE_MODELS, type QuantizationType } from '../data/models';
+
+  const modelById = new Map(SITE_MODELS.map((m) => [m.id, m]));
+
+  document.querySelectorAll<HTMLElement>('.gb-vram-calc').forEach((root) => {
+    const lang = root.dataset.lang === 'zh' ? 'zh' : 'en';
+    const zh = lang === 'zh';
+
+    const modeBtns = root.querySelectorAll<HTMLButtonElement>('[data-mode-btn]');
+    const presetPanel = root.querySelector<HTMLElement>('[data-panel="preset"]')!;
+    const customPanel = root.querySelector<HTMLElement>('[data-panel="custom"]')!;
+    const modelSelect = root.querySelector<HTMLSelectElement>('[data-calc-model]')!;
+    const modelDesc = root.querySelector<HTMLElement>('[data-model-desc]')!;
+    const paramsRange = root.querySelector<HTMLInputElement>('[data-calc-params]')!;
+    const paramsVal = root.querySelector<HTMLElement>('[data-custom-params-val]')!;
+    const quantBtns = root.querySelectorAll<HTMLButtonElement>('[data-quant]');
+    const quantBpp = root.querySelector<HTMLElement>('[data-quant-bpp]')!;
+    const ctxSelect = root.querySelector<HTMLSelectElement>('[data-calc-ctx]')!;
+    const minsSelect = root.querySelector<HTMLSelectElement>('[data-calc-mins]')!;
+
+    const vramTotalEl = root.querySelector<HTMLElement>('[data-vram-total]')!;
+    const barW = root.querySelector<HTMLElement>('[data-bar-weights]')!;
+    const barKv = root.querySelector<HTMLElement>('[data-bar-kv]')!;
+    const barOh = root.querySelector<HTMLElement>('[data-bar-overhead]')!;
+    const lblW = root.querySelector<HTMLElement>('[data-lbl-weights]')!;
+    const lblKv = root.querySelector<HTMLElement>('[data-lbl-kv]')!;
+    const lblOh = root.querySelector<HTMLElement>('[data-lbl-overhead]')!;
+    const tieredNote = root.querySelector<HTMLElement>('[data-tiered-note]')!;
+    const recBadge = root.querySelector<HTMLElement>('[data-rec-badge]')!;
+    const gpuRows = root.querySelector<HTMLElement>('[data-gpu-rows]')!;
+    const suggestionBox = root.querySelector<HTMLElement>('[data-suggestion-box]')!;
+
+    let mode: 'preset' | 'custom' = 'preset';
+    const initialModel = modelById.get(modelSelect.value) ?? SITE_MODELS[0];
+    let currentQuant: QuantizationType = initialModel.defaultQuant;
+    let displayedVram = 0;
+    let vramAnimFrame = 0;
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function animateVramValue(target: number) {
+      if (vramAnimFrame) window.cancelAnimationFrame(vramAnimFrame);
+      if (prefersReducedMotion || displayedVram === 0) {
+        displayedVram = target;
+        vramTotalEl.textContent = `${target.toFixed(2)} GB`;
+        return;
+      }
+      const start = displayedVram;
+      const diff = target - start;
+      const startTime = performance.now();
+      const duration = 280;
+      const step = (now: number) => {
+        const t = Math.min(1, (now - startTime) / duration);
+        const eased = 1 - Math.pow(1 - t, 3);
+        vramTotalEl.textContent = `${(start + diff * eased).toFixed(2)} GB`;
+        if (t < 1) {
+          vramAnimFrame = window.requestAnimationFrame(step);
+        } else {
+          displayedVram = target;
+          vramTotalEl.textContent = `${target.toFixed(2)} GB`;
+        }
+      };
+      vramAnimFrame = window.requestAnimationFrame(step);
+    }
+
+    function syncQuantUI() {
+      quantBpp.textContent = `${BYTES_PER_PARAM[currentQuant]} B/param`;
+      quantBtns.forEach((btn) => {
+        const active = btn.dataset.quant === currentQuant;
+        btn.classList.toggle('border-brand', active);
+        btn.classList.toggle('bg-brand-soft', active);
+        btn.classList.toggle('text-brand', active);
+        btn.classList.toggle('border-hairline', !active);
+        btn.classList.toggle('bg-canvas', !active);
+        btn.classList.toggle('text-secondary', !active);
+      });
+    }
+
+    function setMode(next: 'preset' | 'custom') {
+      mode = next;
+      presetPanel.classList.toggle('hidden', mode !== 'preset');
+      customPanel.classList.toggle('hidden', mode !== 'custom');
+      modeBtns.forEach((b) => {
+        const active = b.dataset.modeBtn === mode;
+        b.classList.toggle('bg-surface', active);
+        b.classList.toggle('text-ink', active);
+        b.classList.toggle('shadow-xs', active);
+        b.classList.toggle('text-muted', !active);
+      });
+      render();
+    }
+
+    function escapeHtml(s: string): string {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function render() {
+      const m = mode === 'preset' ? modelById.get(modelSelect.value) ?? SITE_MODELS[0] : null;
+      const paramsB = m ? m.paramsB : Number(paramsRange.value);
+      const contextLength = Number(ctxSelect.value);
+      const estimatedMinutes = Number(minsSelect.value);
+
+      if (m) {
+        modelDesc.textContent = zh ? m.descZh : m.descEn;
+      }
+      paramsVal.textContent = `${paramsB.toFixed(1)} B`;
+
+      const res = estimateModelFit({
+        model: m,
+        paramsB,
+        quantization: currentQuant,
+        taskType: m ? m.taskType : 'llm',
+        contextLength,
+        batchSize: 1,
+        estimatedMinutes,
+      });
+
+      animateVramValue(res.totalVramGb);
+      const denom = Math.max(0.1, res.totalVramGb);
+      barW.style.width = `${Math.min(100, (res.weightsGb / denom) * 100).toFixed(1)}%`;
+      barKv.style.width = `${Math.min(100, (res.kvCacheGb / denom) * 100).toFixed(1)}%`;
+      barOh.style.width = `${Math.max(0, 100 - ((res.weightsGb + res.kvCacheGb) / denom) * 100).toFixed(1)}%`;
+
+      lblW.textContent = `${zh ? '权重' : 'Weights'} ${res.weightsGb} GB`;
+      lblKv.textContent = `KV ${res.kvCacheGb} GB`;
+      lblOh.textContent = `${zh ? '运行开销' : 'Runtime'} ${res.overheadGb} GB`;
+
+      if (res.tieredOffload) {
+        tieredNote.classList.remove('hidden');
+        tieredNote.textContent = zh
+          ? '已启用 Strata / Magnitude 分层推理：冷专家与 Engram 驻留系统内存（0 VRAM），建议 Colab 开启 High-RAM。'
+          : 'Tiered VRAM+RAM offload active (Strata/Magnitude): cold experts stay in system RAM; enable High-RAM for peak speed.';
+      } else {
+        tieredNote.classList.add('hidden');
+      }
+
+      if (res.recommendedAccelerator) {
+        recBadge.className =
+          'inline-flex items-center gap-1.5 rounded-full bg-ok-soft px-2.5 py-0.5 font-mono text-[12px] font-medium text-ok';
+        recBadge.textContent = zh
+          ? `推荐：${res.recommendedAccelerator}`
+          : `Recommended: ${res.recommendedAccelerator}`;
+      } else {
+        recBadge.className =
+          'inline-flex items-center gap-1.5 rounded-full bg-danger-soft px-2.5 py-0.5 font-mono text-[12px] font-medium text-danger';
+        recBadge.textContent = zh ? '单卡显存不足' : 'Exceeds single GPU';
+      }
+
+      if (res.suggestionEn) {
+        suggestionBox.classList.remove('hidden');
+        suggestionBox.textContent = zh ? res.suggestionZh! : res.suggestionEn;
+      } else {
+        suggestionBox.classList.add('hidden');
+      }
+
+      const statusMeta: Record<string, { label: string; cls: string }> = {
+        recommended: {
+          label: zh ? '首选推荐' : 'Recommended',
+          cls: 'bg-ok-soft text-ok',
+        },
+        fits: {
+          label: zh ? '兼容运行' : 'Fits',
+          cls: 'bg-brand-soft text-brand',
+        },
+        incompatible_arch: {
+          label: zh ? '架构不支持' : 'Arch Blocked',
+          cls: 'bg-warn-soft text-warn',
+        },
+        oom: {
+          label: zh ? '显存超限' : 'OOM',
+          cls: 'bg-danger-soft text-danger',
+        },
+      };
+
+      gpuRows.innerHTML = res.accelerators
+        .map((a) => {
+          const st = statusMeta[a.status];
+          const fillPct = Math.min(100, Math.round((res.totalVramGb / a.vramGb) * 100));
+          const barColor =
+            a.status === 'oom'
+              ? 'bg-danger'
+              : a.status === 'incompatible_arch'
+                ? 'bg-warn'
+                : a.status === 'recommended'
+                  ? 'bg-ok'
+                  : 'bg-brand';
+          const reason = zh ? a.reasonZh : a.reasonEn;
+          const cuLabel = `${a.estimatedJobCu.toFixed(2)} CU`;
+          const runsLabel = zh
+            ? `100 CU 约跑 ${a.runsPer100Cu} 次`
+            : `${a.runsPer100Cu} runs / 100 CU`;
+
+          return `
+            <div class="px-4 py-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex items-center gap-2.5">
+                  <span class="font-mono text-[13.5px] font-semibold text-ink w-12">${a.accelerator}</span>
+                  <span class="font-mono text-[12px] text-muted tabular">${a.vramGb} GB</span>
+                  <span class="inline-flex items-center rounded-md px-2 py-0.5 text-[11.5px] font-medium ${st.cls}">
+                    ${escapeHtml(st.label)}
+                  </span>
+                </div>
+                <p class="text-[12.5px] text-muted leading-snug">${escapeHtml(reason)}</p>
+              </div>
+              <div class="sm:w-44 shrink-0 space-y-1 sm:text-right">
+                <div class="flex items-center justify-between sm:justify-end gap-2 font-mono text-[12.5px] tabular">
+                  <span class="font-semibold text-ink">${cuLabel}</span>
+                  <span class="text-[11.5px] text-muted">(${a.cuPerHour}/h)</span>
+                </div>
+                <div class="h-1.5 w-full overflow-hidden rounded-full bg-subtle">
+                  <div class="h-full ${barColor} transition-all duration-300" style="width:${fillPct}%"></div>
+                </div>
+                <div class="font-mono text-[11px] text-muted tabular">${escapeHtml(runsLabel)}</div>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    modeBtns.forEach((b) =>
+      b.addEventListener('click', () => setMode(b.dataset.modeBtn === 'custom' ? 'custom' : 'preset'))
+    );
+    modelSelect.addEventListener('change', () => {
+      const m = modelById.get(modelSelect.value);
+      if (m) {
+        currentQuant = m.defaultQuant;
+        syncQuantUI();
+      }
+      render();
+    });
+    paramsRange.addEventListener('input', render);
+    ctxSelect.addEventListener('change', render);
+    minsSelect.addEventListener('change', render);
+    quantBtns.forEach((b) =>
+      b.addEventListener('click', () => {
+        currentQuant = b.dataset.quant as QuantizationType;
+        syncQuantUI();
+        render();
+      })
+    );
+
+    window.addEventListener('gb:select-model', (ev) => {
+      const detail = (ev as CustomEvent<{ modelId: string }>).detail;
+      if (!detail?.modelId || !modelById.has(detail.modelId)) return;
+      mode = 'preset';
+      modelSelect.value = detail.modelId;
+      const m = modelById.get(detail.modelId)!;
+      currentQuant = m.defaultQuant;
+      syncQuantUI();
+      setMode('preset');
+      root.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+
+    // Support deep link ?model=<id>
+    const urlModel = new URLSearchParams(window.location.search).get('model');
+    if (urlModel && modelById.has(urlModel)) {
+      modelSelect.value = urlModel;
+      currentQuant = modelById.get(urlModel)!.defaultQuant;
+    }
+
+    syncQuantUI();
+    render();
+  });
+</script>

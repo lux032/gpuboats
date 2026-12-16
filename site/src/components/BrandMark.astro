@@ -1,0 +1,52 @@
+---
+interface Props {
+  size?: 'sm' | 'md';
+  showWordmark?: boolean;
+}
+
+const { size = 'sm', showWordmark = true } = Astro.props;
+const boxCls = size === 'md' ? 'h-8 w-8 rounded-lg' : 'h-7 w-7 rounded-lg';
+const svgCls = size === 'md' ? 'h-4.5 w-4.5' : 'h-4 w-4';
+const wordCls =
+  size === 'md'
+    ? 'text-[16px] font-semibold tracking-[-0.02em] text-ink'
+    : 'text-[15.5px] font-semibold tracking-[-0.02em] text-ink';
+---
+
+<span class="inline-flex items-center gap-2.5 select-none">
+  <span
+    class:list={[
+      'inline-flex shrink-0 items-center justify-center border border-hairline bg-surface',
+      boxCls,
+    ]}
+  >
+    <svg viewBox="0 0 24 24" class={svgCls} aria-hidden="true">
+      <path
+        d="M3.2 13.8H20.8L17.9 18.4H6.1L3.2 13.8Z"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.85"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        class="text-ink"
+      />
+      <path
+        d="M12 13.8V5.2L18.3 10.8"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.85"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        class="text-ink"
+      />
+      <circle cx="7.4" cy="9.2" r="2.15" class="fill-brand" />
+    </svg>
+  </span>
+  {
+    showWordmark && (
+      <span class={wordCls}>
+        GPU<span class="font-normal text-muted">.Boats</span>
+      </span>
+    )
+  }
+</span>

@@ -1,0 +1,185 @@
+---
+import type { Lang } from '../data/i18n';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const zh = lang === 'zh';
+
+const snippets = [
+  {
+    id: 'python',
+    label: 'Python SDK',
+    filename: 'examples/integrations/python/gpu_boats_client.py',
+    code: `from gpu_boats_client import GpuBoatsClient
+
+# Zero-dependency client: auto-retries HTTP 503 cold wake,
+# enforces monotonic deadlines, and blocks 3xx redirect token leaks.
+with GpuBoatsClient("https://gpu.example.com", "gb_scoped_key") as client:
+    vectors = client.embeddings(
+        "ep-embeddinggemma-2",
+        ["Linux epoll event loop tuning", "Scale-to-Zero GPU inference"],
+    )
+    ranked = client.rerank(
+        "ep-jina-reranker",
+        query="Linux epoll tuning",
+        documents=["Pasta recipe", "Linux kernel epoll guide"],
+        top_n=1,
+    )
+    print(f"dim={len(vectors[0])}, top_doc={ranked[0]['index']}")`,
+  },
+  {
+    id: 'typescript',
+    label: 'TypeScript SDK',
+    filename: 'examples/integrations/typescript/gpuBoatsClient.ts',
+    code: `import { GpuBoatsClient } from './gpuBoatsClient';
+
+// Drop into Node.js 20+, Bun, Deno, or Cloudflare Workers.
+const client = new GpuBoatsClient('https://gpu.example.com', process.env.GPU_BOATS_KEY!, {
+  maxRetryMs: 180_000,
+  maxResponseBytes: 32 * 1024 * 1024,
+});
+
+const reply = await client.chat('ep-lfm3-1-7b', [
+  { role: 'user', content: 'Summarize why Scale-to-Zero saves GPU quota.' },
+]);
+
+console.log(reply);`,
+  },
+  {
+    id: 'curl',
+    label: 'curl (OpenAI API)',
+    filename: 'POST /api/v1/endpoints/{id}/embeddings',
+    code: `curl -X POST https://gpu.example.com/api/v1/endpoints/ep-embeddinggemma-2/embeddings \\
+  -H "Authorization: Bearer $GPU_BOATS_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "input": ["Self-hosted GPU orchestration without Kubernetes"],
+    "normalize": true,
+    "wait": true
+  }'`,
+  },
+  {
+    id: 'mcp',
+    label: 'FastMCP 4',
+    filename: 'mcp_config.json (Antigravity / Claude Code / Codex)',
+    code: `{
+  "mcpServers": {
+    "gpu-boats": {
+      "command": "gpu-boats",
+      "args": ["mcp", "serve", "--transport", "stdio"],
+      "env": {
+        "GPU_BOATS_URL": "https://gpu.example.com",
+        "GPU_BOATS_API_KEY": "gb_scoped_mcp_key"
+      }
+    }
+  }
+}`,
+  },
+];
+---
+
+<div class="gb-code-tabs gb-bezel gb-spotlight">
+  <div class="gb-bezel-inner">
+  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-subtle/60 px-3 py-2">
+    <div class="gb-sliding-tabs flex flex-wrap items-center gap-1" role="tablist" data-tab-rail>
+      <span class="gb-sliding-thumb" data-tab-thumb aria-hidden="true"></span>
+      {
+        snippets.map((s, idx) => (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={idx === 0 ? 'true' : 'false'}
+            data-code-tab={s.id}
+            class:list={[
+              'relative z-10 h-8 rounded-lg px-3 text-[13px] font-medium transition-colors cursor-pointer',
+              idx === 0 ? 'text-ink' : 'text-muted hover:text-ink',
+            ]}
+          >
+            {s.label}
+          </button>
+        ))
+      }
+    </div>
+    <button
+      type="button"
+      data-copy-active-code
+      class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-2.5 text-[12px] font-medium text-secondary transition-colors hover:border-border-strong hover:text-ink cursor-pointer"
+    >
+      <Icon name="copy" class="h-3.5 w-3.5" />
+      <span data-copy-lbl>{zh ? '复制代码' : 'Copy'}</span>
+    </button>
+  </div>
+
+  {
+    snippets.map((s, idx) => (
+      <div data-code-panel={s.id} class={idx === 0 ? 'block' : 'hidden'}>
+        <div class="border-b border-hairline bg-canvas/70 px-4 py-1.5 font-mono text-[11.5px] text-muted">
+          {s.filename}
+        </div>
+        <pre class="overflow-x-auto bg-surface p-4 sm:p-5 font-mono text-[13px] leading-[1.65] text-ink"><code>{s.code}</code></pre>
+      </div>
+    ))
+  }
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>('.gb-code-tabs').forEach((root) => {
+    const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-code-tab]'));
+    const panels = root.querySelectorAll<HTMLElement>('[data-code-panel]');
+    const thumb = root.querySelector<HTMLElement>('[data-tab-thumb]');
+    const rail = root.querySelector<HTMLElement>('[data-tab-rail]');
+    const copyBtn = root.querySelector<HTMLButtonElement>('[data-copy-active-code]');
+    const copyLbl = root.querySelector<HTMLElement>('[data-copy-lbl]');
+    let activeId = tabs[0]?.dataset.codeTab || 'python';
+
+    const syncThumb = (targetBtn?: HTMLButtonElement) => {
+      if (!thumb || !rail) return;
+      const btn = targetBtn || tabs.find((t) => t.dataset.codeTab === activeId) || tabs[0];
+      if (!btn) return;
+      thumb.style.width = `${btn.offsetWidth}px`;
+      thumb.style.height = `${btn.offsetHeight}px`;
+      thumb.style.transform = `translate3d(${btn.offsetLeft}px, ${btn.offsetTop}px, 0)`;
+    };
+
+    syncThumb(tabs[0]);
+    window.addEventListener('resize', () => syncThumb(), { passive: true });
+
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        activeId = tab.dataset.codeTab || 'python';
+        tabs.forEach((t) => {
+          const on = t.dataset.codeTab === activeId;
+          t.setAttribute('aria-selected', String(on));
+          t.classList.toggle('text-ink', on);
+          t.classList.toggle('text-muted', !on);
+        });
+        syncThumb(tab);
+        panels.forEach((p) => {
+          p.classList.toggle('hidden', p.dataset.codePanel !== activeId);
+        });
+      });
+    });
+
+    copyBtn?.addEventListener('click', async () => {
+      const panel = root.querySelector<HTMLElement>(`[data-code-panel="${activeId}"] code`);
+      if (!panel?.textContent) return;
+      try {
+        await navigator.clipboard.writeText(panel.textContent);
+        if (copyLbl) {
+          const orig = copyLbl.textContent;
+          copyLbl.textContent = document.documentElement.lang.startsWith('zh') ? '已复制' : 'Copied';
+          window.setTimeout(() => {
+            copyLbl.textContent = orig;
+          }, 1600);
+        }
+      } catch {
+        // ignore clipboard permission errors
+      }
+    });
+  });
+</script>
