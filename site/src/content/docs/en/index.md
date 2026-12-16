@@ -33,7 +33,7 @@ Many developers already pay for Google AI Pro / Ultra (bundled with Colab Comput
 **GPU.Boats solves all three with a lightweight single-writer control plane (no Kubernetes, no Redis, no external database required):**
 
 - **7 compute platforms, 1 encrypted vault**: Unify Google Colab, CompShare, AutoDL, Kaggle Kernels, Modal Sandboxes, RunPod, and self-hosted SSH GPUs. Every secret is sealed with AES-256-GCM at rest and decrypted only inside `/dev/shm` tmpfs during active calls.
-- **3-step Quick Start with 60+ models**: Includes 60 curated open-source models and 14 declarative batch templates. Every launch runs a VRAM & 15-minute CU preflight check and releases the remote GPU back to `0 CU` automatically when finished.
+- **3-step Quick Start with 66 models**: Includes 66 curated open-source models (covering 8 categories including Realtime Omni) and 15 declarative batch/evaluation templates. Every launch runs a VRAM & 15-minute CU preflight check and releases the remote GPU back to `0 CU` automatically when finished.
 - **Scale-to-Zero model endpoints**: Deploy Chat, Embedding, or Rerank models as OpenAI / Cohere compatible APIs. Idle runtimes sleep to `0 CU`, incoming traffic wakes them on demand, and hard daily/monthly CU caps guard your budget.
 - **AI-agent native & hardened**: Built-in stateless **FastMCP 4** forwarding server (`gpu-boats mcp serve`), scoped API keys, 2-tier RBAC (`admin` / `member`), self-hosted **ALTCHA PoW**, and **TLS 1.3 + X25519MLKEM768** post-quantum key exchange via Caddy.
 
@@ -45,7 +45,7 @@ Many developers already pay for Google AI Pro / Ultra (bundled with Colab Comput
 | :---: | :--- | :--- |
 | **01** | [Installation & First-Time Setup](/docs/installation/) | Deploying Docker Compose + Caddy PQC, full `.env` reference, Zero-Docker `uv` setup, and upgrades |
 | **02** | [Compute Platforms](/docs/compute-platforms/) | Connecting Google Colab, CompShare, AutoDL, Modal, RunPod, Kaggle, and SSH GPU hosts |
-| **03** | [Quick Start & 60+ Models](/docs/quick-start/) | Filtering the 60-model catalog, running VRAM/CU preflight checks, and downloading SHA-256 artifacts |
+| **03** | [Quick Start & 66 Models](/docs/quick-start/) | Filtering the 66-model catalog (8 categories), running VRAM/CU preflight checks, and downloading SHA-256 artifacts |
 | **04** | [Scale-to-Zero Model Endpoints](/docs/model-endpoints/) | Serving on-demand Chat, Embedding, and Rerank endpoints with automatic sleep and budget caps |
 | **05** | [Integrations, FastMCP 4 & CLI](/docs/integrations-mcp/) | Issuing scoped API keys, connecting AI coding agents via MCP, HMAC webhooks, and CLI reference |
 | **06** | [Teams, S3 Storage & Recovery](/docs/team-security/) | Managing 2-tier RBAC members, Cloudflare R2 / S3 storage, `/data` backups, offline recovery, and FAQ |

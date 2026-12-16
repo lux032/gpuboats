@@ -10,6 +10,7 @@ import {
   Cpu,
   Cube,
   Database,
+  Eye,
   FileText,
   FilmStrip,
   Image as ImageIcon,
@@ -97,7 +98,15 @@ export interface EndpointPrefill {
   max_daily_cu: number;
 }
 
-type ModelCategory = 'llm' | 'rag' | 'translation' | 'ocr_vision' | 'image' | 'audio' | 'media';
+type ModelCategory =
+  | 'llm'
+  | 'rag'
+  | 'translation'
+  | 'ocr_vision'
+  | 'realtime_omni'
+  | 'image'
+  | 'audio'
+  | 'media';
 type RecipeCategory = ModelCategory | 'diagnostic';
 
 const CATEGORY_LABELS: Record<RecipeCategory | 'all', { zh: string; en: string }> = {
@@ -106,6 +115,7 @@ const CATEGORY_LABELS: Record<RecipeCategory | 'all', { zh: string; en: string }
   rag: { zh: '向量精排', en: 'RAG' },
   translation: { zh: '翻译', en: 'Translate' },
   ocr_vision: { zh: 'OCR 视觉', en: 'Vision' },
+  realtime_omni: { zh: '实时多模态', en: 'Realtime Omni' },
   image: { zh: '设计生图', en: 'Image' },
   audio: { zh: '语音转写', en: 'Audio' },
   media: { zh: '音视频', en: 'Media' },
@@ -118,6 +128,7 @@ const MODEL_CATEGORY_ORDER: Array<ModelCategory | 'all'> = [
   'rag',
   'translation',
   'ocr_vision',
+  'realtime_omni',
   'image',
   'audio',
   'media',
@@ -129,6 +140,7 @@ const RECIPE_CATEGORY_ORDER: Array<RecipeCategory | 'all'> = [
   'llm',
   'translation',
   'ocr_vision',
+  'realtime_omni',
   'image',
   'audio',
   'media',
@@ -1273,6 +1285,115 @@ export const FULL_MODEL_CATALOG: CatalogModelCard[] = [
     descZh: '7,500+ Likes 超轻量高自然度 TTS，CPU 或 T4 上毫秒级批量产出 WAV 旁白。',
     descEn: 'Ultra-light 82M Apache 2.0 TTS (7,500+ likes) running in ms on T4 or CPU.',
   },
+  // --- Real-Time Interactive & Omni-Modal Models (6 models) ---
+  {
+    id: 'jdopensource/JoyAI-VL-Interaction',
+    shortName: 'JoyAI-VL-Interaction',
+    vendor: 'JD Open Source',
+    released: '2026-06',
+    logoKey: 'joyai',
+    category: 'realtime_omni',
+    paramsLabel: '8B · FP8 ~9GB / INT4 ~5GB',
+    defaultQuant: 'fp8',
+    preferredGpu: 'L4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★ · L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'omni-realtime-eval',
+    endpointCap: 'llm',
+    endpointEngine: 'vllm',
+    endpointSlug: 'ep-joyai-vl-interaction',
+    descZh: '京东开源 8B 实时视觉交互模型（vLLM-Omni），每秒自主决策 Speak/Silence/Delegate，适合只读 Tutor 主动提醒（ASR/TTS 外置）。',
+    descEn: 'JD 8B Apache 2.0 streaming vision model on vLLM-Omni with per-second Speak/Silence/Delegate decisions for proactive read-only Tutors.',
+  },
+  {
+    id: 'openbmb/MiniCPM-o-4_5',
+    shortName: 'MiniCPM-o 4.5',
+    vendor: 'OpenBMB',
+    released: '2026-02',
+    logoKey: 'openbmb',
+    category: 'realtime_omni',
+    paramsLabel: '9B · Q4 ~5.5GB / BF16 ~19GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'L4',
+    t4Fit: true,
+    gpuRating: 'T4 ★★★★ · L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'omni-realtime-eval',
+    descZh: '原生全双工实时音视频多模态（9B，Apache 2.0），支持 llama.cpp-omni / GGUF 12GB 量化与本地 Apple Silicon 部署；完整 PyTorch Demo 需 A100。',
+    descEn: '9B Apache 2.0 native full-duplex audio/video omni model; quantized GGUF runs on 12GB/T4/L4 via llama.cpp-omni, full PyTorch Demo needs A100.',
+  },
+  {
+    id: 'OpenMOSS-Team/MOSS-VL-Realtime',
+    shortName: 'MOSS-VL-Realtime',
+    vendor: 'OpenMOSS · Fudan',
+    released: '2026-07',
+    logoKey: 'openmoss',
+    category: 'realtime_omni',
+    paramsLabel: '11.3B · FP8 ~12GB / NF4',
+    defaultQuant: 'fp8',
+    preferredGpu: 'L4',
+    t4Fit: false,
+    gpuRating: 'L4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'omni-realtime-eval',
+    descZh: '复旦 OpenMOSS 11B 实时视觉交互模型，支持自主沉默、随新画面动态纠错与 SGLang-Omni 单张 24GB GPU 多会话并发（需 -SGLANG 权重）。',
+    descEn: 'OpenMOSS 11.3B Apache 2.0 streaming VLM with autonomous silence, live self-correction & SGLang-Omni multi-session serving on 24GB L4.',
+  },
+  {
+    id: 'inclusionAI/Realtime-Venus',
+    shortName: 'Realtime-Venus',
+    vendor: 'Ant inclusionAI × Tsinghua',
+    released: '2026-09',
+    logoKey: 'ling',
+    category: 'realtime_omni',
+    paramsLabel: '9B · BF16 ~19GB · A100',
+    defaultQuant: 'bf16',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'omni-realtime-eval',
+    descZh: '蚂蚁 × 清华 9B 原生全双工实时音视频模型，支持 40K 长视频记忆与后台 Harness 异步任务委派，官方在线 Demo 建议 A100 40GB。',
+    descEn: 'Ant x Tsinghua 9B Apache 2.0 full-duplex omni model with 40K long-video memory & async Harness delegation; A100 40GB recommended.',
+  },
+  {
+    id: 'Gander-Omni/Gander',
+    shortName: 'Gander',
+    vendor: 'Gander-Omni',
+    released: '2026-09',
+    logoKey: 'gander',
+    category: 'realtime_omni',
+    paramsLabel: '9B-Class · Thinker/Talker/ASR',
+    defaultQuant: 'bf16',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100/G4 ★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'omni-realtime-eval',
+    descZh: '基于 MiniCPM-o 4.5 的大小脑双模型实时协作架构（Thinker/Talker/ASR 异步任务路由），官方默认三卡，单卡合并建议 A100 / G4。',
+    descEn: 'Brain+Cerebellum Thinker/Talker/ASR duplex agent built on MiniCPM-o 4.5 for async orchestration; A100/G4 recommended for single-GPU runs.',
+  },
+  {
+    id: 'Qwen/Qwen3-Omni-30B-A3B-Instruct',
+    shortName: 'Qwen3-Omni-30B-A3B',
+    vendor: 'Alibaba Qwen',
+    released: '2025-09',
+    logoKey: 'qwen',
+    category: 'realtime_omni',
+    paramsLabel: '30B-A3B MoE · Q4 ~19GB',
+    defaultQuant: 'awq-4bit',
+    preferredGpu: 'A100',
+    t4Fit: false,
+    gpuRating: 'A100/G4 ★★★★★',
+    licenseNote: 'Apache 2.0',
+    template: 'omni-realtime-eval',
+    endpointCap: 'llm',
+    endpointEngine: 'vllm',
+    endpointSlug: 'ep-qwen3-omni-30b',
+    descZh: '通义 30B-A3B MoE 开源全模态模型（含视觉/音频塔约 35B），支持视频理解与原生语音输出，A100/G4 突发部署首选。',
+    descEn: 'Alibaba 30B-A3B MoE (~35B w/ audio-vision towers) Apache 2.0 omni model with video understanding & native speech output on A100/G4.',
+  },
 ];
 
 export const RECIPES: RecipeCard[] = [
@@ -1344,6 +1465,24 @@ export const RECIPES: RecipeCard[] = [
     titleEn: 'Open LLM Batch Inference',
     descZh: '离线批量跑 LFM3-1.7B、SenseNova-Loop-9B 或 Qwen3.8-27B，完成后尝试自动释放 GPU。',
     descEn: 'Offline vLLM batch inference for LFM3, SenseNova-Loop, or Qwen3.8-27B.',
+  },
+  {
+    template: 'omni-realtime-eval',
+    category: 'realtime_omni',
+    taskType: 'llm',
+    requiresInput: true,
+    expectedInputName: 'frames.jsonl',
+    acceptedExtensions: ['.jsonl'],
+    formatHintZh: 'UTF-8 JSONL，每行含 timestamp_sec / prompt（可选 transcript 与 image_b64），用于评测 Speak/Silence/Delegate',
+    formatHintEn: 'UTF-8 JSONL with timestamp_sec & prompt (optional transcript / image_b64) for Speak/Silence/Delegate eval',
+    defaultModel: 'jdopensource/JoyAI-VL-Interaction',
+    defaultQuant: 'fp8',
+    icon: Eye,
+    tags: ['JoyAI / MiniCPM-o / MOSS-VL', 'Tutor 评测', 'L4 / A100'],
+    titleZh: '实时多模态帧流与主动决策评测',
+    titleEn: 'Realtime Omni Frame & Tutor Eval',
+    descZh: '离线回放屏幕帧流与语音转写，测试 JoyAI-VL、MiniCPM-o 4.5、MOSS-VL 等模型的 Speak/Silence/Delegate 决策与延迟。',
+    descEn: 'Replay frame/transcript streams offline to evaluate proactive Speak/Silence/Delegate decisions for JoyAI-VL, MiniCPM-o 4.5, and MOSS-VL.',
   },
   {
     template: 'ocr-pdf-parsing',
@@ -1634,7 +1773,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
   const step = draft.step;
   const setStep = (s: 1 | 2 | 3) => onDraftChange({ step: s });
 
-  // Merge all 14 curated recipes + auto-discover any custom backend templates
+  // Merge all 15 curated recipes + auto-discover any custom backend templates
   const allRecipes = useMemo<RecipeCard[]>(() => {
     const known = new Set(RECIPES.map((r) => r.template));
     const extras: RecipeCard[] = [];
@@ -1758,7 +1897,8 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     if (
       selectedRecipe.template === 'llm-batch-inference' ||
       selectedRecipe.template === 'llm-eval-arena' ||
-      selectedRecipe.template === 'translation-batch'
+      selectedRecipe.template === 'translation-batch' ||
+      selectedRecipe.template === 'omni-realtime-eval'
     ) {
       managedKeys.add('quantization');
     }
@@ -2142,7 +2282,11 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
       const params: Record<string, unknown> = {};
       if (snapTemplate === 'gpu-smoke-test') {
         // zero parameters required
-      } else if (snapTemplate === 'llm-batch-inference' || snapTemplate === 'translation-batch') {
+      } else if (
+        snapTemplate === 'llm-batch-inference' ||
+        snapTemplate === 'translation-batch' ||
+        snapTemplate === 'omni-realtime-eval'
+      ) {
         params.model_name = snapModelA;
         params.quantization = llmQuant;
       } else if (snapTemplate === 'moe-tiered-inference') {

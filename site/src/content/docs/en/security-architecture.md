@@ -61,7 +61,7 @@ The worst failure mode in GPU orchestration is assuming a machine stopped while 
 
 ## 4. Template & Download Supply-Chain Hardening
 
-- **`trust_remote_code=False` enforced globally**: Template parameter validation and all 14 `templates/*/run.py` scripts explicitly disable Hugging Face remote custom code execution.
+- **`trust_remote_code=False` enforced globally**: Template parameter validation and all 15 `templates/*/run.py` scripts explicitly disable Hugging Face remote custom code execution.
 - **Strict input path containment**: Multimedia batch templates sanitize JSONL record IDs against a strict character allowlist and assert `.resolve()` stays inside `WORKDIR`, blocking path-traversal writes.
 - **No unverified remote `curl | sh`**: Tiered MoE inference (`moe-tiered-inference`) requires pre-installed `strata`/`magnitude` binaries by default and refuses mutable `releases/latest` installer scripts; optional bootstrap is permitted only when an operator pins an immutable HTTPS URL plus exact 64-hex SHA-256 digest.
 - **Bounded remote downloads**: Every provider enforces pre-download remote size probes plus post-download `enforce_local_file_max_bytes` verification so oversized remote files cannot exhaust control-plane disk space.

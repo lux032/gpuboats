@@ -62,7 +62,7 @@ GPU 编排最危险的故障不是报错，而是「控制平面以为关机了�
 
 ## 4. 模板与远端执行供应链防线
 
-- **强制 `trust_remote_code=False`**：模板参数校验层与 14 套 `run.py` 执行脚本统一默认禁用 Hugging Face 远程自定义代码执行。
+- **强制 `trust_remote_code=False`**：模板参数校验层与 15 套 `run.py` 执行脚本统一默认禁用 Hugging Face 远程自定义代码执行。
 - **锁定依赖与输入边界**：模板批处理脚本固定核心推理库版本，输入 JSONL 中的 `id` 均经严格白名单与工作目录越界校验，彻底阻断路径穿越写入。
 - **禁止未校验远端安装脚本**：`moe-tiered-inference` 模板默认要求远端环境预装 `strata`/`magnitude` 二进制，禁止无校验拉取 `releases/latest/download/install.sh`；仅当运维显式提供不可变 HTTPS URL 与 64 位 SHA-256 校验和时方允许引导安装。
 - **产物与下载体积硬上限**：所有 Provider（Colab / SSH / RunPod / AutoDL / CompShare / Modal / Kaggle）均强制执行下载前远端体积探测与落盘后复核，单文件超过上限立即拒绝并清理，保护控制平面磁盘安全。

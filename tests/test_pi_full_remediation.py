@@ -745,7 +745,7 @@ def test_media_templates_block_path_traversal_and_moe_requires_pin(tmp_path: Pat
 @pytest.mark.asyncio
 async def test_templates_nan_rejection_duplicates_and_object_store_and_cli(tmp_path: Path) -> None:
     reg = TemplateRegistry(REPO_ROOT / "templates")
-    assert reg.reload() == 14
+    assert reg.reload() == 15
     tpl = reg.get("llm-batch-inference")
     assert tpl is not None
     with pytest.raises(TemplateValidationError, match="Non-finite"):

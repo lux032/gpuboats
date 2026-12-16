@@ -1,13 +1,13 @@
 ---
-title: "03. Quick Start & 60+ Open-Source Models"
-description: "Select from 60 curated open-source models and 14 batch templates, run live VRAM & 15-minute CU preflight checks, and download SHA-256 verified artifacts."
+title: "03. Quick Start & 66 Open-Source Models"
+description: "Select from 66 curated open-source models (including 6 real-time omni-modal models) and 15 templates, run live VRAM & 15-minute CU preflight checks, and download SHA-256 verified artifacts."
 lang: "en"
 slugKey: "quick-start"
 chapter: "03"
 updated: "2026-12-16"
 ---
 
-# 03. Quick Start: Run 60+ Open-Source Models in 3 Steps
+# 03. Quick Start: Run 66 Open-Source Models in 3 Steps
 
 The **Quick Start** workspace lets you pick a model, check exact GPU VRAM and 15-minute CU cost before spending a cent, launch a batch workload without writing Dockerfiles, and automatically release the GPU back to `0 CU` on exit.
 
@@ -15,17 +15,30 @@ The **Quick Start** workspace lets you pick a model, check exact GPU VRAM and 15
 
 ## Step 1: Pick a Model by Workload or GPU Card
 
-The home console displays all **60 curated open-source models** across 7 categories—or toggle **Recipes (14)** to browse the 14 underlying declarative batch templates.
+The home console displays all **66 curated open-source models** across 8 categories—or toggle **Recipes (15)** to browse the 15 underlying declarative batch & evaluation templates.
 
-- **Filter by workload**: `LLM (23)`, `RAG (7)`, `Translate (2)`, `Vision (6)`, `Image (14)`, `Audio (5)`, `Media (3)`.
+- **Filter by workload**: `LLM (23)`, `RAG (7)`, `Translate (2)`, `Vision (6)`, `Realtime Omni (6)`, `Image (14)`, `Audio (5)`, `Media (3)`.
 - **Filter by GPU**: Tap `T4`, `L4`, `G4`, or `A100` to show only models that fit your available hardware.
 - **At-a-glance 15-minute CU cost**: Every row shows its recommended accelerator and reference 15-minute CU rate (e.g. `~0.5 CU/15m` on T4, `~1.2 CU/15m` on L4).
 
-![Quick Start 60-Model Directory filtered by L4 GPU](/screenshots/en/03-quickstart-models.png)
+![Quick Start 66-Model Directory filtered by L4 GPU](/screenshots/en/03-quickstart-models.png)
 
 > **TIP**
 >
-> Want to test VRAM and CU fit right now without deploying? Use the interactive [60+ Model Directory & VRAM Preflight Calculator](/models/).
+> Want to test VRAM and CU fit right now without deploying? Use the interactive [66-Model Directory & VRAM Preflight Calculator](/models/).
+
+### New: Real-Time Omni-Modal & Proactive Tutor Models (`Realtime Omni`)
+
+The **Realtime Omni** category bundles 6 open-source continuous visual/audio interaction models alongside the dedicated `omni-realtime-eval` offline frame-stream evaluation template (`frames.jsonl` --> `decisions.jsonl` + `manifest.json`):
+
+| Model | Params / License | Recommended GPU | Runtime Notes |
+|---|---|---|---|
+| **JoyAI-VL-Interaction** (`jdopensource/JoyAI-VL-Interaction`) | 8B · Apache 2.0 | L4 24GB (FP8) / T4 tight (INT4) | `vLLM-Omni` (`vllm serve` compatible); per-second `Speak/Silence/Delegate` loop, also supports Scale-to-Zero `llm` endpoint |
+| **MiniCPM-o 4.5** (`openbmb/MiniCPM-o-4_5`) | 9B · Apache 2.0 | L4 24GB (Q4/GGUF) / A100 (full BF16) | Native full-duplex audio/video; `llama.cpp-omni` runs quantized on 12GB GPU / Apple Silicon |
+| **MOSS-VL-Realtime** (`OpenMOSS-Team/MOSS-VL-Realtime`) | 11.3B · Apache 2.0 | L4 24GB (FP8/NF4) | `SGLang-Omni` multi-session streaming with autonomous silence & live self-correction (use `-SGLANG` checkpoint) |
+| **Realtime-Venus** (`inclusionAI/Realtime-Venus`) | 9B · Apache 2.0 | A100 40GB (BF16) | Native full-duplex + 40K long-video memory + async Harness task delegation |
+| **Gander** (`Gander-Omni/Gander`) | 9B-class · Apache 2.0 | A100 / G4 (single-GPU) | Dual-model Brain+Cerebellum (`Thinker` + `Talker` + `faster-whisper` ASR) built on MiniCPM-o 4.5 |
+| **Qwen3-Omni-30B-A3B** (`Qwen/Qwen3-Omni-30B-A3B-Instruct`) | 30B-A3B MoE · Apache 2.0 | A100 40GB / G4 96GB | Video understanding + native speech output; supports `vLLM` Scale-to-Zero endpoint |
 
 ---
 

@@ -1,13 +1,13 @@
 ---
-title: "03. 快速开始：3 步跑通 60+ 开源模型"
-description: "按场景与卡型挑选 60 款开源模型、使用显存体检与 15 分钟 CU 预估及下载 SHA-256 产物。"
+title: "03. 快速开始：3 步跑通 66 款开源模型"
+description: "按场景与卡型挑选 66 款开源模型（含 6 款实时多模态交互模型）、使用显存体检与 15 分钟 CU 预估及下载 SHA-256 产物。"
 lang: "zh"
 slugKey: "quick-start"
 chapter: "03"
 updated: "2026-12-16"
 ---
 
-# 03. 快速开始：3 步跑通 60+ 开源模型
+# 03. 快速开始：3 步跑通 66 款开源模型
 
 **「快速开始」** 专为希望“选好模型就能直接跑、跑完自动归零不浪费额度”的用户设计。你无需手写 Dockerfile 或配置 CUDA 驱动，只需 3 步即可完成从选型、显存体检到拿结果的全流程。
 
@@ -15,13 +15,26 @@ updated: "2026-12-16"
 
 ## 第 1 步：按场景或卡型挑选开源模型
 
-控制台首页默认展示全部 **60 款** 精选开源模型（涵盖通用推理/Agent、多模态向量检索、专业翻译、OCR 文档解析、设计生图、语音转写与音视频生成 7 大场景），也可一键切换为 **14 套底层任务模板（场景）** 视图。
+控制台首页默认展示全部 **66 款** 精选开源模型（涵盖通用推理/Agent、多模态向量检索、专业翻译、OCR 文档解析、实时多模态交互、设计生图、语音转写与音视频生成 8 大场景），也可一键切换为 **15 套底层任务模板（场景）** 视图。
 
-- **按用途筛选**：点击顶部分类胶囊（如 `通用 Agent 23`、`向量精排 7`、`翻译 2`、`OCR 视觉 6`、`设计生图 14`、`语音转写 5`、`音视频 3`）。
+- **按用途筛选**：点击顶部分类胶囊（如 `通用 Agent 23`、`向量精排 7`、`翻译 2`、`OCR 视觉 6`、`实时多模态 6`、`设计生图 14`、`语音转写 5`、`音视频 3`）。
 - **按可用显卡筛选**：点击右侧卡型芯片（`T4` / `L4` / `G4` / `A100`），仅查看你手头显卡能流畅运行的模型。
 - **15 分钟参考消耗一眼可见**：每行模型右侧都会直观标出推荐卡型与每 15 分钟预估 CU（例如 T4 约 `~0.5 CU/15m`，L4 约 `~1.2 CU/15m`）。
 
 ![快速开始：按分类与 L4 显卡筛选开源模型库](/screenshots/zh/03-quickstart-models.png)
+
+### 新增：实时多模态与主动交互模型（`实时多模态`）
+
+GPU.Boats 现已收录 6 款适合持续视觉感知、主动提醒（`Speak / Silence / Delegate`）与全双工语音视频交互的开源模型，并配套 **`omni-realtime-eval`** 离线帧流评测模板（输入 `frames.jsonl`，输出 `decisions.jsonl` 与 `manifest.json`）：
+
+| 模型 | 参数量 / 协议 | 推荐显卡 | 推理后端与适用说明 |
+|---|---|---|---|
+| **JoyAI-VL-Interaction**（`jdopensource/JoyAI-VL-Interaction`） | 8B · Apache 2.0 | L4 24GB（FP8）/ T4 INT4 偏紧 | `vLLM-Omni`（原生兼容 `vllm serve`），每秒自主判断 `Speak/Silence/Delegate`，支持一键部署 Scale-to-Zero 端点（ASR/TTS 外置） |
+| **MiniCPM-o 4.5**（`openbmb/MiniCPM-o-4_5`） | 9B · Apache 2.0 | L4 24GB（Q4/GGUF）/ A100（完整 BF16） | 原生全双工实时音视频；`llama.cpp-omni` 量化版仅需 12GB 显存或 Apple Silicon，完整 PyTorch Web Demo 需 A100 |
+| **MOSS-VL-Realtime**（`OpenMOSS-Team/MOSS-VL-Realtime`） | 11.3B · Apache 2.0 | L4 24GB（FP8/NF4） | `SGLang-Omni` 服务端单卡多会话并发，支持自主沉默与随画面动态纠错（需使用 `-SGLANG` 转换权重） |
+| **Realtime-Venus**（`inclusionAI/Realtime-Venus`） | 9B · Apache 2.0 | A100 40GB（BF16） | 蚂蚁 × 清华原生全双工模型，支持 40K 长视频记忆与后台 Harness 异步任务委派 |
+| **Gander**（`Gander-Omni/Gander`） | 9B 级 · Apache 2.0 | A100 / G4（单卡合并） | 基于 MiniCPM-o 4.5 的大小脑双模型架构（Thinker/Talker/ASR），官方默认三卡，单卡建议 A100/G4 |
+| **Qwen3-Omni-30B-A3B**（`Qwen/Qwen3-Omni-30B-A3B-Instruct`） | 30B-A3B MoE · Apache 2.0 | A100 40GB / G4 96GB | 视频理解 + 原生语音输出，支持 `vLLM` Scale-to-Zero 按需端点 |
 
 选中想要运行的模型后，点击右下角 **「下一步：检查显存与费用 →」**。
 

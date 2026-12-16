@@ -129,7 +129,7 @@ def validate_accelerator_quantization(accelerator: str, quantization: str | None
 class _PresetSpec:
     id: str
     display_name: str
-    category: Literal["rag", "llm", "audio", "document", "benchmark"]
+    category: Literal["rag", "llm", "audio", "document", "benchmark", "realtime_omni"]
     params_b: float
     default_quant: QuantizationType
     num_layers: int
@@ -928,6 +928,101 @@ MODEL_PRESETS: tuple[_PresetSpec, ...] = (
         head_dim=64,
         recommended_template="tts-batch",
         notes="82M Apache-2.0 ultra-fast natural TTS; runs in milliseconds on T4 or CPU.",
+    ),
+    # --- 8. Real-Time Interactive & Omni-Modal (6 models) ---
+    _PresetSpec(
+        id="jdopensource/JoyAI-VL-Interaction",
+        display_name="JoyAI-VL-Interaction (8B Proactive Vision)",
+        category="realtime_omni",
+        params_b=8.0,
+        default_quant="fp8",
+        num_layers=36,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="omni-realtime-eval",
+        notes=(
+            "2026-06 JD Open Source 8B Apache-2.0 streaming vision interaction "
+            "(Speak/Silence/Delegate per second) on vLLM-Omni; L4 FP8 recommended, "
+            "T4 INT4 tight (external ASR/TTS)."
+        ),
+    ),
+    _PresetSpec(
+        id="openbmb/MiniCPM-o-4_5",
+        display_name="MiniCPM-o 4.5 (9B Full-Duplex Omni)",
+        category="realtime_omni",
+        params_b=9.5,
+        default_quant="awq-4bit",
+        num_layers=36,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="omni-realtime-eval",
+        notes=(
+            "2026-02 OpenBMB 9B Apache-2.0 native full-duplex audio/video omni model "
+            "(SigLIP2 + Whisper-medium + CosyVoice2 + Qwen3-8B); Q4/GGUF via llama.cpp-omni "
+            "fits 12GB/T4/L4, full BF16 Web Demo needs ~28GB (A100)."
+        ),
+    ),
+    _PresetSpec(
+        id="OpenMOSS-Team/MOSS-VL-Realtime",
+        display_name="MOSS-VL-Realtime (11B Multi-Session)",
+        category="realtime_omni",
+        params_b=11.3,
+        default_quant="fp8",
+        num_layers=36,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="omni-realtime-eval",
+        notes=(
+            "2026-07 OpenMOSS 11.3B Apache-2.0 streaming VLM with autonomous silence, "
+            "dynamic self-correction, and SGLang-Omni multi-session scheduling on single L4 24GB "
+            "(use -SGLANG checkpoint for SGLang-Omni)."
+        ),
+    ),
+    _PresetSpec(
+        id="inclusionAI/Realtime-Venus",
+        display_name="Realtime-Venus (9B Duplex + Async Harness)",
+        category="realtime_omni",
+        params_b=9.6,
+        default_quant="bf16",
+        num_layers=36,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="omni-realtime-eval",
+        notes=(
+            "2026-09 Ant inclusionAI x Tsinghua 9B Apache-2.0 full-duplex omni model with "
+            "long-video memory and async Harness task delegation; A100 40GB recommended."
+        ),
+    ),
+    _PresetSpec(
+        id="Gander-Omni/Gander",
+        display_name="Gander (9B-Class Thinker/Talker Duplex)",
+        category="realtime_omni",
+        params_b=12.5,
+        default_quant="bf16",
+        num_layers=36,
+        num_kv_heads=8,
+        head_dim=128,
+        recommended_template="omni-realtime-eval",
+        notes=(
+            "2026-09 Gander streaming Thinker+Talker+ASR dual-model architecture built on "
+            "MiniCPM-o 4.5 for full-duplex dialogue & async agent orchestration; "
+            "official default uses 3 GPUs, single-card consolidation needs A100/G4."
+        ),
+    ),
+    _PresetSpec(
+        id="Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        display_name="Qwen3-Omni-30B-A3B (MoE Video + Speech)",
+        category="realtime_omni",
+        params_b=35.0,
+        default_quant="awq-4bit",
+        num_layers=48,
+        num_kv_heads=4,
+        head_dim=128,
+        recommended_template="omni-realtime-eval",
+        notes=(
+            "2025-09 Alibaba Qwen 30B-A3B MoE (~35B incl. vision/audio towers) Apache-2.0 "
+            "omni-modal model with native speech output; Q4 on A100/G4 or FP8 on G4/H100."
+        ),
     ),
     # --- Legacy Offline Fallback (compatibility) ---
     _PresetSpec(

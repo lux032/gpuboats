@@ -142,7 +142,7 @@ export GPU_BOATS_API_KEY="gb_你的密钥"
 gpu-boats doctor                                       # 本地环境与依赖自检
 gpu-boats accounts list                                # 查看已接入算力平台与余额
 gpu-boats accounts unfreeze <account_id>               # 人工核实释放后解冻异常账号
-gpu-boats templates list                               # 查看全部 14 套声明式模板
+gpu-boats templates list                               # 查看全部 15 套声明式模板
 gpu-boats jobs list --limit 20                         # 查看任务列表
 gpu-boats jobs logs <job_id>                           # 拉取脱敏日志
 gpu-boats jobs cancel <job_id>                         # 取消运行中任务

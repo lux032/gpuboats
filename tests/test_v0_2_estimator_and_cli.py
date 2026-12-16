@@ -24,7 +24,7 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 @pytest.mark.asyncio
 async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
     presets = list_model_presets()
-    assert len(presets) >= 60
+    assert len(presets) >= 66
     preset_ids = {p.id for p in presets}
     for required_id in (
         "BAAI/bge-m3",
@@ -65,8 +65,77 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
         "ACE-Music/Ace-Step1.5",
         "Wan-AI/Wan2.2-TI2V-5B",
         "Systran/faster-whisper-large-v3",
+        "jdopensource/JoyAI-VL-Interaction",
+        "openbmb/MiniCPM-o-4_5",
+        "OpenMOSS-Team/MOSS-VL-Realtime",
+        "inclusionAI/Realtime-Venus",
+        "Gander-Omni/Gander",
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
     ):
         assert required_id in preset_ids
+
+    # Real-Time Interactive & Omni-Modal presets check
+    res_joyai = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="jdopensource/JoyAI-VL-Interaction",
+            quantization="fp8",
+            task_type="llm",
+            estimated_minutes=15,
+            fetch_hf=False,
+        )
+    )
+    assert res_joyai.source == "preset"
+    assert res_joyai.recommended_accelerator == "L4"
+
+    res_minicpm_q4 = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="openbmb/MiniCPM-o-4_5",
+            quantization="awq-4bit",
+            task_type="llm",
+            estimated_minutes=15,
+            fetch_hf=False,
+        )
+    )
+    assert res_minicpm_q4.recommended_accelerator == "T4"
+
+    res_minicpm_bf16 = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="openbmb/MiniCPM-o-4_5",
+            quantization="bf16",
+            task_type="llm",
+            estimated_minutes=15,
+            fetch_hf=False,
+        )
+    )
+    assert res_minicpm_bf16.recommended_accelerator == "A100"
+
+    res_moss = await estimate_model_fit(
+        EstimateFitRequest(
+            model_id="OpenMOSS-Team/MOSS-VL-Realtime",
+            quantization="fp8",
+            task_type="llm",
+            estimated_minutes=15,
+            fetch_hf=False,
+        )
+    )
+    assert res_moss.recommended_accelerator == "L4"
+
+    for a100_omni_id, omni_quant in (
+        ("inclusionAI/Realtime-Venus", "bf16"),
+        ("Gander-Omni/Gander", "bf16"),
+        ("Qwen/Qwen3-Omni-30B-A3B-Instruct", "awq-4bit"),
+    ):
+        res_omni = await estimate_model_fit(
+            EstimateFitRequest(
+                model_id=a100_omni_id,
+                quantization=omni_quant,
+                task_type="llm",
+                estimated_minutes=15,
+                fetch_hf=False,
+            )
+        )
+        assert res_omni.source == "preset"
+        assert res_omni.recommended_accelerator == "A100"
 
     # Burst A100 / G4 96GB recommendations
     res_g4_img = await estimate_model_fit(
@@ -204,9 +273,10 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
 
 def test_v0_2_llm_recipes_and_rest_estimator_endpoints(tmp_path: Path) -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
-    assert reg.reload() == 14
+    assert reg.reload() == 15
     assert reg.get("translation-batch") is not None
     assert reg.get("image-design-gen") is not None
+    assert reg.get("omni-realtime-eval") is not None
 
     llm_batch = reg.get("llm-batch-inference")
     assert llm_batch is not None

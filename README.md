@@ -28,8 +28,8 @@ Built for AI Harnesses (**Antigravity**, **Claude Code**, **Codex**, **OpenCode*
   - **`mock`**: Zero-CU deterministic provider for CI and local verification.
 - **Web Auth, 2-Tier Team RBAC & Self-Hosted ALTCHA PoW**:
   - First-boot one-time `gb_setup_*` wizard (`0600` `/data/.setup_token`) or env-var headless bootstrap (`GPU_BOATS_ADMIN_USERNAME` / `GPU_BOATS_ADMIN_PASSWORD`), Argon2id hashing, HttpOnly `gpu_boats_session` cookies, CSRF double-submit & Origin protection, pure self-hosted SHA-256 ALTCHA Proof-of-Work anti-bot protection, and 2-tier RBAC (`admin` / `member`) with real-time SSE revocation.
-- **60+ Open-Source Model Presets, 14 Declarative Templates & Scale-to-Zero Endpoints**:
-  - Built-in VRAM & 15-minute CU preflight guardrails (`T4` FP8 hardware block, auto-release back to `0 CU`), 14 batch templates (`gpu-smoke-test`, `embedding-batch`, `rerank-batch`, `llm-batch-inference`, `moe-tiered-inference`, `translation-batch`, `ocr-pdf-parsing`, `image-design-gen`, `whisper-transcription`, `tts-batch`, `music-gen-batch`, `video-gen-batch`, `embedding-benchmark`, `llm-eval-arena`), plus OpenAI/Cohere-compatible Scale-to-Zero endpoints (`/api/v1/endpoints/{id}/chat/completions`, `/embeddings`, `/rerank`) with daily CU caps, UTC midnight rollover split, and in-flight inference drain.
+- **66 Open-Source Model Presets, 15 Declarative Templates & Scale-to-Zero Endpoints**:
+  - Built-in VRAM & 15-minute CU preflight guardrails (`T4` FP8 hardware block, auto-release back to `0 CU`), 15 batch & evaluation templates (`gpu-smoke-test`, `embedding-batch`, `rerank-batch`, `llm-batch-inference`, `moe-tiered-inference`, `translation-batch`, `ocr-pdf-parsing`, `omni-realtime-eval`, `image-design-gen`, `whisper-transcription`, `tts-batch`, `music-gen-batch`, `video-gen-batch`, `embedding-benchmark`, `llm-eval-arena`), 6 real-time omni-modal models (`JoyAI-VL-Interaction`, `MiniCPM-o 4.5`, `MOSS-VL-Realtime`, `Realtime-Venus`, `Gander`, `Qwen3-Omni-30B-A3B`), plus OpenAI/Cohere-compatible Scale-to-Zero endpoints (`/api/v1/endpoints/{id}/chat/completions`, `/embeddings`, `/rerank`) with daily CU caps, UTC midnight rollover split, and in-flight inference drain.
 - **Object Storage & Checkpoints**:
   - Pluggable `ArtifactObjectStore` supporting atomic `0600` local storage or S3 / Cloudflare R2 / MinIO (`s3v4`, HTTPS-only, `AWS_CA_BUNDLE` supported, TLS disable forbidden).
   - Persisted job checkpoints (`POST/GET /api/v1/jobs/{id}/checkpoints`, `GET /api/v1/checkpoints/{id}/download`) with SHA-256 verification.
@@ -95,7 +95,7 @@ openssl s_client -connect gpu.boats:443 -servername gpu.boats \
 | **00** | [文档导航与 3 分钟快速了解 GPU.Boats](docs/guide/README.md) |
 | **01** | [安装部署与首次安全初始化（Docker / Zero-Docker / ALTCHA）](docs/guide/01-installation.md) |
 | **02** | [算力平台接入指南（7 大平台 + 自有 SSH 节点完整步骤）](docs/guide/02-compute-platforms.md) |
-| **03** | [快速开始：3 步跑通 60+ 开源模型与显存安全体检](docs/guide/03-quick-start.md) |
+| **03** | [快速开始：3 步跑通 66 款开源模型与显存安全体检](docs/guide/03-quick-start.md) |
 | **04** | [Scale-to-Zero 按需模型端点与外部 SDK 接入](docs/guide/04-model-endpoints.md) |
 | **05** | [接入外部项目、AI 助手（FastMCP 4）、Webhook 与 CLI](docs/guide/05-integrations-mcp.md) |
 | **06** | [团队 2 级 RBAC、S3/R2/MinIO 对象存储与离线恢复](docs/guide/06-team-security.md) |

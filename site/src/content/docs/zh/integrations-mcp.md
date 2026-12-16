@@ -182,7 +182,7 @@ gpu-boats estimate --model Qwen/Qwen3.8-27B --quant awq-4bit --minutes 15  # 显
 gpu-boats accounts list                                # 查看已接入算力平台与余额
 gpu-boats accounts auth colab-pro-1                    # 交互完成 Google Colab OAuth2 隔离授权
 gpu-boats accounts unfreeze <account_id>               # 人工核实释放后解冻异常账号
-gpu-boats templates list                               # 查看全部 14 套声明式模板
+gpu-boats templates list                               # 查看全部 15 套声明式模板
 gpu-boats templates run gpu-smoke-test --account colab-pro-1 --gpu T4 --max-cu 1.0
 gpu-boats jobs list --limit 20                         # 查看任务列表
 gpu-boats jobs status <job_id>                         # 查看单任务详情

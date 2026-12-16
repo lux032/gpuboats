@@ -280,7 +280,7 @@ class RunTemplateRequest(BaseModel):
 class ModelPresetInfo(BaseModel):
     id: str
     display_name: str
-    category: Literal["rag", "llm", "audio", "document", "benchmark"]
+    category: Literal["rag", "llm", "audio", "document", "benchmark", "realtime_omni"]
     params_b: float
     default_quant: Literal["fp32", "fp16", "bf16", "fp8", "awq-4bit", "q4"]
     recommended_template: str

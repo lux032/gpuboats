@@ -37,8 +37,8 @@ From **Team & Security**, administrators inspect session scopes, change their ow
 
 | Capability | `admin` | `member` |
 | :--- | :---: | :---: |
-| Browse 60+ models & run VRAM/CU preflight | Allowed | Allowed |
-| Run the 14 built-in batch templates | Allowed | Allowed |
+| Browse 66 models & run VRAM/CU preflight | Allowed | Allowed |
+| Run the 15 built-in batch & eval templates | Allowed | Allowed |
 | Invoke or manually wake published endpoints (`endpoints:invoke`) | Allowed | Allowed |
 | Create, manually sleep, or delete endpoints (`endpoints:manage`) | Allowed | Denied (`403`) |
 | View / cancel / download job logs & artifacts | All workspace jobs | **Own jobs only** (`403` on others) |

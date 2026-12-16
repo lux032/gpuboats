@@ -1,0 +1,72 @@
+name: omni-realtime-eval
+version: "1.0.0"
+description: Offline frame-stream & proactive Tutor decision (Speak/Silence/Delegate) evaluation for real-time omni-modal models (JoyAI-VL-Interaction, MiniCPM-o 4.5, MOSS-VL-Realtime, Realtime-Venus, Gander, Qwen3-Omni).
+entrypoint: run.py
+recommended_accelerators:
+  - L4
+  - A100
+  - G4
+  - T4
+default_timeout_seconds: 900
+max_timeout_seconds: 3600
+estimated_cu_per_hour:
+  T4: 1.96
+  L4: 4.82
+  A100: 11.77
+  G4: 10.50
+  H100: 22.00
+inputs:
+  - filename: frames.jsonl
+    remote_path: /content/frames.jsonl
+outputs:
+  - filename: manifest.json
+    remote_path: /content/manifest.json
+  - filename: decisions.jsonl
+    remote_path: /content/decisions.jsonl
+parameters:
+  type: object
+  required:
+    - model_name
+  properties:
+    model_name:
+      type: string
+      minLength: 3
+      maxLength: 200
+      default: "jdopensource/JoyAI-VL-Interaction"
+    model_revision:
+      type: string
+      minLength: 4
+      maxLength: 64
+    quantization:
+      type: string
+      enum: ["auto", "awq", "fp8", "none"]
+      default: "auto"
+    runtime_profile:
+      type: string
+      enum: ["vllm-omni", "sglang-omni", "llama-cpp-omni", "transformers-omni"]
+      default: "vllm-omni"
+    decision_mode:
+      type: string
+      enum: ["tutor_proactive", "qa_summary", "duplex_eval"]
+      default: "tutor_proactive"
+    max_frames:
+      type: integer
+      minimum: 1
+      maximum: 256
+      default: 16
+    max_model_len:
+      type: integer
+      minimum: 1024
+      maximum: 131072
+      default: 16384
+    max_tokens:
+      type: integer
+      minimum: 16
+      maximum: 4096
+      default: 512
+    gpu_memory_utilization:
+      type: number
+      minimum: 0.5
+      maximum: 0.95
+      default: 0.85
+  additionalProperties: false

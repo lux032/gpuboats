@@ -24,7 +24,7 @@ Open **Integrations → API Keys** (or Step 2 of Quick Connect) to mint a dedica
 | `endpoints:invoke` | Invoke `/embeddings`, `/rerank`, `/chat/completions`, and manual wake (`POST /api/v1/endpoints/{id}/wake`); **excludes listing** (`GET /api/v1/endpoints` / `gpu-boats endpoints list` requires `jobs:read`) | External websites, RAG backends, Dify |
 | `jobs:read` | Read-only entry point: job status, sanitized logs, artifact downloads, plus listing accounts, providers, templates, estimator checks, runtimes, and endpoints | Monitoring dashboards, `gpu-boats endpoints list`, read-only CI |
 | `jobs:write` | Submit raw custom Python scripts or cancel workspace jobs (job `env_vars` are AES-256-GCM sealed in Vault and wiped on completion, but raw script source is stored in SQLite—never hardcode secrets in script bodies; keys with `jobs:write` only receive minimal `{id, status, runtime_cleanup_state}` on cancel) | Trusted CI/CD pipelines |
-| `templates:run` | Upload staged input files and run the 14 built-in declarative templates (cannot submit arbitrary raw scripts or cancel other users' jobs) | Batch data pipelines, MCP agent automation |
+| `templates:run` | Upload staged input files and run the 15 built-in declarative templates (cannot submit arbitrary raw scripts or cancel other users' jobs) | Batch data pipelines, MCP agent automation |
 | `endpoints:manage` | Create, manually wake/sleep, and delete Scale-to-Zero model endpoints | Operations scripts |
 | `webhooks:manage` | Create, list, test, and delete webhook subscriptions | Notification orchestration |
 | `admin` | Full control-plane administration (compute platforms, team users, API keys, unfreeze, acknowledge-stopped) | Administrators only—never embed in apps |

@@ -23,7 +23,7 @@ GPU.Boats 提供统一的 REST 控制平面 API 以及两份**单文件、零额
 | `endpoints:manage` | 创建、手动唤醒/休眠、删除按需模型端点 |
 | `jobs:read` | 只读总入口：查看作业状态、脱敏日志（含 SSE 流式日志）、下载产物，以及查询账号、平台能力、模板、体检器、运行实例与端点列表 |
 | `jobs:write` | 提交自定义脚本作业、取消作业、停止本人关联运行时 |
-| `templates:run` | 上传暂存输入文件、调用显存体检（`POST /api/v1/estimator/check`）并通过 14 套内置模板提交任务 |
+| `templates:run` | 上传暂存输入文件、调用显存体检（`POST /api/v1/estimator/check`）并通过 15 套内置模板提交任务 |
 | `webhooks:manage` | 管理 Webhook 订阅与发送测试投递 |
 | `admin` | 全部管理权限（算力平台接入、解冻账号、团队成员管理、API Key 与确认未知停机） |
 

@@ -11,7 +11,7 @@ interface Props {
 const { lang, defaultModelId = 'google/embeddinggemma-2' } = Astro.props;
 const zh = lang === 'zh';
 
-const groupedOrder = ['rag', 'llm', 'translation', 'ocr_vision', 'image', 'audio', 'media'] as const;
+const groupedOrder = ['rag', 'llm', 'translation', 'ocr_vision', 'realtime_omni', 'image', 'audio', 'media'] as const;
 const groupedModels = groupedOrder.map((cat) => ({
   cat,
   label: CATEGORY_META[cat][lang],
@@ -37,7 +37,7 @@ const groupedModels = groupedOrder.map((cat) => ({
             data-mode-btn="preset"
             class="rounded-md bg-surface px-2.5 py-1 font-medium text-ink shadow-xs transition-colors cursor-pointer"
           >
-            {zh ? '内置 60 款' : '60 Presets'}
+            {zh ? `内置 ${SITE_MODELS.length} 款` : `${SITE_MODELS.length} Presets`}
           </button>
           <button
             type="button"

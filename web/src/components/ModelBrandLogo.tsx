@@ -6,6 +6,7 @@ import baiduLogo from '../assets/logos/baidu-color.svg';
 import cohereLogo from '../assets/logos/cohere-color.svg';
 import deepseekLogo from '../assets/logos/deepseek-color.svg';
 import fluxLogo from '../assets/logos/flux.svg';
+import ganderLogo from '../assets/logos/gander-color.svg';
 import gemmaLogo from '../assets/logos/gemma-color.svg';
 import hidreamLogo from '../assets/logos/hidream.webp';
 import huggingfaceLogo from '../assets/logos/huggingface-color.svg';
@@ -13,6 +14,7 @@ import hunyuanLogo from '../assets/logos/hunyuan-color.svg';
 import ibmLogo from '../assets/logos/ibm.svg';
 import ideogramLogo from '../assets/logos/ideogram.svg';
 import jinaLogo from '../assets/logos/jina-color.svg';
+import joyaiLogo from '../assets/logos/joyai.webp';
 import kokoroLogo from '../assets/logos/kokoro.webp';
 import kreaLogo from '../assets/logos/krea.svg';
 import lingLogo from '../assets/logos/ling-color.svg';
@@ -23,6 +25,7 @@ import mistralLogo from '../assets/logos/mistral-color.svg';
 import nanbeigeLogo from '../assets/logos/nanbeige.webp';
 import openaiLogo from '../assets/logos/openai.svg';
 import openbmbLogo from '../assets/logos/openbmb-color.svg';
+import openmossLogo from '../assets/logos/openmoss.webp';
 import perplexityLogo from '../assets/logos/perplexity-color.svg';
 import qwenLogo from '../assets/logos/qwen-color.svg';
 import sensenovaLogo from '../assets/logos/sensenova-color.svg';
@@ -62,6 +65,9 @@ export type ModelLogoKey =
   | 'krea'
   | 'acemusic'
   | 'wanai'
+  | 'joyai'
+  | 'openmoss'
+  | 'gander'
   | 'huggingface';
 
 interface LogoSpec {
@@ -108,6 +114,9 @@ const LOGO_MAP: Record<ModelLogoKey, LogoSpec> = {
   krea: { src: kreaLogo, alt: 'Krea', mono: true },
   acemusic: { src: acemusicLogo, alt: 'ACE-Music', fullBleed: true },
   wanai: { src: wanaiLogo, alt: 'Wan-AI' },
+  joyai: { src: joyaiLogo, alt: 'JD JoyAI', fullBleed: true },
+  openmoss: { src: openmossLogo, alt: 'OpenMOSS' },
+  gander: { src: ganderLogo, alt: 'Gander Omni', fullBleed: true },
   huggingface: { src: huggingfaceLogo, alt: 'Hugging Face' },
 };
 
@@ -149,6 +158,11 @@ export function resolveLogoKeyForModelId(modelId: string): ModelLogoKey {
   if (lower.startsWith('krea/') || lower.includes('krea-')) return 'krea';
   if (lower.startsWith('ace-music/') || lower.includes('ace-step')) return 'acemusic';
   if (lower.startsWith('wan-ai/') || lower.includes('wan2.')) return 'wanai';
+  if (lower.startsWith('jdopensource/') || lower.includes('joyai')) return 'joyai';
+  if (lower.startsWith('openmoss-team/') || lower.startsWith('openmoss/') || lower.includes('moss-vl')) {
+    return 'openmoss';
+  }
+  if (lower.startsWith('gander-omni/') || lower.includes('gander')) return 'gander';
   return 'huggingface';
 }
 

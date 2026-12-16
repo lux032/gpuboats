@@ -1,7 +1,7 @@
 export interface ModelPresetInfo {
   id: string;
   display_name: string;
-  category: 'rag' | 'llm' | 'audio' | 'document' | 'benchmark';
+  category: 'rag' | 'llm' | 'audio' | 'document' | 'benchmark' | 'realtime_omni';
   params_b: number;
   default_quant: 'fp32' | 'fp16' | 'bf16' | 'fp8' | 'awq-4bit' | 'q4';
   recommended_template: string;

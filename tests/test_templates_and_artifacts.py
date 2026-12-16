@@ -24,7 +24,7 @@ REPO_TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 def test_template_registry_and_security_guards() -> None:
     reg = TemplateRegistry(REPO_TEMPLATES)
     count = reg.reload()
-    assert count == 14
+    assert count == 15
     names = {t.name for t in reg.list_templates()}
     assert names == {
         "gpu-smoke-test",
@@ -41,6 +41,7 @@ def test_template_registry_and_security_guards() -> None:
         "tts-batch",
         "music-gen-batch",
         "video-gen-batch",
+        "omni-realtime-eval",
     }
 
     emb = reg.get("embedding-batch")
@@ -88,6 +89,21 @@ def test_template_registry_and_security_guards() -> None:
     video = reg.get("video-gen-batch")
     assert video is not None
     video.validate_params({"model_name": "Wan-AI/Wan2.2-TI2V-5B", "num_frames": 49})
+    omni = reg.get("omni-realtime-eval")
+    assert omni is not None
+    omni.validate_params(
+        {
+            "model_name": "jdopensource/JoyAI-VL-Interaction",
+            "quantization": "fp8",
+            "runtime_profile": "vllm-omni",
+            "decision_mode": "tutor_proactive",
+            "max_frames": 16,
+        }
+    )
+    with pytest.raises(TemplateValidationError):
+        omni.validate_params(
+            {"model_name": "jdopensource/JoyAI-VL-Interaction", "trust_remote_code": True}
+        )
 
 
 def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) -> None:
@@ -110,7 +126,7 @@ def test_template_run_downloads_output_artifacts_and_unfreeze(tmp_path: Path) ->
         # 1. List templates via REST
         r_tpls = client.get("/api/v1/templates", headers=hdr)
         assert r_tpls.status_code == 200
-        assert len(r_tpls.json()) == 14
+        assert len(r_tpls.json()) == 15
 
         # 2. Create account
         assert (

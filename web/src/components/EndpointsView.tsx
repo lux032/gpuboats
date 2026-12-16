@@ -109,6 +109,7 @@ const QUICK_SCENARIO_CHIPS: ReadonlyArray<{
   { slug: 'ep-jina-rerank-35', tagZh: '搜索精排', tagEn: 'Rerank', label: 'Jina Reranker v3.5' },
   { slug: 'ep-qwen35-4b', tagZh: '轻量对话', tagEn: 'Light Chat', label: 'Qwen3.5-4B' },
   { slug: 'ep-qwen4-35b-strata', tagZh: '分层 MoE', tagEn: 'Tiered MoE', label: 'Qwen4-35B' },
+  { slug: 'ep-joyai-vl-interaction', tagZh: '实时视觉', tagEn: 'Realtime VL', label: 'JoyAI-VL 8B' },
 ];
 
 const PROTOCOL_OPTIONS: ReadonlyArray<{

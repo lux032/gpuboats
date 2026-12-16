@@ -24,7 +24,7 @@
 **GPU.Boats 通过一套轻量级自托管控制平面（无需 Kubernetes 或 Redis）一次性解决以上问题**：
 
 - **统一纳管 7 大算力平台**：支持 Google Colab、优云智算、AutoDL、Kaggle Kernels、Modal、RunPod 与自有 SSH 节点，全部凭据以 AES-256-GCM 加密保存在本机 Vault。
-- **小白 3 步快速开始**：内置 **60+ 热门开源模型** 与 **14 套声明式批处理模板**，开跑前自动做显存安全体检与 **15 分钟 CU 预估**，任务跑完自动释放显卡回 `0 CU`。
+- **小白 3 步快速开始**：内置 **66 款热门开源模型**（覆盖 8 大场景，含实时多模态交互）与 **15 套声明式批处理/评测模板**，开跑前自动做显存安全体检与 **15 分钟 CU 预估**，任务跑完自动释放显卡回 `0 CU`。
 - **Scale-to-Zero 按需模型端点**：一句话将开源模型部署为标准 OpenAI / Cohere 兼容 API（Chat / Embedding / Rerank）；闲置自动休眠归零，外部请求到达自动唤醒，受每日 CU 硬上限与预算熔断保护。
 - **原生 AI 助手与企业级安全**：内置无状态 **FastMCP 4** 工具服务（`gpu-boats mcp serve`）、Scoped API Key 最小权限体系、2 级团队 RBAC（`admin` / `member`）、自托管 **ALTCHA PoW** 人机防护以及 **TLS 1.3 + X25519MLKEM768** 抗量子混合加密。
 
@@ -36,7 +36,7 @@
 | :---: | :--- | :--- |
 | **01** | [安装部署与首次安全初始化](01-installation.md) | 首次搭建 Docker Compose 生产环境，或通过 Zero-Docker `uv` 在本机体验 |
 | **02** | [算力平台接入指南](02-compute-platforms.md) | 接入 Google Colab、国内云 GPU（优云智算/AutoDL）、海外云或自有 SSH 节点 |
-| **03** | [快速开始：3 步跑通 60+ 开源模型](03-quick-start.md) | 浏览模型库、使用显存安全体检与 15 分钟 CU 预估、查看脱敏日志与 SHA-256 产物 |
+| **03** | [快速开始：3 步跑通 66 款开源模型](03-quick-start.md) | 浏览模型库、使用显存安全体检与 15 分钟 CU 预估、查看脱敏日志与 SHA-256 产物 |
 | **04** | [Scale-to-Zero 按需模型端点](04-model-endpoints.md) | 一句话发布 Chat / Embedding / Rerank 兼容接口、外部 SDK 接入与每日预算保护 |
 | **05** | [接入外部项目、AI 助手（MCP）与 CLI](05-integrations-mcp.md) | 签发 Scoped API Key、配置 Antigravity/Claude Code/Codex MCP、Webhook HMAC 验签与 CLI 速查 |
 | **06** | [团队协作、对象存储与运维恢复](06-team-security.md) | 团队 2 级 RBAC 权限管理、S3/R2/MinIO 产物存储、`/data` 备份红线、离线密码重置与排障 FAQ |
