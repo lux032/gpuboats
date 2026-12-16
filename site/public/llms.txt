@@ -19,7 +19,10 @@
 - [Homepage](https://gpu.boats/): Product overview, interactive VRAM & CU preflight calculator, and architecture tour
 - [Model Catalog & VRAM Calculator](https://gpu.boats/models/): 60 open-source models with T4/L4/G4/A100/H100 compatibility and 15-minute CU estimates
 - [Documentation Overview](https://gpu.boats/docs/): 3-minute introduction and recommended quickstart paths
-- [01. Installation & First-Time Setup](https://gpu.boats/docs/installation/): Docker Compose + Caddy PQC and Zero-Docker `uv` setup
+- [01. Installation & First-Time Setup](https://gpu.boats/docs/installation/): One-command VPS installer (`install.sh`), AI Harness deploy prompt, Docker Compose + Caddy PQC, and Zero-Docker `uv` setup
+- [VPS One-Click Installer (`install.sh`)](https://gpu.boats/install.sh): Bilingual interactive & non-interactive Linux VPS installer supporting automatic Caddy HTTPS or safe loopback SSH tunnel
+- [AI Harness Deploy Prompt (EN)](https://gpu.boats/deploy-prompt.md): Guardrail-hardened copy-paste prompt for Antigravity, Claude Code, Codex, and OpenCode
+- [AI Harness Deploy Prompt (ZH)](https://gpu.boats/deploy-prompt.zh.md): 中文 AI 编程助手全自动部署提示词
 - [02. Compute Platforms](https://gpu.boats/docs/compute-platforms/): Connecting Google Colab, CompShare, AutoDL, Kaggle, Modal, RunPod, and SSH nodes
 - [03. Quick Start & Templates](https://gpu.boats/docs/quick-start/): Running 60+ models and 14 batch templates with VRAM & CU preflight guards
 - [04. Scale-to-Zero Model Endpoints](https://gpu.boats/docs/model-endpoints/): Deploying on-demand Chat, Embedding, and Rerank APIs with auto-sleep

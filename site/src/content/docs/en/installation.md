@@ -9,7 +9,78 @@ updated: "2026-12-16"
 
 # 01. Installation & First-Time Setup
 
-Choose between **Docker Compose + Caddy (recommended for servers)** or **Zero-Docker `uv` (recommended for 5-minute local evaluation)**, then complete the first-time administrator setup wizard.
+Pick the setup path that fits your comfort level: **One-Command VPS Installer (`install.sh`)**, **AI Harness Deployment Prompt** (let your AI coding agent install it for you), **Manual Docker Compose + Caddy**, or **Zero-Docker `uv` Local Launch**.
+
+---
+
+## Option 0 (Easiest): One-Command VPS Installer (`install.sh`)
+
+On any fresh Linux VPS (Debian, Ubuntu, Rocky, CentOS, etc.), run a single command to launch the guided bilingual installer:
+
+```bash
+# Download, inspect, and run (recommended)
+curl -fsSLO https://gpu.boats/install.sh
+bash install.sh
+
+# Or run directly (reads interactive prompts from /dev/tty safely)
+curl -fsSL https://gpu.boats/install.sh | bash
+```
+
+> **TIP**
+>
+> Before your `gpu.boats` custom domain DNS is bound, you can fetch the exact same script from `https://gpu-boats.vobe.workers.dev/install.sh` (identical to [`install.sh`](https://github.com/web-casa/gpuboats/blob/main/install.sh) in the repository root).
+
+**Built-in beginner guardrails**:
+1. Checks RAM/swap & free disk (warns with a copy-ready 2 GB swap command if RAM < 2 GB to avoid build OOMs);
+2. Detects and optionally installs official Docker Engine & Compose v2;
+3. Supports **both access modes safely**:
+   - **Domain HTTPS mode (Recommended)**: Pre-checks ports `80`/`443` and DNS A records, writes an exact `0600` `.env` (eliminating `403 CSRF_FAILED`), and starts Caddy with automatic TLS 1.3 + `X25519MLKEM768` PQC;
+   - **No-Domain Safe SSH Tunnel mode**: Binds strictly to `127.0.0.1:8000` (never exposing plaintext HTTP auth publicly) and prints a ready-to-copy `ssh -N -L 8000:127.0.0.1:8000` command for your laptop.
+4. **Built-in day-2 operations**: Supports `--dry-run`, `--upgrade` (takes an online SQLite WAL snapshot before rebuilding), `--status`, and `--uninstall` (preserves `/data` & `master.key` by default):
+   ```bash
+   # Non-interactive install (domain HTTPS)
+   bash install.sh --domain gpu.example.com --mode colab --install-docker --yes
+
+   # Non-interactive install (no-domain SSH tunnel + 0-CU mock demo)
+   bash install.sh --local-tunnel --mode mock --install-docker --yes
+
+   # Online WAL snapshot backup + upgrade
+   bash /opt/gpu-boats/install.sh --upgrade
+   ```
+
+---
+
+## Option 0.5 (Let AI Deploy It): AI Harness Prompt
+
+Using **Antigravity**, **Claude Code**, **Codex**, **OpenCode**, or **Cursor**? Copy the prompt below (or fetch raw Markdown at [deploy-prompt.md](/deploy-prompt.md)), fill in the first 3 lines—or leave them blank so the agent asks you—and let your AI harness preflight, confirm, deploy, and verify everything safely:
+
+```markdown
+Please securely install, configure, and verify **GPU.Boats** (self-hosted GPU compute control plane & Scale-to-Zero model serving platform) on my Linux VPS (or local machine).
+
+### My Deployment Parameters (ask me briefly for anything left blank)
+- **Target Host**: `<SSH target like "ssh root@1.2.3.4" / "ssh my-vps", or "local machine">`
+- **Access Mode**: `<domain pointing to this VPS e.g. gpu.example.com, OR "no domain — use safe SSH tunnel">`
+- **Initial Provider Mode**: `<default: colab (live GPU clouds); use mock for 0-CU evaluation>`
+- **Also configure local AI Harness MCP (`FastMCP 4`)?**: `<optional: yes / later>`
+
+### Mandatory Security & Architecture Guardrails
+1. **Preserve Single-Writer SQLite WAL**: GPU.Boats runs `Granian --workers 1` + `flock`. Never increase `--workers` or mount `/data` across multiple writers.
+2. **Never Expose Plaintext HTTP Auth to the Public Internet**:
+   - **Domain mode**: Run the full `compose.yaml` stack with Caddy 2.10+ (automatic HTTPS, TLS 1.3 preferring post-quantum `X25519MLKEM768`). Set `GPU_BOATS_ALLOWED_ORIGINS=https://<domain>`, `GPU_BOATS_COOKIE_SECURE=always`, and `GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH=false`.
+   - **No-domain mode**: Bind port `8000` strictly to `127.0.0.1:8000` via `compose.override.yaml` and run only the `gpu-boats` service (no Caddy). Access exclusively via local `ssh -N -L 8000:127.0.0.1:8000`—never expose `0.0.0.0:8000` publicly.
+3. **Valid Configuration Values**: `GPU_BOATS_COOKIE_SECURE` only accepts `always`, `auto`, or `never` (never `true`/`false`); keep `GPU_BOATS_ALTCHA_ENABLED=true`; set `.env` permissions to `0600`.
+4. **Zero Secret Leakage**: Never print `/data/.setup_token`, passwords, API keys, or cloud credentials in chat output or commit them to Git.
+5. **Repository Fallback**: Try `https://github.com/web-casa/gpuboats.git` first; if it returns 404, automatically fall back to `https://github.com/web-casa/colabcasa.git`.
+
+### Execute in 5 Structured Steps (Confirm Before Write Actions)
+1. **Read-Only Preflight**: Clarify missing parameters; check OS, RAM/swap (warn if <2 GB RAM without swap), disk space, Docker Engine & Compose v2; in domain mode, check ports 80/443 and DNS A record.
+2. **Confirm Plan**: Report preflight results, target directory (default `/opt/gpu-boats`), and access mode, then ask for confirmation before making changes.
+3. **Deploy**: Prefer downloading/inspecting `install.sh` (`https://gpu.boats/install.sh` or repo root) and running non-interactively:
+   - Domain mode: `bash install.sh --domain <domain> --mode <colab|mock> --install-docker --yes`
+   - Tunnel mode: `bash install.sh --local-tunnel --mode <colab|mock> --install-docker --yes`
+4. **End-to-End Verification**: Confirm `docker compose ps` (`healthy`), `/healthz` HTTP 200, `/api/v1/auth/status`, and `openssl s_client` TLS 1.3 verification in domain mode.
+5. **Safe Handover**: Return console URL (or `ssh -N -L 8000:127.0.0.1:8000 ...` tunnel command), the command `docker exec gpu-boats cat /data/.setup_token` (do not print the token yourself), Colab OAuth command, and `--upgrade` command; if MCP setup was requested, wait for me to mint a scoped API key before configuring `gpu-boats mcp serve`.
+```
 
 ---
 
