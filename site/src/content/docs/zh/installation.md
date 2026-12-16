@@ -28,7 +28,7 @@ curl -fsSL https://gpu.boats/install.sh | bash
 
 > **TIP**
 >
-> 如果 `gpu.boats` 自定义域名尚未完成 DNS 绑定，可直接替换为当前线上 Workers 地址：`https://gpu-boats.vobe.workers.dev/install.sh`（脚本内容与仓库根目录 [`install.sh`](https://github.com/web-casa/gpuboats/blob/main/install.sh) 完全一致）。
+> `https://gpu.boats/install.sh` 与仓库根目录 [`install.sh`](https://github.com/web-casa/gpuboats/blob/main/install.sh) 内容完全一致；建议先运行 `bash install.sh --dry-run --domain gpu.example.com --yes` 预览环境检查与 `.env` 计划再正式启动。
 
 **一键脚本自动为你处理以下全部防呆检查**：
 1. 自动检查内存与磁盘（内存低于 2 GB 且无 Swap 时主动给出 2 GB Swap 命令防构建 OOM）；

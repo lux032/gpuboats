@@ -28,7 +28,7 @@ curl -fsSL https://gpu.boats/install.sh | bash
 
 > **TIP**
 >
-> Before your `gpu.boats` custom domain DNS is bound, you can fetch the exact same script from `https://gpu-boats.vobe.workers.dev/install.sh` (identical to [`install.sh`](https://github.com/web-casa/gpuboats/blob/main/install.sh) in the repository root).
+> `https://gpu.boats/install.sh` is identical to [`install.sh`](https://github.com/web-casa/gpuboats/blob/main/install.sh) in the repository root. You can preview preflight checks and the generated `.env` without modifying the host via `bash install.sh --dry-run --domain gpu.example.com --yes`.
 
 **Built-in beginner guardrails**:
 1. Checks RAM/swap & free disk (warns with a copy-ready 2 GB swap command if RAM < 2 GB to avoid build OOMs);
