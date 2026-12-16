@@ -4,7 +4,7 @@ description: "Docker Compose + Caddy 抗量子 TLS 1.3 生产部署与 Zero-Dock
 lang: "zh"
 slugKey: "installation"
 chapter: "01"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 01. 安装部署与首次安全初始化
@@ -155,14 +155,68 @@ cat ~/.local/share/gpu-boats/.setup_token
 2. 粘贴上一步获取的 `gb_setup_...` 令牌，设置管理员用户名、显示名称以及至少 **10 位** 高强度密码。
 3. 点击 **「创建管理员并进入控制台」**。后台会使用 Argon2id 哈希存库、自动销毁 `.setup_token` 并签发 `HttpOnly` 会话 Cookie。
 
-![首次安全初始化向导（含 ALTCHA PoW 验证）](/screenshots/01-setup-wizard.png)
+![首次安全初始化向导（含 ALTCHA PoW 验证）](/screenshots/zh/01-setup-wizard.png)
 
 ### 3. 日常账号密码登录
 
 初始化完成后，管理员与团队成员均通过标准登录页进入工作台。登录页同样受到自托管 ALTCHA PoW、IP + 账号双维度防爆破限流与 CSRF Origin 校验保护：
 
-![账号密码登录页与 ALTCHA 人机校验](/screenshots/01-login-altcha.png)
+![账号密码登录页与 ALTCHA 人机校验](/screenshots/zh/01-login-altcha.png)
 
 > **TIP**
 > 
 > 勾选 **「记住此设备」** 默认保持登录 7 天（可通过 `.env` 中 `GPU_BOATS_SESSION_TTL_HOURS` 调整）。如需随时强制踢出所有设备，可在右上角用户菜单或 [06 团队与安全](/zh/docs/team-security/) 中一键 **「全部设备下线」**。
+
+---
+
+## 完整 `.env` 环境变量参考
+
+所有控制平面配置均使用 `GPU_BOATS_` 前缀（完整模板见仓库 [`.env.example`](https://github.com/web-casa/gpuboats/blob/main/.env.example)）：
+
+| 环境变量 | 默认值 / 示例 | 合法取值与作用说明 |
+| :--- | :--- | :--- |
+| `GPU_BOATS_DOMAIN` | `gpu.boats` | Caddy 对外服务的公网域名（自动签发 Let's Encrypt 证书） |
+| `GPU_BOATS_PROVIDER_MODE` | `colab` | `colab`（真实云端调度）或 `mock`（零费用本地演练） |
+| `GPU_BOATS_BOOTSTRAP_API_KEY` | *(留空)* | 可选高熵初始化管理员 Bearer Key（`gb_boot0000_...`），供自动化 CLI/MCP 接入 |
+| `GPU_BOATS_ALTCHA_ENABLED` | `true` | 开启登录与初始化页纯本地 Web Worker ALTCHA SHA-256 PoW 校验 |
+| `GPU_BOATS_SESSION_TTL_HOURS` | `168` | 勾选「记住此设备」时的浏览器会话有效期（小时） |
+| `GPU_BOATS_COOKIE_SECURE` | `always` | 仅限枚举 `always` / `auto` / `never`；公网 HTTPS 保持 `always` |
+| `GPU_BOATS_ALLOW_INSECURE_HTTP_AUTH` | `false` | 生产环境必须保持 `false`，禁止明文 HTTP 登录认证 |
+| `GPU_BOATS_TRUST_PROXY_HEADERS` | `true` | 仅信任来自 `GPU_BOATS_TRUSTED_PROXY_CIDRS` 的 `X-Forwarded-*` 请求头 |
+| `GPU_BOATS_TRUSTED_PROXY_CIDRS` | `172.30.99.2/32` | 允许透传真实客户端 IP 的反向代理网段（对应 `compose.yaml` 中 Caddy 固定网桥 IP） |
+| `GPU_BOATS_ALLOWED_ORIGINS` | `https://gpu.boats` | 严格允许的浏览器 `Origin`（防止跨站 CSRF） |
+| `GPU_BOATS_ADMIN_USERNAME` | *(未设置)* | 可选首次无交互管理员用户名（需与密码同配；库内已有用户后忽略，建议启动后移除） |
+| `GPU_BOATS_ADMIN_PASSWORD` | *(未设置)* | 可选首次无交互管理员密码（≥10 位） |
+| `GPU_BOATS_GPU_KILL_SWITCH` | `false` | 启动期全局熔断开关；设为 `true` 后拒绝一切新 GPU 分配与端点唤醒（`503 GPU_KILL_SWITCH_ACTIVE`） |
+| `GPU_BOATS_ALLOW_PRIVATE_WEBHOOKS` | `false` | 内网联调时放行私网 Webhook（云厂商 IMDS 元数据仍永久封禁） |
+| `GPU_BOATS_WEBHOOK_TIMEOUT_SECONDS` | `10.0` | 单次 Webhook 投递 HTTP 超时时间（秒） |
+| `GPU_BOATS_MAX_WARM_ENDPOINTS_PER_ACCOUNT` | `1` | 单个算力账号同时允许的非休眠按需端点上限 |
+| `GPU_BOATS_MAX_TOTAL_WARM_ENDPOINTS` | `2` | 全局同时允许的非休眠按需端点上限 |
+| `GPU_BOATS_MAX_ARTIFACT_BYTES` | `52428800` | 单个上传/下载产物文件最大字节数（默认 `50 MiB`） |
+| `GPU_BOATS_ARTIFACT_BACKEND` | `local` | `local`（本地 `/data/artifacts`）或 `s3`（AWS S3 / Cloudflare R2 / HTTPS MinIO） |
+| `GPU_BOATS_S3_ENDPOINT_URL` | *(留空)* | 官方 AWS S3 必须留空；R2 或自建 MinIO 填写完整 HTTPS 地址 |
+| `GPU_BOATS_S3_BUCKET` | *(未设置)* | 目标对象存储 Bucket 名称 |
+| `GPU_BOATS_S3_REGION` | `auto` | 存储区域（Cloudflare R2 填 `auto`，AWS/MinIO 如 `us-east-1`） |
+| `GPU_BOATS_S3_PREFIX` | `gpu-boats/` | 桶内对象路径前缀 |
+| `GPU_BOATS_S3_ACCESS_KEY_ID` | *(未设置)* | S3 / R2 Access Key ID |
+| `GPU_BOATS_S3_SECRET_ACCESS_KEY` | *(未设置)* | S3 / R2 Secret Access Key |
+
+---
+
+## 生产版本升级与安全回滚
+
+升级前请先记录当前版本提交号并执行一次 **SQLite 在线快照备份**（切勿在运行期间直接 `cp gpu_boats.db`）：
+
+```bash
+# 1. 记录当前版本号并执行 SQLite WAL 一致性在线备份
+git rev-parse --short HEAD
+docker compose exec gpu-boats python3 -c \
+  "import sqlite3; s=sqlite3.connect('/data/gpu_boats.db'); d=sqlite3.connect('/data/pre-upgrade.db'); s.backup(d); d.close(); s.close()"
+
+# 2. 拉取最新代码并重建启动
+git pull --ff-only origin main
+docker compose up -d --build
+docker compose ps
+```
+
+如需回滚，先执行 `docker compose stop gpu-boats`，切回升级前记录的提交或 Tag，如有数据库迁移则用 `/data/pre-upgrade.db` 恢复 `/data/gpu_boats.db`，再执行 `docker compose up -d --build` 即可。

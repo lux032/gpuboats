@@ -4,7 +4,7 @@ description: "深入了解 GPU.Boats 的 AES-256-GCM 密库、/dev/shm 内存盘
 lang: "zh"
 slugKey: "security-architecture"
 chapter: "08"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 08. 安全架构与威胁模型
@@ -51,7 +51,7 @@ GPU 编排最危险的故障不是报错，而是「控制平面以为关机了�
 
 ## 3. 自托管 ALTCHA PoW 与 2 级 RBAC
 
-![登录页与自托管 ALTCHA PoW 安全验证](/screenshots/01-login-altcha.png)
+![登录页与自托管 ALTCHA PoW 安全验证](/screenshots/zh/01-login-altcha.png)
 
 - **零外部第三方依赖**：登录与初始化采用纯本地 Web Worker 求解的 ALTCHA SHA-256 工作量证明（默认难度 `35,000` 次，失败后自适应抬升），无需连接 Cloudflare Turnstile 或 Google reCAPTCHA，纯内网环境同样开箱即用。
 - **重放与篡改防护**：挑战参数经 HMAC-SHA256 签名并绑定严格过期时间，服务端在 SQLite 事务内原子登记已消费 Challenge，任何重放请求一律拒绝。

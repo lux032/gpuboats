@@ -4,7 +4,7 @@ description: "2 级 RBAC 团队成员管理、S3/R2 产物存储、/data 备份�
 lang: "zh"
 slugKey: "team-security"
 chapter: "06"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 06. 团队协作、对象存储与运维恢复
@@ -17,7 +17,7 @@ updated: "2026-12-15"
 
 左侧 **「算力总览」** 页面汇总了当前工作区的核心资源指标（可用 CU 余额、活跃 GPU 实例数、运行/排队任务数、已接入算力源）、Colab 加速器参考费率表（含 15 分钟估算）以及受信任 **A2UI Trusted Catalog** 快速算力调度面板：
 
-![算力总览与 A2UI 快速算力调度面板](/screenshots/06-overview-runtimes.png)
+![算力总览与 A2UI 快速算力调度面板](/screenshots/zh/06-overview-runtimes.png)
 
 > **TIP**
 > 
@@ -31,7 +31,7 @@ GPU.Boats 采用清晰、无歧义的 **2 级角色权限模型**：`admin`（�
 
 在左侧 **「团队与安全」** 页面，管理员可以查看自身会话作用域、随时修改密码（自动原子轮换会话并吊销其他旧设备）、一键全部设备下线，以及新增、禁用或重置团队成员密码：
 
-![管理员视角：团队与安全管理页](/screenshots/06-team-security.png)
+![管理员视角：团队与安全管理页](/screenshots/zh/06-team-security.png)
 
 ### `admin` 与 `member` 权限矩阵
 
@@ -49,7 +49,7 @@ GPU.Boats 采用清晰、无歧义的 **2 级角色权限模型**：`admin`（�
 
 当普通成员（例如 `@lin-dev`）登录控制台时，左侧导航会自动隐藏 **「接入集成」**，**「团队与安全」** 自动切换为个人 **「账户安全」**，且任务列表中只能看到自己提交的任务：
 
-![普通成员（member）视角：菜单自动收敛与跨成员任务严格隔离](/screenshots/06-member-rbac-view.png)
+![普通成员（member）视角：菜单自动收敛与跨成员任务严格隔离](/screenshots/zh/06-member-rbac-view.png)
 
 > **IMPORTANT**
 > 

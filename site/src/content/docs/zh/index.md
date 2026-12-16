@@ -4,19 +4,19 @@ description: "3 分钟了解 GPU.Boats 自托管 GPU 算力编排与 Scale-to-Ze
 lang: "zh"
 slugKey: ""
 chapter: "00"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # GPU.Boats 中文用户手册
 
 欢迎使用 **GPU.Boats** —— 面向个人开发者、中小型团队与 AI 编程助手（Antigravity / Claude Code / Codex / OpenCode）的自托管 GPU 算力编排与按需模型服务平台。
 
-![GPU.Boats 主控制台（浅色模式）](/screenshots/00-hero-light.png)
+![GPU.Boats 主控制台（浅色模式）](/screenshots/zh/00-hero-light.png)
 
 <details>
 <summary>点击预览深色模式（Dark Mode）控制台</summary>
 
-![GPU.Boats 主控制台（深色模式）](/screenshots/00-hero-dark.png)
+![GPU.Boats 主控制台（深色模式）](/screenshots/zh/00-hero-dark.png)
 
 </details>
 

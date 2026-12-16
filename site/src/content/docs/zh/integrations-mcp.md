@@ -4,14 +4,14 @@ description: "签发最小权限 Scoped API Key、配置 FastMCP 4、Webhook HMA
 lang: "zh"
 slugKey: "integrations-mcp"
 chapter: "05"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 05. 接入外部项目、AI 助手（MCP）与 CLI
 
 GPU.Boats 将“网页控制台登录态（Cookie + CSRF + ALTCHA）”与“程序化调用凭据（Scoped Bearer API Key）”严格隔离。管理员可以在左侧 **「接入集成」** 页面按三步为外部网站、AI 编程助手或异步回调系统生成最小权限凭据与可直接粘贴的配置代码。
 
-![接入集成：三步场景化引导页](/screenshots/05-integrations-wizard.png)
+![接入集成：三步场景化引导页](/screenshots/zh/05-integrations-wizard.png)
 
 ---
 
@@ -41,7 +41,7 @@ GPU.Boats 内置无状态 **FastMCP 4** 转发服务（`gpu-boats mcp serve`）�
 
 在 **「接入集成 → 快速接入向导 → AI 编程助手接入 (MCP)」** 中，向导会自动生成可直接粘贴的 `mcpServers` JSON 配置：
 
-![FastMCP 4 标准 mcpServers JSON 配置生成器](/screenshots/05-mcp-and-keys.png)
+![FastMCP 4 标准 mcpServers JSON 配置生成器](/screenshots/zh/05-mcp-and-keys.png)
 
 ### 1. 在客户端安装 CLI（含 `mcp serve`）
 
@@ -69,13 +69,23 @@ uv tool install --python 3.15.3 git+https://github.com/web-casa/gpuboats.git
 }
 ```
 
+### 已注册的 FastMCP 4 工具清单（共 15 个）
+
+- **发现与体检**：`list_providers`、`estimate_model_fit`、`list_accounts`、`sync_account_usage`、`list_templates`
+- **批处理调度与监控**：`run_template`、`submit_job`、`list_jobs`、`get_job_status`、`get_job_logs`、`cancel_job`、`list_job_checkpoints`、`list_job_artifacts`
+- **运行实例治理**：`list_runtimes`、`stop_runtime`
+
+> **NOTE**
+> 
+> Scale-to-Zero 按需模型推理（`/embeddings`、`/rerank`、`/chat/completions`）与端点启停请直接使用标准 OpenAI/Cohere REST API、仓库内置 Python/TypeScript SDK 或 `gpu-boats endpoints list|wake|sleep` 命令。
+
 ### 3. 如果你的控制平面使用企业内网/自签 CA 证书
 
 GPU.Boats 严禁通过 `verify=False` 降级 TLS 校验。若控制平面使用企业私有 CA，请在客户端或 `mcpServers.env` 中配置受信任 CA 证书路径：
 
 ```json
 "env": {
-  "GPU_BOATS_URL": "https://qa.gpu.boats",
+  "GPU_BOATS_URL": "https://gpu.example.com",
   "GPU_BOATS_API_KEY": "<YOUR_SCOPED_API_KEY>",
   "SSL_CERT_FILE": "/path/to/your-company-ca.crt"
 }
@@ -90,7 +100,7 @@ GPU.Boats 严禁通过 `verify=False` 降级 TLS 校验。若控制平面使用�
 
 对于耗时数分钟的批量向量化、多语言翻译或语音转写任务，可在 **「接入集成 → Webhook」** 中配置回调地址，任务结束瞬间即可收到 JSON 推送：
 
-![Webhook 异步回调配置与 HMAC-SHA256 验签说明](/screenshots/05-webhooks.png)
+![Webhook 异步回调配置与 HMAC-SHA256 验签说明](/screenshots/zh/05-webhooks.png)
 
 ### 支持的订阅事件
 
@@ -103,9 +113,24 @@ GPU.Boats 严禁通过 `verify=False` 降级 TLS 校验。若控制平面使用�
 > 
 > Webhook 采用内存有界队列（最大积压 256 条，固定 4 个异步工作协程 + 独立 DNS 线程池）做尽力投递（Best-Effort Delivery，单条最多重试 3 次），不会拖垮控制平面；队列饱和或进程异常重启期间可能丢弃待发通知，强一致审计请以控制平面 REST API/SQLite 为最终事实源。
 
-### 接收端 HMAC-SHA256 验签示例（Python）
+### 接收端 HMAC-SHA256 验签示例（内置 SDK / 原生 Python）
 
-每次推送都会携带 `X-GpuBoats-Timestamp`（Unix 秒级时间戳）与 `X-GpuBoats-Signature`（格式 `sha256=<hex>`，签名原文为 `f"{timestamp}.".encode() + raw_body`）。请使用创建 Webhook 时返回的 `signing_secret` 校验时间戳窗口与签名，并按响应体中的 `event_id` 执行幂等去重：
+每次推送都会携带 `X-GpuBoats-Timestamp`（Unix 秒级时间戳）与 `X-GpuBoats-Signature`（格式 `sha256=<hex>`，签名原文为 `f"{timestamp}.".encode() + raw_body`）。请使用创建 Webhook 时返回的 `signing_secret` 校验 5 分钟时间戳窗口与签名，并按响应体中的 `event_id` 执行幂等去重。
+
+可直接调用仓库单文件客户端内置的静态验签方法（Python `GpuBoatsClient.verify_webhook_signature` / TypeScript `GpuBoatsClient.verifyWebhookSignature`）：
+
+```python
+from gpu_boats_client import GpuBoatsClient
+
+ok = GpuBoatsClient.verify_webhook_signature(
+    secret="whsec_...",
+    timestamp_header=request.headers.get("X-GpuBoats-Timestamp"),
+    signature_header=request.headers.get("X-GpuBoats-Signature"),
+    raw_body=await request.body(),
+)
+```
+
+或使用 Python 标准库自行实现：
 
 ```python
 import hashlib
@@ -151,13 +176,24 @@ export GPU_BOATS_URL="https://gpu.example.com"
 export GPU_BOATS_API_KEY="gb_你的密钥"
 
 gpu-boats doctor                                       # 本地环境与依赖自检
+gpu-boats up --provider-mode mock                      # Zero-Docker 一键本地启动
+gpu-boats providers                                    # 查看 7 大算力平台能力矩阵
+gpu-boats estimate --model Qwen/Qwen3.8-27B --quant awq-4bit --minutes 15  # 显存与 15 分钟 CU 体检
 gpu-boats accounts list                                # 查看已接入算力平台与余额
+gpu-boats accounts auth colab-pro-1                    # 交互完成 Google Colab OAuth2 隔离授权
 gpu-boats accounts unfreeze <account_id>               # 人工核实释放后解冻异常账号
 gpu-boats templates list                               # 查看全部 14 套声明式模板
+gpu-boats templates run gpu-smoke-test --account colab-pro-1 --gpu T4 --max-cu 1.0
 gpu-boats jobs list --limit 20                         # 查看任务列表
+gpu-boats jobs status <job_id>                         # 查看单任务详情
 gpu-boats jobs logs <job_id>                           # 拉取脱敏日志
 gpu-boats jobs cancel <job_id>                         # 取消运行中任务
+gpu-boats runtimes list --active-only                  # 查看活跃远端实例
 gpu-boats endpoints list                               # 查看按需模型端点状态
+gpu-boats endpoints wake <endpoint_id>                 # 手动预热休眠端点
+gpu-boats endpoints sleep <endpoint_id>                # 手动休眠释放回 0 CU
+gpu-boats auth create-admin --offline --username admin --data-dir /data     # 离线创建管理员
+gpu-boats auth reset-password --offline --username admin --data-dir /data   # 离线重置密码
 gpu-boats mcp serve                                    # 启动无状态 FastMCP 4 stdio 服务
 ```
 

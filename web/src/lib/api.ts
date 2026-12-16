@@ -288,13 +288,25 @@ export class ApiError extends Error {
   }
 }
 
+function isEnUi(): boolean {
+  if (typeof document !== 'undefined' && document.documentElement.lang) {
+    return document.documentElement.lang.toLowerCase().startsWith('en');
+  }
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem('gpu_boats_locale') === 'en';
+  } catch {
+    return false;
+  }
+}
+
 async function parseErrorResponse(resp: Response): Promise<ApiError> {
+  const en = isEnUi();
   let message = `HTTP ${resp.status}`;
   let errorCode: string | null = null;
   const fieldErrors: string[] = [];
 
   if (resp.status === 413) {
-    message = '请求体积超过服务端限制';
+    message = en ? 'Request payload exceeds server limit' : '请求体积超过服务端限制';
     errorCode = 'PAYLOAD_TOO_LARGE';
   }
 
@@ -324,7 +336,9 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
       message = body.detail;
     } else if (fieldErrors.length > 0) {
       errorCode = errorCode ?? 'VALIDATION_ERROR';
-      message = `参数校验失败：${fieldErrors.join('；')}`;
+      message = en
+        ? `Validation failed: ${fieldErrors.join('; ')}`
+        : `参数校验失败：${fieldErrors.join('；')}`;
     }
   } catch {
     // non-JSON response body
@@ -439,17 +453,26 @@ export class ApiClient {
           signal: controller.signal,
         });
       } catch (err) {
+        const en = isEnUi();
         if (timedOut) {
-          throw new ApiError(`请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒未响应），请重试`, {
-            status: 0,
-            errorCode: 'REQUEST_TIMEOUT',
-            isNetworkError: true,
-          });
+          throw new ApiError(
+            en
+              ? `Request timed out after ${Math.round(timeoutMs / 1000)}s; please retry`
+              : `请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒未响应），请重试`,
+            {
+              status: 0,
+              errorCode: 'REQUEST_TIMEOUT',
+              isNetworkError: true,
+            }
+          );
         }
         throw new ApiError(
           err instanceof Error
-            ? `${opts?.networkErrorMessage ?? '无法连接控制平面'}（${err.message}）`
-            : opts?.networkErrorMessage ?? '无法连接控制平面，请检查服务是否运行',
+            ? `${opts?.networkErrorMessage ?? (en ? 'Cannot reach control plane' : '无法连接控制平面')} (${err.message})`
+            : opts?.networkErrorMessage ??
+                (en
+                  ? 'Cannot reach control plane; verify the service is running'
+                  : '无法连接控制平面，请检查服务是否运行'),
           { status: 0, errorCode: 'NETWORK_ERROR', isNetworkError: true }
         );
       }
@@ -463,11 +486,16 @@ export class ApiClient {
           throw err;
         }
         if (timedOut) {
-          throw new ApiError(`响应读取超时（超过 ${Math.round(timeoutMs / 1000)} 秒），请重试`, {
-            status: 0,
-            errorCode: 'REQUEST_TIMEOUT',
-            isNetworkError: true,
-          });
+          throw new ApiError(
+            isEnUi()
+              ? `Response read timed out after ${Math.round(timeoutMs / 1000)}s; please retry`
+              : `响应读取超时（超过 ${Math.round(timeoutMs / 1000)} 秒），请重试`,
+            {
+              status: 0,
+              errorCode: 'REQUEST_TIMEOUT',
+              isNetworkError: true,
+            }
+          );
         }
         throw err;
       }
@@ -500,10 +528,13 @@ export class ApiClient {
           if (err instanceof DOMException && err.name === 'AbortError') {
             throw err;
           }
-          throw new ApiError('服务端返回非 JSON 响应', {
-            status: resp.status,
-            errorCode: 'INVALID_RESPONSE',
-          });
+          throw new ApiError(
+            isEnUi() ? 'Server returned a non-JSON response' : '服务端返回非 JSON 响应',
+            {
+              status: resp.status,
+              errorCode: 'INVALID_RESPONSE',
+            }
+          );
         }
       },
       opts
@@ -762,7 +793,11 @@ export class ApiClient {
       '/api/v1/uploads',
       { method: 'POST', body: form },
       async (resp) => (await resp.json()) as ArtifactRecord,
-      { isMultipart: true, networkErrorMessage: '上传失败', timeoutMs: 120_000 }
+      {
+        isMultipart: true,
+        networkErrorMessage: isEnUi() ? 'Upload failed' : '上传失败',
+        timeoutMs: 120_000,
+      }
     );
   }
 
@@ -771,7 +806,10 @@ export class ApiClient {
       `/api/v1/artifacts/${encodeURIComponent(artifactId)}/download`,
       { method: 'GET' },
       (resp) => resp.blob(),
-      { networkErrorMessage: '下载失败', timeoutMs: 180_000 }
+      {
+        networkErrorMessage: isEnUi() ? 'Download failed' : '下载失败',
+        timeoutMs: 180_000,
+      }
     );
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

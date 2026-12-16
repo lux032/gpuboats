@@ -4,7 +4,7 @@ description: "Deep dive into GPU.Boats' AES-256-GCM tmpfs Vault, fail-closed orp
 lang: "en"
 slugKey: "security-architecture"
 chapter: "08"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 08. Security Architecture & Threat Model
@@ -51,7 +51,7 @@ The worst failure mode in GPU orchestration is assuming a machine stopped while 
 
 ## 3. Self-Hosted ALTCHA PoW & Log Sanitization
 
-![Sign-in screen with local Web Worker ALTCHA PoW](/screenshots/01-login-altcha.png)
+![Sign-in screen with local Web Worker ALTCHA PoW](/screenshots/en/01-login-altcha.png)
 
 - **Zero external CAPTCHA dependency**: Sign-in and initial admin setup verify a local Web Worker SHA-256 proof-of-work challenge (baseline `35,000` iterations, dynamically escalating after failed logins). Works cleanly in air-gapped and private VPC networks with zero third-party requests.
 - **Atomic replay protection**: Each challenge is HMAC-SHA256 signed with strict expiry and recorded atomically in SQLite upon consumption so replayed solutions are always rejected.

@@ -361,6 +361,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     localStorage.setItem('gpu_boats_locale', locale);
+    document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
   }, [locale]);
 
   const draftStorageKey = useCallback(

@@ -1,10 +1,10 @@
 ---
 title: "07. API & SDK Reference"
-description: "Drop-in zero-dependency Python and TypeScript clients, OpenAI/Cohere endpoint contracts, error codes, and HTTP 503 wake-retry semantics."
+description: "Drop-in zero-dependency Python and TypeScript clients, OpenAI/Cohere endpoint contracts, error codes, webhook verification, and HTTP 503 wake-retry semantics."
 lang: "en"
 slugKey: "api-sdk"
 chapter: "07"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 07. API & SDK Reference
@@ -19,13 +19,13 @@ External clients authenticate with a **Scoped API Key** (`Authorization: Bearer 
 
 | Scope | Allowed Operations |
 | :--- | :--- |
-| `endpoints:invoke` | Invoke Scale-to-Zero `/embeddings`, `/rerank`, and `/chat/completions` endpoints |
+| `endpoints:invoke` | Invoke `/embeddings`, `/rerank`, `/chat/completions`, and manual wake (`POST /api/v1/endpoints/{id}/wake`); **excludes listing** (`GET /api/v1/endpoints` requires `jobs:read`) |
 | `endpoints:manage` | Create, manually wake/sleep, and delete model endpoints |
-| `jobs:read` | Inspect job state, sanitized logs (REST & SSE), and download artifacts |
+| `jobs:read` | Read-only entry point: job status, sanitized logs (REST & SSE), artifact downloads, plus listing accounts, providers, templates, estimator checks, runtimes, and endpoints |
 | `jobs:write` | Submit custom script jobs, cancel jobs, and stop own job runtimes |
-| `templates:run` | Run built-in templates and invoke the VRAM/CU preflight estimator |
+| `templates:run` | Upload staged input files, invoke the VRAM/CU preflight estimator (`POST /api/v1/estimator/check`), and run built-in templates |
 | `webhooks:manage` | Create, list, test, and delete webhook subscriptions |
-| `admin` | Full administrative access (platforms, unfreeze, team users, acknowledge-stopped) |
+| `admin` | Full administrative access (platforms, unfreeze, team users, API keys, acknowledge-stopped) |
 
 ---
 
@@ -94,7 +94,8 @@ Content-Type: application/json
 | `503` | `ENDPOINT_WARMING` | Remote GPU is provisioning or loading weights; sleep per `Retry-After` and retry |
 | `503` | `ENDPOINT_DRAINING` | Endpoint is draining to sleep; retry shortly to trigger a fresh wake |
 | `503` | `ENDPOINT_NOT_READY` | Concurrent state transition; retry after brief backoff |
-| `503` | `ENDPOINT_CAPACITY_EXCEEDED` | Per-account or global warm endpoint limit reached |
+| `503` | `ENDPOINT_CAPACITY_EXCEEDED` / `GLOBAL_ENDPOINT_CAPACITY_EXCEEDED` | Per-account or global warm endpoint limit reached; sleep another endpoint or raise the cap |
+| `503` | `GPU_KILL_SWITCH_ACTIVE` | `GPU_BOATS_GPU_KILL_SWITCH=true` is active; all new GPU allocations and wakes are paused |
 | `422` | `BUDGET_EXCEEDED` / `MONTHLY_BUDGET_EXCEEDED` | Hard daily or 30-day rolling CU budget reached; runtime automatically put to sleep |
 | `502` | `ENDPOINT_INVALID_RESPONSE` | Remote worker returned malformed JSON/schema; 3 consecutive errors trip the circuit breaker |
 | `409` | `ENDPOINT_BUSY` | Concurrent lifecycle lock held during cold start; retry management request |
@@ -126,12 +127,22 @@ with GpuBoatsClient(
         "ep-lfm3-1-7b",
         [{"role": "user", "content": "Summarize GPU.Boats in one sentence."}],
     )
+
+# Built-in HMAC-SHA256 webhook signature verifier (5-minute replay window)
+is_valid = GpuBoatsClient.verify_webhook_signature(
+    secret="whsec_...",
+    timestamp_header=request.headers.get("X-GpuBoats-Timestamp"),
+    signature_header=request.headers.get("X-GpuBoats-Signature"),
+    raw_body=raw_body_bytes,
+)
 ```
 
-**Built-in defensive guarantees**:
-- **Fail-closed 3xx redirect blocking**: Always installs `_NoRedirectHandler` (even stripping `HTTPRedirectHandler` from custom injected `OpenerDirector` instances) so `Authorization: Bearer` tokens never leak across redirects.
-- **Monotonic wall-clock deadlines**: Enforces per-read socket timeouts against a shared deadline, even on slow-trickling HTTP streams.
-- **32 MiB response byte cap**: Checks `Content-Length` and streams incrementally, immediately closing 503 sockets and replaying readable error bodies on re-raise.
+> **NOTE**
+>
+> **Built-in defensive guarantees**:
+> - **Fail-closed 3xx redirect blocking**: Always installs `_NoRedirectHandler` (stripping any `HTTPRedirectHandler` even from custom injected `OpenerDirector` instances) so `Authorization: Bearer` tokens never leak across redirects.
+> - **Monotonic wall-clock deadlines**: Enforces per-read socket timeouts against a shared deadline, even on slow-trickling HTTP streams.
+> - **32 MiB response byte cap**: Checks `Content-Length` and streams incrementally, immediately closing 503 sockets and replaying readable error bodies on re-raise.
 
 ---
 
@@ -156,6 +167,14 @@ const ranked = await client.rerank('ep-jina-reranker', 'epoll tuning', [
 const reply = await client.chat('ep-lfm3-1-7b', [
   { role: 'user', content: 'List three benefits of self-hosted GPU orchestration.' },
 ]);
+
+// Built-in Web Crypto HMAC-SHA256 webhook verifier
+const ok = await GpuBoatsClient.verifyWebhookSignature(
+  process.env.GPU_BOATS_WEBHOOK_SECRET!,
+  req.headers.get('x-gpuboats-timestamp'),
+  req.headers.get('x-gpuboats-signature'),
+  new Uint8Array(await req.arrayBuffer())
+);
 ```
 
 ---

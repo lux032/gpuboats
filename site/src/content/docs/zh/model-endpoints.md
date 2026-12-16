@@ -4,7 +4,7 @@ description: "一句话部署 OpenAI / Cohere 兼容 Chat、Embedding 与 Rerank
 lang: "zh"
 slugKey: "model-endpoints"
 chapter: "04"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 04. Scale-to-Zero 按需模型端点
@@ -21,7 +21,7 @@ Google Colab 与许多按量 GPU 平台都不允许（或不划算）24 小时�
 
 在左侧菜单进入 **「模型端点 → 一句话新建端点」**，页面以自然语言填空形式呈现（支持 35 款精选端点模型，涵盖语义向量 Embedding、搜索精排 Rerank 与对话/翻译 LLM）：
 
-![用一句话配置 Scale-to-Zero 按需模型端点](/screenshots/04-endpoints-wizard.png)
+![用一句话配置 Scale-to-Zero 按需模型端点](/screenshots/zh/04-endpoints-wizard.png)
 
 点击句子中任意高亮词即可调整：
 
@@ -42,7 +42,7 @@ Google Colab 与许多按量 GPU 平台都不允许（或不划算）24 小时�
 
 切换到 **「我的端点」** 并点击任意端点的 **「试跑 & 代码」**，即可在一屏内完成热态调试与代码复制：
 
-![已就绪按需模型端点：原地在线试跑返回 JSON 与 OpenAI Python 接入代码](/screenshots/04-endpoints-active-code.png)
+![已就绪按需模型端点：原地在线试跑返回 JSON 与 OpenAI Python 接入代码](/screenshots/zh/04-endpoints-active-code.png)
 
 - **顶部状态栏**：实时显示端点状态（`热态就绪` / `唤醒中` / `休眠中 (0 CU)`）、卡型、量化精度、自动休眠阈值与当日已用 CU（如 `0.26/5.0 CU`），并支持一键 **「立即休眠 (0 CU)」** 或 **「手动预热」**。
 - **左侧「原地在线试跑」**：输入测试文本或 Prompt，点击 **「发一条测试请求」**，实时查看 `HTTP 200` 标准 JSON 返回结果。

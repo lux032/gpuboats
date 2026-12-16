@@ -4,19 +4,19 @@ description: "Self-hosted, single-writer GPU compute control plane and Scale-to-
 lang: "en"
 slugKey: ""
 chapter: "00"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # GPU.Boats Documentation
 
 Welcome to **GPU.Boats** — a self-hosted GPU compute control plane and Scale-to-Zero model serving platform built for solo developers, small teams, and AI coding agents (Antigravity, Claude Code, Codex, OpenCode).
 
-![GPU.Boats Console in Calm Studio Paper Light Mode](/screenshots/00-hero-light.png)
+![GPU.Boats Console in Calm Studio Paper Light Mode](/screenshots/en/00-hero-light.png)
 
 <details>
 <summary>Preview Calm Midnight Dark Mode console</summary>
 
-![GPU.Boats Console in Calm Midnight Dark Mode](/screenshots/00-hero-dark.png)
+![GPU.Boats Console in Calm Midnight Dark Mode](/screenshots/en/00-hero-dark.png)
 
 </details>
 
@@ -43,12 +43,12 @@ Many developers already pay for Google AI Pro / Ultra (bundled with Colab Comput
 
 | Chapter | Topic | Best For |
 | :---: | :--- | :--- |
-| **01** | [Installation & First-Time Setup](/docs/installation/) | Deploying Docker Compose + Caddy PQC in production or launching Zero-Docker locally with `uv` |
+| **01** | [Installation & First-Time Setup](/docs/installation/) | Deploying Docker Compose + Caddy PQC, full `.env` reference, Zero-Docker `uv` setup, and upgrades |
 | **02** | [Compute Platforms](/docs/compute-platforms/) | Connecting Google Colab, CompShare, AutoDL, Modal, RunPod, Kaggle, and SSH GPU hosts |
 | **03** | [Quick Start & 60+ Models](/docs/quick-start/) | Filtering the 60-model catalog, running VRAM/CU preflight checks, and downloading SHA-256 artifacts |
 | **04** | [Scale-to-Zero Model Endpoints](/docs/model-endpoints/) | Serving on-demand Chat, Embedding, and Rerank endpoints with automatic sleep and budget caps |
-| **05** | [Integrations, FastMCP 4 & CLI](/docs/integrations-mcp/) | Issuing scoped API keys, connecting AI coding agents via MCP, HMAC webhooks, and CLI commands |
-| **06** | [Teams, S3 Storage & Recovery](/docs/team-security/) | Managing 2-tier RBAC members, Cloudflare R2 / S3 storage, `/data` backups, and offline recovery |
+| **05** | [Integrations, FastMCP 4 & CLI](/docs/integrations-mcp/) | Issuing scoped API keys, connecting AI coding agents via MCP, HMAC webhooks, and CLI reference |
+| **06** | [Teams, S3 Storage & Recovery](/docs/team-security/) | Managing 2-tier RBAC members, Cloudflare R2 / S3 storage, `/data` backups, offline recovery, and FAQ |
 | **07** | [API & SDK Reference](/docs/api-sdk/) | Drop-in zero-dependency Python & TypeScript clients, REST contracts, and 503 retry semantics |
 | **08** | [Security Architecture](/docs/security-architecture/) | AES-256-GCM vault, `/dev/shm` tmpfs isolation, ALTCHA PoW, SSRF pinning, and fail-closed cleanup |
 
@@ -56,5 +56,5 @@ Many developers already pay for Google AI Pro / Ultra (bundled with Colab Comput
 
 ## Recommended Starting Paths
 
-- **5-minute local evaluation (zero cost)**: Jump to [01. Installation — Zero-Docker Local Launch](/docs/installation/#option-b-zero-docker-local-launch) and run with `--provider-mode mock` to explore every workflow without spending GPU quota.
+- **5-minute local evaluation (zero cost)**: Jump to [01. Installation — Option B: Zero-Docker Local Launch](/docs/installation/#option-b-zero-docker-local-launch) and run with `--provider-mode mock` to explore every workflow without spending GPU quota.
 - **Production deployment for apps & teams**: Follow [01. Installation (Docker Compose)](/docs/installation/#option-a-docker-compose--caddy-recommended) → [02. Compute Platforms](/docs/compute-platforms/) → [04. Scale-to-Zero Endpoints](/docs/model-endpoints/) → [05. Integrations & MCP](/docs/integrations-mcp/).

@@ -4,56 +4,67 @@ description: "Select from 60 curated open-source models and 14 batch templates, 
 lang: "en"
 slugKey: "quick-start"
 chapter: "03"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 03. Quick Start: Run 60+ Open-Source Models in 3 Steps
 
-The **Quick Start** workspace lets you pick a model, check exact GPU VRAM and CU cost before spending a cent, launch a batch workload without writing Dockerfiles, and automatically release the GPU back to `0 CU` on exit.
+The **Quick Start** workspace lets you pick a model, check exact GPU VRAM and 15-minute CU cost before spending a cent, launch a batch workload without writing Dockerfiles, and automatically release the GPU back to `0 CU` on exit.
 
 ---
 
 ## Step 1: Pick a Model by Workload or GPU Card
 
-The home console displays all **60 curated open-source models** across 7 categories—or toggle to view the **14 underlying declarative templates**.
+The home console displays all **60 curated open-source models** across 7 categories—or toggle **Recipes (14)** to browse the 14 underlying declarative batch templates.
 
-- **Filter by workload**: `LLM & Agents (23)`, `Embedding & Rerank (7)`, `Translation (2)`, `OCR & Vision (6)`, `Image & Design (14)`, `Speech & TTS (5)`, `Music & Video (3)`.
-- **Filter by GPU**: Tap `T4`, `L4`, `G4`, or `A100` to see only models that fit your available hardware.
-- **At-a-glance 15-minute CU cost**: Every row shows its recommended card and reference 15-minute CU rate (e.g. `~0.5 CU/15m` on T4, `~1.2 CU/15m` on L4).
+- **Filter by workload**: `LLM (23)`, `RAG (7)`, `Translate (2)`, `Vision (6)`, `Image (14)`, `Audio (5)`, `Media (3)`.
+- **Filter by GPU**: Tap `T4`, `L4`, `G4`, or `A100` to show only models that fit your available hardware.
+- **At-a-glance 15-minute CU cost**: Every row shows its recommended accelerator and reference 15-minute CU rate (e.g. `~0.5 CU/15m` on T4, `~1.2 CU/15m` on L4).
 
-![Quick Start 60-Model Directory filtered by category and GPU](/screenshots/03-quickstart-models.png)
+![Quick Start 60-Model Directory filtered by L4 GPU](/screenshots/en/03-quickstart-models.png)
 
+> **TIP**
+>
 > Want to test VRAM and CU fit right now without deploying? Use the interactive [60+ Model Directory & VRAM Preflight Calculator](/models/).
 
 ---
 
 ## Step 2: Live VRAM & CU Preflight Guard
 
-Advancing to Step 2 runs the backend **VRAM & CU Estimator** (`POST /api/v1/estimator/fit`) to compute:
+Advancing to Step 2 calls the backend **VRAM & CU Estimator** (`POST /api/v1/estimator/check`) to calculate model weights, KV cache, and runtime activation overhead before provisioning any GPU:
 
-- **Model weights** (`FP32` / `FP16` / `BF16` / `FP8` / `AWQ 4-bit` / `Q4`),
-- **KV cache** for your selected context length,
-- **20% runtime activation & fragmentation buffer** (or exact tiered VRAM+RAM figures for `Strata` / `Magnitude` MoE inference on models like `Qwen4-35B-A3B`),
-- **Deterministic architecture checks**: T4 (`SM75`) automatically blocks `FP8` and `BF16` before provisioning; A100 (`SM80`) blocks native `FP8`.
+![Step 2 VRAM & CU Preflight Check with Budget Guardrails](/screenshots/en/03-vram-cu-preflight.png)
 
-![Step 2 VRAM & CU Preflight Check with Budget Slider](/screenshots/03-vram-cu-preflight.png)
+### Three Guardrails Enforced Before Launch
 
-Set your **Hard CU Budget Cap** (`max_cu_budget`) and upload input files (`prompts.jsonl`, `texts.jsonl`, `docs.pdf`, or audio files) directly in the browser. Staged uploads are integrity-checked with SHA-256 and bounded by `GPU_BOATS_MAX_ARTIFACT_BYTES`.
+1. **Deterministic hardware architecture blocks (UI + backend gate)**: NVIDIA T4 (Turing, SM75) blocks both `FP8` and `BF16`, while A100 (Ampere, SM80) blocks native `FP8`. Invalid combinations are deterministically rejected (`422 UNSUPPORTED_QUANTIZATION`) with recommended alternatives (`L4 / G4 / H100` or `AWQ 4-bit / FP16`).
+2. **Live VRAM headroom bar**: Shows `Estimated GB / Card VRAM GB` (e.g. `8.05 GB / NVIDIA T4 16 GB (50%)`, plus exact tiered VRAM+RAM numbers for `Strata` / `Magnitude` MoE models like `Qwen4-35B-A3B`) as you switch between `T4 16GB`, `L4 24GB`, `G4 96GB`, and `A100 40GB`.
+3. **Mandatory auto-release to `0 CU` + hard budget cap**: Displays reference 15-minute CU spend, account balance, and your hard `max_cu_budget` ceiling. **Auto-Releases to 0 CU** is always enforced by the control-plane scheduler (the green badge is read-only and cannot be turned off).
+
+### Upload Input Files (When Required)
+
+For batch templates such as `embedding-batch` (`input.jsonl`) or `llm-batch-inference` (`prompts.jsonl`), drag or select your file in the **Upload Input File** panel. Staged uploads are integrity-checked with SHA-256, bounded by `GPU_BOATS_MAX_ARTIFACT_BYTES`, and automatically distributed to the remote runtime directory.
+
+Click **Launch Batch Job** (or click **Deploy Scale-to-Zero Endpoint** to publish a persistent on-demand API—see [Chapter 04](/docs/model-endpoints/)).
 
 ---
 
 ## Step 3: Monitor Sanitized Logs & Download Artifacts
 
-Click **Launch Job** to enter the queue. Every job gets an idempotency key so retries never duplicate GPU spend.
+Open **Jobs** from the left navigation to monitor every workspace job with keyword search (`/` shortcut), status/account/template filters, and pagination:
 
-![Jobs Table with Status Filters and Live Runtime Tracking](/screenshots/03-jobs-table.png)
+![Jobs Table with Status Filters and Clean Release Audit](/screenshots/en/03-jobs-table.png)
+
+Each row tracks both execution status (`Queued` / `Running` / `Succeeded` / `Cancelled` / `Failed`) and a dedicated **Cleanup** audit badge:
+- **`Released`**: Remote GPU termination was executed and independently verified absent via `list_sessions`.
+- **`Cleanup Pending` / `Cleanup Unknown`**: If an upstream outage prevented verification, the reconciler retries automatically and freezes the account to stop orphan billing.
+
+### Job Inspector Drawer: Logs, Artifacts & One-Click Reuse
 
 Click any job row to open the **Job Inspector Drawer**:
 
-- **Live SSE logs**: Every line passes through the stateful `LogSanitizer` in memory before hitting disk—Bearer tokens, OAuth refresh tokens, PEM keys, and custom `env_vars` values are automatically masked.
-- **Verified output artifacts**: Download JSONL embeddings, translations, transcripts, generated images, or manifests with SHA-256 verification.
-- **Automatic stop-and-verify**: When the script exits, fails, times out, or is cancelled, GPU.Boats terminates the remote GPU, verifies absence via `list_sessions`, settles actual CU, and returns your quota to `0 CU`.
+![Job Inspector Drawer with Sanitized Logs and SHA-256 Artifacts](/screenshots/en/03-job-inspector-logs.png)
 
-![Job Inspector Drawer with Sanitized Logs and Artifacts](/screenshots/03-job-inspector-logs.png)
-
-Next: [04. Scale-to-Zero On-Demand Model Endpoints →](/docs/model-endpoints/)
+- **Sanitized execution logs**: The console drawer polls incremental log chunks every 2 seconds (`GET /api/v1/jobs/{id}/logs`), and the backend also exposes an SSE stream (`GET /api/v1/jobs/{id}/logs/stream`). Every byte passes through the stateful multi-line `LogSanitizer` in memory *before* hitting disk—masking Bearer tokens, OAuth refresh tokens, PEM private keys, and dynamic `env_vars` values.
+- **SHA-256 verified artifacts**: Download output files (`smoke_result.json`, `embeddings.jsonl`, `manifest.json`, generated images, or transcripts) with size and SHA-256 checksum verification.
+- **Cancel anytime**: Click **Cancel Job** on queued or running jobs to terminate the remote GPU immediately and release quota back to `0 CU`.

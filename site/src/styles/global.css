@@ -411,9 +411,69 @@ a {
   padding: 0.95rem 1.15rem;
   border-radius: 12px;
   border: 1px solid var(--accent-brand-border);
+  border-left: 3px solid var(--accent-brand);
   background-color: var(--accent-brand-soft);
   color: var(--fg-ink);
   font-size: 14.5px;
+}
+
+.docs-prose blockquote[data-callout='tip'] {
+  border-color: rgba(11, 138, 96, 0.24);
+  border-left-color: #0b8a60;
+  background-color: rgba(11, 138, 96, 0.07);
+}
+.dark .docs-prose blockquote[data-callout='tip'] {
+  border-color: rgba(52, 211, 153, 0.24);
+  border-left-color: #34d399;
+  background-color: rgba(16, 185, 129, 0.1);
+}
+
+.docs-prose blockquote[data-callout='warning'] {
+  border-color: rgba(180, 83, 9, 0.24);
+  border-left-color: #d97706;
+  background-color: rgba(245, 158, 11, 0.08);
+}
+.dark .docs-prose blockquote[data-callout='warning'] {
+  border-color: rgba(251, 191, 36, 0.26);
+  border-left-color: #fbbf24;
+  background-color: rgba(245, 158, 11, 0.11);
+}
+
+.docs-prose blockquote[data-callout='caution'] {
+  border-color: rgba(190, 18, 60, 0.24);
+  border-left-color: #e11d48;
+  background-color: rgba(244, 63, 94, 0.08);
+}
+.dark .docs-prose blockquote[data-callout='caution'] {
+  border-color: rgba(251, 113, 133, 0.28);
+  border-left-color: #fb7185;
+  background-color: rgba(244, 63, 94, 0.12);
+}
+
+.docs-prose blockquote[data-callout] > p:first-child > strong:first-child {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent-brand);
+}
+.docs-prose blockquote[data-callout='tip'] > p:first-child > strong:first-child {
+  color: #0b8a60;
+}
+.dark .docs-prose blockquote[data-callout='tip'] > p:first-child > strong:first-child {
+  color: #34d399;
+}
+.docs-prose blockquote[data-callout='warning'] > p:first-child > strong:first-child {
+  color: #b45309;
+}
+.dark .docs-prose blockquote[data-callout='warning'] > p:first-child > strong:first-child {
+  color: #fbbf24;
+}
+.docs-prose blockquote[data-callout='caution'] > p:first-child > strong:first-child {
+  color: #be123c;
+}
+.dark .docs-prose blockquote[data-callout='caution'] > p:first-child > strong:first-child {
+  color: #fb7185;
 }
 
 .docs-prose blockquote > :first-child {

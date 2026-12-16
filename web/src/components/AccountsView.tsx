@@ -1679,7 +1679,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                               data-testid="acc-input-kaggle-key"
                               value={kaggleApiKey}
                               onChange={(e) => setKaggleApiKey(e.target.value)}
-                              placeholder="kaggle.json 中的 key"
+                              placeholder={
+                                locale === 'zh'
+                                  ? 'kaggle.json 中的 key'
+                                  : 'API key from kaggle.json'
+                              }
                               className="h-10 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none"
                             />
                           </label>

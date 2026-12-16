@@ -133,8 +133,14 @@ export const ErrorNotice: React.FC<{
   copyableText?: string;
   onDismiss?: () => void;
   action?: React.ReactNode;
-}> = ({ title, message, copyableText, onDismiss, action }) => {
+  locale?: Locale;
+}> = ({ title, message, copyableText, onDismiss, action, locale }) => {
   const [copied, setCopied] = useState(false);
+  const resolvedLocale: Locale =
+    locale ??
+    (typeof document !== 'undefined' && document.documentElement.lang.startsWith('en')
+      ? 'en'
+      : 'zh');
   return (
     <div
       role="alert"
@@ -159,7 +165,13 @@ export const ErrorNotice: React.FC<{
             }}
           >
             {copied ? <Check className="h-3.5 w-3.5 text-ok" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? '已复制' : '复制'}
+            {resolvedLocale === 'zh'
+              ? copied
+                ? '已复制'
+                : '复制'
+              : copied
+                ? 'Copied'
+                : 'Copy'}
           </Button>
         )}
         {action}

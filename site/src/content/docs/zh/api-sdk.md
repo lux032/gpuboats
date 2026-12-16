@@ -4,7 +4,7 @@ description: "单文件零依赖 Python / TypeScript 客户端用法、Scale-to-
 lang: "zh"
 slugKey: "api-sdk"
 chapter: "07"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 07. API 与 SDK 速查
@@ -19,13 +19,13 @@ GPU.Boats 提供统一的 REST 控制平面 API 以及两份**单文件、零额
 
 | 作用域（Scope） | 适用范围 |
 | :--- | :--- |
-| `endpoints:invoke` | 调用已发布的 Embedding / Rerank / Chat 按需模型端点（业务集成推荐最小权限） |
+| `endpoints:invoke` | 调用已发布的 Embedding / Rerank / Chat 按需模型端点及手动预热（`POST /api/v1/endpoints/{id}/wake`）；**不含端点列表查询**（`GET /api/v1/endpoints` 需 `jobs:read`） |
 | `endpoints:manage` | 创建、手动唤醒/休眠、删除按需模型端点 |
-| `jobs:read` | 查看作业状态、脱敏日志（含 SSE 流式日志）与下载产物 |
+| `jobs:read` | 只读总入口：查看作业状态、脱敏日志（含 SSE 流式日志）、下载产物，以及查询账号、平台能力、模板、体检器、运行实例与端点列表 |
 | `jobs:write` | 提交自定义脚本作业、取消作业、停止本人关联运行时 |
-| `templates:run` | 通过 14 套内置模板提交任务与执行显存体检 |
+| `templates:run` | 上传暂存输入文件、调用显存体检（`POST /api/v1/estimator/check`）并通过 14 套内置模板提交任务 |
 | `webhooks:manage` | 管理 Webhook 订阅与发送测试投递 |
-| `admin` | 全部管理权限（算力平台接入、解冻账号、团队成员管理、确认未知停机） |
+| `admin` | 全部管理权限（算力平台接入、解冻账号、团队成员管理、API Key 与确认未知停机） |
 
 ---
 
@@ -96,7 +96,8 @@ Content-Type: application/json
 | `503` | `ENDPOINT_WARMING` | 远端 GPU 正在拉起或加载模型权重，按 `Retry-After` 退避重试 |
 | `503` | `ENDPOINT_DRAINING` | 端点正在排空休眠，稍后重试可触发新一轮唤醒 |
 | `503` | `ENDPOINT_NOT_READY` | 端点状态并发切换中，短暂退避后重试 |
-| `503` | `ENDPOINT_CAPACITY_EXCEEDED` | 达到每账号或全局活跃端点上限，需等待其他端点休眠或手动休眠 |
+| `503` | `ENDPOINT_CAPACITY_EXCEEDED` / `GLOBAL_ENDPOINT_CAPACITY_EXCEEDED` | 达到每账号或全局活跃端点上限，需等待其他端点休眠或手动休眠 |
+| `503` | `GPU_KILL_SWITCH_ACTIVE` | 已启用全局熔断开关 `GPU_BOATS_GPU_KILL_SWITCH=true`，暂停一切新 GPU 分配与唤醒 |
 | `422` | `BUDGET_EXCEEDED` / `MONTHLY_BUDGET_EXCEEDED` | 触发每日或 30 天滚动 CU 硬上限，系统已自动休眠释放显卡 |
 | `502` | `ENDPOINT_INVALID_RESPONSE` | 远端推理 worker 返回畸形响应；连续 3 次异常将触发健康熔断并排空 GPU |
 | `409` | `ENDPOINT_BUSY` | 端点正处于冷启动锁竞争中，稍后重试管理操作 |
@@ -128,10 +129,19 @@ with GpuBoatsClient(
         "ep-lfm3-1-7b",
         [{"role": "user", "content": "Summarize GPU.Boats in one sentence."}],
     )
+
+# 内置 HMAC-SHA256 Webhook 验签（含 5 分钟防重放窗口）
+is_valid = GpuBoatsClient.verify_webhook_signature(
+    secret="whsec_...",
+    timestamp_header=request.headers.get("X-GpuBoats-Timestamp"),
+    signature_header=request.headers.get("X-GpuBoats-Signature"),
+    raw_body=raw_body_bytes,
+)
 ```
 
-> **内建安全与稳定性保证**
+> **NOTE**
 >
+> **内建安全与稳定性保证**：
 > - **严格禁止 3xx 重定向**：默认挂载 `_NoRedirectHandler`，即使传入自定义 `urllib.request.OpenerDirector`（如企业代理或私有 CA）也会自动剥离重定向处理器，杜绝 `Authorization: Bearer` 泄露。
 > - **单调墙钟截止时间**：逐块读取并动态收紧底层 socket 超时，即使服务端慢速滴灌也不会突破 `max_retry_seconds` 或 `timeout`。
 > - **32 MiB 响应体上限**：支持 `Content-Length` 预检与流式累加双重拦截，并即时关闭 503 响应 socket。
@@ -159,6 +169,14 @@ const ranked = await client.rerank('ep-jina-reranker', 'epoll tuning', [
 const reply = await client.chat('ep-lfm3-1-7b', [
   { role: 'user', content: 'List three benefits of self-hosted GPU orchestration.' },
 ]);
+
+// 内置 Web Crypto HMAC-SHA256 Webhook 验签
+const ok = await GpuBoatsClient.verifyWebhookSignature(
+  process.env.GPU_BOATS_WEBHOOK_SECRET!,
+  req.headers.get('x-gpuboats-timestamp'),
+  req.headers.get('x-gpuboats-signature'),
+  new Uint8Array(await req.arrayBuffer())
+);
 ```
 
 ---

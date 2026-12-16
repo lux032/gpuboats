@@ -4,14 +4,14 @@ description: "统一接入 Google Colab、优云智算、AutoDL、Kaggle、Modal
 lang: "zh"
 slugKey: "compute-platforms"
 chapter: "02"
-updated: "2026-12-15"
+updated: "2026-12-16"
 ---
 
 # 02. 算力平台接入指南
 
 GPU.Boats 支持将国内外云端 GPU 订阅、按量弹性算力与自有 Linux GPU/CPU 节点统一接入同一工作台。所有平台密钥、OAuth Token 与 SSH 私钥均经 **AES-256-GCM** 加密存入本机 Vault，执行时仅在 `/dev/shm` 内存盘临时解封并在调用结束瞬间覆写擦除。
 
-![已接入算力平台总览](/screenshots/02-platforms-overview.png)
+![已接入算力平台总览](/screenshots/zh/02-platforms-overview.png)
 
 ---
 
@@ -19,7 +19,7 @@ GPU.Boats 支持将国内外云端 GPU 订阅、按量弹性算力与自有 Linu
 
 在左侧菜单进入 **「算力平台 → + 接入新平台」**，可根据地域、计费方式与用途按三步向导选择接入：
 
-![接入新算力平台引导页](/screenshots/02-add-platform-wizard.png)
+![接入新算力平台引导页](/screenshots/zh/02-add-platform-wizard.png)
 
 | 平台标识 (`provider`) | 计费与额度 | 支持卡型 | 按需模型端点 | 凭据与安全特性 |
 | :--- | :--- | :--- | :---: | :--- |
