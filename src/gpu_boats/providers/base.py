@@ -18,6 +18,7 @@ class ProviderCapabilities:
     supports_file_transfer: bool = True
     supports_endpoints: bool = False
     supports_persistent_background_process: bool = False
+    supports_high_mem: bool = False
     billing_unit: str = "CU"  # CU | CNY | USD | FREE_QUOTA | SELF_HOSTED
     execution_model: str = "runtime"  # runtime | batch_kernel
     accelerators: tuple[str, ...] = ("CPU", "T4", "L4", "G4", "A100", "H100")
@@ -66,6 +67,15 @@ class PreCreateValidationError(ValueError, RuntimeError):
 class CreateRolledBackError(RuntimeError):
     """Raised when a post-create step failed AND the provider explicitly confirmed remote
     termination + absence (zero remote GPU left; safe to mark runtime stopped, P1-03)."""
+
+
+class ProviderCapacityError(RuntimeError):
+    """Raised ONLY when the provider explicitly denied allocation due to transient GPU
+    capacity/availability and confirmed that no remote runtime was created."""
+
+    def __init__(self, message: str, *, confirmed_no_runtime: bool = True) -> None:
+        super().__init__(message)
+        self.confirmed_no_runtime = confirmed_no_runtime
 
 
 class ComputeProvider(Protocol):

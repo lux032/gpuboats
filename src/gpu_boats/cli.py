@@ -336,6 +336,21 @@ def list_endpoints(
         _handle_response(c.get("/api/v1/endpoints"), as_json)
 
 
+def _parse_fallback_cli(raw: str) -> list[dict[str, Any]]:
+    tiers: list[dict[str, Any]] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if ":" in item:
+            acc, flag = item.split(":", 1)
+            high_mem = flag.strip().lower() in ("hm", "high-mem", "high_mem", "true", "1")
+        else:
+            acc, high_mem = item, False
+        tiers.append({"accelerator": acc.strip().upper(), "high_mem": high_mem})
+    return tiers
+
+
 @endpoints_app.command("create")
 def create_endpoint(
     endpoint_id: str = typer.Option(..., "--id", help="Endpoint URL slug"),
@@ -343,18 +358,31 @@ def create_endpoint(
         None, "--name", help="Display name (defaults to model name + accelerator)"
     ),
     account: str = typer.Option(..., "--account", help="Compute account ID"),
-    model_name: str = typer.Option(..., "--model", help="Hugging Face repo ID (org/model)"),
+    model_name: str = typer.Option(
+        ..., "--model", help="Hugging Face repo ID (org/model) or curated image preset"
+    ),
     model_file: str | None = typer.Option(
         None, "--model-file", help="Optional GGUF filename/path in repository"
     ),
     model_revision: str | None = typer.Option(
         None, "--revision", help="Optional pinned HF branch/tag/commit SHA"
     ),
-    capability: str = typer.Option("llm", "--capability", help="embedding | rerank | llm"),
+    capability: str = typer.Option("llm", "--capability", help="embedding | rerank | llm | image"),
     engine: str = typer.Option(
-        "auto", "--engine", help="auto | vllm | llamacpp | strata | magnitude"
+        "auto", "--engine", help="auto | vllm | llamacpp | strata | magnitude | comfyui"
     ),
-    accelerator: str = typer.Option("T4", "--accelerator", help="Accelerator (e.g. T4, L4)"),
+    accelerator: str = typer.Option("T4", "--accelerator", help="Primary accelerator (e.g. L4)"),
+    fallback: str | None = typer.Option(
+        None,
+        "--fallback",
+        help="Ordered GPU fallback tiers, e.g. 'L4,A100:high-mem,T4'",
+    ),
+    hunt: bool = typer.Option(
+        False, "--hunt/--no-hunt", help="Enable bounded background GPU hunting on capacity miss"
+    ),
+    hunt_max_seconds: int = typer.Option(
+        1800, "--hunt-max-seconds", help="Max hunting duration in seconds (60..14400)"
+    ),
     quantization: str = typer.Option("auto", "--quantization", help="auto|fp16|bf16|awq|gptq|fp8"),
     lifecycle_mode: str = typer.Option(
         "scale_to_zero", "--mode", "--lifecycle-mode", help="scale_to_zero | always_on"
@@ -402,6 +430,13 @@ def create_endpoint(
         payload["model_revision"] = model_revision
     if max_model_len is not None:
         payload["max_model_len"] = max_model_len
+    if fallback is not None:
+        payload["accelerator_fallback"] = _parse_fallback_cli(fallback)
+    if hunt:
+        payload["hunting_config"] = {
+            "enabled": True,
+            "max_duration_seconds": hunt_max_seconds,
+        }
     engine_cfg: dict[str, Any] = {}
     if n_gpu_layers is not None:
         engine_cfg["n_gpu_layers"] = n_gpu_layers
@@ -430,6 +465,9 @@ def update_endpoint(
     engine: str | None = typer.Option(None, "--engine"),
     quantization: str | None = typer.Option(None, "--quantization"),
     accelerator: str | None = typer.Option(None, "--accelerator"),
+    fallback: str | None = typer.Option(None, "--fallback"),
+    hunt: bool | None = typer.Option(None, "--hunt/--no-hunt"),
+    hunt_max_seconds: int | None = typer.Option(None, "--hunt-max-seconds"),
     allow_risky_deploy: bool = typer.Option(False, "--allow-risky-deploy"),
     base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
     api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
@@ -457,6 +495,15 @@ def update_endpoint(
         payload["quantization"] = quantization
     if accelerator is not None:
         payload["accelerator"] = accelerator
+    if fallback is not None:
+        payload["accelerator_fallback"] = _parse_fallback_cli(fallback)
+    if hunt is not None or hunt_max_seconds is not None:
+        h_patch: dict[str, Any] = {}
+        if hunt is not None:
+            h_patch["enabled"] = hunt
+        if hunt_max_seconds is not None:
+            h_patch["max_duration_seconds"] = hunt_max_seconds
+        payload["hunting_config"] = h_patch
     if allow_risky_deploy:
         payload["allow_risky_deploy"] = True
     with _client(base_url, api_key, timeout=60.0) as c:

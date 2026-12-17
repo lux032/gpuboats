@@ -23,6 +23,7 @@ from gpu_boats.providers.base import (
     ExecResult,
     PreCreateValidationError,
     ProviderCapabilities,
+    ProviderCapacityError,
     RemoteSession,
     UsageInfo,
     WhoamiInfo,
@@ -145,6 +146,7 @@ class ColabProvider:
             name="colab",
             supports_endpoints=True,
             supports_persistent_background_process=True,
+            supports_high_mem=True,
             billing_unit="CU",
             execution_model="runtime",
         )
@@ -161,6 +163,7 @@ class ColabProvider:
         concurrent_env: bool = False,
         on_stdout_line: Callable[[str], Awaitable[None]] | None = None,
         log_stdout_to_disk: bool = True,
+        extra_env: dict[str, str] | None = None,
     ) -> ExecResult:
         exe = shutil.which(self.colab_bin) or self.colab_bin
         self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -173,6 +176,8 @@ class ColabProvider:
             else self.vault.isolated_env(account_id)
         )
         async with env_ctx as (_run_dir, env):
+            if extra_env:
+                env = {**env, **extra_env}
             return await run_sanitized_subprocess(
                 [exe, "--auth", "oauth2", *args],
                 sanitizer=sanitizer,
@@ -211,6 +216,8 @@ class ColabProvider:
         *,
         job_id: str,
         cancel_event: asyncio.Event | None = None,
+        high_mem: bool = False,
+        fast_fail: bool = False,
     ) -> str:
         # Pre-create validation/cancellation happens strictly before invoking `colab new`,
         # so zero remote runtime can exist (P1-7); mid-create failure stays fail-closed.
@@ -225,12 +232,28 @@ class ColabProvider:
         args = ["new", "--session", session_name]
         if acc in ("T4", "L4", "G4", "A100", "H100"):
             args.extend(["--gpu", acc])
+            if high_mem:
+                args.append("--high-mem")
         elif acc in ("V5E1", "V6E1"):
+            if high_mem:
+                raise PreCreateValidationError(
+                    f"high_mem is only supported for Colab GPU accelerators, not {acc}"
+                )
             args.extend(["--tpu", acc])
+        elif high_mem:
+            raise PreCreateValidationError(
+                f"high_mem is only supported for Colab GPU accelerators, not {acc}"
+            )
 
+        extra_env = {"COLAB_CLI_ASSIGN_RETRIES": "0"} if fast_fail else None
         try:
             res = await self._run_cli(
-                account_id, args, job_id=job_id, cmd_timeout=180.0, cancel_event=cancel_event
+                account_id,
+                args,
+                job_id=job_id,
+                cmd_timeout=180.0,
+                cancel_event=cancel_event,
+                extra_env=extra_env,
             )
         except (FileNotFoundError, PermissionError, InvalidTag) as exc:
             raise PreCreateValidationError(
@@ -238,7 +261,50 @@ class ColabProvider:
             ) from exc
         if res.cancelled:
             raise ColabProviderError("create_runtime cancelled")
+        if res.timed_out:
+            raise ColabProviderError(f"colab new timed out: {res.stderr}")
         if res.returncode != 0:
+            err_detail = f"{res.stderr}\n{res.stdout}".strip()
+            low = err_detail.lower()
+            is_auth_or_quota = any(
+                tok in low
+                for tok in (
+                    "401",
+                    "403",
+                    "unauthorized",
+                    "forbidden",
+                    "invalid_grant",
+                    "auth_expired",
+                    "oauth",
+                    "insufficient compute units",
+                    "out of compute units",
+                    "quota exhausted",
+                    "0.00 compute units",
+                )
+            )
+            is_capacity_denial = not is_auth_or_quota and any(
+                tok in low
+                for tok in (
+                    "cannot assign",
+                    "could not assign",
+                    "cannot connect to gpu backend",
+                    "no gpu",
+                    "gpu unavailable",
+                    "backend currently available",
+                    "capacity",
+                    "temporarily unavailable",
+                    "too many requests",
+                    "rate limit",
+                    "resource exhausted",
+                    "usage limit",
+                    "currently unavailable",
+                )
+            )
+            if is_capacity_denial:
+                raise ProviderCapacityError(
+                    f"colab new capacity denied ({res.returncode}): {res.stderr}",
+                    confirmed_no_runtime=True,
+                )
             raise ColabProviderError(f"colab new failed ({res.returncode}): {res.stderr}")
 
         endpoint = lookup_endpoint_in_sessions_json(

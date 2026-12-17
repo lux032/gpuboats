@@ -8,16 +8,17 @@ import hmac
 import ipaddress
 import json
 from collections.abc import AsyncGenerator
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
 from gpu_boats.models import (
+    MAX_SAFE_SEED,
     TERMINAL_JOB_STATUSES,
     AccountRecord,
     AdminResetPasswordRequest,
@@ -42,6 +43,8 @@ from gpu_boats.models import (
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointImageGenerationRequest,
+    EndpointImageGenerationResponse,
     EndpointModelsResponse,
     EndpointPreflightRequest,
     EndpointPreflightResponse,
@@ -50,6 +53,8 @@ from gpu_boats.models import (
     ErrorResponse,
     EstimateFitRequest,
     EstimateFitResponse,
+    ImageGenerationRecord,
+    ImageGenMode,
     JobCancelResponse,
     JobRecord,
     ModelEndpointRecord,
@@ -1578,3 +1583,182 @@ async def endpoint_chat_completions(
     except BaseException:
         await _release_stream()
         raise
+
+
+# --- Image Studio & OpenAI-Compatible Image Routes ---
+
+_MAX_IMAGE_EDIT_UPLOAD_BYTES = 16 * 1024 * 1024
+
+
+@router.get("/api/v1/image-presets")
+async def list_image_presets_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+) -> list[dict[str, Any]]:
+    return services.list_curated_image_presets()
+
+
+@router.post(
+    "/api/v1/endpoints/{endpoint_id}/images/generations",
+    response_model=EndpointImageGenerationResponse,
+)
+async def endpoint_image_generations(
+    endpoint_id: str,
+    req: EndpointImageGenerationRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
+) -> EndpointImageGenerationResponse:
+    return await services.invoke_endpoint_image_generation(
+        endpoint_id, req, principal=auth
+    )
+
+
+@router.post(
+    "/api/v1/endpoints/{endpoint_id}/images/edits",
+    response_model=EndpointImageGenerationResponse,
+)
+async def endpoint_image_edits(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke", allow_multipart=True)],
+    image: Annotated[UploadFile, File(...)],
+    prompt: Annotated[str, Form(min_length=1, max_length=8192)],
+    model: Annotated[str | None, Form(max_length=128)] = None,
+    mode: Annotated[ImageGenMode, Form()] = "img2img",
+    negative_prompt: Annotated[str | None, Form(max_length=4096)] = None,
+    n: Annotated[int, Form(ge=1, le=4)] = 1,
+    size: Annotated[str | None, Form(pattern=r"^[0-9]{3,4}x[0-9]{3,4}$")] = None,
+    width: Annotated[int | None, Form(ge=256, le=2048)] = None,
+    height: Annotated[int | None, Form(ge=256, le=2048)] = None,
+    steps: Annotated[int | None, Form(ge=1, le=80)] = None,
+    cfg: Annotated[float | None, Form(ge=0.0, le=20.0)] = None,
+    seed: Annotated[int | None, Form(ge=0, le=MAX_SAFE_SEED)] = None,
+    denoise: Annotated[float, Form(ge=0.1, le=1.0)] = 0.65,
+    response_format: Annotated[Literal["url", "b64_json"], Form()] = "url",
+    wait: Annotated[bool, Form()] = True,
+) -> EndpointImageGenerationResponse:
+    buf = bytearray()
+    while True:
+        chunk = await image.read(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > _MAX_IMAGE_EDIT_UPLOAD_BYTES:
+            raise ServiceError(
+                "IMAGE_TOO_LARGE",
+                f"Uploaded image exceeds maximum size ({_MAX_IMAGE_EDIT_UPLOAD_BYTES} bytes)",
+                status_code=413,
+            )
+    if mode not in ("img2img", "edit"):
+        raise ServiceError(
+            "UNSUPPORTED_IMAGE_MODE",
+            f"Edit endpoint requires mode 'img2img' or 'edit' (got '{mode}')",
+            status_code=422,
+        )
+    return await services.invoke_endpoint_image_edit(
+        endpoint_id,
+        reference_bytes=bytes(buf),
+        prompt=prompt,
+        mode=mode,
+        model=model,
+        negative_prompt=negative_prompt,
+        n=n,
+        size=size,
+        width=width,
+        height=height,
+        steps=steps,
+        cfg=cfg,
+        seed=seed,
+        denoise=denoise,
+        response_format=response_format,
+        wait=wait,
+        principal=auth,
+    )
+
+
+@router.get(
+    "/api/v1/image-studio/generations",
+    response_model=list[ImageGenerationRecord],
+)
+async def list_image_studio_generations_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+    endpoint_id: Annotated[str | None, Query()] = None,
+    preset_id: Annotated[str | None, Query()] = None,
+    mode: Annotated[ImageGenMode | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[ImageGenerationRecord]:
+    return await services.list_image_studio_generations(
+        endpoint_id=endpoint_id,
+        preset_id=preset_id,
+        mode=mode,
+        limit=limit,
+        offset=offset,
+        principal=auth,
+    )
+
+
+@router.get("/api/v1/image-studio/generations/{generation_id}/images/{index}")
+async def download_image_studio_asset_route(
+    generation_id: str,
+    index: int,
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    authorization: Annotated[str | None, Header()] = None,
+    exp: Annotated[int | None, Query()] = None,
+    sig: Annotated[str | None, Query()] = None,
+) -> Response:
+    if exp is not None or sig is not None:
+        if exp is None or not sig:
+            raise ServiceError("FORBIDDEN", "Incomplete signed image URL", status_code=403)
+        raw = await services.get_image_studio_asset_bytes(
+            generation_id, index, signed_exp=exp, signed_sig=sig
+        )
+        cache_headers = {
+            "Cache-Control": "private, max-age=300",
+            "Vary": "Authorization, Cookie",
+            "X-Content-Type-Options": "nosniff",
+        }
+    else:
+        principal: AuthPrincipal | None = None
+        if authorization is not None:
+            if not authorization.lower().startswith("bearer "):
+                raise ServiceError(
+                    "UNAUTHORIZED",
+                    "Unsupported Authorization scheme; expected Bearer API key",
+                    status_code=401,
+                )
+            token = authorization[7:].strip()
+            if not token:
+                raise ServiceError("UNAUTHORIZED", "Missing Bearer API key", status_code=401)
+            principal = await services.authenticate_api_key_principal(
+                token, required_scope="jobs:read"
+            )
+        else:
+            raw_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+            if not raw_cookie:
+                raise ServiceError("UNAUTHORIZED", "Authentication required", status_code=401)
+            principal = await services.authenticate_session(raw_cookie, required_scope="jobs:read")
+        raw = await services.get_image_studio_asset_bytes(
+            generation_id, index, principal=principal
+        )
+        cache_headers = {
+            "Cache-Control": "private, max-age=86400",
+            "Vary": "Authorization, Cookie",
+            "X-Content-Type-Options": "nosniff",
+        }
+    return Response(
+        content=raw,
+        media_type="image/png",
+        headers=cache_headers,
+    )
+
+
+@router.delete("/api/v1/image-studio/generations/{generation_id}", status_code=204)
+async def delete_image_studio_generation_route(
+    generation_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+) -> None:
+    await services.delete_image_studio_generation(generation_id, principal=auth)

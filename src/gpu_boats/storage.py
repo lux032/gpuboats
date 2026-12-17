@@ -16,6 +16,7 @@ from typing import Any, Literal, cast
 import aiosqlite
 
 from gpu_boats.models import (
+    AcceleratorTierSpec,
     AccountRecord,
     AccountStatus,
     ApiKeyRecord,
@@ -27,6 +28,10 @@ from gpu_boats.models import (
     EndpointLifecycleMode,
     EndpointPauseReason,
     EndpointState,
+    HuntingConfig,
+    ImageGenerationAssetRecord,
+    ImageGenerationRecord,
+    ImageGenMode,
     JobRecord,
     JobStatus,
     ModelEndpointRecord,
@@ -221,15 +226,23 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_wh_created
 CREATE TABLE IF NOT EXISTS model_endpoints (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm')),
+    capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm','image')),
     engine TEXT NOT NULL DEFAULT 'auto'
-        CHECK(engine IN ('auto','vllm','llamacpp','strata','magnitude')),
+        CHECK(engine IN ('auto','vllm','llamacpp','strata','magnitude','comfyui')),
     account_id TEXT NOT NULL REFERENCES accounts(id),
     model_name TEXT NOT NULL,
     model_revision TEXT,
     model_file TEXT,
     quantization TEXT NOT NULL DEFAULT 'auto',
     accelerator TEXT NOT NULL DEFAULT 'T4',
+    accelerator_fallback_json TEXT,
+    hunting_config_json TEXT,
+    active_accelerator TEXT,
+    active_high_mem INTEGER NOT NULL DEFAULT 0,
+    hunting_started_at INTEGER,
+    hunting_attempts INTEGER NOT NULL DEFAULT 0,
+    next_hunt_at INTEGER,
+    hunting_status_detail TEXT,
     idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
         CHECK(idle_ttl_seconds BETWEEN 60 AND 7200),
     max_session_seconds INTEGER NOT NULL DEFAULT 3600
@@ -244,7 +257,7 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
     daily_cu_date TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
-        'sleeping','warming','warm','draining','stopping','error'
+        'sleeping','hunting','warming','warm','draining','stopping','error'
     )),
     lease_epoch INTEGER NOT NULL DEFAULT 0,
     provider_runtime_id TEXT,
@@ -263,6 +276,40 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     updated_at INTEGER NOT NULL,
     UNIQUE(account_id, name)
 );
+
+CREATE TABLE IF NOT EXISTS image_generations (
+    id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL,
+    owner_id TEXT,
+    preset_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('txt2img','img2img','edit')),
+    prompt TEXT NOT NULL,
+    negative_prompt TEXT NOT NULL DEFAULT '',
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    steps INTEGER NOT NULL,
+    cfg REAL NOT NULL,
+    denoise REAL NOT NULL DEFAULT 1.0,
+    batch_size INTEGER NOT NULL DEFAULT 1,
+    active_accelerator TEXT,
+    reference_sha256 TEXT,
+    images_json TEXT NOT NULL,
+    timings_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_image_generations_created
+    ON image_generations(created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_image_generations_endpoint
+    ON image_generations(endpoint_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_image_generations_owner_created
+    ON image_generations(owner_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_image_generations_owner_ep_created
+    ON image_generations(owner_id, endpoint_id, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS account_cu_ledger (
     id TEXT PRIMARY KEY,
@@ -411,7 +458,15 @@ _ENDPOINT_SELECT_COLS = (
     "last_invoked_at, last_health_at, health_failures, last_error, "
     "created_at, updated_at, provider_mode, lifecycle_mode, keep_warm_active, "
     "pause_reason, max_model_len, last_keepalive_at, rewake_attempts, next_rewake_at, "
-    "model_file, engine_config_json"
+    "model_file, engine_config_json, "
+    "accelerator_fallback_json, hunting_config_json, active_accelerator, active_high_mem, "
+    "hunting_started_at, hunting_attempts, next_hunt_at, hunting_status_detail"
+)
+
+_SQL_LIST_HUNTING_ENDPOINTS = (
+    "SELECT "  # noqa: S608
+    + _ENDPOINT_SELECT_COLS
+    + " FROM model_endpoints WHERE state = 'hunting' ORDER BY updated_at ASC"
 )
 
 _SQL_LIST_ENDPOINTS = (
@@ -994,6 +1049,184 @@ class Storage:
                 if conn.in_transaction:
                     await conn.execute("ROLLBACK;")
                 await conn.execute("PRAGMA foreign_keys=ON;")
+        # Idempotent image_generations v5b migration: deleted_at tombstone + owner-indexed queries
+        cur_ig = await conn.execute("PRAGMA table_info(image_generations)")
+        ig_cols = {str(row[1]) for row in await cur_ig.fetchall()}
+        await cur_ig.close()
+        if "deleted_at" not in ig_cols:
+            await conn.execute("ALTER TABLE image_generations ADD COLUMN deleted_at INTEGER")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_created "
+            "ON image_generations(owner_id, created_at DESC, id DESC)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_ep_created "
+            "ON image_generations(owner_id, endpoint_id, created_at DESC, id DESC)"
+        )
+        # Idempotent schema upgrade v5: support capability='image', engine='comfyui',
+        # state='hunting', fallback/hunting columns, and image_generations table
+        cur_ep_sql_v5 = await conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='model_endpoints'"
+        )
+        ep_sql_v5_row = await cur_ep_sql_v5.fetchone()
+        await cur_ep_sql_v5.close()
+        ep_sql_v5_str = str(ep_sql_v5_row[0]) if ep_sql_v5_row and ep_sql_v5_row[0] else ""
+        if (
+            "'image'" not in ep_sql_v5_str
+            or "'comfyui'" not in ep_sql_v5_str
+            or "'hunting'" not in ep_sql_v5_str
+            or "accelerator_fallback_json" not in ep_sql_v5_str
+        ):
+            cur_ep_cols_v5 = await conn.execute("PRAGMA table_info(model_endpoints)")
+            ep_cols_v5 = {str(r[1]) for r in await cur_ep_cols_v5.fetchall()}
+            await cur_ep_cols_v5.close()
+            if "accelerator_fallback_json" not in ep_cols_v5:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN accelerator_fallback_json TEXT"
+                )
+            if "hunting_config_json" not in ep_cols_v5:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN hunting_config_json TEXT"
+                )
+            if "active_accelerator" not in ep_cols_v5:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN active_accelerator TEXT"
+                )
+            if "active_high_mem" not in ep_cols_v5:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints "
+                    "ADD COLUMN active_high_mem INTEGER NOT NULL DEFAULT 0"
+                )
+            if "hunting_started_at" not in ep_cols_v5:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN hunting_started_at INTEGER"
+                )
+            if "hunting_attempts" not in ep_cols_v5:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints "
+                    "ADD COLUMN hunting_attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            if "next_hunt_at" not in ep_cols_v5:
+                await conn.execute("ALTER TABLE model_endpoints ADD COLUMN next_hunt_at INTEGER")
+            if "hunting_status_detail" not in ep_cols_v5:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN hunting_status_detail TEXT"
+                )
+            await conn.commit()
+            await conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                await conn.executescript(
+                    """
+                    BEGIN;
+                    CREATE TABLE model_endpoints_v5_migrated (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        capability TEXT NOT NULL
+                            CHECK(capability IN ('embedding','rerank','llm','image')),
+                        engine TEXT NOT NULL DEFAULT 'auto'
+                            CHECK(engine IN (
+                                'auto','vllm','llamacpp','strata','magnitude','comfyui'
+                            )),
+                        account_id TEXT NOT NULL REFERENCES accounts(id),
+                        model_name TEXT NOT NULL,
+                        model_revision TEXT,
+                        model_file TEXT,
+                        quantization TEXT NOT NULL DEFAULT 'auto',
+                        accelerator TEXT NOT NULL DEFAULT 'T4',
+                        accelerator_fallback_json TEXT,
+                        hunting_config_json TEXT,
+                        active_accelerator TEXT,
+                        active_high_mem INTEGER NOT NULL DEFAULT 0,
+                        hunting_started_at INTEGER,
+                        hunting_attempts INTEGER NOT NULL DEFAULT 0,
+                        next_hunt_at INTEGER,
+                        hunting_status_detail TEXT,
+                        idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
+                            CHECK(idle_ttl_seconds BETWEEN 60 AND 7200),
+                        max_session_seconds INTEGER NOT NULL DEFAULT 3600
+                            CHECK(max_session_seconds BETWEEN 300 AND 7200),
+                        max_daily_cu REAL NOT NULL DEFAULT 5.0,
+                        lifecycle_mode TEXT NOT NULL DEFAULT 'scale_to_zero'
+                            CHECK(lifecycle_mode IN ('scale_to_zero','always_on')),
+                        keep_warm_active INTEGER NOT NULL DEFAULT 0,
+                        pause_reason TEXT,
+                        max_model_len INTEGER,
+                        engine_config_json TEXT,
+                        daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
+                        daily_cu_date TEXT NOT NULL DEFAULT '',
+                        state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
+                            'sleeping','hunting','warming','warm','draining','stopping','error'
+                        )),
+                        lease_epoch INTEGER NOT NULL DEFAULT 0,
+                        provider_runtime_id TEXT,
+                        session_name TEXT,
+                        provider_mode TEXT NOT NULL DEFAULT 'live',
+                        worker_port INTEGER NOT NULL DEFAULT 18491,
+                        warmed_at INTEGER,
+                        last_invoked_at INTEGER,
+                        last_health_at INTEGER,
+                        last_keepalive_at INTEGER,
+                        health_failures INTEGER NOT NULL DEFAULT 0,
+                        rewake_attempts INTEGER NOT NULL DEFAULT 0,
+                        next_rewake_at INTEGER,
+                        last_error TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        UNIQUE(account_id, name)
+                    );
+                    INSERT INTO model_endpoints_v5_migrated (
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        model_file, quantization, accelerator, accelerator_fallback_json,
+                        hunting_config_json, active_accelerator, active_high_mem,
+                        hunting_started_at, hunting_attempts, next_hunt_at,
+                        hunting_status_detail, idle_ttl_seconds, max_session_seconds,
+                        max_daily_cu, lifecycle_mode, keep_warm_active, pause_reason,
+                        max_model_len, engine_config_json, daily_estimated_cu, daily_cu_date,
+                        state, lease_epoch, provider_runtime_id, session_name, provider_mode,
+                        worker_port, warmed_at, last_invoked_at, last_health_at,
+                        last_keepalive_at, health_failures, rewake_attempts, next_rewake_at,
+                        last_error, created_at, updated_at
+                    )
+                    SELECT
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        model_file, quantization, accelerator, accelerator_fallback_json,
+                        hunting_config_json, active_accelerator, active_high_mem,
+                        hunting_started_at, hunting_attempts, next_hunt_at,
+                        hunting_status_detail, idle_ttl_seconds, max_session_seconds,
+                        max_daily_cu, lifecycle_mode, keep_warm_active, pause_reason,
+                        max_model_len, engine_config_json, daily_estimated_cu, daily_cu_date,
+                        state, lease_epoch, provider_runtime_id, session_name, provider_mode,
+                        worker_port, warmed_at, last_invoked_at, last_health_at,
+                        last_keepalive_at, health_failures, rewake_attempts, next_rewake_at,
+                        last_error, created_at, updated_at
+                    FROM model_endpoints;
+                    DROP TABLE model_endpoints;
+                    ALTER TABLE model_endpoints_v5_migrated RENAME TO model_endpoints;
+                    COMMIT;
+                    """
+                )
+            except BaseException:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
+                raise
+            finally:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
+                await conn.execute("PRAGMA foreign_keys=ON;")
+        # Idempotent image_generations v5b migration: deleted_at tombstone + owner-indexed queries
+        cur_ig = await conn.execute("PRAGMA table_info(image_generations)")
+        ig_cols = {str(row[1]) for row in await cur_ig.fetchall()}
+        await cur_ig.close()
+        if "deleted_at" not in ig_cols:
+            await conn.execute("ALTER TABLE image_generations ADD COLUMN deleted_at INTEGER")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_created "
+            "ON image_generations(owner_id, created_at DESC, id DESC)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_ep_created "
+            "ON image_generations(owner_id, endpoint_id, created_at DESC, id DESC)"
+        )
         # Backfill job_staged_refs for pre-upgrade active jobs referencing staged_uploads (N-02)
         cur_bf = await conn.execute(
             """
@@ -3534,6 +3767,8 @@ class Storage:
         model_file: str | None = None,
         quantization: str,
         accelerator: str,
+        accelerator_fallback: list[AcceleratorTierSpec] | None = None,
+        hunting_config: HuntingConfig | None = None,
         idle_ttl_seconds: int,
         max_session_seconds: int,
         max_daily_cu: float,
@@ -3549,18 +3784,30 @@ class Storage:
             if engine_config
             else None
         )
+        fallback_json = (
+            json.dumps([t.model_dump() for t in accelerator_fallback], ensure_ascii=False)
+            if accelerator_fallback
+            else None
+        )
+        hunt_json = (
+            json.dumps(hunting_config.model_dump(), ensure_ascii=False)
+            if hunting_config is not None
+            else None
+        )
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO model_endpoints (
                     id, name, capability, engine, account_id, model_name, model_revision,
-                    model_file, quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                    model_file, quantization, accelerator, accelerator_fallback_json,
+                    hunting_config_json, idle_ttl_seconds, max_session_seconds,
                     max_daily_cu, lifecycle_mode, keep_warm_active, max_model_len,
                     engine_config_json, daily_estimated_cu, daily_cu_date, state, lease_epoch,
                     created_at, updated_at
                 )
                 VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?,
+                    'sleeping', 0, ?, ?
                 )
                 """,
                 (
@@ -3574,6 +3821,8 @@ class Storage:
                     model_file,
                     quantization,
                     accelerator,
+                    fallback_json,
+                    hunt_json,
                     idle_ttl_seconds,
                     max_session_seconds,
                     max_daily_cu,
@@ -3592,6 +3841,13 @@ class Storage:
         if rec is None:
             raise RuntimeError("Failed to read back created model endpoint")
         return rec
+
+    async def list_hunting_endpoints(self) -> list[ModelEndpointRecord]:
+        conn = self._require_read_conn()
+        cur = await conn.execute(_SQL_LIST_HUNTING_ENDPOINTS)
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
 
     async def list_endpoints(self) -> list[ModelEndpointRecord]:
         conn = self._require_read_conn()
@@ -3633,6 +3889,10 @@ class Storage:
         set_model_file: bool = False,
         quantization: str | None = None,
         accelerator: str | None = None,
+        accelerator_fallback: list[AcceleratorTierSpec] | None = None,
+        set_accelerator_fallback: bool = False,
+        hunting_config: HuntingConfig | None = None,
+        set_hunting_config: bool = False,
         engine: EndpointEngine | None = None,
         max_model_len: int | None = None,
         set_max_model_len: bool = False,
@@ -3644,6 +3904,16 @@ class Storage:
         cfg_json = (
             json.dumps(engine_config, ensure_ascii=False, sort_keys=True)
             if engine_config
+            else None
+        )
+        fallback_json = (
+            json.dumps([t.model_dump() for t in accelerator_fallback], ensure_ascii=False)
+            if accelerator_fallback
+            else None
+        )
+        hunt_json = (
+            json.dumps(hunting_config.model_dump(), ensure_ascii=False)
+            if hunting_config is not None
             else None
         )
         async with self._write_tx() as conn:
@@ -3674,6 +3944,14 @@ class Storage:
                     END,
                     quantization = COALESCE(?, quantization),
                     accelerator = COALESCE(?, accelerator),
+                    accelerator_fallback_json = CASE
+                        WHEN ? THEN ?
+                        ELSE accelerator_fallback_json
+                    END,
+                    hunting_config_json = CASE
+                        WHEN ? THEN ?
+                        ELSE hunting_config_json
+                    END,
                     engine = COALESCE(?, engine),
                     max_model_len = CASE
                         WHEN ? THEN ?
@@ -3705,6 +3983,10 @@ class Storage:
                     model_file,
                     quantization,
                     accelerator,
+                    1 if set_accelerator_fallback else 0,
+                    fallback_json,
+                    1 if set_hunting_config else 0,
+                    hunt_json,
                     engine,
                     1 if set_max_model_len else 0,
                     max_model_len,
@@ -3847,7 +4129,10 @@ class Storage:
         state: EndpointState,
         provider_runtime_id: str | None = None,
         session_name: str | None = None,
+        active_accelerator: str | None = None,
+        active_high_mem: bool | None = None,
         clear_runtime: bool = False,
+        clear_hunting: bool = False,
         warmed_at: int | None = None,
         last_invoked_at: int | None = None,
         last_health_at: int | None = None,
@@ -3859,6 +4144,7 @@ class Storage:
         expected_epoch: int | None = None,
     ) -> ModelEndpointRecord | None:
         now = now_ms()
+        hm_val = None if active_high_mem is None else (1 if active_high_mem else 0)
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
@@ -3873,6 +4159,19 @@ class Storage:
                         WHEN ? THEN NULL
                         ELSE COALESCE(?, session_name)
                     END,
+                    active_accelerator = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, active_accelerator)
+                    END,
+                    active_high_mem = CASE
+                        WHEN ? THEN 0
+                        WHEN ? IS NULL THEN active_high_mem
+                        ELSE ?
+                    END,
+                    hunting_started_at = CASE WHEN ? THEN NULL ELSE hunting_started_at END,
+                    hunting_attempts = CASE WHEN ? THEN 0 ELSE hunting_attempts END,
+                    next_hunt_at = CASE WHEN ? THEN NULL ELSE next_hunt_at END,
+                    hunting_status_detail = CASE WHEN ? THEN NULL ELSE hunting_status_detail END,
                     warmed_at = CASE
                         WHEN ? THEN NULL
                         ELSE COALESCE(?, warmed_at)
@@ -3904,6 +4203,15 @@ class Storage:
                     1 if clear_runtime else 0,
                     session_name,
                     1 if clear_runtime else 0,
+                    active_accelerator,
+                    1 if clear_runtime else 0,
+                    hm_val,
+                    hm_val,
+                    1 if clear_hunting else 0,
+                    1 if clear_hunting else 0,
+                    1 if clear_hunting else 0,
+                    1 if clear_hunting else 0,
+                    1 if clear_runtime else 0,
                     warmed_at,
                     last_invoked_at,
                     1 if clear_runtime else 0,
@@ -3918,6 +4226,65 @@ class Storage:
                     expected_state,
                     expected_epoch,
                     expected_epoch,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return await self.get_endpoint(endpoint_id)
+
+    async def update_endpoint_hunting_state(
+        self,
+        endpoint_id: str,
+        *,
+        state: EndpointState = "hunting",
+        hunting_started_at: int | None = None,
+        hunting_attempts: int | None = None,
+        next_hunt_at: int | None = None,
+        clear_next_hunt_at: bool = False,
+        hunting_status_detail: str | None = None,
+        last_error: str | None = None,
+        clear_error: bool = False,
+        clear_runtime: bool = False,
+    ) -> ModelEndpointRecord | None:
+        now = now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET state = ?,
+                    provider_runtime_id = CASE WHEN ? THEN NULL ELSE provider_runtime_id END,
+                    session_name = CASE WHEN ? THEN NULL ELSE session_name END,
+                    active_accelerator = CASE WHEN ? THEN NULL ELSE active_accelerator END,
+                    active_high_mem = CASE WHEN ? THEN 0 ELSE active_high_mem END,
+                    hunting_started_at = COALESCE(?, hunting_started_at),
+                    hunting_attempts = COALESCE(?, hunting_attempts),
+                    next_hunt_at = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, next_hunt_at)
+                    END,
+                    hunting_status_detail = COALESCE(?, hunting_status_detail),
+                    last_error = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, last_error)
+                    END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    state,
+                    1 if clear_runtime else 0,
+                    1 if clear_runtime else 0,
+                    1 if clear_runtime else 0,
+                    1 if clear_runtime else 0,
+                    hunting_started_at,
+                    hunting_attempts,
+                    1 if clear_next_hunt_at else 0,
+                    next_hunt_at,
+                    hunting_status_detail,
+                    1 if clear_error else 0,
+                    last_error,
+                    now,
+                    endpoint_id,
                 ),
             )
             await cur.close()
@@ -4522,6 +4889,10 @@ class Storage:
         provider_runtime_id: str | None = None,
         session_name: str | None = None,
         last_error: str | None = None,
+        hunting_started_at: int | None = None,
+        hunting_attempts: int | None = None,
+        next_hunt_at: int | None = None,
+        hunting_status_detail: str | None = None,
         now_ts: int | None = None,
     ) -> ModelEndpointRecord | None:
         """Atomically settle warming reservation + wall-clock CU + state in ONE tx (N-03)."""
@@ -4610,10 +4981,16 @@ class Storage:
                     SET state = ?,
                         provider_runtime_id = NULL,
                         session_name = NULL,
+                        active_accelerator = NULL,
+                        active_high_mem = 0,
                         warmed_at = NULL,
                         last_health_at = ?,
                         daily_estimated_cu = ?,
                         daily_cu_date = ?,
+                        hunting_started_at = COALESCE(?, hunting_started_at),
+                        hunting_attempts = COALESCE(?, hunting_attempts),
+                        next_hunt_at = COALESCE(?, next_hunt_at),
+                        hunting_status_detail = COALESCE(?, hunting_status_detail),
                         last_error = ?,
                         updated_at = ?
                     WHERE id = ? AND lease_epoch = ?
@@ -4623,6 +5000,10 @@ class Storage:
                         ts,
                         new_daily,
                         effective_date,
+                        hunting_started_at,
+                        hunting_attempts,
+                        next_hunt_at,
+                        hunting_status_detail,
                         last_error,
                         ts,
                         endpoint_id,
@@ -4744,6 +5125,7 @@ class Storage:
         max_total: int,
         min_startup_cu: float = 0.0,
         provider_mode: str = "live",
+        allow_from_hunting: bool = False,
     ) -> tuple[str, ModelEndpointRecord | None]:
         """Atomically verify account/global capacity, daily & monthly CU caps, and reserve wake."""
         now = now_ms()
@@ -4756,6 +5138,8 @@ class Storage:
             ep = self._row_to_endpoint(ep_row)
             if ep.state == "warm" and ep.provider_runtime_id:
                 return ("warm", ep)
+            if ep.state == "hunting" and not allow_from_hunting:
+                return ("hunting", ep)
             if ep.state in ("warming", "draining", "stopping", "error") and (
                 ep.provider_runtime_id or ep.session_name
             ):
@@ -4853,6 +5237,109 @@ class Storage:
         refreshed = await self.get_endpoint(endpoint_id)
         return ("reserved", refreshed)
 
+    async def atomic_update_warming_tier_attempt(
+        self,
+        endpoint_id: str,
+        *,
+        lease_epoch: int,
+        session_name: str,
+        tier_min_cu: float,
+        now_ts: int | None = None,
+    ) -> tuple[str, ModelEndpointRecord | None]:
+        """Atomically verify daily & monthly budget for a fallback tier, adjust wake reservation,
+        and persist the tier's session_name BEFORE calling provider.create_runtime."""
+        ts = now_ts if now_ts is not None else now_ms()
+        reserve_key = f"{endpoint_id}:{lease_epoch}"
+        async with self._write_tx() as conn:
+            cur = await conn.execute(_SQL_GET_ENDPOINT_BY_ID, (endpoint_id,))
+            ep_row = await cur.fetchone()
+            await cur.close()
+            if ep_row is None:
+                return ("not_found", None)
+            ep = self._row_to_endpoint(ep_row)
+            if ep.state != "warming" or ep.lease_epoch != lease_epoch:
+                return ("stale_epoch", ep)
+
+            today = time.strftime("%Y-%m-%d", time.gmtime(ts / 1000.0))
+            used_today = ep.daily_estimated_cu if ep.daily_cu_date >= today else 0.0
+            if tier_min_cu > 0.0 and (used_today + tier_min_cu) > ep.max_daily_cu + 1e-9:
+                return ("daily_budget", ep)
+
+            acc_cur = await conn.execute(
+                "SELECT status, max_monthly_cu FROM accounts WHERE id = ?",
+                (ep.account_id,),
+            )
+            acc_row = await acc_cur.fetchone()
+            await acc_cur.close()
+            if acc_row is None or str(acc_row[0]) != AccountStatus.ACTIVE.value:
+                return ("account_not_active", ep)
+
+            cur_res_q = await conn.execute(
+                """
+                SELECT COALESCE(SUM(delta_cu), 0.0) FROM account_cu_ledger
+                WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
+                """,
+                (reserve_key,),
+            )
+            cur_res_row = await cur_res_q.fetchone()
+            await cur_res_q.close()
+            existing_reserve = float(cur_res_row[0]) if cur_res_row is not None else 0.0
+
+            if acc_row[1] is not None and tier_min_cu > 0.0:
+                monthly_cap = float(acc_row[1])
+                since_ms = ts - 30 * 86_400 * 1000
+                monthly_used = await self._sum_account_monthly_cu_in_tx(
+                    conn, ep.account_id, since_ms
+                )
+                projected_monthly = max(0.0, monthly_used - existing_reserve) + tier_min_cu
+                if projected_monthly > monthly_cap + 1e-9:
+                    return ("monthly_budget", ep)
+
+            upd = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET session_name = ?,
+                    updated_at = ?
+                WHERE id = ? AND lease_epoch = ?
+                """,
+                (session_name, ts, endpoint_id, lease_epoch),
+            )
+            await upd.close()
+
+            if tier_min_cu <= 0.0:
+                del_cur = await conn.execute(
+                    """
+                    DELETE FROM account_cu_ledger
+                    WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
+                    """,
+                    (reserve_key,),
+                )
+                await del_cur.close()
+            else:
+                upd_res = await conn.execute(
+                    """
+                    UPDATE account_cu_ledger
+                    SET delta_cu = ?, recorded_at = ?
+                    WHERE source_type = 'endpoint_wake_reserve' AND source_id = ?
+                    """,
+                    (tier_min_cu, ts, reserve_key),
+                )
+                updated_rows = upd_res.rowcount
+                await upd_res.close()
+                if updated_rows == 0:
+                    await self._record_cu_ledger(
+                        conn,
+                        account_id=ep.account_id,
+                        source_type="endpoint_wake_reserve",
+                        source_id=reserve_key,
+                        delta_cu=tier_min_cu,
+                        recorded_at=ts,
+                    )
+            await conn.commit()
+
+        refreshed = await self.get_endpoint(endpoint_id)
+        return ("ok", refreshed)
+
     async def find_endpoints_needing_cleanup(
         self, *, include_warming: bool = False
     ) -> list[ModelEndpointRecord]:
@@ -4887,6 +5374,24 @@ class Storage:
                     parsed_cfg = loaded
             except ValueError:
                 parsed_cfg = {}
+        raw_fb = row[36] if len(row) > 36 and row[36] is not None else None
+        parsed_fb: list[AcceleratorTierSpec] = []
+        if isinstance(raw_fb, str) and raw_fb.strip():
+            try:
+                loaded_fb = json.loads(raw_fb)
+                if isinstance(loaded_fb, list):
+                    parsed_fb = [AcceleratorTierSpec.model_validate(x) for x in loaded_fb]
+            except (ValueError, TypeError):
+                parsed_fb = []
+        raw_hunt = row[37] if len(row) > 37 and row[37] is not None else None
+        parsed_hunt = HuntingConfig()
+        if isinstance(raw_hunt, str) and raw_hunt.strip():
+            try:
+                loaded_h = json.loads(raw_hunt)
+                if isinstance(loaded_h, dict):
+                    parsed_hunt = HuntingConfig.model_validate(loaded_h)
+            except (ValueError, TypeError):
+                parsed_hunt = HuntingConfig()
         return ModelEndpointRecord(
             id=str(row[0]),
             name=str(row[1]),
@@ -4898,6 +5403,20 @@ class Storage:
             model_file=str(row[34]) if len(row) > 34 and row[34] is not None else None,
             quantization=str(row[7]),
             accelerator=str(row[8]),
+            accelerator_fallback=parsed_fb,
+            hunting_config=parsed_hunt,
+            active_accelerator=(
+                str(row[38]) if len(row) > 38 and row[38] is not None else None
+            ),
+            active_high_mem=bool(row[39]) if len(row) > 39 and row[39] is not None else False,
+            hunting_started_at=(
+                int(row[40]) if len(row) > 40 and row[40] is not None else None
+            ),
+            hunting_attempts=int(row[41]) if len(row) > 41 and row[41] is not None else 0,
+            next_hunt_at=int(row[42]) if len(row) > 42 and row[42] is not None else None,
+            hunting_status_detail=(
+                str(row[43]) if len(row) > 43 and row[43] is not None else None
+            ),
             idle_ttl_seconds=int(row[9]),
             max_session_seconds=int(row[10]),
             max_daily_cu=float(row[11]),
@@ -4932,6 +5451,243 @@ class Storage:
             created_at=int(row[24]),
             updated_at=int(row[25]),
         )
+
+    # --- Image Studio Gallery Persistence ---
+
+    @staticmethod
+    def _row_to_image_generation(row: Any) -> ImageGenerationRecord:
+        try:
+            raw_imgs = json.loads(str(row[15]))
+            images = [ImageGenerationAssetRecord.model_validate(item) for item in raw_imgs]
+        except (ValueError, TypeError):
+            images = []
+        try:
+            raw_timings = json.loads(str(row[16]))
+            timings = (
+                {str(k): int(v) for k, v in raw_timings.items()}
+                if isinstance(raw_timings, dict)
+                else {}
+            )
+        except (ValueError, TypeError):
+            timings = {}
+        return ImageGenerationRecord(
+            id=str(row[0]),
+            endpoint_id=str(row[1]),
+            owner_id=str(row[2]) if row[2] is not None else None,
+            preset_id=str(row[3]),
+            mode=cast(ImageGenMode, str(row[4])),
+            prompt=str(row[5]),
+            negative_prompt=str(row[6]),
+            width=int(row[7]),
+            height=int(row[8]),
+            steps=int(row[9]),
+            cfg=float(row[10]),
+            denoise=float(row[11]),
+            batch_size=int(row[12]),
+            active_accelerator=str(row[13]) if row[13] is not None else None,
+            reference_sha256=str(row[14]) if row[14] is not None else None,
+            images=images,
+            timings_ms=timings,
+            created_at=int(row[17]),
+        )
+
+    async def create_image_generation(
+        self, record: ImageGenerationRecord
+    ) -> ImageGenerationRecord:
+        imgs_json = json.dumps([img.model_dump() for img in record.images], ensure_ascii=False)
+        timings_json = json.dumps(record.timings_ms, ensure_ascii=False)
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO image_generations (
+                    id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                    width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                    reference_sha256, images_json, timings_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.endpoint_id,
+                    record.owner_id,
+                    record.preset_id,
+                    record.mode,
+                    record.prompt,
+                    record.negative_prompt,
+                    record.width,
+                    record.height,
+                    record.steps,
+                    record.cfg,
+                    record.denoise,
+                    record.batch_size,
+                    record.active_accelerator,
+                    record.reference_sha256,
+                    imgs_json,
+                    timings_json,
+                    record.created_at,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return record
+
+    async def get_image_generation(self, generation_id: str) -> ImageGenerationRecord | None:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                   width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                   reference_sha256, images_json, timings_json, created_at
+            FROM image_generations
+            WHERE id = ? AND deleted_at IS NULL
+            """,
+            (generation_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_image_generation(row) if row is not None else None
+
+    async def list_image_generations(
+        self,
+        *,
+        endpoint_id: str | None = None,
+        preset_id: str | None = None,
+        mode: ImageGenMode | None = None,
+        owner_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ImageGenerationRecord]:
+        conn = self._require_read_conn()
+        bounded_limit = max(1, min(limit, 200))
+        bounded_offset = max(0, offset)
+        # Use static owner- and endpoint-indexed query variants so SQLite seeks directly
+        # into idx_image_generations_owner_* / idx_image_generations_endpoint with stable tie-break.
+        if owner_id is not None and endpoint_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                       width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                       reference_sha256, images_json, timings_json, created_at
+                FROM image_generations
+                WHERE owner_id = ? AND endpoint_id = ? AND deleted_at IS NULL
+                  AND (? IS NULL OR preset_id = ?)
+                  AND (? IS NULL OR mode = ?)
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (
+                    owner_id,
+                    endpoint_id,
+                    preset_id,
+                    preset_id,
+                    mode,
+                    mode,
+                    bounded_limit,
+                    bounded_offset,
+                ),
+            )
+        elif owner_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                       width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                       reference_sha256, images_json, timings_json, created_at
+                FROM image_generations
+                WHERE owner_id = ? AND deleted_at IS NULL
+                  AND (? IS NULL OR preset_id = ?)
+                  AND (? IS NULL OR mode = ?)
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (owner_id, preset_id, preset_id, mode, mode, bounded_limit, bounded_offset),
+            )
+        elif endpoint_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                       width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                       reference_sha256, images_json, timings_json, created_at
+                FROM image_generations
+                WHERE endpoint_id = ? AND deleted_at IS NULL
+                  AND (? IS NULL OR preset_id = ?)
+                  AND (? IS NULL OR mode = ?)
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (endpoint_id, preset_id, preset_id, mode, mode, bounded_limit, bounded_offset),
+            )
+        else:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                       width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                       reference_sha256, images_json, timings_json, created_at
+                FROM image_generations
+                WHERE deleted_at IS NULL
+                  AND (? IS NULL OR preset_id = ?)
+                  AND (? IS NULL OR mode = ?)
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (preset_id, preset_id, mode, mode, bounded_limit, bounded_offset),
+            )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_image_generation(r) for r in rows]
+
+    async def mark_image_generation_deleted(
+        self, generation_id: str, *, now_ts: int | None = None
+    ) -> ImageGenerationRecord | None:
+        """Mark a generation tombstoned (hidden now while retaining object keys for retry)."""
+        existing = await self.get_image_generation(generation_id)
+        if existing is None:
+            return None
+        ts = now_ts if now_ts is not None else now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                "UPDATE image_generations SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+                (ts, generation_id),
+            )
+            await cur.close()
+            await conn.commit()
+        return existing
+
+    async def hard_delete_image_generation(self, generation_id: str) -> None:
+        """Permanently delete a generation row once all backing objects are confirmed absent."""
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                "DELETE FROM image_generations WHERE id = ?",
+                (generation_id,),
+            )
+            await cur.close()
+            await conn.commit()
+
+    async def list_tombstoned_image_generations(
+        self, *, limit: int = 100
+    ) -> list[ImageGenerationRecord]:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                   width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                   reference_sha256, images_json, timings_json, created_at
+            FROM image_generations
+            WHERE deleted_at IS NOT NULL
+            ORDER BY deleted_at ASC, id ASC
+            LIMIT ?
+            """,
+            (max(1, min(limit, 500)),),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_image_generation(r) for r in rows]
+
+    async def delete_image_generation(self, generation_id: str) -> ImageGenerationRecord | None:
+        existing = await self.get_image_generation(generation_id)
+        if existing is None:
+            return None
+        await self.hard_delete_image_generation(generation_id)
+        return existing
 
     # --- Row Mappers ---
 

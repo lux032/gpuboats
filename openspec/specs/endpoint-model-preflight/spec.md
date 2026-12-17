@@ -34,8 +34,12 @@ Replaces unreliable hardcoded model catalogs with a custom-first Hugging Face mo
 - **THEN** 预检器返回 `status="incompatible"` 及明确可操作的确定性拦截码与说明，绝不仅凭权重文件格式就判定可部署
 
 #### Scenario: Detect capability and repository format mismatches
-- **WHEN** 预检器在 `llm` 端点收到 Diffusers（`model_index.json`）、Whisper/ASR 或纯 Embedding 仓库，或在 `rerank` 端点收到 CausalLM 仓库，或在纯 GGUF 仓库上强制指定 `engine="vllm"`
+- **WHEN** 预检器在 `llm` 端点收到 Diffusers（`model_index.json`）、Whisper/ASR 或纯 Embedding 仓库，或在 `rerank` 端点收到 CausalLM 仓库，或在纯 GGUF 仓库上强制指定 `engine="vllm"`，或在 `image` 端点收到纯 CausalLM/Embedding 仓库
 - **THEN** 预检器返回 `status="incompatible"` 及确定性 `CAPABILITY_MODEL_MISMATCH` 拦截项
+
+#### Scenario: Preflight curated image preset for `capability="image"` across T4, L4, and A100
+- **WHEN** 预检器收到 `capability="image"` 与预置模型（`wai-anima`、`anima-turbo`、`wai-illustrious` 或 `qwen-image-2.1`）及目标显卡（如 `T4`、`L4` 或 `A100`）
+- **THEN** 预检器不再返回“仅限批处理模板”的硬拦截，而是路由至 `engine="comfyui"` 并返回对应显卡的显存占用明细与推荐运行档位（`Qwen-Image-2.1` 在 `T4` 上标记为 `risky` 低显存告警，在 `L4`/`A100` 上标记为兼容）
 
 ### Requirement: Realistic Colab T4 VRAM budget and automatic `max_model_len` sizing
 系统 SHALL 按不同推理后端、模型格式与量化方式综合计算显存预算，禁止仅按参数量乘以固定精度估算；预检结果 SHALL 返回包含实际权重大小、GPU offload 权重占用、KV Cache 占用（结合上下文长度、并发槽位与 KV 精度）、CUDA Runtime 开销、计算缓冲区、预计总显存与可用显存安全余量（Colab T4 为 `15.0 GiB`）的明细，并自动推导安全的 `recommended_max_model_len`。
@@ -96,6 +100,10 @@ Replaces unreliable hardcoded model catalogs with a custom-first Hugging Face mo
 #### Scenario: Route Embedding and Reranker repositories to SentenceTransformers
 - **WHEN** `capability` 为 `"embedding"` 或 `"rerank"`
 - **THEN** 路由模块沿用现有 `SentenceTransformers` 后端，不破坏已有向量与精排模型部署
+
+#### Scenario: Route `capability="image"` endpoints to `comfyui`
+- **WHEN** `engine="auto"` 且 `capability="image"` 指向受支持的开源生图预设或兼容生图仓库
+- **THEN** 路由模块选择 `comfyui` 并返回可读理由，说明该端点将通过远端无头 ComfyUI 引擎提供文生图与图生图服务
 
 ### Requirement: Dynamic T4 16GB quantization recommendation profiles
 面向 NVIDIA T4（`15.0 GiB` 可用显存）的 GGUF 部署，预检模块 SHALL 基于实际量化文件大小、KV 元数据与显存预算动态计算推荐方案，禁止按固定参数量阈值硬编码可部署性。

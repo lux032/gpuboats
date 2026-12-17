@@ -23,6 +23,7 @@ import { AccountsView } from './components/AccountsView';
 import { AuthScreen } from './components/AuthScreen';
 import { BrandMark, BrandWordmark } from './components/BrandMark';
 import { EndpointsView } from './components/EndpointsView';
+import { ImageStudioView } from './components/ImageStudioView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { JobInspectorDrawer } from './components/JobInspectorDrawer';
 import {
@@ -75,6 +76,7 @@ import { useFocusTrap } from './lib/useFocusTrap';
 
 type NavKey =
   | 'quickstart'
+  | 'studio'
   | 'overview'
   | 'endpoints'
   | 'jobs'
@@ -904,6 +906,11 @@ export const App: React.FC = () => {
   const navItems: Array<{ key: NavKey; label: string; count?: number }> = [
     { key: 'quickstart', label: t.nav.quickstart },
     {
+      key: 'studio',
+      label: t.nav.studio,
+      count: enabled ? endpoints.filter((e) => e.capability === 'image').length || undefined : undefined,
+    },
+    {
       key: 'endpoints',
       label: t.nav.endpoints,
       count: enabled ? endpoints.length : undefined,
@@ -1498,6 +1505,20 @@ export const App: React.FC = () => {
                     setEndpointPrefill(pf);
                     setNav('endpoints');
                   }}
+                />
+              )}
+
+              {/* IMAGE STUDIO */}
+              {nav === 'studio' && (
+                <ImageStudioView
+                  client={client}
+                  locale={locale}
+                  canManageEndpoints={canManageEndpoints}
+                  accounts={accounts}
+                  providers={providers}
+                  endpoints={endpoints}
+                  onNotify={notify}
+                  onRefresh={refreshAll}
                 />
               )}
 

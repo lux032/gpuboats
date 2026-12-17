@@ -53,10 +53,18 @@ class _BodyTooLargeError(Exception):
 class _BodySizeLimitMiddleware:
     """Pure-ASGI request body cap preventing unbounded JSON/multipart buffering (Shard 1 P1-2/3)."""
 
-    def __init__(self, app: Any, *, max_json_bytes: int, max_upload_bytes: int) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        max_json_bytes: int,
+        max_upload_bytes: int,
+        max_image_edit_bytes: int = 16 * 1024 * 1024 + 256 * 1024,
+    ) -> None:
         self.app = app
         self.max_json_bytes = max_json_bytes
         self.max_upload_bytes = max_upload_bytes
+        self.max_image_edit_bytes = max_image_edit_bytes
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -66,12 +74,18 @@ class _BodySizeLimitMiddleware:
         if not path.startswith("/api/v1/"):
             await self.app(scope, receive, send)
             return
+        is_image_edit = path.startswith("/api/v1/endpoints/") and path.endswith("/images/edits")
         is_upload = (
             path == "/api/v1/uploads"
             or path.endswith("/artifacts")
             or path.endswith("/checkpoints")
         )
-        limit = self.max_upload_bytes if is_upload else self.max_json_bytes
+        if is_image_edit:
+            limit = self.max_image_edit_bytes
+        elif is_upload:
+            limit = self.max_upload_bytes
+        else:
+            limit = self.max_json_bytes
 
         # Fast-reject via Content-Length before Starlette parses JSON or spools multipart to disk
         for raw_name, raw_val in scope.get("headers") or ():
@@ -141,6 +155,8 @@ _ENDPOINT_CORS_RE_SUFFIXES: tuple[str, ...] = (
     "/chat/completions",
     "/embeddings",
     "/rerank",
+    "/images/generations",
+    "/images/edits",
     "/models",
 )
 
@@ -476,6 +492,7 @@ def create_app(
                 storage,
                 registry,
                 vault=vault,
+                artifact_store=artifact_store,
                 on_state_change=lambda ep: webhooks.dispatch_endpoint_event(
                     ep, "endpoint.state_changed"
                 ),

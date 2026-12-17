@@ -13,6 +13,7 @@ from gpu_boats.providers.base import (
     ExecResult,
     PreCreateValidationError,
     ProviderCapabilities,
+    ProviderCapacityError,
     RemoteSession,
     UsageInfo,
     WhoamiInfo,
@@ -32,6 +33,9 @@ class MockProvider:
         exec_delay: float = 0.02,
         fail_stop: bool = False,
         fail_exec: bool = False,
+        unavailable_accelerators: set[str] | None = None,
+        fail_create_remaining: dict[str, int] | None = None,
+        fail_create_error: str | None = None,
     ) -> None:
         self.log_dir = log_dir
         self.cu_balance = cu_balance
@@ -39,6 +43,14 @@ class MockProvider:
         self.exec_delay = exec_delay
         self.fail_stop = fail_stop
         self.fail_exec = fail_exec
+        self.unavailable_accelerators: set[str] = {
+            a.upper() for a in (unavailable_accelerators or set())
+        }
+        self.fail_create_remaining: dict[str, int] = {
+            k.upper(): int(v) for k, v in (fail_create_remaining or {}).items()
+        }
+        self.fail_create_error = fail_create_error
+        self.create_calls: list[dict[str, Any]] = []
         # account_id -> {endpoint_id: RemoteSession}
         self._sessions: dict[str, dict[str, RemoteSession]] = {}
 
@@ -47,6 +59,7 @@ class MockProvider:
             name="mock",
             supports_endpoints=True,
             supports_persistent_background_process=True,
+            supports_high_mem=True,
             billing_unit="CU",
             execution_model="runtime",
         )
@@ -102,8 +115,24 @@ class MockProvider:
         *,
         job_id: str,
         cancel_event: asyncio.Event | None = None,
+        high_mem: bool = False,
+        fast_fail: bool = False,
     ) -> str:
-        self._write_log(job_id, f"[mock] Creating session '{session_name}' ({accelerator})...")
+        acc = accelerator.upper()
+        self.create_calls.append(
+            {
+                "account_id": account_id,
+                "session_name": session_name,
+                "accelerator": acc,
+                "high_mem": high_mem,
+                "fast_fail": fast_fail,
+            }
+        )
+        self._write_log(
+            job_id,
+            f"[mock] Creating session '{session_name}' ({acc}"
+            f"{' high-mem' if high_mem else ''})...",
+        )
         if cancel_event is not None:
             try:
                 await asyncio.wait_for(cancel_event.wait(), timeout=self.create_delay)
@@ -112,12 +141,26 @@ class MockProvider:
                 pass
         else:
             await asyncio.sleep(self.create_delay)
+        if self.fail_create_error:
+            raise RuntimeError(self.fail_create_error)
+        if acc in self.unavailable_accelerators:
+            raise ProviderCapacityError(
+                f"colab new capacity denied (1): No {acc} GPU backend currently available",
+                confirmed_no_runtime=True,
+            )
+        rem = self.fail_create_remaining.get(acc, 0)
+        if rem > 0:
+            self.fail_create_remaining[acc] = rem - 1
+            raise ProviderCapacityError(
+                f"colab new capacity denied (1): {acc} capacity unavailable (remaining={rem})",
+                confirmed_no_runtime=True,
+            )
         endpoint = f"m-s-mock-{secrets.token_hex(6)}"
         self._sessions.setdefault(account_id, {})[endpoint] = RemoteSession(
             local_name=session_name,
             endpoint_id=endpoint,
-            hardware=accelerator,
-            shape="Standard",
+            hardware=acc,
+            shape="High-RAM" if high_mem else "Standard",
         )
         self._write_log(job_id, f"[mock] Session READY ({endpoint}).")
         return endpoint
@@ -269,6 +312,8 @@ class MockIsolatedProvider:
         *,
         job_id: str,
         cancel_event: asyncio.Event | None = None,
+        high_mem: bool = False,
+        fast_fail: bool = False,
     ) -> str:
         raise self._block("create_runtime")
 

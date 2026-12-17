@@ -43,6 +43,7 @@ export interface ProviderInfo {
   supports_file_transfer: boolean;
   supports_endpoints?: boolean;
   supports_persistent_background_process?: boolean;
+  supports_high_mem?: boolean;
   billing_unit?: string;
   execution_model?: string;
   accelerators: string[];
@@ -202,9 +203,101 @@ export type EndpointPauseReason =
   | 'monthly_budget'
   | 'kill_switch'
   | 'self_heal_exhausted'
-  | 'account_inactive';
+  | 'account_inactive'
+  | 'hunt_timeout';
 
-export type EndpointEngineKind = 'auto' | 'vllm' | 'llamacpp' | 'strata' | 'magnitude';
+export type EndpointCapabilityKind = 'embedding' | 'rerank' | 'llm' | 'image';
+export type EndpointEngineKind = 'auto' | 'vllm' | 'llamacpp' | 'strata' | 'magnitude' | 'comfyui';
+export type ImageGenMode = 'txt2img' | 'img2img' | 'edit';
+
+export interface AcceleratorTierSpec {
+  accelerator: string;
+  high_mem: boolean;
+}
+
+export interface HuntingConfig {
+  enabled: boolean;
+  inter_tier_cooldown_seconds: number;
+  round_backoff_seconds: number[];
+  max_duration_seconds: number;
+}
+
+export interface ImagePresetAssetInfo {
+  repo_id: string;
+  repo_file: string;
+  subdir: string;
+  filename: string;
+  size_gib: number;
+  shared: boolean;
+}
+
+export interface ImagePresetInfo {
+  id: string;
+  display_name: string;
+  family: 'anima' | 'sdxl' | 'qwen_image';
+  primary_repo_id: string;
+  supported_modes: ImageGenMode[];
+  default_width: number;
+  default_height: number;
+  default_steps: number;
+  default_cfg: number;
+  default_sampler: string;
+  default_scheduler: string;
+  default_negative_prompt: string;
+  recommended_sizes: string[];
+  weights_gib: number;
+  min_gpu_tier: string;
+  t4_risky: boolean;
+  description: string;
+  assets: ImagePresetAssetInfo[];
+}
+
+export interface ImageGenerationAssetRecord {
+  index: number;
+  object_key: string;
+  sha256: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+  seed: number;
+  url: string;
+}
+
+export interface ImageGenerationRecord {
+  id: string;
+  endpoint_id: string;
+  owner_id: string | null;
+  preset_id: string;
+  mode: ImageGenMode;
+  prompt: string;
+  negative_prompt: string;
+  width: number;
+  height: number;
+  steps: number;
+  cfg: number;
+  denoise: number;
+  batch_size: number;
+  active_accelerator: string | null;
+  reference_sha256: string | null;
+  images: ImageGenerationAssetRecord[];
+  timings_ms: Record<string, number>;
+  created_at: number;
+}
+
+export interface EndpointImageGenerationResponse {
+  created: number;
+  generation_id: string;
+  endpoint_id: string;
+  preset_id: string;
+  mode: ImageGenMode;
+  seeds: number[];
+  data: Array<{
+    url?: string | null;
+    b64_json?: string | null;
+    seed?: number | null;
+    revised_prompt?: string | null;
+  }>;
+}
 export type KvCacheType = 'f16' | 'q8_0' | 'q4_0';
 export type VerificationStatus = 'verified' | 'theoretical' | 'risky' | 'incompatible';
 export type T4StrategyTier = 'speed' | 'balanced' | 'quality' | 'extreme';
@@ -320,7 +413,7 @@ export interface EndpointPreflightResponse {
 export interface ModelEndpointRecord {
   id: string;
   name: string;
-  capability: 'embedding' | 'rerank' | 'llm';
+  capability: EndpointCapabilityKind;
   engine?: EndpointEngineKind;
   account_id: string;
   model_name: string;
@@ -328,6 +421,14 @@ export interface ModelEndpointRecord {
   model_file?: string | null;
   quantization: string;
   accelerator: string;
+  accelerator_fallback?: AcceleratorTierSpec[];
+  hunting_config?: HuntingConfig;
+  active_accelerator?: string | null;
+  active_high_mem?: boolean;
+  hunting_started_at?: number | null;
+  hunting_attempts?: number;
+  next_hunt_at?: number | null;
+  hunting_status_detail?: string | null;
   lifecycle_mode?: EndpointLifecycleMode;
   keep_warm_active?: boolean;
   pause_reason?: EndpointPauseReason | null;
@@ -338,7 +439,7 @@ export interface ModelEndpointRecord {
   engine_config?: Record<string, unknown>;
   daily_estimated_cu: number;
   daily_cu_date: string;
-  state: 'sleeping' | 'warming' | 'warm' | 'draining' | 'stopping' | 'error';
+  state: 'sleeping' | 'hunting' | 'warming' | 'warm' | 'draining' | 'stopping' | 'error';
   lease_epoch: number;
   provider_runtime_id: string | null;
   session_name: string | null;
@@ -1026,7 +1127,7 @@ export class ApiClient {
     model_name: string;
     model_revision?: string | null;
     model_file?: string | null;
-    capability: 'embedding' | 'rerank' | 'llm';
+    capability: EndpointCapabilityKind;
     accelerator: string;
     quantization?: string;
     engine?: EndpointEngineKind;
@@ -1051,7 +1152,7 @@ export class ApiClient {
   createEndpoint(body: {
     id: string;
     name: string;
-    capability: 'embedding' | 'rerank' | 'llm';
+    capability: EndpointCapabilityKind;
     engine?: EndpointEngineKind;
     account_id: string;
     model_name: string;
@@ -1059,6 +1160,8 @@ export class ApiClient {
     model_file?: string | null;
     quantization: string;
     accelerator: string;
+    accelerator_fallback?: AcceleratorTierSpec[] | null;
+    hunting_config?: Partial<HuntingConfig> | null;
     lifecycle_mode?: EndpointLifecycleMode;
     idle_ttl_seconds: number;
     max_session_seconds: number;
@@ -1087,6 +1190,8 @@ export class ApiClient {
       model_file?: string | null;
       quantization?: string;
       accelerator?: string;
+      accelerator_fallback?: AcceleratorTierSpec[] | null;
+      hunting_config?: Partial<HuntingConfig> | null;
       engine?: EndpointEngineKind;
       max_model_len?: number | null;
       engine_config?: Record<string, unknown> | null;
@@ -1205,5 +1310,85 @@ export class ApiClient {
       },
       { timeoutMs: 240_000 }
     );
+  }
+
+  // --- Image Studio & OpenAI-Compatible Image APIs ---
+
+  listImagePresets(): Promise<ImagePresetInfo[]> {
+    return this.request('/api/v1/image-presets');
+  }
+
+  invokeEndpointImageGeneration(
+    endpointId: string,
+    body: {
+      model?: string;
+      prompt: string;
+      negative_prompt?: string;
+      n?: number;
+      size?: string;
+      width?: number;
+      height?: number;
+      steps?: number;
+      cfg?: number;
+      seed?: number;
+      response_format?: 'url' | 'b64_json';
+      wait?: boolean;
+    }
+  ): Promise<EndpointImageGenerationResponse> {
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/images/generations`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: 600_000 }
+    );
+  }
+
+  async invokeEndpointImageEdit(
+    endpointId: string,
+    form: FormData
+  ): Promise<EndpointImageGenerationResponse> {
+    const resp = await this.rawFetch(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/images/edits`,
+      {
+        method: 'POST',
+        body: form,
+      },
+      { isMultipart: true, timeoutMs: 600_000 }
+    );
+    return (await resp.json()) as EndpointImageGenerationResponse;
+  }
+
+  listImageStudioGenerations(params?: {
+    endpoint_id?: string;
+    preset_id?: string;
+    mode?: ImageGenMode;
+    limit?: number;
+    offset?: number;
+  }): Promise<ImageGenerationRecord[]> {
+    const qs = new URLSearchParams();
+    if (params?.endpoint_id) qs.set('endpoint_id', params.endpoint_id);
+    if (params?.preset_id) qs.set('preset_id', params.preset_id);
+    if (params?.mode) qs.set('mode', params.mode);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/v1/image-studio/generations${suffix}`);
+  }
+
+  async fetchImageStudioAssetBlob(urlPath: string, signal?: AbortSignal): Promise<Blob> {
+    const resp = await this.rawFetch(
+      urlPath,
+      { method: 'GET', signal },
+      { timeoutMs: 60_000 }
+    );
+    return await resp.blob();
+  }
+
+  async deleteImageStudioGeneration(generationId: string): Promise<void> {
+    await this.rawFetch(`/api/v1/image-studio/generations/${encodeURIComponent(generationId)}`, {
+      method: 'DELETE',
+    });
   }
 }

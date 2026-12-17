@@ -13,6 +13,8 @@ export function statusToTone(status: string): Tone {
     case 'released':
       return 'ok';
     case 'running':
+    case 'hunting':
+    case 'warming':
     case 'provisioning':
     case 'uploading':
     case 'downloading':

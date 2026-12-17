@@ -26,6 +26,11 @@ from gpu_boats.estimator import (
     preflight_endpoint_model,
     validate_accelerator_quantization,
 )
+from gpu_boats.image_presets import (
+    ImageMode,
+    list_image_presets,
+    serialize_image_preset,
+)
 from gpu_boats.models import (
     ROLE_SCOPES,
     AccountRecord,
@@ -53,6 +58,8 @@ from gpu_boats.models import (
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointImageGenerationRequest,
+    EndpointImageGenerationResponse,
     EndpointModelItem,
     EndpointModelsResponse,
     EndpointPreflightRequest,
@@ -61,6 +68,8 @@ from gpu_boats.models import (
     EndpointRerankResponse,
     EstimateFitRequest,
     EstimateFitResponse,
+    ImageGenerationRecord,
+    ImageGenMode,
     JobRecord,
     JobStatus,
     ModelEndpointRecord,
@@ -426,6 +435,77 @@ class ControlPlaneServices:
     async def list_endpoints(self) -> list[ModelEndpointRecord]:
         return await self.storage.list_endpoints()
 
+    @staticmethod
+    def _principal_owner_id(principal: AuthPrincipal | None) -> str | None:
+        if principal is None:
+            return None
+        if principal.user is not None:
+            return principal.user.id
+        if principal.kind == "api_key":
+            return f"api_key:{principal.api_key_id or 'bootstrap'}"
+        return f"session:{principal.session_id or 'unknown'}"
+
+    @staticmethod
+    def _validate_endpoint_tiers(
+        *,
+        provider_name: str,
+        caps: Any,
+        capability: str,
+        target_engine: str,
+        target_acc: str,
+        target_quant: str,
+        fallback_tiers: list[Any],
+    ) -> list[str]:
+        """Validate primary + every fallback tier against provider caps, capability, and quant."""
+        from gpu_boats.models import AcceleratorTierSpec
+
+        selectable: list[AcceleratorTierSpec] = (
+            list(fallback_tiers)
+            if fallback_tiers
+            else [AcceleratorTierSpec(accelerator=target_acc, high_mem=False)]
+        )
+        # Always validate primary accelerator as well (even when fallback overrides order)
+        all_checks: list[AcceleratorTierSpec] = [
+            AcceleratorTierSpec(accelerator=target_acc, high_mem=False),
+            *selectable,
+        ]
+        distinct_accs: list[str] = []
+        for tier in all_checks:
+            acc = tier.accelerator.upper()
+            if acc not in caps.accelerators:
+                raise ServiceError(
+                    "UNSUPPORTED_ACCELERATOR",
+                    f"Accelerator '{acc}' is not supported by provider '{provider_name}'",
+                    status_code=422,
+                )
+            if capability == "image" and acc == "CPU":
+                raise ServiceError(
+                    "UNSUPPORTED_ACCELERATOR",
+                    "Image endpoints require a GPU accelerator and cannot use CPU",
+                    status_code=422,
+                )
+            if tier.high_mem and not getattr(caps, "supports_high_mem", False):
+                raise ServiceError(
+                    "UNSUPPORTED_HIGH_MEM",
+                    f"Provider '{provider_name}' does not support high-memory GPU allocation "
+                    f"for tier '{acc}'",
+                    status_code=422,
+                )
+            try:
+                get_cu_rate_per_hour(acc)
+            except ValueError as exc:
+                raise ServiceError("UNSUPPORTED_ACCELERATOR", str(exc), status_code=422) from exc
+            if target_engine not in ("llamacpp", "comfyui") and capability != "image":
+                try:
+                    validate_accelerator_quantization(acc, target_quant)
+                except ValueError as exc:
+                    raise ServiceError(
+                        "UNSUPPORTED_QUANTIZATION", str(exc), status_code=422
+                    ) from exc
+            if acc not in distinct_accs:
+                distinct_accs.append(acc)
+        return distinct_accs
+
     async def create_endpoint(self, req: CreateEndpointRequest) -> ModelEndpointRecord:
         acc = await self.storage.get_account(req.account_id)
         if acc is None:
@@ -441,18 +521,15 @@ class ControlPlaneServices:
                 "(requires persistent background process support)",
                 status_code=400,
             )
-        if req.accelerator not in caps.accelerators:
-            raise ServiceError(
-                "UNSUPPORTED_ACCELERATOR",
-                f"Accelerator '{req.accelerator}' is not supported by provider '{acc.provider}'",
-                status_code=422,
-            )
-        try:
-            get_cu_rate_per_hour(req.accelerator)
-            if req.engine != "llamacpp":
-                validate_accelerator_quantization(req.accelerator, req.quantization)
-        except ValueError as exc:
-            raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
+        distinct_accs = self._validate_endpoint_tiers(
+            provider_name=acc.provider,
+            caps=caps,
+            capability=req.capability,
+            target_engine=req.engine,
+            target_acc=req.accelerator,
+            target_quant=req.quantization,
+            fallback_tiers=req.accelerator_fallback or [],
+        )
 
         from typing import cast
 
@@ -462,7 +539,9 @@ class ControlPlaneServices:
             strip_server_integrity_keys,
         )
 
-        resolved_engine: EndpointEngine = req.engine
+        resolved_engine: EndpointEngine = (
+            "comfyui" if req.capability == "image" and req.engine == "auto" else req.engine
+        )
         resolved_model_file = req.model_file
         resolved_revision = req.model_revision
         resolved_max_model_len = req.max_model_len
@@ -501,8 +580,42 @@ class ControlPlaneServices:
                 "llamacpp",
                 "strata",
                 "magnitude",
+                "comfyui",
             ):
                 resolved_engine = cast(EndpointEngine, pf.resolved_engine)
+            # Validate every additional selectable fallback tier against model compatibility
+            for fb_acc in distinct_accs:
+                if fb_acc == req.accelerator.upper():
+                    continue
+                fb_pf = await preflight_endpoint_model(
+                    EndpointPreflightRequest(
+                        model_name=req.model_name,
+                        model_revision=req.model_revision,
+                        model_file=req.model_file,
+                        capability=req.capability,
+                        accelerator=fb_acc,
+                        quantization=req.quantization,
+                        engine=resolved_engine,
+                        max_model_len=req.max_model_len,
+                        engine_config=req.engine_config,
+                        fetch_hf=True,
+                    ),
+                    transport=hf_transport,
+                )
+                if fb_pf.blockers:
+                    first = fb_pf.blockers[0]
+                    detail = "; ".join(b.message for b in fb_pf.blockers)
+                    raise ServiceError(
+                        first.code, f"Fallback tier '{fb_acc}': {detail}", status_code=422
+                    )
+                if fb_pf.risks and not req.allow_risky_deploy:
+                    detail = "; ".join(r.message for r in fb_pf.risks)
+                    raise ServiceError(
+                        "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                        f"Fallback tier '{fb_acc}': {detail} "
+                        "(Pass allow_risky_deploy=true to opt into trial deployment.)",
+                        status_code=422,
+                    )
             if resolved_engine == "llamacpp":
                 if pf.selected_model_file or pf.recommended_model_file:
                     resolved_model_file = pf.selected_model_file or pf.recommended_model_file
@@ -534,6 +647,8 @@ class ControlPlaneServices:
             model_file=resolved_model_file,
             quantization=req.quantization,
             accelerator=req.accelerator,
+            accelerator_fallback=req.accelerator_fallback,
+            hunting_config=req.hunting_config,
             idle_ttl_seconds=req.idle_ttl_seconds,
             max_session_seconds=req.max_session_seconds,
             max_daily_cu=req.max_daily_cu,
@@ -562,6 +677,8 @@ class ControlPlaneServices:
             "model_file",
             "quantization",
             "accelerator",
+            "accelerator_fallback",
+            "hunting_config",
             "engine",
             "max_model_len",
             "engine_config",
@@ -628,18 +745,20 @@ class ControlPlaneServices:
                 )
             prov = self._resolve_provider(acc.provider)
             caps = prov.capabilities()
-            if target_acc not in caps.accelerators:
-                raise ServiceError(
-                    "UNSUPPORTED_ACCELERATOR",
-                    f"Accelerator '{target_acc}' is not supported by provider '{acc.provider}'",
-                    status_code=422,
-                )
-            try:
-                get_cu_rate_per_hour(target_acc)
-                if target_engine != "llamacpp":
-                    validate_accelerator_quantization(target_acc, target_quant)
-            except ValueError as exc:
-                raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
+            effective_fallback = (
+                req.accelerator_fallback
+                if "accelerator_fallback" in req.model_fields_set
+                else ep.accelerator_fallback
+            ) or []
+            distinct_accs = self._validate_endpoint_tiers(
+                provider_name=acc.provider,
+                caps=caps,
+                capability=ep.capability,
+                target_engine=target_engine,
+                target_acc=target_acc,
+                target_quant=target_quant,
+                fallback_tiers=effective_fallback,
+            )
 
             overrides: dict[str, Any] = {}
             if switching_away_from_llama or model_changed:
@@ -687,9 +806,45 @@ class ControlPlaneServices:
                     "llamacpp",
                     "strata",
                     "magnitude",
+                    "comfyui",
                 ):
                     overrides["engine"] = cast(EndpointEngine, pf.resolved_engine)
                     target_engine = cast(EndpointEngine, pf.resolved_engine)
+                for fb_acc in distinct_accs:
+                    if fb_acc == target_acc.upper():
+                        continue
+                    try:
+                        fb_req = EndpointPreflightRequest(
+                            model_name=target_model,
+                            model_revision=target_rev,
+                            model_file=target_file,
+                            capability=ep.capability,
+                            accelerator=fb_acc,
+                            quantization=cast(EndpointQuantization, target_quant),
+                            engine=target_engine,
+                            max_model_len=target_max_len,
+                            engine_config=target_cfg,
+                            fetch_hf=True,
+                        )
+                    except ValueError as exc:
+                        raise ServiceError("INVALID_REQUEST", str(exc), status_code=422) from exc
+                    fb_pf = await preflight_endpoint_model(fb_req, transport=hf_transport)
+                    if fb_pf.blockers:
+                        first = fb_pf.blockers[0]
+                        detail = "; ".join(b.message for b in fb_pf.blockers)
+                        raise ServiceError(
+                            first.code,
+                            f"Fallback tier '{fb_acc}': {detail}",
+                            status_code=422,
+                        )
+                    if fb_pf.risks and not req.allow_risky_deploy:
+                        detail = "; ".join(r.message for r in fb_pf.risks)
+                        raise ServiceError(
+                            "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                            f"Fallback tier '{fb_acc}': {detail} "
+                            "(Pass allow_risky_deploy=true to opt into trial deployment.)",
+                            status_code=422,
+                        )
                 if target_engine == "llamacpp":
                     canon_file = pf.selected_model_file or pf.recommended_model_file
                     if canon_file:
@@ -850,6 +1005,206 @@ class ControlPlaneServices:
             )
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc
+
+    def list_curated_image_presets(self) -> list[dict[str, Any]]:
+        return [serialize_image_preset(p) for p in list_image_presets()]
+
+    async def invoke_endpoint_image_generation(
+        self,
+        endpoint_id: str,
+        req: EndpointImageGenerationRequest,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> EndpointImageGenerationResponse:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        owner_id = self._principal_owner_id(principal)
+        try:
+            return await self._require_endpoints().invoke_image_generation(
+                endpoint_id, req, owner_id=owner_id
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def invoke_endpoint_image_edit(
+        self,
+        endpoint_id: str,
+        *,
+        reference_bytes: bytes,
+        prompt: str,
+        mode: ImageMode = "img2img",
+        model: str | None = None,
+        negative_prompt: str | None = None,
+        n: int = 1,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
+        denoise: float = 0.65,
+        response_format: str = "url",
+        wait: bool = True,
+        principal: AuthPrincipal | None = None,
+    ) -> EndpointImageGenerationResponse:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        owner_id = self._principal_owner_id(principal)
+        try:
+            return await self._require_endpoints().invoke_image_edit(
+                endpoint_id,
+                reference_bytes=reference_bytes,
+                prompt=prompt,
+                mode=mode,
+                model=model,
+                negative_prompt=negative_prompt,
+                n=n,
+                size=size,
+                width=width,
+                height=height,
+                steps=steps,
+                cfg=cfg,
+                seed=seed,
+                denoise=denoise,
+                response_format=response_format,
+                wait=wait,
+                owner_id=owner_id,
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def list_image_studio_generations(
+        self,
+        *,
+        endpoint_id: str | None = None,
+        preset_id: str | None = None,
+        mode: ImageGenMode | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        principal: AuthPrincipal | None = None,
+    ) -> list[ImageGenerationRecord]:
+        owner_filter: str | None = None
+        if principal is not None and not principal.is_admin:
+            owner_filter = self._principal_owner_id(principal)
+            if owner_filter is None:
+                return []
+        return await self.storage.list_image_generations(
+            endpoint_id=endpoint_id,
+            preset_id=preset_id,
+            mode=mode,
+            owner_id=owner_filter,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def get_image_studio_asset_bytes(
+        self,
+        generation_id: str,
+        index: int,
+        *,
+        principal: AuthPrincipal | None = None,
+        signed_exp: int | None = None,
+        signed_sig: str | None = None,
+    ) -> bytes:
+        gen = await self.storage.get_image_generation(generation_id)
+        if gen is None:
+            raise ServiceError(
+                "NOT_FOUND", f"Image generation '{generation_id}' not found", status_code=404
+            )
+        if signed_exp is not None and signed_sig is not None:
+            if not self._require_endpoints().verify_image_asset_signature(
+                generation_id, index, exp=signed_exp, sig=signed_sig
+            ):
+                raise ServiceError(
+                    "FORBIDDEN", "Invalid or expired signed image URL", status_code=403
+                )
+        else:
+            if principal is None:
+                raise ServiceError("UNAUTHORIZED", "Authentication required", status_code=401)
+            if not principal.is_admin:
+                caller_owner = self._principal_owner_id(principal)
+                if gen.owner_id is None or caller_owner is None or gen.owner_id != caller_owner:
+                    raise ServiceError(
+                        "FORBIDDEN", "Not allowed to access this image", status_code=403
+                    )
+        asset = next((img for img in gen.images if img.index == index), None)
+        if asset is None:
+            raise ServiceError(
+                "NOT_FOUND",
+                f"Image index {index} not found in generation '{generation_id}'",
+                status_code=404,
+            )
+        if self.artifact_store is None:
+            raise ServiceError(
+                "ARTIFACT_STORE_UNAVAILABLE",
+                "Artifact object store is not configured",
+                status_code=503,
+            )
+        try:
+            return await self.artifact_store.get_bytes(
+                asset.object_key, max_bytes=32 * 1024 * 1024
+            )
+        except FileNotFoundError as exc:
+            raise ServiceError(
+                "ARTIFACT_MISSING", "Persisted image object was not found", status_code=404
+            ) from exc
+
+    async def delete_image_studio_generation(
+        self,
+        generation_id: str,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> None:
+        gen = await self.storage.get_image_generation(generation_id)
+        if gen is None:
+            raise ServiceError(
+                "NOT_FOUND", f"Image generation '{generation_id}' not found", status_code=404
+            )
+        if principal is None:
+            raise ServiceError("UNAUTHORIZED", "Authentication required", status_code=401)
+        caller_owner = self._principal_owner_id(principal)
+        is_owner = bool(gen.owner_id and caller_owner and gen.owner_id == caller_owner)
+        if not (is_owner or principal.is_admin):
+            raise ServiceError(
+                "FORBIDDEN", "Not allowed to delete this generation", status_code=403
+            )
+        # Tombstone first so the generation disappears immediately while preserving object keys
+        # for recovery/retry if any object-store deletion fails.
+        tombstoned = await self.storage.mark_image_generation_deleted(generation_id)
+        if tombstoned is None:
+            return
+        if self.artifact_store is None:
+            if tombstoned.images:
+                raise ServiceError(
+                    "ARTIFACT_STORE_UNAVAILABLE",
+                    "Artifact object store is unavailable; deletion queued for cleanup",
+                    status_code=503,
+                    retryable=True,
+                )
+            await self.storage.hard_delete_image_generation(generation_id)
+            return
+
+        delete_errors: list[str] = []
+        for img in tombstoned.images:
+            try:
+                await self.artifact_store.delete(img.object_key)
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                delete_errors.append(f"{img.object_key}: {exc}")
+        if delete_errors:
+            raise ServiceError(
+                "ARTIFACT_DELETE_FAILED",
+                "Failed to delete one or more persisted image objects; "
+                "tombstone retained for automatic retry",
+                status_code=502,
+                retryable=True,
+            )
+        await self.storage.hard_delete_image_generation(generation_id)
 
     def _require_webhooks(self) -> WebhookDispatcher:
         if self.webhooks is None:

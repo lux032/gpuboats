@@ -501,7 +501,10 @@ class AutoDLProvider:
         *,
         job_id: str,
         cancel_event: asyncio.Event | None = None,
+        high_mem: bool = False,
+        fast_fail: bool = False,
     ) -> str:
+        del high_mem, fast_fail
         if cancel_event is not None and cancel_event.is_set():
             raise PreCreateValidationError("Cancelled before AutoDL instance creation")
         gpu_names = AUTODL_GPU_NAMES.get(accelerator.upper())

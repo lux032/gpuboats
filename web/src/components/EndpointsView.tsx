@@ -20,9 +20,11 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  type AcceleratorTierSpec,
   ApiError,
   type AccountRecord,
   type ApiClient,
+  type EndpointCapabilityKind,
   type EndpointEngineKind,
   type EndpointLifecycleMode,
   type EndpointPreflightResponse,
@@ -55,7 +57,7 @@ import {
 } from './ui/Pagination';
 import { Badge, Button, Card, EmptyState, ErrorNotice } from './ui/primitives';
 
-type CapabilityKind = 'embedding' | 'rerank' | 'llm';
+type CapabilityKind = EndpointCapabilityKind;
 type EngineKind = EndpointEngineKind;
 type PopoverKind = 'protocol' | 'mode' | 'idle' | 'cu' | null;
 type CodeLang = 'plugin' | 'python' | 'curl' | 'ts';
@@ -255,6 +257,14 @@ const PROTOCOL_OPTIONS: ReadonlyArray<{
     hintZh: 'OpenAI /chat/completions 兼容 · 问答、翻译与工具调用',
     hintEn: 'OpenAI /chat/completions compatible · chat, translate, tools',
   },
+  {
+    id: 'image',
+    zh: '开源生图画室 API',
+    en: 'Image Studio API',
+    pathSuffix: 'images/generations',
+    hintZh: 'OpenAI /images/generations & /edits 兼容 · 无头 ComfyUI 一卡多模型热切',
+    hintEn: 'OpenAI /images/generations & /edits · headless ComfyUI multi-model slot',
+  },
 ];
 
 const IDLE_TTL_OPTIONS: ReadonlyArray<{
@@ -309,6 +319,7 @@ function makeUniqueSlug(baseSlug: string, existing: ModelEndpointRecord[]): stri
 function protocolPath(cap: CapabilityKind): string {
   if (cap === 'embedding') return 'embeddings';
   if (cap === 'rerank') return 'rerank';
+  if (cap === 'image') return 'images/generations';
   return 'chat/completions';
 }
 
@@ -353,7 +364,9 @@ function formatShortFileName(path: string | null | undefined): string {
 
 function endpointTone(state: string) {
   if (state === 'warm') return 'ok' as const;
-  if (state === 'warming' || state === 'draining' || state === 'stopping') return 'warn' as const;
+  if (state === 'hunting' || state === 'warming' || state === 'draining' || state === 'stopping') {
+    return 'warn' as const;
+  }
   if (state === 'error') return 'danger' as const;
   return 'neutral' as const;
 }
@@ -591,6 +604,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [modelName, setModelName] = useState('tencent/Hy-MT3-1.8B');
   const [quantization, setQuantization] = useState('fp16');
   const [accelerator, setAccelerator] = useState('T4');
+  const [fallbackTiers, setFallbackTiers] = useState<AcceleratorTierSpec[]>([]);
+  const [huntEnabled, setHuntEnabled] = useState(false);
+  const [huntMaxSeconds, setHuntMaxSeconds] = useState(1800);
   const [lifecycleMode, setLifecycleMode] = useState<EndpointLifecycleMode>('scale_to_zero');
   const [idleTtl, setIdleTtl] = useState(300);
   const [maxDailyCu, setMaxDailyCu] = useState(4.0);
@@ -627,6 +643,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [editModelRevision, setEditModelRevision] = useState('');
   const [editQuantization, setEditQuantization] = useState('auto');
   const [editAccelerator, setEditAccelerator] = useState('T4');
+  const [editFallbackTiers, setEditFallbackTiers] = useState<AcceleratorTierSpec[]>([]);
+  const [editHuntEnabled, setEditHuntEnabled] = useState(false);
+  const [editHuntMaxSeconds, setEditHuntMaxSeconds] = useState(1800);
   const [editMaxModelLen, setEditMaxModelLen] = useState('');
   const [editNGpuLayers, setEditNGpuLayers] = useState(-1);
   const [editParallelSlots, setEditParallelSlots] = useState(2);
@@ -1088,6 +1107,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setEditModelRevision(ep.model_revision ?? '');
     setEditQuantization(ep.quantization);
     setEditAccelerator(ep.accelerator);
+    setEditFallbackTiers(ep.accelerator_fallback ? [...ep.accelerator_fallback] : []);
+    setEditHuntEnabled(Boolean(ep.hunting_config?.enabled));
+    setEditHuntMaxSeconds(ep.hunting_config?.max_duration_seconds ?? 1800);
     setEditMaxModelLen(ep.max_model_len ? String(ep.max_model_len) : '');
     const cfg = (ep.engine_config ?? {}) as LlamaCppEngineConfig;
     setEditNGpuLayers(typeof cfg.n_gpu_layers === 'number' ? cfg.n_gpu_layers : -1);
@@ -1151,6 +1173,15 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         if (editAccelerator !== editingEp.accelerator) {
           payload.accelerator = editAccelerator;
         }
+        payload.accelerator_fallback = editFallbackTiers;
+        payload.hunting_config = {
+          enabled: editHuntEnabled,
+          inter_tier_cooldown_seconds:
+            editingEp.hunting_config?.inter_tier_cooldown_seconds ?? 5,
+          round_backoff_seconds:
+            editingEp.hunting_config?.round_backoff_seconds ?? [60, 120, 180],
+          max_duration_seconds: editHuntMaxSeconds,
+        };
         const parsedLen = editMaxModelLen.trim() ? Number(editMaxModelLen.trim()) : null;
         if (parsedLen !== (editingEp.max_model_len ?? null)) {
           payload.max_model_len =
@@ -1280,8 +1311,17 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         model_name: modelName.trim(),
         model_file: isLlamaCpp ? resolvedFile : null,
         model_revision: resolvedRevision,
-        quantization: isLlamaCpp ? 'auto' : quantization,
+        quantization: isLlamaCpp || capability === 'image' ? 'auto' : quantization,
         accelerator,
+        accelerator_fallback: fallbackTiers.length > 0 ? fallbackTiers : null,
+        hunting_config: huntEnabled
+          ? {
+              enabled: true,
+              inter_tier_cooldown_seconds: 5,
+              round_backoff_seconds: [60, 120, 180],
+              max_duration_seconds: huntMaxSeconds,
+            }
+          : null,
         lifecycle_mode: lifecycleMode,
         idle_ttl_seconds: idleTtl,
         max_session_seconds: 3600,
@@ -1430,7 +1470,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
   // Modal catalog filtering & pagination
   const presetCapCounts = useMemo(() => {
-    const counts = { all: ALL_ENDPOINT_PRESETS.length, embedding: 0, rerank: 0, llm: 0 };
+    const counts = { all: ALL_ENDPOINT_PRESETS.length, embedding: 0, rerank: 0, llm: 0, image: 0 };
     for (const p of ALL_ENDPOINT_PRESETS) {
       counts[p.capability] += 1;
     }
@@ -2976,6 +3016,124 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       )}
                     </div>
 
+                    {/* Single-Account GPU Preemption Fallback Ladder & Hunting Config */}
+                    <div className="rounded-xl border border-hairline bg-surface/80 p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-ink">
+                          {locale === 'zh'
+                            ? '多档显卡回退抢占 & 后台蹲卡（单账号）'
+                            : 'Multi-Tier GPU Fallback & Background Hunting'}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAccelerator('L4');
+                              setFallbackTiers([
+                                { accelerator: 'L4', high_mem: false },
+                                { accelerator: 'A100', high_mem: true },
+                                { accelerator: 'T4', high_mem: false },
+                              ]);
+                              setHuntEnabled(true);
+                            }}
+                            className="rounded-lg border border-brand-border bg-brand-soft/60 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand-soft cursor-pointer"
+                          >
+                            {locale === 'zh'
+                              ? '一键套用 L4 → A100(HM) → T4'
+                              : 'Apply L4 → A100(HM) → T4'}
+                          </button>
+                          <label className="inline-flex items-center gap-1.5 text-xs text-secondary cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={huntEnabled}
+                              onChange={(e) => setHuntEnabled(e.target.checked)}
+                              className="rounded border-hairline accent-brand"
+                            />
+                            {locale === 'zh' ? '缺卡自动后台蹲卡' : 'Enable Hunting'}
+                          </label>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {fallbackTiers.map((tier, idx) => (
+                          <span
+                            key={`${tier.accelerator}-${idx}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2 py-1 font-mono text-xs text-ink"
+                          >
+                            <span>
+                              #{idx + 1} {tier.accelerator}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFallbackTiers((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, high_mem: !item.high_mem } : item
+                                  )
+                                )
+                              }
+                              className={`rounded px-1 text-[10px] cursor-pointer ${
+                                tier.high_mem
+                                  ? 'bg-brand text-white'
+                                  : 'bg-subtle text-muted hover:text-ink'
+                              }`}
+                            >
+                              HM
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFallbackTiers((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="text-muted hover:text-danger cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                        {(['L4', 'A100', 'T4', 'G4'] as const).map((gpu) => (
+                          <button
+                            key={gpu}
+                            type="button"
+                            onClick={() =>
+                              setFallbackTiers((prev) =>
+                                prev.length >= 6
+                                  ? prev
+                                  : [...prev, { accelerator: gpu, high_mem: gpu === 'A100' }]
+                              )
+                            }
+                            className="rounded-lg border border-dashed border-hairline px-2 py-1 font-mono text-[11px] text-muted hover:border-brand hover:text-brand cursor-pointer"
+                          >
+                            + {gpu}
+                          </button>
+                        ))}
+                      </div>
+                      {huntEnabled && (
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
+                          <label className="inline-flex items-center gap-1.5">
+                            <span>
+                              {locale === 'zh' ? '最长蹲卡（秒）' : 'Max Hunt (s)'}
+                            </span>
+                            <input
+                              type="number"
+                              min={60}
+                              max={14400}
+                              step={60}
+                              value={huntMaxSeconds}
+                              onChange={(e) =>
+                                setHuntMaxSeconds(Math.max(60, Number(e.target.value) || 1800))
+                              }
+                              className="h-7 w-24 rounded-lg border border-hairline bg-canvas px-2 font-mono text-xs text-ink"
+                            />
+                          </label>
+                          <span>
+                            {locale === 'zh'
+                              ? '防风控间隔：切档 5s · 轮次退避 60s/120s/180s · 蹲卡期间 0 CU'
+                              : 'Anti-abuse: 5s tier cooldown · 60/120/180s backoff · 0 CU while hunting'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
                     {/* Engine-specific llama.cpp GGUF parameters (never leaks vLLM quant here) */}
                     {isLlamaCpp ? (
                       <div
@@ -3780,7 +3938,10 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               {ep.model_file ? ` / ${formatShortFileName(ep.model_file)}` : ''}
                             </span>
                             <span>
-                              {ep.accelerator} ·{' '}
+                              {ep.active_accelerator && ep.active_accelerator !== ep.accelerator
+                                ? `${ep.accelerator} → ${ep.active_accelerator}${ep.active_high_mem ? '(HM)' : ''}`
+                                : `${ep.active_accelerator || ep.accelerator}${ep.active_high_mem ? '(HM)' : ''}`}{' '}
+                              ·{' '}
                               {ep.engine === 'llamacpp'
                                 ? `llamacpp${
                                     ep.engine_config &&
@@ -3789,7 +3950,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                                       ? ` · kv:${(ep.engine_config as LlamaCppEngineConfig).kv_cache_type}`
                                       : ''
                                   }`
-                                : ep.quantization}
+                                : ep.engine === 'comfyui'
+                                  ? 'comfyui'
+                                  : ep.quantization}
                               {ep.max_model_len ? ` · ctx ${ep.max_model_len}` : ''}
                             </span>
                             <span>
@@ -3815,6 +3978,14 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               </span>
                             </span>
                           </div>
+                          {ep.state === 'hunting' && ep.hunting_status_detail && (
+                            <div className="flex items-center gap-1.5 text-xs text-warn font-mono">
+                              <span className="truncate">
+                                {ep.hunting_status_detail}
+                                {ep.hunting_attempts ? ` (#${ep.hunting_attempts})` : ''}
+                              </span>
+                            </div>
+                          )}
                           {ep.last_error && (
                             <div
                               data-testid={`ep-last-error-${ep.id}`}
@@ -3849,7 +4020,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           </Button>
                         )}
 
-                        {ep.state !== 'warm' && ep.state !== 'draining' ? (
+                        {ep.state !== 'warm' &&
+                        ep.state !== 'draining' &&
+                        ep.state !== 'hunting' ? (
                           <Button
                             variant="secondary"
                             size="sm"
@@ -3866,22 +4039,28 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                             onClick={() => void handleWake(ep)}
                           >
                             <Play className="h-3.5 w-3.5 text-brand" />
-                            {ep.lifecycle_mode === 'always_on'
+                            {ep.hunting_config?.enabled
                               ? locale === 'zh'
-                                ? '启动 / 恢复'
-                                : 'Resume'
-                              : locale === 'zh'
-                                ? '预热'
-                                : 'Wake'}
+                                ? '抢卡启动'
+                                : 'Hunt GPU'
+                              : ep.lifecycle_mode === 'always_on'
+                                ? locale === 'zh'
+                                  ? '启动 / 恢复'
+                                  : 'Resume'
+                                : locale === 'zh'
+                                  ? '预热'
+                                  : 'Wake'}
                           </Button>
                         ) : (
                           <Button
                             variant="secondary"
                             size="sm"
                             data-testid={
-                              ep.lifecycle_mode === 'always_on'
-                                ? `ep-pause-btn-${ep.id}`
-                                : `ep-sleep-btn-${ep.id}`
+                              ep.state === 'hunting'
+                                ? `ep-cancel-hunt-btn-${ep.id}`
+                                : ep.lifecycle_mode === 'always_on'
+                                  ? `ep-pause-btn-${ep.id}`
+                                  : `ep-sleep-btn-${ep.id}`
                             }
                             disabled={
                               isEndpointBusy(ep.id) || !hasAdminScope || ep.state === 'draining'
@@ -3889,17 +4068,21 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                             onClick={() => void handleSleep(ep)}
                           >
                             <MoonStars className="h-3.5 w-3.5" />
-                            {ep.state === 'draining'
+                            {ep.state === 'hunting'
                               ? locale === 'zh'
-                                ? '排空中…'
-                                : 'Draining…'
-                              : ep.lifecycle_mode === 'always_on'
+                                ? '取消蹲卡'
+                                : 'Cancel Hunt'
+                              : ep.state === 'draining'
                                 ? locale === 'zh'
-                                  ? '暂停常驻'
-                                  : 'Pause'
-                                : locale === 'zh'
-                                  ? '休眠释放'
-                                  : 'Sleep'}
+                                  ? '排空中…'
+                                  : 'Draining…'
+                                : ep.lifecycle_mode === 'always_on'
+                                  ? locale === 'zh'
+                                    ? '暂停常驻'
+                                    : 'Pause'
+                                  : locale === 'zh'
+                                    ? '休眠释放'
+                                    : 'Sleep'}
                           </Button>
                         )}
 
@@ -4451,6 +4634,62 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                         className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
                       />
                     </label>
+                  </div>
+
+                  {/* Edit modal fallback ladder & hunting config */}
+                  <div className="rounded-xl border border-hairline bg-canvas p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-secondary">
+                        {locale === 'zh' ? '显卡回退链 & 蹲卡' : 'Fallback Ladder & Hunting'}
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 text-xs text-secondary">
+                        <input
+                          type="checkbox"
+                          disabled={editingEp.state !== 'sleeping'}
+                          checked={editHuntEnabled}
+                          onChange={(e) => setEditHuntEnabled(e.target.checked)}
+                          className="rounded border-hairline accent-brand"
+                        />
+                        {locale === 'zh' ? '启用蹲卡' : 'Hunt GPU'}
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {editFallbackTiers.map((tier, idx) => (
+                        <span
+                          key={`${tier.accelerator}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface px-1.5 py-0.5 font-mono text-[11px]"
+                        >
+                          {tier.accelerator}
+                          {tier.high_mem ? '(HM)' : ''}
+                          {editingEp.state === 'sleeping' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditFallbackTiers((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="text-muted hover:text-danger cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                      {editingEp.state === 'sleeping' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditFallbackTiers([
+                              { accelerator: 'L4', high_mem: false },
+                              { accelerator: 'A100', high_mem: true },
+                              { accelerator: 'T4', high_mem: false },
+                            ])
+                          }
+                          className="rounded-md border border-dashed border-brand-border px-1.5 py-0.5 text-[11px] text-brand cursor-pointer"
+                        >
+                          L4→A100(HM)→T4
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {(editEngine === 'llamacpp' || editModelFile.toLowerCase().endsWith('.gguf')) && (

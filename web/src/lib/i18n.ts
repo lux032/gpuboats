@@ -59,6 +59,7 @@ const RUNTIME_STATE_LABELS: Record<string, { zh: string; en: string }> = {
 
 const ENDPOINT_STATE_LABELS: Record<string, { zh: string; en: string }> = {
   sleeping: { zh: '休眠中 (0 CU)', en: 'Sleeping (0 CU)' },
+  hunting: { zh: '抢卡蹲守中', en: 'Hunting GPU' },
   warming: { zh: '冷启动中', en: 'Warming' },
   warm: { zh: '热态就绪', en: 'Warm' },
   draining: { zh: '排空释放中', en: 'Draining' },
@@ -77,6 +78,7 @@ const PAUSE_REASON_LABELS: Record<string, { zh: string; en: string }> = {
   kill_switch: { zh: 'GPU 熔断开关暂停', en: 'Kill-Switch Paused' },
   self_heal_exhausted: { zh: '自愈 3 次失败已暂停', en: 'Self-Heal Exhausted' },
   account_inactive: { zh: '账号异常已暂停', en: 'Account Inactive' },
+  hunt_timeout: { zh: '蹲卡超时已退出 (0 CU)', en: 'Hunt Timed Out (0 CU)' },
 };
 
 export function formatEndpointPauseReason(reason: string | null | undefined, locale: Locale): string {
@@ -146,6 +148,7 @@ export const copy = {
     },
     nav: {
       quickstart: '快速开始',
+      studio: '极简画室',
       overview: '算力总览',
       endpoints: '模型端点',
       jobs: '计算任务',
@@ -156,6 +159,7 @@ export const copy = {
     },
     titles: {
       quickstart: '快速开始',
+      studio: '极简画室',
       overview: '算力总览',
       endpoints: '模型端点',
       jobs: '计算任务',
@@ -166,6 +170,7 @@ export const copy = {
     },
     subtitles: {
       quickstart: '选择模型或计算场景，完成显存与 CU 预检并安全启动 GPU 任务',
+      studio: '单账号多档抢卡保活 + 无头开源生图画室（WAI-ANIMA / Illustrious / Qwen-Image 2.1）',
       overview: '实时监控多算力源余额、实例生命周期与近期任务流',
       endpoints: 'Colab 按需休眠 / 常驻推理端点（OpenAI / Cohere 兼容），支持自定义 HF 模型与 T4 实时预检',
       jobs: '查看全部任务执行状态、脱敏日志、Checkpoint 与产物校验',
@@ -227,6 +232,7 @@ export const copy = {
     },
     nav: {
       quickstart: 'Quick Start',
+      studio: 'Image Studio',
       overview: 'Overview',
       endpoints: 'Endpoints',
       jobs: 'Jobs',
@@ -237,6 +243,7 @@ export const copy = {
     },
     titles: {
       quickstart: 'Quick Start',
+      studio: 'Image Studio',
       overview: 'Compute Overview',
       endpoints: 'On-Demand Endpoints',
       jobs: 'Compute Jobs',
@@ -247,6 +254,7 @@ export const copy = {
     },
     subtitles: {
       quickstart: 'Pick a model or recipe, run VRAM & CU preflight, and launch with auto-release',
+      studio: 'Multi-tier GPU hunting + headless open-source image studio (WAI-ANIMA / Illustrious / Qwen-Image 2.1)',
       overview: 'Monitor available CU, active runtimes, and recent compute ledger',
       endpoints: 'Scale-to-Zero OpenAI/Cohere-compatible model endpoints with idle auto-sleep',
       jobs: 'Inspect job lifecycle, sanitized logs, checkpoints, and verified artifacts',

@@ -394,14 +394,17 @@ class WebhookTestResponse(BaseModel):
 
 # --- On-Demand & Always-On Model Endpoints ---
 
-EndpointCapability = Literal["embedding", "rerank", "llm"]
-EndpointEngine = Literal["auto", "vllm", "llamacpp", "strata", "magnitude"]
-EndpointState = Literal["sleeping", "warming", "warm", "draining", "stopping", "error"]
+EndpointCapability = Literal["embedding", "rerank", "llm", "image"]
+EndpointEngine = Literal["auto", "vllm", "llamacpp", "strata", "magnitude", "comfyui"]
+EndpointState = Literal[
+    "sleeping", "hunting", "warming", "warm", "draining", "stopping", "error"
+]
 EndpointLifecycleMode = Literal["scale_to_zero", "always_on"]
 EndpointQuantization = Literal["auto", "fp16", "bf16", "awq", "gptq", "fp8"]
 KvCacheType = Literal["f16", "q8_0", "q4_0"]
 VerificationStatus = Literal["verified", "theoretical", "risky", "incompatible"]
 T4StrategyTier = Literal["speed", "balanced", "quality", "extreme"]
+ImageGenMode = Literal["txt2img", "img2img", "edit"]
 EndpointPauseReason = Literal[
     "manual",
     "daily_budget",
@@ -409,9 +412,13 @@ EndpointPauseReason = Literal[
     "kill_switch",
     "self_heal_exhausted",
     "account_inactive",
+    "hunt_timeout",
 ]
 
 _HF_MODEL_NAME_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}/[a-zA-Z0-9._-]{1,128}$"
+_CURATED_IMAGE_PRESET_IDS: frozenset[str] = frozenset(
+    {"wai-anima", "anima-turbo", "wai-illustrious", "qwen-image-2.1"}
+)
 _SAFE_MODEL_FILE_SEG_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._@+-]{0,200}$"
 
 
@@ -419,6 +426,8 @@ def _validate_hf_model_name(value: str) -> str:
     cleaned = value.strip()
     if ".." in cleaned or not cleaned:
         raise ValueError("model_name must be a valid Hugging Face 'org/model' repository ID")
+    if cleaned.lower() in _CURATED_IMAGE_PRESET_IDS:
+        return cleaned.lower()
     import re
 
     if not re.match(_HF_MODEL_NAME_PATTERN, cleaned):
@@ -427,6 +436,76 @@ def _validate_hf_model_name(value: str) -> str:
             "(e.g. 'Qwen/Qwen2.5-7B-Instruct-AWQ')"
         )
     return cleaned
+
+
+class AcceleratorTierSpec(BaseModel):
+    """Single accelerator candidate inside an endpoint fallback ladder."""
+
+    accelerator: str = Field(pattern=_ACCELERATOR_PATTERN)
+    high_mem: bool = False
+
+    @field_validator("accelerator", mode="before")
+    @classmethod
+    def _normalize_accelerator(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().upper()
+        return v
+
+    @field_validator("high_mem")
+    @classmethod
+    def _validate_high_mem(cls, v: bool, info: Any) -> bool:
+        acc = str(info.data.get("accelerator") or "").upper()
+        if v and acc in {"CPU", "V5E1", "V6E1"}:
+            raise ValueError(f"high_mem is only supported for GPU accelerators, not {acc}")
+        return v
+
+
+class HuntingConfig(BaseModel):
+    """Anti-abuse bounded background GPU hunting policy."""
+
+    enabled: bool = False
+    inter_tier_cooldown_seconds: int = Field(default=5, ge=3, le=60)
+    round_backoff_seconds: list[int] = Field(default_factory=lambda: [60, 120, 180])
+    max_duration_seconds: int = Field(default=1800, ge=60, le=14400)
+
+    @field_validator("round_backoff_seconds")
+    @classmethod
+    def _validate_round_backoff(cls, v: list[int]) -> list[int]:
+        if not (1 <= len(v) <= 8):
+            raise ValueError("round_backoff_seconds must contain between 1 and 8 entries")
+        for step in v:
+            if not (60 <= step <= 3600):
+                raise ValueError("each round_backoff_seconds entry must be between 60 and 3600")
+        return v
+
+
+class UpdateHuntingConfigRequest(BaseModel):
+    """Partial PATCH model for hunting policy so toggling `enabled` preserves custom timings."""
+
+    enabled: bool | None = None
+    inter_tier_cooldown_seconds: int | None = Field(default=None, ge=3, le=60)
+    round_backoff_seconds: list[int] | None = None
+    max_duration_seconds: int | None = Field(default=None, ge=60, le=14400)
+
+    @field_validator("round_backoff_seconds")
+    @classmethod
+    def _validate_optional_round_backoff(cls, v: list[int] | None) -> list[int] | None:
+        if v is None:
+            return None
+        if not (1 <= len(v) <= 8):
+            raise ValueError("round_backoff_seconds must contain between 1 and 8 entries")
+        for step in v:
+            if not (60 <= step <= 3600):
+                raise ValueError("each round_backoff_seconds entry must be between 60 and 3600")
+        return v
+
+    def merge_into(self, current: HuntingConfig) -> HuntingConfig:
+        data = current.model_dump()
+        for field_name in self.model_fields_set:
+            val = getattr(self, field_name)
+            if val is not None:
+                data[field_name] = val
+        return HuntingConfig.model_validate(data)
 
 
 def _validate_optional_revision(value: str | None) -> str | None:
@@ -627,6 +706,14 @@ class ModelEndpointRecord(BaseModel):
     model_file: str | None = None
     quantization: str = "auto"
     accelerator: str = "T4"
+    accelerator_fallback: list[AcceleratorTierSpec] = Field(default_factory=list)
+    hunting_config: HuntingConfig = Field(default_factory=HuntingConfig)
+    active_accelerator: str | None = None
+    active_high_mem: bool = False
+    hunting_started_at: int | None = None
+    hunting_attempts: int = 0
+    next_hunt_at: int | None = None
+    hunting_status_detail: str | None = None
     lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
     keep_warm_active: bool = False
     pause_reason: EndpointPauseReason | None = None
@@ -666,6 +753,8 @@ class CreateEndpointRequest(BaseModel):
     model_file: str | None = Field(default=None, max_length=256)
     quantization: EndpointQuantization = "auto"
     accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
+    accelerator_fallback: list[AcceleratorTierSpec] | None = Field(default=None, max_length=8)
+    hunting_config: HuntingConfig | None = None
     lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
     idle_ttl_seconds: int = Field(default=300, ge=60, le=7200)
     max_session_seconds: int = Field(default=3600, ge=300, le=7200)
@@ -711,6 +800,8 @@ class UpdateEndpointRequest(BaseModel):
     model_file: str | None = Field(default=None, max_length=256)
     quantization: EndpointQuantization | None = None
     accelerator: str | None = Field(default=None, pattern=_ACCELERATOR_PATTERN)
+    accelerator_fallback: list[AcceleratorTierSpec] | None = Field(default=None, max_length=8)
+    hunting_config: UpdateHuntingConfigRequest | None = None
     engine: EndpointEngine | None = None
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
     engine_config: dict[str, Any] | None = None
@@ -1186,3 +1277,85 @@ class UpdateUserRequest(BaseModel):
 
 class AdminResetPasswordRequest(BaseModel):
     new_password: str = Field(min_length=10, max_length=128)
+
+
+# --- Image Studio & OpenAI-Compatible Image API Schemas ---
+
+MAX_SAFE_SEED = (2**53) - 1  # IEEE-754 JS Number.MAX_SAFE_INTEGER for lossless browser round-trips
+
+
+class EndpointImageGenerationRequest(BaseModel):
+    model: str | None = Field(default=None, max_length=128)
+    prompt: str = Field(min_length=1, max_length=8192)
+    negative_prompt: str | None = Field(default=None, max_length=4096)
+    n: int = Field(default=1, ge=1, le=4)
+    size: str | None = Field(default=None, pattern=r"^[0-9]{3,4}x[0-9]{3,4}$")
+    width: int | None = Field(default=None, ge=256, le=2048)
+    height: int | None = Field(default=None, ge=256, le=2048)
+    steps: int | None = Field(default=None, ge=1, le=80)
+    cfg: float | None = Field(default=None, ge=0.0, le=20.0)
+    seed: int | None = Field(default=None, ge=0, le=MAX_SAFE_SEED)
+    response_format: Literal["url", "b64_json"] = "url"
+    wait: bool = True
+
+    def resolved_dimensions(self, default_w: int, default_h: int) -> tuple[int, int]:
+        if self.width is not None and self.height is not None:
+            w, h = self.width, self.height
+        elif self.size:
+            raw_w, raw_h = self.size.lower().split("x", 1)
+            w, h = int(raw_w), int(raw_h)
+        else:
+            w, h = default_w, default_h
+        if not (256 <= w <= 2048 and 256 <= h <= 2048):
+            raise ValueError("Image width and height must be between 256 and 2048")
+        # ComfyUI latent dimensions must be multiples of 8
+        return (w // 8) * 8, (h // 8) * 8
+
+
+class EndpointImageDataItem(BaseModel):
+    url: str | None = None
+    b64_json: str | None = None
+    seed: int | None = None
+    revised_prompt: str | None = None
+
+
+class EndpointImageGenerationResponse(BaseModel):
+    created: int
+    generation_id: str
+    endpoint_id: str
+    preset_id: str
+    mode: ImageGenMode
+    seeds: list[int] = Field(default_factory=list)
+    data: list[EndpointImageDataItem]
+
+
+class ImageGenerationAssetRecord(BaseModel):
+    index: int
+    object_key: str
+    sha256: str
+    size_bytes: int
+    width: int
+    height: int
+    seed: int
+    url: str
+
+
+class ImageGenerationRecord(BaseModel):
+    id: str
+    endpoint_id: str
+    owner_id: str | None = None
+    preset_id: str
+    mode: ImageGenMode
+    prompt: str
+    negative_prompt: str = ""
+    width: int
+    height: int
+    steps: int
+    cfg: float
+    denoise: float = 1.0
+    batch_size: int = 1
+    active_accelerator: str | None = None
+    reference_sha256: str | None = None
+    images: list[ImageGenerationAssetRecord] = Field(default_factory=list)
+    timings_ms: dict[str, int] = Field(default_factory=dict)
+    created_at: int

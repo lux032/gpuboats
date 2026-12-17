@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
+import hmac
+import inspect
 import json
 import logging
 import math
@@ -22,7 +25,17 @@ from pydantic import BaseModel, ValidationError
 
 from gpu_boats.config import Settings
 from gpu_boats.estimator import get_cu_rate_per_hour
+from gpu_boats.image_presets import (
+    MAX_UPLOAD_IMAGE_BYTES,
+    ImageMode,
+    get_image_preset,
+    list_image_presets,
+    serialize_image_preset,
+    synthesize_deterministic_png,
+    validate_and_inspect_image_bytes,
+)
 from gpu_boats.models import (
+    AcceleratorTierSpec,
     AccountStatus,
     ChatMessage,
     EndpointChatChoice,
@@ -31,14 +44,24 @@ from gpu_boats.models import (
     EndpointEmbeddingItem,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointImageDataItem,
+    EndpointImageGenerationRequest,
+    EndpointImageGenerationResponse,
     EndpointPauseReason,
     EndpointRerankRequest,
     EndpointRerankResponse,
     EndpointRerankResult,
+    ImageGenerationAssetRecord,
+    ImageGenerationRecord,
     ModelEndpointRecord,
     UpdateEndpointRequest,
 )
-from gpu_boats.providers.base import ComputeProvider
+from gpu_boats.object_store import ArtifactObjectStore
+from gpu_boats.providers.base import (
+    ComputeProvider,
+    PreCreateValidationError,
+    ProviderCapacityError,
+)
 from gpu_boats.providers.registry import ProviderRegistry
 from gpu_boats.security import CredentialVault, LogSanitizer, VaultLockTimeoutError
 from gpu_boats.storage import Storage, now_ms
@@ -59,6 +82,119 @@ _MAX_SELF_HEAL_ATTEMPTS = len(_SELF_HEAL_BACKOFF_SECONDS)
 
 def _is_active_always_on(ep: ModelEndpointRecord) -> bool:
     return ep.lifecycle_mode == "always_on" and ep.keep_warm_active
+
+
+def _effective_accelerator(ep: ModelEndpointRecord) -> str:
+    return (ep.active_accelerator or ep.accelerator).upper()
+
+
+def _effective_fallback_ladder(ep: ModelEndpointRecord) -> list[AcceleratorTierSpec]:
+    if ep.accelerator_fallback:
+        return list(ep.accelerator_fallback)
+    return [AcceleratorTierSpec(accelerator=ep.accelerator.upper(), high_mem=False)]
+
+
+def _is_non_transient_hunt_error(exc: BaseException) -> tuple[bool, EndpointPauseReason | None]:
+    if isinstance(exc, PreCreateValidationError):
+        if "cancel" in str(exc).lower():
+            return False, None
+        return True, None
+    low = str(exc).lower()
+    if any(
+        tok in low
+        for tok in (
+            "401",
+            "403",
+            "unauthorized",
+            "forbidden",
+            "invalid_grant",
+            "auth_expired",
+            "oauth",
+            "account_not_active",
+            "frozen",
+        )
+    ):
+        return True, "account_inactive"
+    if any(
+        tok in low
+        for tok in (
+            "insufficient compute units",
+            "out of compute units",
+            "quota exhausted",
+            "0.00 compute units",
+            "daily_budget",
+            "monthly_budget",
+        )
+    ):
+        return True, "daily_budget"
+    return False, None
+
+
+def _is_transient_capacity_miss(exc: BaseException) -> bool:
+    if isinstance(exc, ProviderCapacityError):
+        return exc.confirmed_no_runtime
+    if isinstance(exc, PreCreateValidationError):
+        return False
+    low = str(exc).lower()
+    is_auth_or_quota = any(
+        tok in low
+        for tok in (
+            "401",
+            "403",
+            "unauthorized",
+            "forbidden",
+            "invalid_grant",
+            "auth_expired",
+            "oauth",
+            "insufficient compute units",
+            "out of compute units",
+            "quota exhausted",
+            "0.00 compute units",
+        )
+    )
+    if is_auth_or_quota:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "cannot assign",
+            "could not assign",
+            "cannot connect to gpu backend",
+            "no gpu",
+            "gpu unavailable",
+            "tpu unavailable",
+            "backend currently available",
+            "at capacity",
+            "out of capacity",
+            "capacity unavailable",
+            "temporarily unavailable",
+            "too many requests",
+            "rate limit",
+            "resource exhausted",
+        )
+    )
+
+
+async def _call_create_runtime(
+    provider: ComputeProvider,
+    account_id: str,
+    session_name: str,
+    accelerator: str,
+    *,
+    job_id: str,
+    cancel_event: asyncio.Event | None = None,
+    high_mem: bool = False,
+    fast_fail: bool = False,
+) -> str:
+    """Invoke provider.create_runtime, forwarding optional high_mem/fast_fail when supported."""
+    kwargs: dict[str, Any] = {"job_id": job_id, "cancel_event": cancel_event}
+    params = inspect.signature(provider.create_runtime).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_var_kw or "high_mem" in params:
+        kwargs["high_mem"] = high_mem
+    if accepts_var_kw or "fast_fail" in params:
+        kwargs["fast_fail"] = fast_fail
+    return await provider.create_runtime(account_id, session_name, accelerator, **kwargs)
 
 
 def _rate_for_accelerator(accelerator: str) -> float:
@@ -85,11 +221,689 @@ class EndpointError(Exception):
 
 
 _LLAMA_CPP_PINNED_TAG = "b13409"
+_COMFYUI_PINNED_REF = "v0.49.0"
+_COMFYUI_REPO_URL = "https://github.com/Comfy-Org/ComfyUI.git"
+
+
+def _comfyui_vram_flags(accelerator: str) -> list[str]:
+    acc = accelerator.strip().upper()
+    if acc == "T4":
+        return ["--lowvram", "--fp16-vae", "--disable-smart-memory"]
+    if acc in ("A100", "H100", "G4"):
+        return ["--highvram"]
+    # ComfyUI v0.49.0 uses Dynamic VRAM by default (no --normalvram CLI flag)
+    return []
+
+
+def _build_comfyui_worker_script(ep: ModelEndpointRecord) -> str:
+    """Generate a loopback-only (127.0.0.1) headless ComfyUI worker script."""
+    acc = _effective_accelerator(ep)
+    presets_payload = [serialize_image_preset(p) for p in list_image_presets()]
+    worker_cfg = {
+        "capability": "image",
+        "engine": "comfyui",
+        "port": ep.worker_port,
+        "comfy_port": 8188,
+        "accelerator": acc,
+        "vram_flags": _comfyui_vram_flags(acc),
+        "comfy_ref": _COMFYUI_PINNED_REF,
+        "comfy_repo": _COMFYUI_REPO_URL,
+        "presets": presets_payload,
+        "min_free_disk_gib": 15.0,
+    }
+    cfg_literal = repr(json.dumps(worker_cfg, ensure_ascii=True))
+    return "\n".join(
+        [
+            '"""GPU.Boats loopback-only headless ComfyUI image worker (127.0.0.1 only)."""',
+            "import atexit, hmac, json, os, shutil, signal, subprocess, sys, threading, "
+            "time, urllib.error, urllib.request, uuid",
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
+            "from pathlib import Path",
+            "",
+            f"BASE_DIR = Path(os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r})",
+            "TOKEN_FILE = BASE_DIR / '.gpuboats_ep_token'",
+            "if not TOKEN_FILE.exists():",
+            "    raise RuntimeError('Missing worker token file')",
+            "os.chmod(TOKEN_FILE, 0o600)",
+            "WORKER_TOKEN = TOKEN_FILE.read_text(encoding='utf-8').strip()",
+            "",
+            f"_CFG = json.loads({cfg_literal})",
+            "PORT = int(_CFG['port'])",
+            "COMFY_PORT = int(_CFG['comfy_port'])",
+            "ACCELERATOR = str(_CFG['accelerator'])",
+            "VRAM_FLAGS = list(_CFG['vram_flags'])",
+            "COMFY_REF = str(_CFG['comfy_ref'])",
+            "COMFY_REPO = str(_CFG['comfy_repo'])",
+            "MIN_FREE_DISK_GIB = float(_CFG['min_free_disk_gib'])",
+            "PRESETS = {p['id']: p for p in _CFG['presets']}",
+            "COMFY_DIR = BASE_DIR / '.gpuboats_comfyui'",
+            "COMFY_MARKER = COMFY_DIR / '.gpuboats_managed_ref'",
+            "HF_CACHE_DIR = BASE_DIR / '.gpuboats_hf_cache'",
+            "IN_DIR = BASE_DIR / 'gpuboats_in'",
+            "OUT_DIR = BASE_DIR / 'gpuboats_out'",
+            "HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)",
+            "IN_DIR.mkdir(parents=True, exist_ok=True)",
+            "OUT_DIR.mkdir(parents=True, exist_ok=True)",
+            "",
+            "_comfy_proc = None",
+            "_active_subproc = None",
+            "_srv = None",
+            "_gen_lock = threading.Lock()",
+            "_phase = 'installing_comfyui'",
+            "_lru_order = []",
+            "",
+            "def _terminate_proc_group(proc, wait_s=5.0):",
+            "    if proc is None or proc.poll() is not None:",
+            "        return",
+            "    try:",
+            "        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)",
+            "    except Exception:",
+            "        try:",
+            "            proc.terminate()",
+            "        except Exception:",
+            "            pass",
+            "    try:",
+            "        proc.wait(timeout=wait_s)",
+            "    except subprocess.TimeoutExpired:",
+            "        try:",
+            "            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)",
+            "        except Exception:",
+            "            try:",
+            "                proc.kill()",
+            "            except Exception:",
+            "                pass",
+            "        try:",
+            "            proc.wait(timeout=3.0)",
+            "        except Exception:",
+            "            pass",
+            "",
+            "def _stop_comfy():",
+            "    global _comfy_proc, _active_subproc",
+            "    _terminate_proc_group(_active_subproc, wait_s=3.0)",
+            "    _active_subproc = None",
+            "    _terminate_proc_group(_comfy_proc, wait_s=5.0)",
+            "    _comfy_proc = None",
+            "atexit.register(_stop_comfy)",
+            "",
+            "def _handle_shutdown_signal(signum, _frame):",
+            "    _stop_comfy()",
+            "    if _srv is not None:",
+            "        threading.Thread(target=_srv.shutdown, daemon=True).start()",
+            "    raise SystemExit(128 + signum)",
+            "signal.signal(signal.SIGTERM, _handle_shutdown_signal)",
+            "signal.signal(signal.SIGINT, _handle_shutdown_signal)",
+            "",
+            "def _run_cmd(argv, cwd=None, timeout=300, capture=False):",
+            "    global _active_subproc",
+            "    proc = subprocess.Popen(",
+            "        argv,",
+            "        cwd=cwd,",
+            "        start_new_session=True,",
+            "        stdout=subprocess.PIPE if capture else None,",
+            "        stderr=subprocess.PIPE if capture else None,",
+            "        text=capture,",
+            "    )",
+            "    _active_subproc = proc",
+            "    try:",
+            "        out, err = proc.communicate(timeout=timeout)",
+            "    except subprocess.TimeoutExpired:",
+            "        _terminate_proc_group(proc, wait_s=5.0)",
+            "        raise TimeoutError(f'Command timed out after {timeout}s: {argv[0]}')",
+            "    except BaseException:",
+            "        _terminate_proc_group(proc, wait_s=3.0)",
+            "        raise",
+            "    finally:",
+            "        if _active_subproc is proc:",
+            "            _active_subproc = None",
+            "    if proc.returncode != 0:",
+            "        raise RuntimeError(f'Command failed (rc={proc.returncode}): {argv[0]}')",
+            "    return out or ''",
+            "",
+            "def _verify_managed_comfy_checkout():",
+            "    if not COMFY_MARKER.exists():",
+            "        raise RuntimeError('UNMANAGED_COMFYUI_DIR: missing managed marker')",
+            "    if COMFY_MARKER.read_text(encoding='utf-8').strip() != COMFY_REF:",
+            "        raise RuntimeError('UNMANAGED_COMFYUI_DIR: ref mismatch')",
+            "    head_sha = _run_cmd(",
+            "        ['git', 'rev-parse', '--verify', 'HEAD'],",
+            "        cwd=str(COMFY_DIR), timeout=30, capture=True,",
+            "    ).strip()",
+            "    ref_sha = _run_cmd(",
+            "        ['git', 'rev-parse', '--verify', f'{COMFY_REF}^{{commit}}'],",
+            "        cwd=str(COMFY_DIR), timeout=30, capture=True,",
+            "    ).strip()",
+            "    if not head_sha or head_sha != ref_sha:",
+            "        raise RuntimeError('UNMANAGED_COMFYUI_DIR: unexpected HEAD commit')",
+            "    dirty = _run_cmd(",
+            "        ['git', 'status', '--porcelain', '--untracked-files=no'],",
+            "        cwd=str(COMFY_DIR), timeout=30, capture=True,",
+            "    ).strip()",
+            "    if dirty:",
+            "        raise RuntimeError('UNMANAGED_COMFYUI_DIR: tracked files modified')",
+            "",
+            "def _validate_comfyui_nodes():",
+            "    required_nodes = {",
+            "        'CheckpointLoaderSimple', 'UNETLoader', 'CLIPLoader', 'VAELoader',",
+            "        'CLIPTextEncode', 'TextEncodeQwenImageEdit', 'EmptyLatentImage',",
+            "        'EmptySD3LatentImage', 'LoadImage', 'ImageScale', 'VAEEncode',",
+            "        'RepeatLatentBatch', 'KSampler', 'VAEDecode', 'SaveImage',",
+            "    }",
+            "    with urllib.request.urlopen(",
+            "        f'http://127.0.0.1:{COMFY_PORT}/object_info', timeout=15",
+            "    ) as r:",
+            "        obj_info = json.loads(r.read().decode('utf-8'))",
+            "    missing = sorted(n for n in required_nodes if n not in obj_info)",
+            "    if missing:",
+            "        raise RuntimeError(f'ComfyUI missing required nodes: {missing}')",
+            "    clip_types = (",
+            "        obj_info.get('CLIPLoader', {})",
+            "        .get('input', {})",
+            "        .get('required', {})",
+            "        .get('type', [[]])[0]",
+            "    )",
+            "    for needed_type in ('cosmos', 'qwen_image'):",
+            "        if needed_type not in clip_types:",
+            "            raise RuntimeError(f'CLIPLoader missing type: {needed_type}')",
+            "",
+            "def _ensure_comfyui():",
+            "    global _comfy_proc, _phase",
+            "    _phase = 'installing_comfyui'",
+            "    if COMFY_DIR.exists():",
+            "        _verify_managed_comfy_checkout()",
+            "    else:",
+            "        _run_cmd(",
+            "            ['git', '-c', 'advice.detachedHead=false', 'clone', '--depth', '1',",
+            "             '--branch', COMFY_REF, COMFY_REPO, str(COMFY_DIR)],",
+            "            timeout=240,",
+            "        )",
+            "        COMFY_MARKER.write_text(COMFY_REF, encoding='utf-8')",
+            "    _run_cmd(",
+            "        [sys.executable, '-m', 'pip', 'install', '-q',",
+            "         'huggingface_hub', 'hf_transfer'],",
+            "        timeout=180,",
+            "    )",
+            "    req_file = COMFY_DIR / 'requirements.txt'",
+            "    if req_file.exists():",
+            "        _run_cmd(",
+            "            [sys.executable, '-m', 'pip', 'install', '-q', '-r', str(req_file)],",
+            "            timeout=420,",
+            "        )",
+            "    _phase = 'starting_comfyui'",
+            "    cmd = [sys.executable, '-u', str(COMFY_DIR / 'main.py'),",
+            "           '--listen', '127.0.0.1', '--port', str(COMFY_PORT),",
+            "           '--disable-auto-launch', '--disable-all-custom-nodes', *VRAM_FLAGS]",
+            "    comfy_env = dict(os.environ)",
+            "    comfy_env['PYTHONPATH'] = str(COMFY_DIR)",
+            "    _comfy_proc = subprocess.Popen(",
+            "        cmd, cwd=str(COMFY_DIR), env=comfy_env, start_new_session=True",
+            "    )",
+            "    deadline = time.monotonic() + 240",
+            "    while time.monotonic() < deadline:",
+            "        if _comfy_proc.poll() is not None:",
+            "            raise RuntimeError(f'ComfyUI exited early (rc={_comfy_proc.returncode})')",
+            "        try:",
+            "            with urllib.request.urlopen(",
+            "                f'http://127.0.0.1:{COMFY_PORT}/system_stats', timeout=2",
+            "            ) as r:",
+            "                if r.status == 200:",
+            "                    _validate_comfyui_nodes()",
+            "                    _phase = 'ready'",
+            "                    return",
+            "        except RuntimeError:",
+            "            raise",
+            "        except Exception:",
+            "            time.sleep(1.0)",
+            "    raise RuntimeError('Timed out waiting for headless ComfyUI on 127.0.0.1')",
+            "",
+            "def _free_disk_gib():",
+            "    return round(shutil.disk_usage(BASE_DIR).free / (1024 ** 3), 2)",
+            "",
+            "def _evict_lru_for_disk(active_preset_id):",
+            "    if _free_disk_gib() >= MIN_FREE_DISK_GIB:",
+            "        return",
+            "    models_root = (COMFY_DIR / 'models').resolve()",
+            "    cache_root = HF_CACHE_DIR.resolve()",
+            "    active_files = {",
+            "        (a['subdir'], a['filename']) for a in PRESETS[active_preset_id]['assets']",
+            "    }",
+            "    for pid in list(_lru_order):",
+            "        if pid == active_preset_id or pid not in PRESETS:",
+            "            continue",
+            "        for a in PRESETS[pid]['assets']:",
+            "            if a.get('shared'):",
+            "                continue",
+            "            if (a['subdir'], a['filename']) in active_files:",
+            "                continue",
+            "            fp = COMFY_DIR / 'models' / a['subdir'] / a['filename']",
+            "            if not (fp.is_symlink() or fp.exists()):",
+            "                continue",
+            "            if not fp.parent.resolve().is_relative_to(models_root):",
+            "                continue",
+            "            real_fp = fp.resolve() if fp.is_symlink() else fp.resolve()",
+            "            try:",
+            "                fp.unlink()",
+            "            except OSError:",
+            "                pass",
+            "            if real_fp.exists() and real_fp.is_relative_to(cache_root):",
+            "                still_ref = False",
+            "                for other in models_root.rglob('*'):",
+            "                    if other.is_symlink():",
+            "                        try:",
+            "                            if other.resolve() == real_fp:",
+            "                                still_ref = True",
+            "                                break",
+            "                        except OSError:",
+            "                            pass",
+            "                if not still_ref:",
+            "                    try:",
+            "                        real_fp.unlink()",
+            "                    except OSError:",
+            "                        pass",
+            "        if _free_disk_gib() >= MIN_FREE_DISK_GIB:",
+            "            return",
+            "",
+            "def _ensure_preset_weights(preset_id):",
+            "    global _phase",
+            "    preset = PRESETS[preset_id]",
+            "    os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'",
+            "    from huggingface_hub import hf_hub_download",
+            "    t0 = time.monotonic()",
+            "    for asset in preset['assets']:",
+            "        dest_dir = COMFY_DIR / 'models' / asset['subdir']",
+            "        dest_dir.mkdir(parents=True, exist_ok=True)",
+            "        final_path = dest_dir / asset['filename']",
+            "        if final_path.exists() and final_path.stat().st_size > 1_000_000:",
+            "            continue",
+            "        _evict_lru_for_disk(preset_id)",
+            "        if _free_disk_gib() < max(4.0, float(asset.get('size_gib') or 1.0) + 1.0):",
+            "            raise OSError('INSUFFICIENT_REMOTE_DISK')",
+            "        _phase = 'downloading_model'",
+            "        cached = hf_hub_download(",
+            "            repo_id=asset['repo_id'],",
+            "            filename=asset['repo_file'],",
+            "            cache_dir=str(HF_CACHE_DIR),",
+            "        )",
+            "        if final_path.is_symlink() or final_path.exists():",
+            "            final_path.unlink()",
+            "        os.symlink(cached, final_path)",
+            "    if preset_id in _lru_order:",
+            "        _lru_order.remove(preset_id)",
+            "    _lru_order.append(preset_id)",
+            "    return int((time.monotonic() - t0) * 1000)",
+            "",
+            "def _build_graph(preset, req, input_name, prefix, seed_override=None):",
+            "    mode = req['mode']",
+            "    prompt = req['prompt']",
+            "    neg = req.get('negative_prompt')",
+            "    if neg is None:",
+            "        neg = preset['default_negative_prompt']",
+            "    w = int(req.get('width') or preset['default_width'])",
+            "    h = int(req.get('height') or preset['default_height'])",
+            "    if ACCELERATOR == 'T4':",
+            "        w = min(w, 1280)",
+            "        h = min(h, 1280)",
+            "    steps = int(req.get('steps') or preset['default_steps'])",
+            "    raw_cfg = req.get('cfg')",
+            "    cfg = float(raw_cfg if raw_cfg is not None else preset['default_cfg'])",
+            "    raw_seed = seed_override if seed_override is not None else req.get('seed')",
+            "    seed = int(raw_seed if raw_seed is not None else 42)",
+            "    batch = 1",
+            "    raw_dn = float(req.get('denoise') or 0.7)",
+            "    denoise = 1.0 if mode == 'txt2img' else max(0.1, min(1.0, raw_dn))",
+            "    assets = preset['assets']",
+            "    primary = next((a for a in assets if not a.get('shared')), assets[-1])",
+            "    if preset['family'] == 'sdxl':",
+            "        g = {",
+            "            '1': {",
+            "                'class_type': 'CheckpointLoaderSimple',",
+            "                'inputs': {'ckpt_name': primary['filename']},",
+            "            },",
+            "            '2': {",
+            "                'class_type': 'CLIPTextEncode',",
+            "                'inputs': {'text': prompt, 'clip': ['1', 1]},",
+            "            },",
+            "            '3': {",
+            "                'class_type': 'CLIPTextEncode',",
+            "                'inputs': {'text': neg, 'clip': ['1', 1]},",
+            "            },",
+            "        }",
+            "        if mode == 'txt2img':",
+            "            g['4'] = {",
+            "                'class_type': 'EmptyLatentImage',",
+            "                'inputs': {'width': w, 'height': h, 'batch_size': batch},",
+            "            }",
+            "            lat = ['4', 0]",
+            "        else:",
+            "            g['10'] = {",
+            "                'class_type': 'LoadImage',",
+            "                'inputs': {'image': input_name},",
+            "            }",
+            "            g['12'] = {",
+            "                'class_type': 'ImageScale',",
+            "                'inputs': {",
+            "                    'image': ['10', 0], 'upscale_method': 'lanczos',",
+            "                    'width': w, 'height': h, 'crop': 'center',",
+            "                },",
+            "            }",
+            "            g['11'] = {",
+            "                'class_type': 'VAEEncode',",
+            "                'inputs': {'pixels': ['12', 0], 'vae': ['1', 2]},",
+            "            }",
+            "            g['4'] = {",
+            "                'class_type': 'RepeatLatentBatch',",
+            "                'inputs': {'samples': ['11', 0], 'amount': batch},",
+            "            }",
+            "            lat = ['4', 0]",
+            "        g['5'] = {'class_type': 'KSampler', 'inputs': {",
+            "            'model': ['1', 0], 'positive': ['2', 0],",
+            "            'negative': ['3', 0], 'latent_image': lat,",
+            "            'seed': seed, 'steps': steps, 'cfg': cfg,",
+            "            'sampler_name': preset['default_sampler'],",
+            "            'scheduler': preset['default_scheduler'], 'denoise': denoise,",
+            "        }}",
+            "        g['6'] = {",
+            "            'class_type': 'VAEDecode',",
+            "            'inputs': {'samples': ['5', 0], 'vae': ['1', 2]},",
+            "        }",
+            "        g['7'] = {",
+            "            'class_type': 'SaveImage',",
+            "            'inputs': {'images': ['6', 0], 'filename_prefix': prefix},",
+            "        }",
+            "        return g",
+            "    clip_a = next(a for a in assets if a['subdir'] == 'text_encoders')",
+            "    vae_a = next(a for a in assets if a['subdir'] == 'vae')",
+            "    is_qwen = preset['family'] == 'qwen_image'",
+            "    clip_type = 'qwen_image' if is_qwen else 'cosmos'",
+            "    g = {",
+            "        '1': {",
+            "            'class_type': 'UNETLoader',",
+            "            'inputs': {'unet_name': primary['filename'], 'weight_dtype': 'default'},",
+            "        },",
+            "        '2': {",
+            "            'class_type': 'CLIPLoader',",
+            "            'inputs': {",
+            "                'clip_name': clip_a['filename'],",
+            "                'type': clip_type, 'device': 'default',",
+            "            },",
+            "        },",
+            "        '3': {",
+            "            'class_type': 'VAELoader',",
+            "            'inputs': {'vae_name': vae_a['filename']},",
+            "        },",
+            "    }",
+            "    if mode == 'edit' and is_qwen:",
+            "        g['10'] = {'class_type': 'LoadImage', 'inputs': {'image': input_name}}",
+            "        g['12'] = {",
+            "            'class_type': 'ImageScale',",
+            "            'inputs': {",
+            "                'image': ['10', 0], 'upscale_method': 'lanczos',",
+            "                'width': w, 'height': h, 'crop': 'center',",
+            "            },",
+            "        }",
+            "        g['4'] = {",
+            "            'class_type': 'TextEncodeQwenImageEdit',",
+            "            'inputs': {",
+            "                'prompt': prompt, 'clip': ['2', 0],",
+            "                'vae': ['3', 0], 'image': ['12', 0],",
+            "            },",
+            "        }",
+            "        g['5'] = {",
+            "            'class_type': 'CLIPTextEncode',",
+            "            'inputs': {'text': neg, 'clip': ['2', 0]},",
+            "        }",
+            "        g['6'] = {",
+            "            'class_type': 'EmptySD3LatentImage',",
+            "            'inputs': {'width': w, 'height': h, 'batch_size': batch},",
+            "        }",
+            "        lat = ['6', 0]",
+            "    else:",
+            "        g['4'] = {",
+            "            'class_type': 'CLIPTextEncode',",
+            "            'inputs': {'text': prompt, 'clip': ['2', 0]},",
+            "        }",
+            "        g['5'] = {",
+            "            'class_type': 'CLIPTextEncode',",
+            "            'inputs': {'text': neg, 'clip': ['2', 0]},",
+            "        }",
+            "        if mode == 'txt2img':",
+            "            g['6'] = {",
+            "                'class_type': 'EmptySD3LatentImage',",
+            "                'inputs': {'width': w, 'height': h, 'batch_size': batch},",
+            "            }",
+            "        else:",
+            "            g['10'] = {'class_type': 'LoadImage', 'inputs': {'image': input_name}}",
+            "            g['12'] = {",
+            "                'class_type': 'ImageScale',",
+            "                'inputs': {",
+            "                    'image': ['10', 0], 'upscale_method': 'lanczos',",
+            "                    'width': w, 'height': h, 'crop': 'center',",
+            "                },",
+            "            }",
+            "            g['11'] = {",
+            "                'class_type': 'VAEEncode',",
+            "                'inputs': {'pixels': ['12', 0], 'vae': ['3', 0]},",
+            "            }",
+            "            g['6'] = {",
+            "                'class_type': 'RepeatLatentBatch',",
+            "                'inputs': {'samples': ['11', 0], 'amount': batch},",
+            "            }",
+            "        lat = ['6', 0]",
+            "    g['7'] = {'class_type': 'KSampler', 'inputs': {",
+            "        'model': ['1', 0], 'positive': ['4', 0],",
+            "        'negative': ['5', 0], 'latent_image': lat,",
+            "        'seed': seed, 'steps': steps, 'cfg': cfg,",
+            "        'sampler_name': preset['default_sampler'],",
+            "        'scheduler': preset['default_scheduler'], 'denoise': denoise,",
+            "    }}",
+            "    g['8'] = {",
+            "        'class_type': 'VAEDecode',",
+            "        'inputs': {'samples': ['7', 0], 'vae': ['3', 0]},",
+            "    }",
+            "    g['9'] = {",
+            "        'class_type': 'SaveImage',",
+            "        'inputs': {'images': ['8', 0], 'filename_prefix': prefix},",
+            "    }",
+            "    return g",
+            "",
+            "def _run_comfy_prompt(graph):",
+            "    global _phase",
+            "    _phase = 'sampling'",
+            "    payload_obj = {'prompt': graph, 'client_id': uuid.uuid4().hex}",
+            "    body = json.dumps(payload_obj).encode('utf-8')",
+            "    req = urllib.request.Request(",
+            "        f'http://127.0.0.1:{COMFY_PORT}/prompt',",
+            "        data=body,",
+            "        headers={'Content-Type': 'application/json'},",
+            "        method='POST',",
+            "    )",
+            "    with urllib.request.urlopen(req, timeout=30) as resp:",
+            "        prompt_id = json.loads(resp.read().decode('utf-8'))['prompt_id']",
+            "    deadline = time.monotonic() + 600",
+            "    while time.monotonic() < deadline:",
+            "        with urllib.request.urlopen(",
+            "            f'http://127.0.0.1:{COMFY_PORT}/history/{prompt_id}', timeout=15",
+            "        ) as hresp:",
+            "            hist = json.loads(hresp.read().decode('utf-8'))",
+            "        if prompt_id in hist:",
+            "            entry = hist[prompt_id]",
+            "            status_obj = entry.get('status') or {}",
+            "            if status_obj.get('status_str') == 'error':",
+            "                raise RuntimeError(f'ComfyUI execution error: {status_obj}')",
+            "            outputs = entry.get('outputs') or {}",
+            "            files = []",
+            "            for node_out in outputs.values():",
+            "                for img in node_out.get('images') or []:",
+            "                    sub = img.get('subfolder') or ''",
+            "                    fn = img.get('filename')",
+            "                    if fn:",
+            "                        files.append(COMFY_DIR / 'output' / sub / fn)",
+            "            if files:",
+            "                return files",
+            "        time.sleep(0.5)",
+            "    raise TimeoutError('ComfyUI generation timed out')",
+            "",
+            "def _safe_unlink(path_obj):",
+            "    if path_obj is None:",
+            "        return",
+            "    try:",
+            "        if path_obj.exists() or path_obj.is_symlink():",
+            "            path_obj.unlink()",
+            "    except OSError:",
+            "        pass",
+            "",
+            "class Handler(BaseHTTPRequestHandler):",
+            "    def log_message(self, fmt, *args):",
+            "        return",
+            "    def _auth_ok(self):",
+            "        tok = self.headers.get('X-Worker-Token') or ''",
+            "        return hmac.compare_digest(tok, WORKER_TOKEN)",
+            "    def _send_json(self, code, obj):",
+            "        raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')",
+            "        self.send_response(code)",
+            "        self.send_header('Content-Type', 'application/json')",
+            "        self.send_header('Content-Length', str(len(raw)))",
+            "        self.end_headers()",
+            "        self.wfile.write(raw)",
+            "    def do_GET(self):",
+            "        if not self._auth_ok():",
+            "            self._send_json(401, {'error': 'unauthorized'})",
+            "            return",
+            "        if self.path == '/healthz':",
+            "            alive = _comfy_proc is not None and _comfy_proc.poll() is None",
+            "            if not alive:",
+            "                self._send_json(503, {'status': 'dead', 'phase': _phase})",
+            "                return",
+            "            try:",
+            "                with urllib.request.urlopen(",
+            "                    f'http://127.0.0.1:{COMFY_PORT}/system_stats', timeout=3",
+            "                ) as r:",
+            "                    ok = r.status == 200",
+            "            except Exception:",
+            "                ok = False",
+            "            if not ok:",
+            "                self._send_json(503, {'status': 'unhealthy', 'phase': _phase})",
+            "                return",
+            "            self._send_json(200, {",
+            "                'status': 'ok', 'engine': 'comfyui', 'accelerator': ACCELERATOR,",
+            "                'phase': _phase, 'free_disk_gb': _free_disk_gib(),",
+            "                'downloaded_presets': list(_lru_order),",
+            "            })",
+            "            return",
+            "        self._send_json(404, {'error': 'not_found'})",
+            "    def do_POST(self):",
+            "        global _phase",
+            "        if not self._auth_ok():",
+            "            self._send_json(401, {'error': 'unauthorized'})",
+            "            return",
+            "        nbytes = int(self.headers.get('Content-Length') or 0)",
+            "        try:",
+            "            body = json.loads(self.rfile.read(nbytes).decode('utf-8'))",
+            "        except Exception:",
+            "            self._send_json(400, {'error': 'INVALID_JSON'})",
+            "            return",
+            "        if self.path == '/v1/image/cleanup':",
+            "            gid = str(body.get('generation_id') or '').strip()",
+            "            if gid and all(c.isalnum() or c in '-_' for c in gid):",
+            "                for p in OUT_DIR.glob(f'{gid}_*.png'):",
+            "                    _safe_unlink(p)",
+            "                for p in IN_DIR.glob(f'{gid}.*'):",
+            "                    _safe_unlink(p)",
+            "            self._send_json(200, {'cleaned': True})",
+            "            return",
+            "        if self.path != '/v1/image/generate':",
+            "            self._send_json(404, {'error': 'not_found'})",
+            "            return",
+            "        preset_id = str(body.get('preset_id') or '').strip().lower()",
+            "        if preset_id not in PRESETS:",
+            "            self._send_json(422, {'error': 'UNKNOWN_PRESET'})",
+            "            return",
+            "        preset = PRESETS[preset_id]",
+            "        mode = str(body.get('mode') or 'txt2img')",
+            "        if mode not in preset['supported_modes']:",
+            "            self._send_json(422, {'error': 'UNSUPPORTED_IMAGE_MODE'})",
+            "            return",
+            "        gen_id = str(body.get('generation_id') or uuid.uuid4().hex[:12])",
+            "        batch = max(1, min(4, int(body.get('batch_size') or 1)))",
+            "        base_seed = int(body.get('seed') if body.get('seed') is not None else 42)",
+            "        t_total = time.monotonic()",
+            "        with _gen_lock:",
+            "            comfy_in_copy = None",
+            "            uploaded_ref = None",
+            "            comfy_out_files = []",
+            "            try:",
+            "                dl_ms = _ensure_preset_weights(preset_id)",
+            "                input_name = None",
+            "                in_path_raw = body.get('input_image_path')",
+            "                if in_path_raw:",
+            "                    src = Path(str(in_path_raw)).resolve()",
+            "                    if not src.is_relative_to(IN_DIR.resolve()) or not src.exists():",
+            "                        self._send_json(400, {'error': 'MISSING_INPUT_IMAGE'})",
+            "                        return",
+            "                    uploaded_ref = src",
+            "                    in_dir = COMFY_DIR / 'input'",
+            "                    in_dir.mkdir(parents=True, exist_ok=True)",
+            "                    input_name = f'gb_in_{gen_id}{src.suffix or \".png\"}'",
+            "                    comfy_in_copy = in_dir / input_name",
+            "                    shutil.copy2(src, comfy_in_copy)",
+            "                t_samp = time.monotonic()",
+            "                final_paths = []",
+            "                seeds = []",
+            "                # Run each requested batch item with its own explicit seed so every",
+            "                # image is 100% reproducible when replayed individually.",
+            "                for idx in range(batch):",
+            "                    cur_seed = base_seed + idx",
+            "                    graph = _build_graph(",
+            "                        preset, body, input_name, f'gb_{gen_id}_{idx}',",
+            "                        seed_override=cur_seed,",
+            "                    )",
+            "                    out_files = _run_comfy_prompt(graph)",
+            "                    comfy_out_files.extend(out_files)",
+            "                    dst = OUT_DIR / f'{gen_id}_{idx}.png'",
+            "                    shutil.copy2(out_files[0], dst)",
+            "                    final_paths.append(str(dst))",
+            "                    seeds.append(cur_seed)",
+            "                samp_ms = int((time.monotonic() - t_samp) * 1000)",
+            "                self._send_json(200, {",
+            "                    'generation_id': gen_id,",
+            "                    'output_paths': final_paths,",
+            "                    'resolved_seeds': seeds,",
+            "                    'timings_ms': {",
+            "                        'download_ms': dl_ms,",
+            "                        'sample_ms': samp_ms,",
+            "                        'total_ms': int((time.monotonic() - t_total) * 1000),",
+            "                    },",
+            "                })",
+            "            except OSError as exc:",
+            "                code = 507 if 'INSUFFICIENT_REMOTE_DISK' in str(exc) else 500",
+            "                self._send_json(code, {'error': str(exc)[:300]})",
+            "            except TimeoutError as exc:",
+            "                self._send_json(504, {'error': str(exc)[:300]})",
+            "            except Exception as exc:",
+            "                err_name = type(exc).__name__",
+            "                self._send_json(500, {'error': f'WORKER_ERROR: {err_name}'})",
+            "            finally:",
+            "                _safe_unlink(comfy_in_copy)",
+            "                _safe_unlink(uploaded_ref)",
+            "                for f in comfy_out_files:",
+            "                    _safe_unlink(f)",
+            "                alive = _comfy_proc is not None and _comfy_proc.poll() is None",
+            "                _phase = 'ready' if alive else 'error'",
+            "",
+            "try:",
+            "    _ensure_comfyui()",
+            "    _srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)",
+            "    _srv.serve_forever()",
+            "finally:",
+            "    _stop_comfy()",
+        ]
+    )
 
 
 def _resolve_endpoint_engine(ep: ModelEndpointRecord) -> str:
     if ep.engine != "auto":
         return ep.engine
+    if ep.capability == "image":
+        return "comfyui"
     if ep.model_file and ep.model_file.lower().endswith(".gguf"):
         return "llamacpp"
     low = ep.model_name.lower()
@@ -137,16 +951,19 @@ class ChatStreamHandle:
 
 def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
     """Generate a loopback-only (127.0.0.1) model worker script for Managed Runtime."""
+    resolved_engine = _resolve_endpoint_engine(ep)
+    if ep.capability == "image" or resolved_engine == "comfyui":
+        return _build_comfyui_worker_script(ep)
     worker_cfg = {
         "capability": ep.capability,
-        "engine": _resolve_endpoint_engine(ep),
+        "engine": resolved_engine,
         "model_name": ep.model_name,
         "model_revision": ep.model_revision,
         "model_file": ep.model_file,
         "quantization": ep.quantization,
         "port": ep.worker_port,
         "max_model_len": ep.max_model_len,
-        "accelerator": ep.accelerator,
+        "accelerator": _effective_accelerator(ep),
         "engine_config": ep.engine_config or {},
         "llama_cpp_tag": _LLAMA_CPP_PINNED_TAG,
     }
@@ -923,24 +1740,30 @@ class EndpointManager:
         providers: ProviderRegistry,
         *,
         vault: CredentialVault | None = None,
+        artifact_store: ArtifactObjectStore | None = None,
         absence_verify_attempts: int = 3,
         absence_verify_delay: float = 0.25,
         max_drain_seconds: float = 160.0,
+        hunting_sleep_scale: float = 1.0,
         on_state_change: Callable[[ModelEndpointRecord], None] | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
         self.providers = providers
         self.vault = vault
+        self.artifact_store = artifact_store
         self._absence_verify_attempts = max(1, absence_verify_attempts)
         self._absence_verify_delay = max(0.0, absence_verify_delay)
         self._max_drain_seconds = max(0.05, max_drain_seconds)
+        self._hunting_sleep_scale = max(0.0, hunting_sleep_scale)
         self._on_state_change = on_state_change
         self._locks: dict[str, asyncio.Lock] = {}
         self._worker_tokens: dict[str, str] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._drain_tasks: dict[str, asyncio.Task[Any]] = {}
         self._self_heal_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._hunting_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._hunting_cancel: dict[str, asyncio.Event] = {}
         self._unverified_startup_endpoints: set[str] = set()
         self._inflight: dict[str, int] = {}
         self._inflight_zero: dict[str, asyncio.Event] = {}
@@ -1125,6 +1948,49 @@ class EndpointManager:
     def _current_provider_mode(self) -> str:
         return "mock" if self.settings.provider_mode == "mock" else "live"
 
+    def _billing_rate_for_endpoint(
+        self, ep: ModelEndpointRecord, accelerator: str | None = None
+    ) -> float:
+        """Keep mock image endpoints strictly at 0.0 CU across their full lifecycle."""
+        if ep.capability == "image" and self._current_provider_mode() == "mock":
+            return 0.0
+        return _rate_for_accelerator(accelerator or _effective_accelerator(ep))
+
+    def _image_signing_key(self) -> bytes:
+        cached = getattr(self, "_cached_image_signing_key", None)
+        if isinstance(cached, bytes):
+            return cached
+        if self.vault is not None:
+            master = self.vault.ensure_master_key()
+            key = hmac.new(master, b"gpu-boats:image-asset-url:v1", hashlib.sha256).digest()
+        else:
+            key = secrets.token_bytes(32)
+        self._cached_image_signing_key = key
+        return key
+
+    def sign_image_asset_url(
+        self, generation_id: str, index: int, *, ttl_seconds: int = 3600
+    ) -> str:
+        """Create a short-lived HMAC-signed absolute URL for a single generated image."""
+        exp = int(time.time()) + max(60, int(ttl_seconds))
+        msg = f"{generation_id}:{index}:{exp}".encode()
+        sig = hmac.new(self._image_signing_key(), msg, hashlib.sha256).hexdigest()
+        rel = f"/api/v1/image-studio/generations/{generation_id}/images/{index}?exp={exp}&sig={sig}"
+        origin = (self.settings.public_origin or "").strip().rstrip("/")
+        if not origin:
+            origin = f"http://{self.settings.host}:{self.settings.port}"
+        return f"{origin}{rel}"
+
+    def verify_image_asset_signature(
+        self, generation_id: str, index: int, *, exp: int, sig: str
+    ) -> bool:
+        """Verify a per-image short-lived HMAC URL signature in constant time."""
+        if exp < int(time.time()):
+            return False
+        msg = f"{generation_id}:{index}:{exp}".encode()
+        expected = hmac.new(self._image_signing_key(), msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig)
+
     async def _verify_absent_or_stop_unknown_session(
         self,
         provider: ComputeProvider,
@@ -1294,9 +2160,228 @@ class EndpointManager:
                 return False, f"runtime '{target}' still present after stop_runtime"
         return True, None
 
-    async def _wake_unlocked(self, ep: ModelEndpointRecord) -> ModelEndpointRecord:
+    async def _cancel_hunting_task(self, endpoint_id: str) -> None:
+        ev = self._hunting_cancel.pop(endpoint_id, None)
+        if ev is not None:
+            ev.set()
+        task = self._hunting_tasks.pop(endpoint_id, None)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def wait_hunting_tasks(self, *, timeout_seconds: float = 10.0) -> None:
+        pending = [t for t in self._hunting_tasks.values() if not t.done()]
+        if pending:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True),
+                timeout=timeout_seconds,
+            )
+
+    def _schedule_hunting_loop(self, endpoint_id: str) -> None:
+        existing = self._hunting_tasks.get(endpoint_id)
+        if existing is not None and not existing.done():
+            return
+        cancel_ev = self._hunting_cancel.get(endpoint_id)
+        if cancel_ev is None or cancel_ev.is_set():
+            cancel_ev = asyncio.Event()
+            self._hunting_cancel[endpoint_id] = cancel_ev
+
+        async def _hunt_loop() -> None:
+            try:
+                while not cancel_ev.is_set():
+                    ep_snap = await self.storage.get_endpoint(endpoint_id)
+                    if ep_snap is None or ep_snap.state != "hunting":
+                        return
+                    hunt_cfg = ep_snap.hunting_config
+                    if self.settings.gpu_kill_switch and any(
+                        t.accelerator.upper() != "CPU" for t in _effective_fallback_ladder(ep_snap)
+                    ):
+                        async with self._lock_for(endpoint_id):
+                            cur_ep = await self.storage.get_endpoint(endpoint_id)
+                            if cur_ep is not None and cur_ep.state == "hunting":
+                                if cur_ep.lifecycle_mode == "always_on":
+                                    await self.storage.update_endpoint_always_on_state(
+                                        cur_ep.id,
+                                        keep_warm_active=False,
+                                        pause_reason="kill_switch",
+                                        rewake_attempts=0,
+                                        clear_next_rewake_at=True,
+                                    )
+                                else:
+                                    await self.storage.update_endpoint_config(
+                                        cur_ep.id, pause_reason="kill_switch"
+                                    )
+                                stopped_ep = await self.storage.update_endpoint_state(
+                                    cur_ep.id,
+                                    state="sleeping",
+                                    clear_runtime=True,
+                                    clear_hunting=True,
+                                )
+                                self._emit_state_change(stopped_ep)
+                        return
+
+                    started_ms = ep_snap.hunting_started_at or now_ms()
+                    max_ms = int(hunt_cfg.max_duration_seconds * 1000 * self._hunting_sleep_scale)
+                    deadline_ms = started_ms + max_ms
+                    now_cur = now_ms()
+                    if now_cur >= deadline_ms:
+                        async with self._lock_for(endpoint_id):
+                            cur_ep = await self.storage.get_endpoint(endpoint_id)
+                            if cur_ep is not None and cur_ep.state == "hunting":
+                                if cur_ep.lifecycle_mode == "always_on":
+                                    await self.storage.update_endpoint_always_on_state(
+                                        cur_ep.id,
+                                        keep_warm_active=False,
+                                        pause_reason="hunt_timeout",
+                                        rewake_attempts=0,
+                                        clear_next_rewake_at=True,
+                                    )
+                                else:
+                                    await self.storage.update_endpoint_config(
+                                        cur_ep.id, pause_reason="hunt_timeout"
+                                    )
+                                timed_ep = await self.storage.update_endpoint_state(
+                                    cur_ep.id,
+                                    state="sleeping",
+                                    clear_runtime=True,
+                                    clear_hunting=True,
+                                    last_error="GPU hunting timed out before a slot became free",
+                                )
+                                self._emit_state_change(timed_ep)
+                        return
+
+                    backoff_idx = min(
+                        max(0, ep_snap.hunting_attempts - 1),
+                        len(hunt_cfg.round_backoff_seconds) - 1,
+                    )
+                    default_wait_s = (
+                        hunt_cfg.round_backoff_seconds[backoff_idx] * self._hunting_sleep_scale
+                    )
+                    if ep_snap.next_hunt_at is not None:
+                        persisted_wait_s = max(0.0, (ep_snap.next_hunt_at - now_cur) / 1000.0)
+                        wait_s = min(default_wait_s, persisted_wait_s)
+                    else:
+                        wait_s = default_wait_s
+                    remaining_s = max(0.0, (deadline_ms - now_cur) / 1000.0)
+                    bounded_wait_s = min(wait_s, remaining_s)
+                    if bounded_wait_s > 0:
+                        try:
+                            await asyncio.wait_for(cancel_ev.wait(), timeout=bounded_wait_s)
+                            return
+                        except TimeoutError:
+                            pass
+                    if cancel_ev.is_set():
+                        return
+
+                    async with self._lock_for(endpoint_id):
+                        ep_cur = await self.storage.get_endpoint(endpoint_id)
+                        if ep_cur is None or ep_cur.state != "hunting" or cancel_ev.is_set():
+                            return
+                        if now_ms() >= deadline_ms:
+                            if ep_cur.lifecycle_mode == "always_on":
+                                await self.storage.update_endpoint_always_on_state(
+                                    ep_cur.id,
+                                    keep_warm_active=False,
+                                    pause_reason="hunt_timeout",
+                                    rewake_attempts=0,
+                                    clear_next_rewake_at=True,
+                                )
+                            else:
+                                await self.storage.update_endpoint_config(
+                                    ep_cur.id, pause_reason="hunt_timeout"
+                                )
+                            timed_ep = await self.storage.update_endpoint_state(
+                                ep_cur.id,
+                                state="sleeping",
+                                clear_runtime=True,
+                                clear_hunting=True,
+                                last_error="GPU hunting timed out before a slot became free",
+                            )
+                            self._emit_state_change(timed_ep)
+                            return
+                        try:
+                            res = await self._wake_unlocked(
+                                ep_cur,
+                                from_hunting=True,
+                                hunting_started_ms=started_ms,
+                                hunting_deadline_ms=deadline_ms,
+                                round_num=ep_cur.hunting_attempts + 1,
+                                cancel_event=cancel_ev,
+                            )
+                        except EndpointError as exc:
+                            if exc.error_code in (
+                                "BUDGET_EXCEEDED",
+                                "MONTHLY_BUDGET_EXCEEDED",
+                                "GPU_KILL_SWITCH_ACTIVE",
+                                "ACCOUNT_NOT_ACTIVE",
+                            ):
+                                reason_map: dict[str, EndpointPauseReason] = {
+                                    "BUDGET_EXCEEDED": "daily_budget",
+                                    "MONTHLY_BUDGET_EXCEEDED": "monthly_budget",
+                                    "GPU_KILL_SWITCH_ACTIVE": "kill_switch",
+                                    "ACCOUNT_NOT_ACTIVE": "account_inactive",
+                                }
+                                p_reason = reason_map[exc.error_code]
+                                await self.storage.update_endpoint_always_on_state(
+                                    endpoint_id,
+                                    keep_warm_active=False,
+                                    pause_reason=p_reason,
+                                    rewake_attempts=0,
+                                    clear_next_rewake_at=True,
+                                )
+                                stopped = await self.storage.update_endpoint_state(
+                                    endpoint_id,
+                                    state="sleeping",
+                                    clear_runtime=True,
+                                    clear_hunting=True,
+                                    last_error=_sanitize_error_text(exc.message),
+                                )
+                                self._emit_state_change(stopped)
+                                return
+                            return
+                        if res.state == "warm":
+                            if res.lifecycle_mode == "always_on":
+                                resumed = await self.storage.update_endpoint_always_on_state(
+                                    res.id,
+                                    keep_warm_active=True,
+                                    clear_pause_reason=True,
+                                    rewake_attempts=0,
+                                    clear_next_rewake_at=True,
+                                )
+                                if resumed is not None:
+                                    self._emit_state_change(resumed)
+                            return
+                        if res.state != "hunting":
+                            return
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Background hunting loop error for %s: %s",
+                    endpoint_id,
+                    _sanitize_error_text(repr(exc)),
+                )
+            finally:
+                if self._hunting_tasks.get(endpoint_id) is asyncio.current_task():
+                    self._hunting_tasks.pop(endpoint_id, None)
+
+        task = asyncio.create_task(_hunt_loop())
+        self._hunting_tasks[endpoint_id] = task
+
+    async def _wake_unlocked(
+        self,
+        ep: ModelEndpointRecord,
+        *,
+        from_hunting: bool = False,
+        hunting_started_ms: int | None = None,
+        hunting_deadline_ms: int | None = None,
+        round_num: int = 1,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ModelEndpointRecord:
         """Internal wake helper — caller MUST hold self._lock_for(ep.id)."""
-        if self.settings.gpu_kill_switch and ep.accelerator.upper() != "CPU":
+        ladder = _effective_fallback_ladder(ep)
+        if self.settings.gpu_kill_switch and any(t.accelerator.upper() != "CPU" for t in ladder):
             raise EndpointError(
                 "GPU_KILL_SWITCH_ACTIVE",
                 "Global GPU kill switch is active; refusing to wake GPU endpoint",
@@ -1315,9 +2400,6 @@ class EndpointManager:
             loaded_tok = await self._load_worker_token(ep)
             if caps.name == "mock" or loaded_tok is not None:
                 return ep
-            # BUG-008: Control Plane restarted and lost/mismatched the worker token for a
-            # non-mock warm runtime. Fail-closed: stop and confirm release of the orphaned
-            # remote runtime BEFORE creating a fresh one (never spawn a second billing GPU).
             ep = await self._sleep_unlocked(ep)
         if not (caps.supports_endpoints and caps.supports_persistent_background_process):
             raise EndpointError(
@@ -1326,12 +2408,12 @@ class EndpointManager:
                 status_code=400,
             )
 
-        # Fixed-length safe session name (24 chars) regardless of endpoint ID length (P2-11)
         ep_hash = hashlib.sha256(ep.id.encode("utf-8")).hexdigest()[:12]
         session_name = f"ep-{ep_hash}-{secrets.token_hex(4)}"
         req_job_id = f"ep-{ep_hash}-boot-{uuid.uuid4().hex[:8]}"
-        rate = _rate_for_accelerator(ep.accelerator)
-        min_startup_cu = round(rate * (2.0 / 60.0), 4)
+        tier_rates = [self._billing_rate_for_endpoint(ep, t.accelerator) for t in ladder]
+        cheapest_rate = min(tier_rates)
+        min_startup_cu = round(cheapest_rate * (2.0 / 60.0), 4)
         status, reserved_ep = await self.storage.atomic_try_start_endpoint_wake(
             ep.id,
             session_name=session_name,
@@ -1339,8 +2421,11 @@ class EndpointManager:
             max_total=self.settings.max_total_warm_endpoints,
             min_startup_cu=min_startup_cu,
             provider_mode=self._current_provider_mode(),
+            allow_from_hunting=from_hunting,
         )
         if status == "warm" and reserved_ep is not None:
+            return reserved_ep
+        if status == "hunting" and reserved_ep is not None:
             return reserved_ep
         if status == "not_found" or reserved_ep is None:
             raise EndpointError("NOT_FOUND", f"Endpoint '{ep.id}' not found", status_code=404)
@@ -1389,22 +2474,311 @@ class EndpointManager:
 
         self._emit_state_change(reserved_ep)
         provider_rt_id: str | None = None
-        wake_started_ms = now_ms()
+        acquired_tier: AcceleratorTierSpec | None = None
+        rate = self._billing_rate_for_endpoint(ep, ladder[0].accelerator)
+        tier_alloc_started_ms: int | None = None
+        hunt_cfg = ep.hunting_config
+        use_fast_fail = len(ladder) > 1 or bool(ep.accelerator_fallback) or hunt_cfg.enabled
+        last_tier_exc: Exception | None = None
+        non_transient_hit = False
+        non_transient_reason: EndpointPauseReason | None = None
+        all_tiers_confirmed_capacity_miss = True
+        tried_any_tier = False
+        saw_monthly_budget_skip = False
+        saw_daily_budget_skip = False
+        tier_session_name = session_name
+        attempted_session_names: list[str] = []
+        active_tier_min_cu = min_startup_cu
+
         try:
-            provider_rt_id = await provider.create_runtime(
-                ep.account_id,
-                session_name,
-                ep.accelerator,
-                job_id=req_job_id,
-            )
-            # Persist provider_runtime_id IMMEDIATELY before bootstrap so crashes/failures
-            # can never lose track of a billed remote runtime.
-            await self.storage.update_endpoint_state(
+            for idx, tier in enumerate(ladder):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise PreCreateValidationError("GPU hunting cancelled")
+                if hunting_deadline_ms is not None and now_ms() >= hunting_deadline_ms:
+                    await self.storage.atomic_settle_endpoint_lifecycle(
+                        ep.id,
+                        lease_epoch=reserved_ep.lease_epoch,
+                        rate_per_hr=0.0,
+                        min_cu=0.0,
+                        target_state="sleeping",
+                        clear_runtime=True,
+                        last_error="GPU hunting timed out before a slot became free",
+                    )
+                    if ep.lifecycle_mode == "always_on":
+                        await self.storage.update_endpoint_always_on_state(
+                            ep.id,
+                            keep_warm_active=False,
+                            pause_reason="hunt_timeout",
+                            rewake_attempts=0,
+                            clear_next_rewake_at=True,
+                        )
+                    else:
+                        await self.storage.update_endpoint_config(
+                            ep.id, pause_reason="hunt_timeout"
+                        )
+                    timed_ep = await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="sleeping",
+                        clear_runtime=True,
+                        clear_hunting=True,
+                        last_error="GPU hunting timed out before a slot became free",
+                    )
+                    self._emit_state_change(timed_ep)
+                    assert timed_ep is not None
+                    return timed_ep
+                if self.settings.gpu_kill_switch and tier.accelerator.upper() != "CPU":
+                    raise EndpointError(
+                        "GPU_KILL_SWITCH_ACTIVE",
+                        "Global GPU kill switch is active; aborting GPU hunt",
+                        status_code=503,
+                    )
+                tier_rate = self._billing_rate_for_endpoint(ep, tier.accelerator)
+                tier_min_cu = round(tier_rate * (2.0 / 60.0), 4)
+                candidate_session = (
+                    session_name if idx == 0 else f"ep-{ep_hash}-{secrets.token_hex(4)}"
+                )
+                # Atomically validate daily & monthly budget for THIS candidate tier AND
+                # persist candidate_session before invoking provider.create_runtime.
+                tier_status, _ = await self.storage.atomic_update_warming_tier_attempt(
+                    ep.id,
+                    lease_epoch=reserved_ep.lease_epoch,
+                    session_name=candidate_session,
+                    tier_min_cu=tier_min_cu,
+                )
+                if tier_status == "daily_budget":
+                    saw_daily_budget_skip = True
+                    continue
+                if tier_status == "monthly_budget":
+                    saw_monthly_budget_skip = True
+                    continue
+                if tier_status == "account_not_active":
+                    raise EndpointError(
+                        "ACCOUNT_NOT_ACTIVE",
+                        f"Account '{ep.account_id}' is not active",
+                        status_code=409,
+                    )
+                if tier_status != "ok":
+                    raise RuntimeError(
+                        f"Endpoint lease changed while preparing tier '{tier.accelerator}'"
+                    )
+
+                if tried_any_tier:
+                    cooldown_s = hunt_cfg.inter_tier_cooldown_seconds * self._hunting_sleep_scale
+                    if hunting_deadline_ms is not None:
+                        rem_s = max(0.0, (hunting_deadline_ms - now_ms()) / 1000.0)
+                        cooldown_s = min(cooldown_s, rem_s)
+                    if cooldown_s > 0:
+                        if cancel_event is not None:
+                            try:
+                                await asyncio.wait_for(cancel_event.wait(), timeout=cooldown_s)
+                                raise PreCreateValidationError("GPU hunting cancelled")
+                            except TimeoutError:
+                                pass
+                        else:
+                            await asyncio.sleep(cooldown_s)
+                    # Recheck cancellation, kill-switch, and hunting deadline AFTER cooldown
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise PreCreateValidationError("GPU hunting cancelled")
+                    if hunting_deadline_ms is not None and now_ms() >= hunting_deadline_ms:
+                        break
+                    if self.settings.gpu_kill_switch and tier.accelerator.upper() != "CPU":
+                        raise EndpointError(
+                            "GPU_KILL_SWITCH_ACTIVE",
+                            "Global GPU kill switch is active; aborting GPU hunt",
+                            status_code=503,
+                        )
+
+                tried_any_tier = True
+                tier_session_name = candidate_session
+                session_name = candidate_session
+                active_tier_min_cu = tier_min_cu
+                rate = tier_rate
+                attempted_session_names.append(tier_session_name)
+                tier_alloc_started_ms = now_ms()
+                try:
+                    provider_rt_id = await _call_create_runtime(
+                        provider,
+                        ep.account_id,
+                        tier_session_name,
+                        tier.accelerator,
+                        job_id=req_job_id,
+                        cancel_event=cancel_event,
+                        high_mem=bool(tier.high_mem and caps.supports_high_mem),
+                        fast_fail=use_fast_fail,
+                    )
+                    acquired_tier = tier
+                    break
+                except Exception as tier_exc:
+                    last_tier_exc = tier_exc
+                    is_nt, nt_reason = _is_non_transient_hunt_error(tier_exc)
+                    if is_nt:
+                        all_tiers_confirmed_capacity_miss = False
+                        non_transient_hit = True
+                        non_transient_reason = nt_reason
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        all_tiers_confirmed_capacity_miss = False
+                        break
+                    if (
+                        isinstance(tier_exc, ProviderCapacityError)
+                        and tier_exc.confirmed_no_runtime
+                    ):
+                        continue
+                    if isinstance(tier_exc, PreCreateValidationError):
+                        all_tiers_confirmed_capacity_miss = False
+                        break
+                    # Ambiguous creation failure (timeout, lookup miss, unknown CLI error):
+                    # NEVER advance to another GPU before reconciling the previous tier!
+                    all_tiers_confirmed_capacity_miss = False
+                    raise tier_exc
+
+            if provider_rt_id is None or acquired_tier is None:
+                if not tried_any_tier:
+                    if saw_monthly_budget_skip and not saw_daily_budget_skip:
+                        raise EndpointError(
+                            "MONTHLY_BUDGET_EXCEEDED",
+                            f"Account '{ep.account_id}' remaining monthly CU is insufficient "
+                            "for any configured accelerator tier",
+                            status_code=422,
+                        )
+                    raise EndpointError(
+                        "BUDGET_EXCEEDED",
+                        f"Endpoint '{ep.id}' remaining daily CU is insufficient "
+                        "for any configured accelerator tier",
+                        status_code=422,
+                    )
+                if hunting_deadline_ms is not None and now_ms() >= hunting_deadline_ms:
+                    await self.storage.atomic_settle_endpoint_lifecycle(
+                        ep.id,
+                        lease_epoch=reserved_ep.lease_epoch,
+                        rate_per_hr=0.0,
+                        min_cu=0.0,
+                        target_state="sleeping",
+                        clear_runtime=True,
+                        last_error="GPU hunting timed out before a slot became free",
+                    )
+                    if ep.lifecycle_mode == "always_on":
+                        await self.storage.update_endpoint_always_on_state(
+                            ep.id,
+                            keep_warm_active=False,
+                            pause_reason="hunt_timeout",
+                            rewake_attempts=0,
+                            clear_next_rewake_at=True,
+                        )
+                    else:
+                        await self.storage.update_endpoint_config(
+                            ep.id, pause_reason="hunt_timeout"
+                        )
+                    timed_ep = await self.storage.update_endpoint_state(
+                        ep.id,
+                        state="sleeping",
+                        clear_runtime=True,
+                        clear_hunting=True,
+                        last_error="GPU hunting timed out before a slot became free",
+                    )
+                    self._emit_state_change(timed_ep)
+                    assert timed_ep is not None
+                    return timed_ep
+                if (
+                    hunt_cfg.enabled
+                    and all_tiers_confirmed_capacity_miss
+                    and not non_transient_hit
+                    and not (cancel_event is not None and cancel_event.is_set())
+                    and last_tier_exc is not None
+                    and _is_transient_capacity_miss(last_tier_exc)
+                ):
+                    if caps.supports_session_list:
+                        sessions = await provider.list_sessions(ep.account_id)
+                        attempted_set = set(attempted_session_names)
+                        for sess in sessions:
+                            if sess.local_name in attempted_set:
+                                ok, stop_err = await self._stop_and_verify_runtime(
+                                    provider,
+                                    ep,
+                                    sess.endpoint_id,
+                                    sess.local_name or tier_session_name,
+                                    job_id=f"ep-{ep_hash}-huntcheck",
+                                )
+                                if not ok:
+                                    raise RuntimeError(
+                                        f"Failed to clean leaked session during hunt: {stop_err}"
+                                    )
+                            elif sess.local_name is None:
+                                raise RuntimeError(
+                                    "Untracked unnamed remote session present during hunting check"
+                                )
+                    now_h = now_ms()
+                    started_h = hunting_started_ms or ep.hunting_started_at or now_h
+                    b_idx = min(max(0, round_num - 1), len(hunt_cfg.round_backoff_seconds) - 1)
+                    next_backoff_s = hunt_cfg.round_backoff_seconds[b_idx]
+                    next_hunt_ts = now_h + int(next_backoff_s * 1000 * self._hunting_sleep_scale)
+                    ladder_desc = " -> ".join(
+                        f"{t.accelerator}{'(HM)' if t.high_mem else ''}" for t in ladder
+                    )
+                    detail = (
+                        f"Round {round_num} missed ({ladder_desc}); "
+                        f"retrying in {next_backoff_s}s"
+                    )
+                    # Atomic single-tx transition: releases 0-CU wake reserve AND persists
+                    # state='hunting' with all hunting metadata under lease_epoch guard.
+                    hunted_ep = await self.storage.atomic_settle_endpoint_lifecycle(
+                        ep.id,
+                        lease_epoch=reserved_ep.lease_epoch,
+                        rate_per_hr=0.0,
+                        min_cu=0.0,
+                        target_state="hunting",
+                        clear_runtime=True,
+                        hunting_started_at=started_h,
+                        hunting_attempts=round_num,
+                        next_hunt_at=next_hunt_ts,
+                        hunting_status_detail=detail,
+                        last_error=_sanitize_error_text(str(last_tier_exc or "GPU unavailable")),
+                        now_ts=now_h,
+                    )
+                    if hunted_ep is None:
+                        raise RuntimeError("Endpoint lease changed while entering hunting state")
+                    self._emit_state_change(hunted_ep)
+                    if not from_hunting:
+                        self._schedule_hunting_loop(ep.id)
+                    return hunted_ep
+                if non_transient_hit and non_transient_reason is not None:
+                    await self.storage.update_endpoint_always_on_state(
+                        ep.id,
+                        keep_warm_active=False,
+                        pause_reason=non_transient_reason,
+                        rewake_attempts=0,
+                        clear_next_rewake_at=True,
+                    )
+                raise last_tier_exc or RuntimeError("All configured GPU tiers failed")
+
+            confirmed_high_mem = bool(acquired_tier.high_mem and caps.supports_high_mem)
+            warming_ep = await self.storage.update_endpoint_state(
                 ep.id,
                 state="warming",
                 provider_runtime_id=provider_rt_id,
                 session_name=session_name,
+                active_accelerator=acquired_tier.accelerator,
+                active_high_mem=confirmed_high_mem,
+                clear_hunting=True,
             )
+            if warming_ep is not None:
+                ep = warming_ep
+
+            # Recheck cancellation & kill-switch AFTER persisting acquired runtime; never
+            # bootstrap a worker when cancellation or kill-switch won the race.
+            if cancel_event is not None and cancel_event.is_set():
+                raise EndpointError(
+                    "HUNT_CANCELLED",
+                    "GPU hunting cancelled during runtime allocation; releasing runtime",
+                    status_code=409,
+                )
+            if self.settings.gpu_kill_switch and acquired_tier.accelerator.upper() != "CPU":
+                raise EndpointError(
+                    "GPU_KILL_SWITCH_ACTIVE",
+                    "Global GPU kill switch activated during allocation; releasing runtime",
+                    status_code=503,
+                )
+
             worker_token = secrets.token_urlsafe(32)
             if ep.lifecycle_mode == "always_on":
                 await self._save_worker_token(
@@ -1422,10 +2796,12 @@ class EndpointManager:
                 )
 
             now = now_ms()
-            elapsed_startup_cu = max(0.0, (now - wake_started_ms) / 3_600_000.0) * rate
-            monthly_startup_cu = round(max(min_startup_cu, elapsed_startup_cu), 6)
+            alloc_start = tier_alloc_started_ms if tier_alloc_started_ms is not None else now
+            actual_min_startup_cu = round(rate * (2.0 / 60.0), 4)
+            elapsed_startup_cu = max(0.0, (now - alloc_start) / 3_600_000.0) * rate
+            monthly_startup_cu = round(max(actual_min_startup_cu, elapsed_startup_cu), 6)
             day_start_ms = (now // 86_400_000) * 86_400_000
-            if wake_started_ms < day_start_ms:
+            if alloc_start < day_start_ms:
                 startup_cu = round(max(0.0, (now - day_start_ms) / 3_600_000.0) * rate, 6)
             else:
                 startup_cu = monthly_startup_cu
@@ -1454,6 +2830,10 @@ class EndpointManager:
                     session_name,
                     job_id=f"ep-{ep.id}-rollback",
                 )
+                is_clean_abort = isinstance(exc, EndpointError) and exc.error_code in (
+                    "HUNT_CANCELLED",
+                    "GPU_KILL_SWITCH_ACTIVE",
+                )
                 # Unified single-tx settlement prevents double-billing min_startup + elapsed (N-03)
                 if stopped:
                     err_ep = await self.storage.atomic_settle_endpoint_lifecycle(
@@ -1461,10 +2841,12 @@ class EndpointManager:
                         lease_epoch=reserved_ep.lease_epoch,
                         rate_per_hr=rate,
                         min_cu=0.0,
-                        target_state="error",
+                        target_state="sleeping" if is_clean_abort else "error",
                         clear_runtime=True,
                         last_error=_sanitize_error_text(
-                            f"bootstrap_failed_rolled_back: {exc!r}"
+                            exc.message
+                            if is_clean_abort
+                            else f"bootstrap_failed_rolled_back: {exc!r}"
                         ),
                     )
                     self._emit_state_change(err_ep)
@@ -1474,7 +2856,7 @@ class EndpointManager:
                         ep.id,
                         lease_epoch=reserved_ep.lease_epoch,
                         rate_per_hr=rate,
-                        min_cu=min_startup_cu,
+                        min_cu=active_tier_min_cu,
                         target_state="error",
                         clear_runtime=False,
                         provider_runtime_id=provider_rt_id,
@@ -1493,7 +2875,23 @@ class EndpointManager:
             else:
                 # create_runtime itself failed/cancelled; perform bounded verification and
                 # fail closed (never assume absence on empty lists — R-03).
-                if isinstance(exc, asyncio.CancelledError):
+                if isinstance(exc, PreCreateValidationError) or (
+                    isinstance(exc, ProviderCapacityError) and exc.confirmed_no_runtime
+                ) or (
+                    isinstance(exc, EndpointError)
+                    and exc.error_code
+                    in (
+                        "BUDGET_EXCEEDED",
+                        "MONTHLY_BUDGET_EXCEEDED",
+                        "GPU_KILL_SWITCH_ACTIVE",
+                        "ACCOUNT_NOT_ACTIVE",
+                    )
+                    and not tried_any_tier
+                ):
+                    confirmed_absent = True
+                    matched_rt_id = None
+                    stop_err = None
+                elif isinstance(exc, asyncio.CancelledError):
                     confirmed_absent = False
                     matched_rt_id = None
                     stop_err = "create_runtime cancelled before completion; outcome unconfirmed"
@@ -1511,7 +2909,7 @@ class EndpointManager:
                     err_ep = await self.storage.atomic_settle_endpoint_lifecycle(
                         ep.id,
                         lease_epoch=reserved_ep.lease_epoch,
-                        rate_per_hr=rate,
+                        rate_per_hr=0.0,
                         min_cu=0.0,
                         target_state="error",
                         clear_runtime=True,
@@ -1523,7 +2921,7 @@ class EndpointManager:
                         ep.id,
                         lease_epoch=reserved_ep.lease_epoch,
                         rate_per_hr=rate,
-                        min_cu=min_startup_cu,
+                        min_cu=active_tier_min_cu,
                         target_state="error",
                         clear_runtime=False,
                         provider_runtime_id=matched_rt_id,
@@ -1593,7 +2991,7 @@ class EndpointManager:
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
             woken = await self._wake_unlocked(ep)
-            if woken.lifecycle_mode == "always_on":
+            if woken.lifecycle_mode == "always_on" and woken.state == "warm":
                 resumed = await self.storage.update_endpoint_always_on_state(
                     woken.id,
                     keep_warm_active=True,
@@ -1639,9 +3037,11 @@ class EndpointManager:
             )
             if up_worker.returncode != 0:
                 raise RuntimeError(f"Failed to upload worker script (rc={up_worker.returncode})")
-            is_llama = _resolve_endpoint_engine(ep) == "llamacpp"
-            boot_deadline_s = 1080 if is_llama else 660
-            exec_timeout_s = 1140 if is_llama else 720
+            resolved_eng = _resolve_endpoint_engine(ep)
+            is_llama = resolved_eng == "llamacpp"
+            is_comfy = resolved_eng == "comfyui"
+            boot_deadline_s = 1080 if is_llama else (900 if is_comfy else 660)
+            exec_timeout_s = 1140 if is_llama else (960 if is_comfy else 720)
             launcher = tmp_dir / "start.py"
             launcher.write_text(
                 "import os, pathlib, signal, subprocess, sys, time, urllib.request\n"
@@ -1746,7 +3146,23 @@ class EndpointManager:
             if paused_pre is not None:
                 ep = paused_pre
         self._unverified_startup_endpoints.discard(ep.id)
-        rate = _rate_for_accelerator(ep.accelerator)
+        await self._cancel_hunting_task(ep.id)
+        if ep.state == "hunting" and not target:
+            if pause_reason is not None and ep.lifecycle_mode != "always_on":
+                await self.storage.update_endpoint_config(ep.id, pause_reason=pause_reason)
+            slept_hunt = await self.storage.update_endpoint_state(
+                ep.id,
+                state="sleeping",
+                clear_runtime=True,
+                clear_hunting=True,
+                clear_error=True,
+                bump_epoch=True,
+            )
+            if slept_hunt is None:
+                raise RuntimeError("Endpoint disappeared during hunting cancel")
+            self._emit_state_change(slept_hunt)
+            return slept_hunt
+        rate = self._billing_rate_for_endpoint(ep)
         has_runtime = bool(target)
         if ep.state in ("warm", "warming", "draining", "stopping") or (
             ep.state == "error" and has_runtime
@@ -1937,7 +3353,7 @@ class EndpointManager:
                             "sleep/stop it before acknowledging",
                             status_code=409,
                         )
-            rate = _rate_for_accelerator(ep.accelerator)
+            rate = self._billing_rate_for_endpoint(ep)
             await self.storage.atomic_accrue_idle_warm_cu(
                 ep.id,
                 rate_per_hr=rate,
@@ -1983,6 +3399,10 @@ class EndpointManager:
         """Fail-closed stop of remote runtime; pauses always-on auto-keep-warm."""
         orig_epoch: int | None = None
         orig_rt_id: str | None = None
+        # Signal any active hunting loop immediately so sleep doesn't wait behind a probe
+        ev = self._hunting_cancel.get(endpoint_id)
+        if ev is not None:
+            ev.set()
         async with self._bounded_lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -2045,6 +3465,8 @@ class EndpointManager:
             "model_file",
             "quantization",
             "accelerator",
+            "accelerator_fallback",
+            "hunting_config",
             "engine",
             "max_model_len",
             "engine_config",
@@ -2060,11 +3482,11 @@ class EndpointManager:
                 raise EndpointError(
                     "ENDPOINT_MUST_BE_SLEEPING",
                     f"Endpoint '{endpoint_id}' is '{ep.state}'; sleep it before changing "
-                    "model, model_file, quantization, accelerator, engine, max_model_len, "
-                    "or engine_config",
+                    "model, model_file, quantization, accelerator, fallback/hunting config, "
+                    "engine, max_model_len, or engine_config",
                     status_code=409,
                 )
-            if ep.state in ("warming", "draining", "stopping"):
+            if ep.state in ("hunting", "warming", "draining", "stopping"):
                 raise EndpointError(
                     "ENDPOINT_BUSY",
                     f"Endpoint '{endpoint_id}' is transitioning ('{ep.state}'); retry shortly",
@@ -2138,6 +3560,11 @@ class EndpointManager:
                 else req.engine_config
             )
             eff_engine = overrides.get("engine") or req.engine
+            eff_hunting = (
+                req.hunting_config.merge_into(ep.hunting_config)
+                if req.hunting_config is not None
+                else None
+            )
             updated = await self.storage.update_endpoint_config(
                 endpoint_id,
                 name=req.name,
@@ -2155,6 +3582,10 @@ class EndpointManager:
                 set_model_file=set_file,
                 quantization=req.quantization,
                 accelerator=req.accelerator,
+                accelerator_fallback=req.accelerator_fallback,
+                set_accelerator_fallback="accelerator_fallback" in req.model_fields_set,
+                hunting_config=eff_hunting,
+                set_hunting_config="hunting_config" in req.model_fields_set,
                 engine=eff_engine,
                 max_model_len=eff_max_len,
                 set_max_model_len=set_max_len,
@@ -2219,6 +3650,10 @@ class EndpointManager:
         needs_drain = False
         orig_epoch: int | None = None
         orig_rt_id: str | None = None
+        # Signal any active hunting loop immediately so sleep doesn't wait behind a probe
+        ev = self._hunting_cancel.get(endpoint_id)
+        if ev is not None:
+            ev.set()
         async with self._bounded_lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -2337,6 +3772,7 @@ class EndpointManager:
         payload: dict[str, Any],
         *,
         cancel_event: asyncio.Event | None = None,
+        request_timeout_seconds: int = 120,
     ) -> dict[str, Any]:
         """Send JSON to remote loopback worker and download raw JSON response (never via stdout)."""
         provider = await self._provider_for_endpoint(ep)
@@ -2475,9 +3911,10 @@ class EndpointManager:
                         status_code=502,
                     )
 
+                req_timeout = max(30, int(request_timeout_seconds))
                 caller = tmp_dir / "call.py"
                 caller.write_text(
-                    "import json, os, pathlib, sys, time, urllib.error, urllib.request\n"
+                    "import json, os, pathlib, sys, threading, time, urllib.error, urllib.request\n"
                     "base = pathlib.Path(\n"
                     f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                     ")\n"
@@ -2485,6 +3922,14 @@ class EndpointManager:
                     f"req_p = base / {req_name!r}\n"
                     f"resp_p = base / {resp_name!r}\n"
                     f"max_b = {MAX_RESPONSE_BYTES}\n"
+                    f"req_timeout = {req_timeout}\n"
+                    "done_ev = threading.Event()\n"
+                    "def _hb():\n"
+                    "    t0 = time.monotonic()\n"
+                    "    while not done_ev.wait(30.0):\n"
+                    "        print(f'INVOKE_WAIT:{int(time.monotonic() - t0)}s', flush=True)\n"
+                    "if req_timeout > 120:\n"
+                    "    threading.Thread(target=_hb, daemon=True).start()\n"
                     "try:\n"
                     "    data = req_p.read_bytes()\n"
                     "    hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok}\n"
@@ -2493,7 +3938,7 @@ class EndpointManager:
                     "        url, data=data, headers=hdrs, method='POST'\n"
                     "    )\n"
                     "    try:\n"
-                    "        with urllib.request.urlopen(req, timeout=120) as r:\n"
+                    "        with urllib.request.urlopen(req, timeout=req_timeout) as r:\n"
                     "            raw_out = r.read(max_b + 1)\n"
                     "            if len(raw_out) > max_b:\n"
                     "                sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
@@ -2509,6 +3954,7 @@ class EndpointManager:
                     "        else:\n"
                     "            raise\n"
                     "finally:\n"
+                    "    done_ev.set()\n"
                     "    req_p.unlink(missing_ok=True)\n"
                     "    now_s = time.time()\n"
                     "    for stale in base.glob('gpuboats_ep_*_*.json'):\n"
@@ -2525,7 +3971,7 @@ class EndpointManager:
                     session,
                     caller,
                     job_id=job_id,
-                    timeout_seconds=150,
+                    timeout_seconds=req_timeout + 60,
                     cancel_event=cancel_event,
                 )
                 if res.cancelled:
@@ -2866,6 +4312,14 @@ class EndpointManager:
                 f"expected '{expected_cap}'",
                 status_code=400,
             )
+        if snap.state == "hunting":
+            raise EndpointError(
+                "ENDPOINT_HUNTING",
+                f"Endpoint '{snap.id}' is hunting for an available GPU "
+                f"({snap.hunting_status_detail or 'retrying'}); retry shortly",
+                status_code=503,
+                retry_after=30,
+            )
         if snap.state in ("draining", "stopping"):
             raise EndpointError(
                 "ENDPOINT_DRAINING",
@@ -2914,6 +4368,14 @@ class EndpointManager:
                     f"Endpoint '{ep.id}' has capability '{ep.capability}', "
                     f"expected '{expected_cap}'",
                     status_code=400,
+                )
+            if ep.state == "hunting":
+                raise EndpointError(
+                    "ENDPOINT_HUNTING",
+                    f"Endpoint '{ep.id}' is hunting for an available GPU "
+                    f"({ep.hunting_status_detail or 'retrying'}); retry shortly",
+                    status_code=503,
+                    retry_after=30,
                 )
             if ep.state in ("draining", "stopping"):
                 raise EndpointError(
@@ -3001,6 +4463,14 @@ class EndpointManager:
                         retry_after=45,
                     )
                 ep = await self._wake_unlocked(ep)
+                if ep.state == "hunting":
+                    raise EndpointError(
+                        "ENDPOINT_HUNTING",
+                        f"Endpoint '{ep.id}' entered GPU hunting mode "
+                        f"({ep.hunting_status_detail or 'retrying'}); retry shortly",
+                        status_code=503,
+                        retry_after=30,
+                    )
                 if ep.lifecycle_mode == "always_on" and ep.pause_reason is None:
                     resumed = await self.storage.update_endpoint_always_on_state(
                         ep.id,
@@ -3013,7 +4483,7 @@ class EndpointManager:
                         ep = resumed
 
             assert ep.provider_runtime_id is not None
-            rate = _rate_for_accelerator(ep.accelerator)
+            rate = self._billing_rate_for_endpoint(ep)
             min_req_cu = round(rate * (10.0 / 3600.0), 6)
             meter_status, used_cu, cap_cu = (
                 await self.storage.atomic_touch_and_meter_warm_endpoint(
@@ -3738,7 +5208,8 @@ class EndpointManager:
                                         allow_reclaimed = True
 
                         if not should_sleep:
-                            rate = _rate_for_accelerator(ep.accelerator)
+                            eff_acc = _effective_accelerator(ep)
+                            rate = self._billing_rate_for_endpoint(ep, eff_acc)
                             exhausted, used_cu, cap_cu = (
                                 await self.storage.atomic_accrue_idle_warm_cu(
                                     ep.id, rate_per_hr=rate, now_ts=ep_ts
@@ -3755,8 +5226,7 @@ class EndpointManager:
                                 and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ep_ts
                             )
                             kill_switch_hit = (
-                                self.settings.gpu_kill_switch
-                                and ep.accelerator.upper() != "CPU"
+                                self.settings.gpu_kill_switch and eff_acc != "CPU"
                             )
                             if kill_switch_hit:
                                 sleep_pause_reason = "kill_switch"
@@ -3897,4 +5367,457 @@ class EndpointManager:
                         self._schedule_self_heal_wake(ep.id, reference_now_ms=now)
             except EndpointError as exc:
                 logger.warning("Reap/cleanup deferred for endpoint %s: %s", cand.id, exc.message)
+        for hunt_ep in await self.storage.list_hunting_endpoints():
+            if hunt_ep.provider_mode != self._current_provider_mode():
+                continue
+            if self.settings.gpu_kill_switch and any(
+                t.accelerator.upper() != "CPU" for t in _effective_fallback_ladder(hunt_ep)
+            ):
+                async with self._lock_for(hunt_ep.id):
+                    cur_h = await self.storage.get_endpoint(hunt_ep.id)
+                    if cur_h is not None and cur_h.state == "hunting":
+                        await self._sleep_unlocked(cur_h, pause_reason="kill_switch")
+                        reaped += 1
+            elif hunt_ep.id not in self._hunting_tasks:
+                self._schedule_hunting_loop(hunt_ep.id)
+        if self.artifact_store is not None:
+            for tomb in await self.storage.list_tombstoned_image_generations(limit=50):
+                all_gone = True
+                for img in tomb.images:
+                    try:
+                        await self.artifact_store.delete(img.object_key)
+                    except FileNotFoundError:
+                        continue
+                    except Exception:
+                        all_gone = False
+                if all_gone:
+                    await self.storage.hard_delete_image_generation(tomb.id)
         return reaped
+
+    async def invoke_image_generation(
+        self,
+        endpoint_id: str,
+        req: EndpointImageGenerationRequest,
+        *,
+        owner_id: str | None = None,
+    ) -> EndpointImageGenerationResponse:
+        """OpenAI-compatible txt2img generation persisted to ArtifactObjectStore & SQLite."""
+        return await self._run_image_studio_request(
+            endpoint_id,
+            mode="txt2img",
+            model_or_preset=req.model,
+            prompt=req.prompt,
+            negative_prompt=req.negative_prompt,
+            n=req.n,
+            size=req.size,
+            width=req.width,
+            height=req.height,
+            steps=req.steps,
+            cfg=req.cfg,
+            seed=req.seed,
+            denoise=1.0,
+            response_format=req.response_format,
+            wait=req.wait,
+            reference_bytes=None,
+            owner_id=owner_id,
+        )
+
+    async def invoke_image_edit(
+        self,
+        endpoint_id: str,
+        *,
+        reference_bytes: bytes,
+        prompt: str,
+        mode: ImageMode = "img2img",
+        model: str | None = None,
+        negative_prompt: str | None = None,
+        n: int = 1,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
+        denoise: float = 0.65,
+        response_format: str = "url",
+        wait: bool = True,
+        owner_id: str | None = None,
+    ) -> EndpointImageGenerationResponse:
+        """OpenAI-compatible img2img / instruction-edit generation with strict upload checks."""
+        if mode not in ("img2img", "edit"):
+            raise EndpointError(
+                "UNSUPPORTED_IMAGE_MODE",
+                f"Edit endpoint requires mode 'img2img' or 'edit' (got '{mode}')",
+                status_code=422,
+            )
+        if len(reference_bytes) > MAX_UPLOAD_IMAGE_BYTES:
+            raise EndpointError(
+                "IMAGE_TOO_LARGE",
+                f"Uploaded image exceeds maximum size ({MAX_UPLOAD_IMAGE_BYTES} bytes)",
+                status_code=413,
+            )
+        try:
+            await asyncio.to_thread(validate_and_inspect_image_bytes, reference_bytes)
+        except ValueError as exc:
+            raise EndpointError("INVALID_IMAGE_UPLOAD", str(exc), status_code=400) from exc
+        return await self._run_image_studio_request(
+            endpoint_id,
+            mode=mode,
+            model_or_preset=model,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            n=n,
+            size=size,
+            width=width,
+            height=height,
+            steps=steps,
+            cfg=cfg,
+            seed=seed,
+            denoise=denoise,
+            response_format=response_format,
+            wait=wait,
+            reference_bytes=reference_bytes,
+            owner_id=owner_id,
+        )
+
+    async def _run_image_studio_request(
+        self,
+        endpoint_id: str,
+        *,
+        mode: ImageMode,
+        model_or_preset: str | None,
+        prompt: str,
+        negative_prompt: str | None,
+        n: int,
+        size: str | None,
+        width: int | None,
+        height: int | None,
+        steps: int | None,
+        cfg: float | None,
+        seed: int | None,
+        denoise: float,
+        response_format: str,
+        wait: bool,
+        reference_bytes: bytes | None,
+        owner_id: str | None,
+    ) -> EndpointImageGenerationResponse:
+        cleaned_prompt = prompt.strip()
+        if not cleaned_prompt:
+            raise EndpointError("INVALID_REQUEST", "prompt must not be empty", status_code=422)
+        if response_format not in ("url", "b64_json"):
+            raise EndpointError(
+                "INVALID_REQUEST",
+                "response_format must be 'url' or 'b64_json'",
+                status_code=422,
+            )
+        if mode != "txt2img" and not (0.1 <= float(denoise) <= 1.0):
+            raise EndpointError(
+                "INVALID_REQUEST",
+                "denoise must be between 0.1 and 1.0",
+                status_code=422,
+            )
+        if self.artifact_store is None:
+            raise EndpointError(
+                "ARTIFACT_STORE_UNAVAILABLE",
+                "Artifact object store must be configured before image generation",
+                status_code=503,
+            )
+        batch_size = max(1, min(4, int(n)))
+        resp_fmt: str = response_format
+
+        # Pre-check preset and mode BEFORE acquiring GPU lease (fail fast on 422)
+        ep_snap = await self.storage.get_endpoint(endpoint_id)
+        if ep_snap is None:
+            raise EndpointError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        preset_key = (model_or_preset or ep_snap.model_name).strip()
+        preset = get_image_preset(preset_key)
+        if preset is None:
+            raise EndpointError(
+                "UNKNOWN_PRESET",
+                f"Unsupported image preset '{preset_key}'. Choose one of: "
+                + ", ".join(p.id for p in list_image_presets()),
+                status_code=422,
+            )
+        if mode not in preset.supported_modes:
+            raise EndpointError(
+                "UNSUPPORTED_IMAGE_MODE",
+                f"Preset '{preset.id}' does not support mode '{mode}' "
+                f"(supported: {', '.join(preset.supported_modes)})",
+                status_code=422,
+            )
+
+        try:
+            dim_req = EndpointImageGenerationRequest(
+                model=preset.id,
+                prompt=cleaned_prompt,
+                negative_prompt=negative_prompt,
+                n=batch_size,
+                size=size,
+                width=width,
+                height=height,
+                steps=steps,
+                cfg=cfg,
+                seed=seed,
+                response_format="b64_json" if resp_fmt == "b64_json" else "url",
+                wait=wait,
+            )
+            res_w, res_h = dim_req.resolved_dimensions(preset.default_width, preset.default_height)
+        except ValueError as exc:
+            raise EndpointError("INVALID_REQUEST", str(exc), status_code=422) from exc
+
+        eff_steps = steps if steps is not None else preset.default_steps
+        eff_cfg = cfg if cfg is not None else preset.default_cfg
+        eff_neg = preset.default_negative_prompt if negative_prompt is None else negative_prompt
+        base_seed = seed if seed is not None else secrets.randbelow(2**31 - 1)
+        eff_denoise = 1.0 if mode == "txt2img" else max(0.1, min(1.0, float(denoise)))
+        ref_sha: str | None = None
+        ref_ext = "png"
+        if reference_bytes is not None:
+            ref_ext, _, _ = await asyncio.to_thread(
+                validate_and_inspect_image_bytes, reference_bytes
+            )
+            ref_sha = await asyncio.to_thread(
+                lambda b: hashlib.sha256(b).hexdigest(), reference_bytes
+            )
+
+        gen_id = f"gen-{secrets.token_hex(8)}"
+        created_ms = now_ms()
+
+        async with self._acquire_invoke_lease(endpoint_id, expected_cap="image", wait=wait) as ep:
+            eff_acc = _effective_accelerator(ep)
+            if eff_acc == "T4":
+                res_w = min(res_w, 1280)
+                res_h = min(res_h, 1280)
+            provider = await self._provider_for_endpoint(ep)
+            caps = provider.capabilities()
+
+            # (seed, raw_png_bytes, actual_w, actual_h)
+            png_payloads: list[tuple[int, bytes, int, int]] = []
+            timings_ms: dict[str, int] = {}
+
+            if caps.name == "mock":
+                t0 = time.monotonic()
+                for idx in range(batch_size):
+                    cur_seed = base_seed + idx
+                    raw_png = await asyncio.to_thread(
+                        synthesize_deterministic_png,
+                        res_w,
+                        res_h,
+                        prompt=f"{preset.id}:{mode}:{cleaned_prompt}:{ref_sha or ''}",
+                        seed=cur_seed,
+                    )
+                    fmt, actual_w, actual_h = await asyncio.to_thread(
+                        validate_and_inspect_image_bytes, raw_png
+                    )
+                    if fmt != "png":
+                        raise EndpointError(
+                            "IMAGE_GENERATION_FAILED",
+                            "Mock generator produced non-PNG output",
+                            status_code=500,
+                        )
+                    png_payloads.append((cur_seed, raw_png, actual_w, actual_h))
+                elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+                timings_ms = {"download_ms": 0, "sample_ms": elapsed_ms, "total_ms": elapsed_ms}
+            else:
+                session = ep.session_name or ep.id
+                remote_in_path: str | None = None
+                try:
+                    if reference_bytes is not None:
+                        remote_in_path = f"{_REMOTE_CONTENT_DIR}/gpuboats_in/{gen_id}.{ref_ext}"
+                        with tempfile.TemporaryDirectory(prefix="boats-img-in-") as tmp_in:
+                            local_in = Path(tmp_in) / f"ref.{ref_ext}"
+                            local_in.write_bytes(reference_bytes)
+                            up_res = await provider.upload(
+                                ep.account_id,
+                                session,
+                                local_in,
+                                remote_in_path,
+                                job_id=f"ep-{ep.id}-{gen_id}",
+                            )
+                            if up_res.returncode != 0:
+                                raise EndpointError(
+                                    "IMAGE_UPLOAD_FAILED",
+                                    f"Failed to upload reference image (rc={up_res.returncode})",
+                                    status_code=502,
+                                )
+
+                    worker_payload: dict[str, Any] = {
+                        "generation_id": gen_id,
+                        "preset_id": preset.id,
+                        "mode": mode,
+                        "prompt": cleaned_prompt,
+                        "negative_prompt": eff_neg,
+                        "width": res_w,
+                        "height": res_h,
+                        "steps": eff_steps,
+                        "cfg": eff_cfg,
+                        "seed": base_seed,
+                        "batch_size": batch_size,
+                        "denoise": eff_denoise,
+                        "input_image_path": remote_in_path,
+                    }
+                    remote_resp = await self._invoke_remote_json(
+                        ep,
+                        "/v1/image/generate",
+                        worker_payload,
+                        request_timeout_seconds=540,
+                    )
+                    out_paths = remote_resp.get("output_paths") or []
+                    resolved_seeds = remote_resp.get("resolved_seeds") or []
+                    raw_timings = remote_resp.get("timings_ms") or {}
+                    timings_ms = {
+                        str(k): int(v)
+                        for k, v in raw_timings.items()
+                        if isinstance(v, (int, float))
+                    }
+                    if not isinstance(out_paths, list) or len(out_paths) != batch_size:
+                        got_cnt = len(out_paths) if isinstance(out_paths, list) else 0
+                        raise EndpointError(
+                            "IMAGE_GENERATION_FAILED",
+                            f"Remote image worker returned {got_cnt} "
+                            f"outputs (expected {batch_size})",
+                            status_code=502,
+                        )
+                    expected_prefix = f"{_REMOTE_CONTENT_DIR}/gpuboats_out/{gen_id}_"
+                    max_single_bytes = 32 * 1024 * 1024
+                    max_total_bytes = batch_size * max_single_bytes
+                    total_downloaded = 0
+                    with tempfile.TemporaryDirectory(prefix="boats-img-out-") as tmp_out:
+                        for idx, rpath in enumerate(out_paths):
+                            expected_path = f"{expected_prefix}{idx}.png"
+                            if str(rpath) != expected_path:
+                                raise EndpointError(
+                                    "IMAGE_OUTPUT_PATH_INVALID",
+                                    f"Remote worker returned unexpected output path at index {idx}",
+                                    status_code=502,
+                                )
+                            local_out = Path(tmp_out) / f"{idx}.png"
+                            dl_res = await provider.download(
+                                ep.account_id,
+                                session,
+                                expected_path,
+                                local_out,
+                                job_id=f"ep-{ep.id}-{gen_id}",
+                                max_bytes=max_single_bytes,
+                            )
+                            if dl_res.returncode != 0 or not local_out.exists():
+                                raise EndpointError(
+                                    "IMAGE_DOWNLOAD_FAILED",
+                                    f"Failed to download output image {idx} "
+                                    f"(rc={dl_res.returncode})",
+                                    status_code=502,
+                                )
+                            raw_bytes = local_out.read_bytes()
+                            total_downloaded += len(raw_bytes)
+                            if total_downloaded > max_total_bytes:
+                                raise EndpointError(
+                                    "IMAGE_OUTPUT_TOO_LARGE",
+                                    "Aggregate remote output exceeds maximum size cap",
+                                    status_code=502,
+                                )
+                            try:
+                                fmt, actual_w, actual_h = await asyncio.to_thread(
+                                    validate_and_inspect_image_bytes,
+                                    raw_bytes,
+                                    max_bytes=max_single_bytes,
+                                )
+                            except ValueError as exc:
+                                raise EndpointError(
+                                    "IMAGE_OUTPUT_INVALID",
+                                    f"Remote output {idx} is not a valid PNG: {exc}",
+                                    status_code=502,
+                                ) from exc
+                            if fmt != "png":
+                                raise EndpointError(
+                                    "IMAGE_OUTPUT_INVALID",
+                                    f"Remote output {idx} must be PNG (got {fmt})",
+                                    status_code=502,
+                                )
+                            cur_seed = (
+                                int(resolved_seeds[idx])
+                                if idx < len(resolved_seeds)
+                                else base_seed + idx
+                            )
+                            png_payloads.append((cur_seed, raw_bytes, actual_w, actual_h))
+                finally:
+                    with contextlib.suppress(Exception):
+                        await self._invoke_remote_json(
+                            ep, "/v1/image/cleanup", {"generation_id": gen_id}
+                        )
+
+            # Persist generated PNGs atomically with compensating cleanup on any failure/cancel
+            assets: list[ImageGenerationAssetRecord] = []
+            data_items: list[EndpointImageDataItem] = []
+            seeds_out: list[int] = []
+            uploaded_keys: list[str] = []
+            recorded_w = png_payloads[0][2] if png_payloads else res_w
+            recorded_h = png_payloads[0][3] if png_payloads else res_h
+            try:
+                for idx, (cur_seed, raw_png, actual_w, actual_h) in enumerate(png_payloads):
+                    obj_key = f"image-studio/{ep.id}/{gen_id}/{idx}.png"
+                    sha = await asyncio.to_thread(
+                        lambda b: hashlib.sha256(b).hexdigest(), raw_png
+                    )
+                    await self.artifact_store.put_bytes(obj_key, raw_png)
+                    uploaded_keys.append(obj_key)
+                    stable_gallery_url = f"/api/v1/image-studio/generations/{gen_id}/images/{idx}"
+                    assets.append(
+                        ImageGenerationAssetRecord(
+                            index=idx,
+                            object_key=obj_key,
+                            sha256=sha,
+                            size_bytes=len(raw_png),
+                            width=actual_w,
+                            height=actual_h,
+                            seed=cur_seed,
+                            url=stable_gallery_url,
+                        )
+                    )
+                    seeds_out.append(cur_seed)
+                    if resp_fmt == "b64_json":
+                        data_items.append(
+                            EndpointImageDataItem(
+                                b64_json=base64.b64encode(raw_png).decode("ascii"),
+                                seed=cur_seed,
+                            )
+                        )
+                    else:
+                        signed_url = self.sign_image_asset_url(gen_id, idx)
+                        data_items.append(EndpointImageDataItem(url=signed_url, seed=cur_seed))
+
+                record = ImageGenerationRecord(
+                    id=gen_id,
+                    endpoint_id=ep.id,
+                    owner_id=owner_id,
+                    preset_id=preset.id,
+                    mode=mode,
+                    prompt=cleaned_prompt,
+                    negative_prompt=eff_neg,
+                    width=recorded_w,
+                    height=recorded_h,
+                    steps=eff_steps,
+                    cfg=eff_cfg,
+                    denoise=eff_denoise,
+                    batch_size=len(assets),
+                    active_accelerator=eff_acc,
+                    reference_sha256=ref_sha,
+                    images=assets,
+                    timings_ms=timings_ms,
+                    created_at=created_ms,
+                )
+                await self.storage.create_image_generation(record)
+            except BaseException:
+                for k in uploaded_keys:
+                    with contextlib.suppress(Exception):
+                        await self.artifact_store.delete(k)
+                raise
+
+            return EndpointImageGenerationResponse(
+                created=int(created_ms // 1000),
+                generation_id=gen_id,
+                endpoint_id=ep.id,
+                preset_id=preset.id,
+                mode=mode,
+                seeds=seeds_out,
+                data=data_items,
+            )

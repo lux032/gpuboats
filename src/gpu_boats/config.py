@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     trust_proxy_headers: bool = False
     trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128"
     allowed_origins: str = ""
+    public_origin: str | None = None
     admin_username: str | None = None
     admin_password: str | None = None
 

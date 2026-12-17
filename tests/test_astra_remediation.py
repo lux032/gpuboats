@@ -633,7 +633,10 @@ async def test_p1_04_kill_switch_stops_preexisting_queued_gpu_jobs(tmp_path: Pat
                 *,
                 job_id: str,
                 cancel_event: asyncio.Event | None = None,
+                high_mem: bool = False,
+                fast_fail: bool = False,
             ) -> str:
+                del high_mem, fast_fail
                 created_accels.append(accelerator)
                 return await super().create_runtime(
                     account_id,
@@ -1548,7 +1551,10 @@ async def test_r01_r02_cu_accounting_warming_reserve_idle_fuse_midnight_and_unca
             *,
             job_id: str,
             cancel_event: asyncio.Event | None = None,
+            high_mem: bool = False,
+            fast_fail: bool = False,
         ) -> str:
+            del high_mem, fast_fail
             if session_name.startswith("ep-"):
                 wake_entered.set()
                 await allow_wake.wait()
@@ -1888,7 +1894,10 @@ async def test_r03_r05_r06_fail_closed_unknown_create_cross_mode_and_creating_st
             *,
             job_id: str,
             cancel_event: asyncio.Event | None = None,
+            high_mem: bool = False,
+            fast_fail: bool = False,
         ) -> str:
+            del high_mem, fast_fail
             create_entered.set()
             await allow_create_finish.wait()
             return await super().create_runtime(

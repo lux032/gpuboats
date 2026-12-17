@@ -20,6 +20,7 @@ from gpu_boats.gguf_probe import (
     group_gguf_repository_files,
     quant_quality_rank,
 )
+from gpu_boats.image_presets import get_image_preset
 from gpu_boats.models import (
     MAX_GGUF_SHARDS,
     AcceleratorFit,
@@ -2029,6 +2030,225 @@ def _build_t4_recommendations(
     return recs
 
 
+async def _preflight_image_endpoint(
+    req: EndpointPreflightRequest,
+    *,
+    acc: str,
+    usable_vram_gb: float,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> EndpointPreflightResponse:
+    """Preflight compatibility & VRAM estimation for `capability="image"` endpoints."""
+    blockers: list[EndpointPreflightFinding] = []
+    risks: list[EndpointPreflightFinding] = []
+    warnings: list[EndpointPreflightFinding] = []
+    oom_suggestions: list[str] = []
+
+    if req.engine not in ("auto", "comfyui"):
+        blockers.append(
+            EndpointPreflightFinding(
+                code="CAPABILITY_MODEL_MISMATCH",
+                message=(
+                    f"Image endpoints require engine 'comfyui' or 'auto' (got '{req.engine}')."
+                ),
+                suggestion="Set engine to 'auto' or 'comfyui'.",
+            )
+        )
+    if acc == "CPU":
+        blockers.append(
+            EndpointPreflightFinding(
+                code="UNSUPPORTED_ACCELERATOR",
+                message="Image Studio endpoints require a CUDA GPU (T4, L4, or A100), not CPU.",
+                suggestion="Select L4, A100, or T4 with fallback.",
+            )
+        )
+
+    img_preset = get_image_preset(req.model_name)
+    if img_preset is not None:
+        cuda_runtime_gb = 1.4
+        compute_buffer_gb = 1.8 if acc == "T4" else 2.4
+        safety_margin_gb = 0.8
+        offload_ratio = 0.65 if (acc == "T4" and img_preset.t4_risky) else 1.0
+        weights_gpu_gb = round(img_preset.weights_gib * offload_ratio, 2)
+        total_vram_gb = round(
+            weights_gpu_gb + cuda_runtime_gb + compute_buffer_gb + safety_margin_gb, 2
+        )
+        headroom_gb = round(usable_vram_gb - total_vram_gb, 2)
+        if acc == "T4" and img_preset.t4_risky:
+            risks.append(
+                EndpointPreflightFinding(
+                    code="IMAGE_T4_LOWVRAM_RISK",
+                    message=(
+                        f"'{img_preset.display_name}' ({img_preset.weights_gib:.1f} GiB) "
+                        "requires ComfyUI --lowvram CPU offloading on T4 (15.0 GiB) and may be "
+                        "slow or tight on VRAM."
+                    ),
+                    suggestion="Prefer L4/A100 in accelerator_fallback or pass allow_risky_deploy.",
+                )
+            )
+            oom_suggestions.append("Configure fallback ladder L4 -> A100 (high_mem) -> T4.")
+        elif headroom_gb < 0.0:
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="OOM",
+                    message=(
+                        f"Estimated VRAM ({total_vram_gb:.2f} GiB) exceeds {acc} budget "
+                        f"({usable_vram_gb:.1f} GiB)."
+                    ),
+                    suggestion="Use L4 (24 GiB) or A100 (40/80 GiB).",
+                )
+            )
+
+        status: Literal["compatible", "warning", "incompatible"] = (
+            "incompatible" if blockers else ("warning" if risks or warnings else "compatible")
+        )
+        v_status: VerificationStatus = (
+            "incompatible" if blockers else ("risky" if risks else "theoretical")
+        )
+        return EndpointPreflightResponse(
+            status=status,
+            verification_status=v_status,
+            model_name=req.model_name,
+            canonical_model_name=img_preset.primary_repo_id,
+            capability="image",
+            accelerator=acc,
+            requested_engine=req.engine,
+            resolved_engine="comfyui",
+            routing_reason=(
+                f"Curated image preset '{img_preset.display_name}' routes to headless ComfyUI "
+                f"({', '.join(img_preset.supported_modes)})."
+            ),
+            requested_quantization=req.quantization,
+            detected_quantization="fp8" if "fp8" in img_preset.assets[-1].filename else "fp16",
+            recommended_quantization="auto",
+            detected_formats=["safetensors", f"comfyui:{img_preset.family}"],
+            estimated_weights_gb=img_preset.weights_gib,
+            estimated_total_vram_gb=total_vram_gb,
+            usable_vram_gb=usable_vram_gb,
+            vram_breakdown=VramBreakdown(
+                weights_total_gb=img_preset.weights_gib,
+                weights_gpu_gb=weights_gpu_gb,
+                kv_cache_gb=0.0,
+                cuda_runtime_gb=cuda_runtime_gb,
+                compute_buffer_gb=compute_buffer_gb,
+                safety_margin_gb=safety_margin_gb,
+                total_vram_gb=total_vram_gb,
+                usable_vram_gb=usable_vram_gb,
+                headroom_gb=headroom_gb,
+                offload_ratio=offload_ratio,
+            ),
+            hf_reachable=True,
+            can_trial_deploy=not blockers and bool(risks),
+            blockers=blockers,
+            risks=risks,
+            warnings=warnings,
+            oom_suggestions=oom_suggestions,
+        )
+
+    # Custom non-curated Hugging Face repo submitted with capability="image"
+    hf_meta: dict[str, Any] | None = None
+    hf_reachable = True
+    canonical_name: str | None = None
+    gated = False
+    if req.fetch_hf:
+        hf_meta = await fetch_hf_model_metadata(
+            req.model_name, revision=req.model_revision, transport=transport
+        )
+        if hf_meta is None:
+            hf_reachable = False
+            warnings.append(
+                EndpointPreflightFinding(
+                    code="HF_UNREACHABLE",
+                    message="Could not reach Hugging Face Hub; falling back to local checks.",
+                )
+            )
+        else:
+            api_status = int(hf_meta.get("api_status") or 0)
+            canonical_name = str(hf_meta.get("canonical_id") or "") or None
+            gated = bool(hf_meta.get("gated"))
+            if api_status == 404:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="MODEL_NOT_FOUND",
+                        message=f"Hugging Face repository '{req.model_name}' was not found (404).",
+                    )
+                )
+            elif gated:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="GATED_REPO",
+                        message=(
+                            f"Repository '{req.model_name}' requires gated Hugging Face access."
+                        ),
+                    )
+                )
+            pipeline_tag = str(hf_meta.get("pipeline_tag") or "").lower()
+            cfg_raw = hf_meta.get("config")
+            cfg: dict[str, Any] = cfg_raw if isinstance(cfg_raw, dict) else {}
+            archs = [str(a) for a in (cfg.get("architectures") or []) if isinstance(a, str)]
+            has_model_index = bool(hf_meta.get("has_model_index"))
+            is_non_image_pipeline = pipeline_tag in {
+                "text-generation",
+                "text2text-generation",
+                "feature-extraction",
+                "sentence-similarity",
+                "automatic-speech-recognition",
+                "text-classification",
+            }
+            is_llm_arch = any(
+                "CausalLM" in a or "SequenceClassification" in a or "ForMaskedLM" in a
+                for a in archs
+            )
+            if (is_non_image_pipeline or is_llm_arch) and not has_model_index:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' is not an image generation model "
+                            f"(pipeline={pipeline_tag or 'unknown'}, archs={archs})."
+                        ),
+                        suggestion=(
+                            "Select one of the curated image presets (wai-anima, anima-turbo, "
+                            "wai-illustrious, qwen-image-2.1) or use capability='llm'."
+                        ),
+                    )
+                )
+
+    if not blockers:
+        risks.append(
+            EndpointPreflightFinding(
+                code="UNCURATED_IMAGE_REPO",
+                message=(
+                    f"'{req.model_name}' is not in the 4 curated Image Studio presets; "
+                    "runtime generation will require selecting a curated preset."
+                ),
+                suggestion="Use wai-anima, anima-turbo, wai-illustrious, or qwen-image-2.1.",
+            )
+        )
+    status = "incompatible" if blockers else ("warning" if risks or warnings else "compatible")
+    v_status = "incompatible" if blockers else ("risky" if risks else "theoretical")
+    return EndpointPreflightResponse(
+        status=status,
+        verification_status=v_status,
+        model_name=req.model_name,
+        canonical_model_name=canonical_name,
+        capability="image",
+        accelerator=acc,
+        requested_engine=req.engine,
+        resolved_engine="comfyui",
+        routing_reason="Image endpoints route to headless ComfyUI serving.",
+        requested_quantization=req.quantization,
+        recommended_quantization="auto",
+        detected_formats=["safetensors"],
+        usable_vram_gb=usable_vram_gb,
+        gated=gated,
+        hf_reachable=hf_reachable,
+        can_trial_deploy=not blockers and bool(risks),
+        blockers=blockers,
+        risks=risks,
+        warnings=warnings,
+    )
+
+
 async def preflight_endpoint_model(
     req: EndpointPreflightRequest,
     *,
@@ -2037,6 +2257,10 @@ async def preflight_endpoint_model(
     """Run live Hugging Face + hardware compatibility pre-flight for a model endpoint."""
     acc = req.accelerator.strip().upper()
     usable_vram_gb = _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
+    if req.capability == "image":
+        return await _preflight_image_endpoint(
+            req, acc=acc, usable_vram_gb=usable_vram_gb, transport=transport
+        )
     blockers: list[EndpointPreflightFinding] = []
     risks: list[EndpointPreflightFinding] = []
     warnings: list[EndpointPreflightFinding] = []
