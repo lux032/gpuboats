@@ -24,7 +24,7 @@ depends_on = ["gpu_boats.security"]
 
 [[modules]]
 path = "gpu_boats.endpoints"
-depends_on = ["gpu_boats.config", "gpu_boats.estimator", "gpu_boats.models", "gpu_boats.providers", "gpu_boats.storage"]
+depends_on = ["gpu_boats.config", "gpu_boats.estimator", "gpu_boats.models", "gpu_boats.providers", "gpu_boats.security", "gpu_boats.storage"]
 
 [[modules]]
 path = "gpu_boats.webhooks"

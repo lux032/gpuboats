@@ -9,11 +9,16 @@ import math
 import re
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from gpu_boats.models import (
     AcceleratorFit,
+    EndpointPreflightFinding,
+    EndpointPreflightRequest,
+    EndpointPreflightResponse,
+    EndpointQuantization,
     EstimateFitRequest,
     EstimateFitResponse,
     ModelPresetInfo,
@@ -103,6 +108,69 @@ _NO_FP8_ACCELERATORS: frozenset[str] = frozenset(
     }
 )
 
+_NO_BF16_ACCELERATORS: frozenset[str] = frozenset({"T4"})
+
+_USABLE_VRAM_GB: dict[str, float] = {
+    "CPU": 12.0,
+    "MPS": 16.0,
+    "T4": 15.0,
+    "L4": 22.5,
+    "A10G": 22.5,
+    "RTX3090": 22.5,
+    "RTX4090": 22.5,
+    "A40": 45.0,
+    "L40S": 45.0,
+    "A100": 39.5,
+    "G4": 94.0,
+    "PRO6000": 94.0,
+    "RTXPRO6000": 94.0,
+    "H100": 79.0,
+    "H200": 139.0,
+}
+
+_SAFETENSORS_DTYPE_BYTES: dict[str, float] = {
+    "F64": 8.0,
+    "I64": 8.0,
+    "U64": 8.0,
+    "F32": 4.0,
+    "I32": 4.0,
+    "U32": 4.0,
+    "F16": 2.0,
+    "BF16": 2.0,
+    "I16": 2.0,
+    "U16": 2.0,
+    "F8_E4M3": 1.0,
+    "F8_E5M2": 1.0,
+    "I8": 1.0,
+    "U8": 1.0,
+    "BOOL": 1.0,
+    "U4": 0.5,
+}
+
+_NON_LLM_PIPELINE_TAGS: frozenset[str] = frozenset(
+    {
+        "text-to-image",
+        "image-to-image",
+        "text-to-video",
+        "image-to-video",
+        "automatic-speech-recognition",
+        "text-to-speech",
+        "text-to-audio",
+        "audio-classification",
+        "image-classification",
+        "object-detection",
+        "image-segmentation",
+    }
+)
+
+_EMBEDDING_PIPELINE_TAGS: frozenset[str] = frozenset(
+    {"feature-extraction", "sentence-similarity"}
+)
+
+_T4_INCOMPATIBLE_QUANT_METHODS: frozenset[str] = frozenset(
+    {"fp8", "fbgemm_fp8", "mxfp4", "modelopt", "quark"}
+)
+
 
 def get_cu_rate_per_hour(accelerator: str) -> float:
     """Return authoritative hourly CU rate; refuse unknown accelerators (no silent low fallback)."""
@@ -113,7 +181,7 @@ def get_cu_rate_per_hour(accelerator: str) -> float:
 
 
 def validate_accelerator_quantization(accelerator: str, quantization: str | None) -> None:
-    """Reject deterministic GPU-quantization incompatibilities (e.g. FP8 on T4 or A100)."""
+    """Reject deterministic GPU-quantization incompatibilities (e.g. FP8 on T4/A100, BF16 on T4)."""
     if not quantization:
         return
     q = quantization.strip().lower()
@@ -121,7 +189,12 @@ def validate_accelerator_quantization(accelerator: str, quantization: str | None
     if q == "fp8" and acc in _NO_FP8_ACCELERATORS:
         raise ValueError(
             f"Accelerator '{acc}' does not support native FP8 quantization; "
-            "use L4, G4, L40S, RTX4090, H100, or H200 instead (or choose bf16/awq/auto)."
+            "use L4, G4, L40S, RTX4090, H100, or H200 instead (or choose fp16/awq/auto)."
+        )
+    if q == "bf16" and acc in _NO_BF16_ACCELERATORS:
+        raise ValueError(
+            f"Accelerator '{acc}' (SM 7.5 Turing) does not support native BF16; "
+            "choose fp16, awq (for pre-quantized AWQ repos), or auto instead."
         )
 
 
@@ -1072,31 +1145,65 @@ def _estimate_params_from_name(model_id: str) -> float | None:
     return None
 
 
+async def _bounded_get_json_with_status(
+    client: httpx.AsyncClient,
+    path: str,
+    *,
+    max_bytes: int = _MAX_HF_RESPONSE_BYTES,
+    max_redirects: int = 3,
+) -> tuple[int, Any | None]:
+    """Fetch bounded JSON strictly from https://huggingface.co, following <=3 same-origin hops."""
+    current = path
+    for _ in range(max_redirects + 1):
+        async with client.stream("GET", current) as resp:
+            status = resp.status_code
+            if status in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location")
+                if not loc:
+                    return (status, None)
+                base_cur = f"{_HF_API_BASE}{current}" if current.startswith("/") else current
+                resolved = urljoin(base_cur, loc)
+                parsed = urlparse(resolved)
+                if parsed.scheme != "https" or parsed.netloc.lower() != "huggingface.co":
+                    logger.warning("Blocked cross-origin HF redirect to %s", parsed.netloc)
+                    return (status, None)
+                current = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                continue
+            if status != 200:
+                return (status, None)
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16_384):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    logger.warning("HF Hub response exceeded %d bytes for %s", max_bytes, current)
+                    return (status, None)
+            return (status, json.loads(buf.decode("utf-8")))
+    return (310, None)
+
+
 async def _bounded_get_json(
     client: httpx.AsyncClient, path: str, *, max_bytes: int = _MAX_HF_RESPONSE_BYTES
 ) -> Any | None:
-    async with client.stream("GET", path) as resp:
-        if resp.status_code != 200:
-            return None
-        buf = bytearray()
-        async for chunk in resp.aiter_bytes(chunk_size=16_384):
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                logger.warning("HF Hub response exceeded %d bytes for %s", max_bytes, path)
-                return None
-        return json.loads(buf.decode("utf-8"))
+    status, data = await _bounded_get_json_with_status(client, path, max_bytes=max_bytes)
+    return data if status == 200 else None
 
 
 async def fetch_hf_model_metadata(
     model_id: str,
     *,
+    revision: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = 6.0,
 ) -> dict[str, Any] | None:
-    """Fetch bounded model parameter count and config from allowlisted https://huggingface.co."""
+    """Fetch bounded model metadata and config from allowlisted https://huggingface.co."""
     cleaned = model_id.strip()
     if not _SAFE_HF_REPO_RE.match(cleaned) or ".." in cleaned:
         raise ValueError(f"Invalid Hugging Face model_id: {model_id!r}")
+    rev_clean: str | None = None
+    if revision is not None and revision.strip():
+        rev_clean = revision.strip()
+        if ".." in rev_clean or not re.match(r"^[a-zA-Z0-9._-]{1,128}$", rev_clean):
+            raise ValueError(f"Invalid Hugging Face revision: {revision!r}")
 
     async def _fetch_all() -> dict[str, Any]:
         info: dict[str, Any] = {}
@@ -1107,10 +1214,71 @@ async def fetch_hf_model_metadata(
             follow_redirects=False,
             transport=transport,
         ) as client:
-            try:
-                data = await _bounded_get_json(client, f"/api/models/{cleaned}")
-                if isinstance(data, dict):
-                    st = data.get("safetensors") or {}
+
+            async def _get_model_api() -> tuple[int, Any | None]:
+                api_path = (
+                    f"/api/models/{cleaned}/revision/{rev_clean}"
+                    if rev_clean
+                    else f"/api/models/{cleaned}"
+                )
+                try:
+                    return await _bounded_get_json_with_status(client, api_path)
+                except Exception:
+                    logger.debug("HF Hub model API lookup failed for %s", cleaned)
+                    return (0, None)
+
+            async def _get_config_json() -> tuple[int, Any | None]:
+                cfg_rev = rev_clean or "main"
+                try:
+                    return await _bounded_get_json_with_status(
+                        client, f"/{cleaned}/raw/{cfg_rev}/config.json"
+                    )
+                except Exception:
+                    logger.debug("HF Hub config.json lookup failed for %s", cleaned)
+                    return (0, None)
+
+            (api_status, data), (cfg_status, cfg) = await asyncio.gather(
+                _get_model_api(), _get_config_json()
+            )
+            api_ok = api_status == 200 and isinstance(data, dict)
+            config_ok = cfg_status == 200 and isinstance(cfg, dict)
+            if api_status:
+                info["api_status"] = api_status
+            if cfg_status:
+                info["config_status"] = cfg_status
+            info["api_ok"] = api_ok
+            info["config_ok"] = config_ok
+
+            if api_ok and isinstance(data, dict):
+                if isinstance(data.get("id"), str) and data["id"].strip():
+                    info["canonical_id"] = data["id"].strip()
+                info["gated"] = bool(data.get("gated"))
+                if isinstance(data.get("pipeline_tag"), str):
+                    info["pipeline_tag"] = data["pipeline_tag"]
+                if isinstance(data.get("tags"), list):
+                    info["tags"] = [str(t) for t in data["tags"][:64] if isinstance(t, str)]
+                siblings = data.get("siblings")
+                if isinstance(siblings, list):
+                    rfiles = [
+                        str(s.get("rfilename"))
+                        for s in siblings[:512]
+                        if isinstance(s, dict) and isinstance(s.get("rfilename"), str)
+                    ]
+                    info["has_gguf"] = any(f.lower().endswith(".gguf") for f in rfiles)
+                    info["has_model_index"] = any(
+                        f.lower() == "model_index.json" for f in rfiles
+                    )
+                    info["has_modules_json"] = any(
+                        f.lower() == "modules.json" for f in rfiles
+                    )
+                    info["has_safetensors"] = any(
+                        f.lower().endswith(".safetensors") for f in rfiles
+                    )
+                    info["has_bin_weights"] = any(
+                        f.lower().endswith((".bin", ".pt", ".pth")) for f in rfiles
+                    )
+                st = data.get("safetensors") or {}
+                if isinstance(st, dict):
                     total = st.get("total")
                     if (
                         isinstance(total, (int, float))
@@ -1119,31 +1287,79 @@ async def fetch_hf_model_metadata(
                         and 1e7 <= float(total) <= 2e12
                     ):
                         info["params_b"] = round(float(total) / 1e9, 3)
-                    if isinstance(data.get("sha"), str) and len(data["sha"]) <= 64:
-                        info["revision"] = data["sha"]
-            except Exception:
-                logger.debug("HF Hub model API lookup failed for %s", cleaned)
+                    raw_params = st.get("parameters")
+                    if isinstance(raw_params, dict):
+                        st_params: dict[str, int] = {}
+                        for dt_key, dt_cnt in raw_params.items():
+                            if (
+                                isinstance(dt_key, str)
+                                and isinstance(dt_cnt, int)
+                                and not isinstance(dt_cnt, bool)
+                                and dt_cnt > 0
+                            ):
+                                st_params[dt_key.upper()] = dt_cnt
+                        if st_params:
+                            info["safetensors_parameters"] = st_params
+                if isinstance(data.get("sha"), str) and len(data["sha"]) <= 64:
+                    info["revision"] = data["sha"]
 
-            try:
-                cfg = await _bounded_get_json(client, f"/{cleaned}/raw/main/config.json")
-                if isinstance(cfg, dict):
-                    bounds = {
-                        "num_hidden_layers": (1, 512),
-                        "num_attention_heads": (1, 512),
-                        "num_key_value_heads": (1, 512),
-                        "hidden_size": (64, 65_536),
-                        "head_dim": (16, 4096),
-                    }
-                    for key, (lo, hi) in bounds.items():
-                        val = cfg.get(key)
+            if isinstance(cfg, dict):
+                text_cfg = cfg.get("text_config")
+                cfg_sources: list[dict[str, Any]] = [cfg]
+                if isinstance(text_cfg, dict):
+                    cfg_sources.append(text_cfg)
+
+                bounds = {
+                    "num_hidden_layers": (1, 512),
+                    "num_attention_heads": (1, 512),
+                    "num_key_value_heads": (1, 512),
+                    "hidden_size": (64, 65_536),
+                    "head_dim": (16, 4096),
+                    "max_position_embeddings": (128, 2_097_152),
+                }
+                for key, (lo, hi) in bounds.items():
+                    for src in cfg_sources:
+                        val = src.get(key)
                         if (
                             isinstance(val, int)
                             and not isinstance(val, bool)
                             and lo <= val <= hi
                         ):
                             info[key] = val
-            except Exception:
-                logger.debug("HF Hub config.json lookup failed for %s", cleaned)
+                            break
+
+                archs = cfg.get("architectures") or (
+                    text_cfg.get("architectures") if isinstance(text_cfg, dict) else None
+                )
+                if isinstance(archs, list):
+                    info["architectures"] = [str(a) for a in archs[:16] if isinstance(a, str)]
+                model_type = cfg.get("model_type") or (
+                    text_cfg.get("model_type") if isinstance(text_cfg, dict) else None
+                )
+                if isinstance(model_type, str):
+                    info["model_type"] = model_type
+                info["auto_map"] = bool(cfg.get("auto_map")) or (
+                    isinstance(text_cfg, dict) and bool(text_cfg.get("auto_map"))
+                )
+                for src in cfg_sources:
+                    dt = src.get("torch_dtype") or src.get("dtype")
+                    if isinstance(dt, str) and dt.strip():
+                        info["dtype"] = dt.strip().lower()
+                        break
+                for src in cfg_sources:
+                    qcfg = src.get("quantization_config")
+                    if isinstance(qcfg, dict):
+                        qm = qcfg.get("quant_method")
+                        qbits = qcfg.get("bits")
+                        info["quantization_config"] = {
+                            "quant_method": (
+                                str(qm).strip().lower() if isinstance(qm, str) else None
+                            ),
+                            "bits": int(qbits)
+                            if isinstance(qbits, int) and not isinstance(qbits, bool)
+                            else None,
+                        }
+                        break
         return info
 
     try:
@@ -1152,6 +1368,553 @@ async def fetch_hf_model_metadata(
         logger.debug("HF Hub metadata lookup timed out for %s", cleaned)
         return None
     return result or None
+
+
+def _compute_safetensors_weight_gb(
+    st_params: dict[str, int],
+    *,
+    detected_quant_method: str | None,
+    target_fp16: bool,
+) -> float | None:
+    """Estimate in-VRAM weight footprint (GiB) directly from safetensors dtype tensor counts."""
+    if not st_params:
+        return None
+    total_bytes = 0.0
+    for dtype_name, count in st_params.items():
+        bpe = _SAFETENSORS_DTYPE_BYTES.get(dtype_name)
+        if bpe is None:
+            bpe = 2.0
+        # Unquantized F32 weights loaded with dtype=half/float16 shrink from 4B -> 2B in VRAM.
+        if target_fp16 and detected_quant_method is None and dtype_name == "F32":
+            bpe = 2.0
+        total_bytes += float(count) * bpe
+    return round(total_bytes / (1024**3), 2)
+
+
+def _bucket_max_model_len(raw_tokens: int, *, native_max: int | None, cap: int) -> int:
+    limit = min(raw_tokens, cap)
+    if native_max is not None:
+        limit = min(limit, native_max)
+    for bucket in (32768, 16384, 8192, 4096, 2048):
+        if limit >= bucket:
+            return bucket
+    return max(512, (limit // 512) * 512)
+
+
+async def preflight_endpoint_model(
+    req: EndpointPreflightRequest,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> EndpointPreflightResponse:
+    """Run live Hugging Face + hardware compatibility pre-flight for a model endpoint."""
+    acc = req.accelerator.strip().upper()
+    usable_vram_gb = _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
+    blockers: list[EndpointPreflightFinding] = []
+    warnings: list[EndpointPreflightFinding] = []
+
+    try:
+        validate_accelerator_quantization(acc, req.quantization)
+    except ValueError as exc:
+        blockers.append(
+            EndpointPreflightFinding(
+                code="UNSUPPORTED_QUANTIZATION",
+                message=str(exc),
+                suggestion="Choose 'auto' or 'fp16' on T4, or switch accelerator to L4+.",
+            )
+        )
+
+    hf_meta: dict[str, Any] | None = None
+    hf_reachable = True
+    api_ok = False
+    config_ok = False
+    if req.fetch_hf:
+        hf_meta = await fetch_hf_model_metadata(
+            req.model_name, revision=req.model_revision, transport=transport
+        )
+        if hf_meta is not None:
+            api_ok = bool(hf_meta.get("api_ok"))
+            config_ok = bool(hf_meta.get("config_ok"))
+            api_status_pre = int(hf_meta.get("api_status") or 0)
+            cfg_status_pre = int(hf_meta.get("config_status") or 0)
+            # Treat transient 429/5xx/0 on both endpoints as unreachable rather than verified
+            if (
+                not api_ok
+                and not config_ok
+                and api_status_pre not in (401, 403, 404)
+                and cfg_status_pre not in (401, 403, 404)
+            ):
+                hf_meta = None
+        if hf_meta is None:
+            hf_reachable = False
+            warnings.append(
+                EndpointPreflightFinding(
+                    code="HF_UNREACHABLE",
+                    message=(
+                        "Could not reach Hugging Face Hub to inspect model config; "
+                        "falling back to local offline checks."
+                    ),
+                    suggestion="Verify the repository ID manually before warming a paid GPU.",
+                )
+            )
+        elif api_ok and not config_ok and int(hf_meta.get("config_status") or 0) not in (404,):
+            warnings.append(
+                EndpointPreflightFinding(
+                    code="HF_CONFIG_UNAVAILABLE",
+                    message=(
+                        "Hugging Face config.json could not be fetched (transient Hub error); "
+                        "quantization and context checks are incomplete."
+                    ),
+                    suggestion="Retry pre-flight before warming a paid GPU.",
+                )
+            )
+
+    preset = _PRESETS_BY_ID.get(req.model_name.strip().lower())
+    canonical_name: str | None = None
+    detected_revision: str | None = None
+    gated = False
+    requires_trust_remote_code = False
+    detected_quant: str | None = None
+    quant_method: str | None = None
+    params_b: float | None = None
+    st_params: dict[str, int] = {}
+    num_layers = preset.num_layers if preset else 32
+    num_kv_heads = preset.num_kv_heads if preset else 8
+    head_dim = preset.head_dim if preset else 128
+    native_max_pos: int | None = None
+
+    if hf_meta is not None:
+        api_status = int(hf_meta.get("api_status") or 0)
+        if api_status == 404:
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="MODEL_NOT_FOUND",
+                    message=f"Hugging Face repository '{req.model_name}' was not found (HTTP 404).",
+                    suggestion="Check the exact 'org/model' slug on huggingface.co.",
+                )
+            )
+        elif api_status in (401, 403) or bool(hf_meta.get("gated")):
+            gated = True
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="MODEL_GATED",
+                    message=(
+                        f"Repository '{req.model_name}' requires Hugging Face authentication "
+                        "(gated or private), which is not supported without HF_TOKEN."
+                    ),
+                    suggestion="Use an ungated public repository (e.g. Qwen2.5, Hy-MT3, BGE-M3).",
+                )
+            )
+
+        if isinstance(hf_meta.get("canonical_id"), str):
+            canonical_name = str(hf_meta["canonical_id"])
+        if isinstance(hf_meta.get("revision"), str):
+            detected_revision = str(hf_meta["revision"])
+        if bool(hf_meta.get("auto_map")):
+            requires_trust_remote_code = True
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="TRUST_REMOTE_CODE_REQUIRED",
+                    message=(
+                        f"Repository '{req.model_name}' defines custom Python code (auto_map) "
+                        "and requires trust_remote_code=True, which GPU.Boats disables for safety."
+                    ),
+                    suggestion="Choose a model natively supported by vLLM / Transformers.",
+                )
+            )
+
+        # Capability / format checks
+        pipeline_tag = str(hf_meta.get("pipeline_tag") or "").lower()
+        archs = [str(a) for a in (hf_meta.get("architectures") or [])]
+        model_type = str(hf_meta.get("model_type") or "").lower()
+        has_gguf = bool(hf_meta.get("has_gguf"))
+        has_safetensors = bool(hf_meta.get("has_safetensors"))
+        has_bin_weights = bool(hf_meta.get("has_bin_weights"))
+        has_model_index = bool(hf_meta.get("has_model_index"))
+        has_modules_json = bool(hf_meta.get("has_modules_json"))
+
+        if has_gguf and not has_safetensors and not has_bin_weights:
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="CAPABILITY_MODEL_MISMATCH",
+                    message=(
+                        f"Repository '{req.model_name}' only contains GGUF weights and cannot "
+                        "be served by the vLLM / SentenceTransformers worker."
+                    ),
+                    suggestion="Select a SafeTensors / AWQ / GPTQ repository instead.",
+                )
+            )
+        elif has_model_index or pipeline_tag in _NON_LLM_PIPELINE_TAGS:
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="CAPABILITY_MODEL_MISMATCH",
+                    message=(
+                        f"Repository '{req.model_name}' (pipeline '{pipeline_tag or 'diffusers'}') "
+                        f"is not compatible with '{req.capability}' endpoints."
+                    ),
+                    suggestion="Use a batch template for image/video/audio models.",
+                )
+            )
+        elif req.capability == "llm":
+            non_chat_arch = any(
+                (
+                    "SequenceClassification" in a
+                    or "TokenClassification" in a
+                    or "AudioClassification" in a
+                    or "ImageClassification" in a
+                    or "JinaForRanking" in a
+                    or a.startswith(("Whisper", "Wav2Vec2", "Hubert"))
+                )
+                for a in archs
+            ) or model_type in {
+                "whisper",
+                "wav2vec2",
+                "hubert",
+                "bert",
+                "roberta",
+                "xlm-roberta",
+                "mpnet",
+                "electra",
+            }
+            is_embed_only = (
+                pipeline_tag in _EMBEDDING_PIPELINE_TAGS
+                or non_chat_arch
+                or (
+                    has_modules_json
+                    and not any(
+                        a.endswith(("ForCausalLM", "ForConditionalGeneration"))
+                        and not a.startswith("Whisper")
+                        for a in archs
+                    )
+                )
+            )
+            if is_embed_only:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' (architectures={archs or 'unknown'}) "
+                            "is not a generative chat/translation LLM."
+                        ),
+                        suggestion=(
+                            "Switch endpoint protocol to 'embedding'/'rerank' or pick a chat LLM."
+                        ),
+                    )
+                )
+        elif req.capability == "rerank":
+            if archs and not any(
+                "SequenceClassification" in a or "Rerank" in a for a in archs
+            ):
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' (architectures={archs}) is not a "
+                            "CrossEncoder sequence-classification reranker."
+                        ),
+                        suggestion="Use a CrossEncoder reranker such as 'BAAI/bge-reranker-v2-m3'.",
+                    )
+                )
+            elif any("JinaForRanking" in a for a in archs):
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' uses custom listwise JinaForRanking "
+                            "which is incompatible with SentenceTransformers CrossEncoder."
+                        ),
+                        suggestion="Use 'BAAI/bge-reranker-v2-m3'.",
+                    )
+                )
+        elif (
+            req.capability == "embedding"
+            and archs
+            and any(a.endswith("ForCausalLM") for a in archs)
+            and not has_modules_json
+            and pipeline_tag not in _EMBEDDING_PIPELINE_TAGS
+        ):
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="CAPABILITY_MODEL_MISMATCH",
+                    message=(
+                        f"Repository '{req.model_name}' looks like a generative CausalLM, "
+                        "not an embedding model."
+                    ),
+                    suggestion="Switch protocol to 'llm' or use an embedding model like BGE-M3.",
+                )
+            )
+
+        # Quantization inspection
+        qcfg = hf_meta.get("quantization_config")
+        if isinstance(qcfg, dict) and qcfg.get("quant_method"):
+            quant_method = str(qcfg["quant_method"]).lower()
+            detected_quant = quant_method
+        elif isinstance(hf_meta.get("dtype"), str):
+            raw_dt = str(hf_meta["dtype"]).lower()
+            if "bfloat16" in raw_dt or raw_dt == "bf16":
+                detected_quant = "bf16"
+            elif "float16" in raw_dt or raw_dt == "fp16":
+                detected_quant = "fp16"
+            elif "float32" in raw_dt or raw_dt == "fp32":
+                detected_quant = "fp32"
+            else:
+                detected_quant = raw_dt
+
+        if config_ok and req.quantization == "awq" and quant_method != "awq":
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="FAKE_QUANTIZATION",
+                    message=(
+                        f"Repository '{req.model_name}' is not pre-quantized for AWQ "
+                        f"(detected: {detected_quant or 'unquantized'}); "
+                        "passing quantization='awq' to vLLM will crash at startup."
+                    ),
+                    suggestion=(
+                        "Use a pre-quantized '*-AWQ' repository (e.g. "
+                        "'Qwen/Qwen2.5-7B-Instruct-AWQ') or select quantization='auto'/'fp16'."
+                    ),
+                )
+            )
+        elif config_ok and req.quantization == "gptq" and quant_method != "gptq":
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="FAKE_QUANTIZATION",
+                    message=(
+                        f"Repository '{req.model_name}' is not pre-quantized for GPTQ "
+                        f"(detected: {detected_quant or 'unquantized'})."
+                    ),
+                    suggestion="Use a pre-quantized '*-GPTQ' repository or choose 'auto'/'fp16'.",
+                )
+            )
+
+        if acc == "T4" and quant_method in _T4_INCOMPATIBLE_QUANT_METHODS:
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="UNSUPPORTED_QUANTIZATION",
+                    message=(
+                        f"Repository '{req.model_name}' uses '{quant_method}' weights, "
+                        "which are not supported on NVIDIA T4 (SM 7.5 Turing)."
+                    ),
+                    suggestion="Choose an FP16 or AWQ/GPTQ repository on T4, or switch to L4/G4.",
+                )
+            )
+
+        # Extract architecture dims for KV cache
+        if "params_b" in hf_meta:
+            params_b = float(hf_meta["params_b"])
+        if isinstance(hf_meta.get("safetensors_parameters"), dict):
+            st_params = dict(hf_meta["safetensors_parameters"])
+        if "num_hidden_layers" in hf_meta:
+            num_layers = int(hf_meta["num_hidden_layers"])
+        if "num_key_value_heads" in hf_meta:
+            num_kv_heads = int(hf_meta["num_key_value_heads"])
+        elif "num_attention_heads" in hf_meta:
+            num_kv_heads = int(hf_meta["num_attention_heads"])
+        if "head_dim" in hf_meta:
+            head_dim = int(hf_meta["head_dim"])
+        elif "hidden_size" in hf_meta and "num_attention_heads" in hf_meta:
+            head_dim = max(32, int(hf_meta["hidden_size"]) // int(hf_meta["num_attention_heads"]))
+        if "max_position_embeddings" in hf_meta:
+            native_max_pos = int(hf_meta["max_position_embeddings"])
+
+    if params_b is None:
+        if preset is not None:
+            params_b = preset.params_b
+        else:
+            params_b = _estimate_params_from_name(req.model_name)
+
+    # Recommended quantization
+    recommended_quant: EndpointQuantization = "auto"
+    if quant_method in ("awq", "gptq"):
+        recommended_quant = "auto"
+    elif acc == "T4":
+        recommended_quant = "fp16"
+    elif req.quantization != "auto":
+        recommended_quant = req.quantization
+
+    # Realistic VRAM calculation
+    estimated_weights_gb: float | None = None
+    estimated_total_vram_gb: float | None = None
+    recommended_max_model_len: int | None = None
+
+    if st_params:
+        estimated_weights_gb = _compute_safetensors_weight_gb(
+            st_params,
+            detected_quant_method=quant_method,
+            target_fp16=(acc == "T4" or req.quantization == "fp16"),
+        )
+    elif params_b is not None:
+        if quant_method in ("awq", "gptq") or (
+            not hf_reachable and req.quantization in ("awq", "gptq")
+        ):
+            # Include unquantized embed/lm_head overhead (~0.68 GB per B)
+            estimated_weights_gb = round(params_b * 0.68, 2)
+        elif quant_method == "fp8" or req.quantization == "fp8":
+            estimated_weights_gb = round(params_b * 1.05, 2)
+        else:
+            estimated_weights_gb = round(params_b * 2.0, 2)
+
+    if estimated_weights_gb is not None:
+        if req.capability == "llm" and req.engine in ("strata", "magnitude"):
+            tiered_map = dict(preset.tiered_vram_gb) if preset and preset.tiered_vram_gb else {}
+            tiered_key = (
+                "awq-4bit"
+                if req.quantization in ("awq", "gptq")
+                else ("fp8" if req.quantization == "fp8" else "fp16")
+            )
+            if tiered_map and tiered_key in tiered_map:
+                estimated_total_vram_gb = round(tiered_map[tiered_key], 2)
+                if estimated_total_vram_gb > usable_vram_gb:
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="OOM",
+                            message=(
+                                f"Tiered engine '{req.engine}' requires ~{estimated_total_vram_gb} "
+                                f"GiB VRAM, exceeding {acc} ({usable_vram_gb:.1f} GiB)."
+                            ),
+                            suggestion="Upgrade accelerator or use a smaller tiered pack.",
+                        )
+                    )
+            else:
+                estimated_total_vram_gb = round(min(estimated_weights_gb, usable_vram_gb * 0.85), 2)
+                warnings.append(
+                    EndpointPreflightFinding(
+                        code="TIERED_ENGINE_OFFLOAD",
+                        message=(
+                            f"Engine '{req.engine}' offloads cold weights to system RAM; "
+                            "full-residency vLLM VRAM checks are skipped."
+                        ),
+                    )
+                )
+        elif req.capability == "llm":
+            gpu_util = 0.88
+            effective_vram = usable_vram_gb * gpu_util
+            eager_overhead_gb = 1.5
+            remaining_kv_gb = effective_vram - estimated_weights_gb - eager_overhead_gb
+            kv_bytes_per_token = 2 * num_layers * num_kv_heads * head_dim * 2
+            # Budget KV cache for 2 concurrent sequences so translation traffic won't OOM
+            max_fit_tokens = (
+                int((remaining_kv_gb * (1024**3)) / max(1, kv_bytes_per_token * 2))
+                if remaining_kv_gb > 0
+                else 0
+            )
+            if native_max_pos is not None and native_max_pos < 2048:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CONTEXT_TOO_SMALL",
+                        message=(
+                            f"Repository '{req.model_name}' native context length "
+                            f"({native_max_pos}) is below the 2048-token minimum for LLM serving."
+                        ),
+                        suggestion="Choose a model supporting at least 2048 tokens of context.",
+                    )
+                )
+            elif remaining_kv_gb <= 0.3 or max_fit_tokens < 2048:
+                min_needed = round((estimated_weights_gb + eager_overhead_gb + 0.8) / gpu_util, 1)
+                estimated_total_vram_gb = min_needed
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="OOM",
+                        message=(
+                            f"Estimated weights ({estimated_weights_gb:.1f} GiB) + vLLM overhead "
+                            f"exceed {acc} usable VRAM ({usable_vram_gb:.1f} GiB; "
+                            f"~{effective_vram:.1f} GiB at 0.88 utilization)."
+                        ),
+                        suggestion=(
+                            "Use a <=4B FP16 model, a pre-quantized '*-AWQ'/'*-GPTQ' repo "
+                            "(e.g. 'Qwen/Qwen2.5-7B-Instruct-AWQ'), or upgrade accelerator to L4."
+                        ),
+                    )
+                )
+            else:
+                ctx_cap = 8192 if acc == "T4" else 32768
+                recommended_max_model_len = _bucket_max_model_len(
+                    max_fit_tokens, native_max=native_max_pos, cap=ctx_cap
+                )
+                target_ctx = req.max_model_len or recommended_max_model_len
+                if (
+                    req.max_model_len is not None
+                    and native_max_pos is not None
+                    and req.max_model_len > native_max_pos
+                ):
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="CONTEXT_EXCEEDS_NATIVE",
+                            message=(
+                                f"Requested max_model_len={req.max_model_len} exceeds model's "
+                                f"native max_position_embeddings ({native_max_pos})."
+                            ),
+                            suggestion=(
+                                f"Lower max_model_len to at most {recommended_max_model_len}."
+                            ),
+                        )
+                    )
+                elif req.max_model_len is not None and req.max_model_len > max_fit_tokens:
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="OOM",
+                            message=(
+                                f"Requested max_model_len={req.max_model_len} exceeds safe KV "
+                                f"budget on {acc} (max safe ~{max_fit_tokens} tokens)."
+                            ),
+                            suggestion=f"Lower max_model_len to {recommended_max_model_len}.",
+                        )
+                    )
+                elif native_max_pos is not None and native_max_pos > target_ctx:
+                    warnings.append(
+                        EndpointPreflightFinding(
+                            code="CONTEXT_CAPPED",
+                            message=(
+                                f"Native context ({native_max_pos}) will be capped to "
+                                f"max_model_len={target_ctx} on {acc} to avoid KV-cache OOM."
+                            ),
+                        )
+                    )
+                kv_gb_at_target = round(
+                    (kv_bytes_per_token * target_ctx * 2) / (1024**3), 2
+                )
+                estimated_total_vram_gb = round(
+                    estimated_weights_gb + eager_overhead_gb + kv_gb_at_target, 2
+                )
+        else:
+            overhead_gb = 1.8
+            estimated_total_vram_gb = round(estimated_weights_gb + overhead_gb, 2)
+            if estimated_total_vram_gb > usable_vram_gb:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="OOM",
+                        message=(
+                            f"Estimated footprint ({estimated_total_vram_gb:.1f} GiB) exceeds "
+                            f"{acc} usable VRAM ({usable_vram_gb:.1f} GiB)."
+                        ),
+                        suggestion="Use a compact embedding/rerank model (e.g. BAAI/bge-m3).",
+                    )
+                )
+
+    status: Literal["compatible", "warning", "incompatible"] = (
+        "incompatible" if blockers else ("warning" if warnings else "compatible")
+    )
+    return EndpointPreflightResponse(
+        status=status,
+        model_name=req.model_name,
+        canonical_model_name=canonical_name,
+        capability=req.capability,
+        accelerator=acc,
+        requested_quantization=req.quantization,
+        detected_quantization=detected_quant,
+        recommended_quantization=recommended_quant,
+        params_b=round(params_b, 3) if params_b is not None else None,
+        estimated_weights_gb=estimated_weights_gb,
+        estimated_total_vram_gb=estimated_total_vram_gb,
+        usable_vram_gb=usable_vram_gb,
+        native_max_position_embeddings=native_max_pos,
+        recommended_max_model_len=recommended_max_model_len,
+        gated=gated,
+        requires_trust_remote_code=requires_trust_remote_code,
+        detected_revision=detected_revision,
+        hf_reachable=hf_reachable,
+        blockers=blockers,
+        warnings=warnings,
+    )
 
 
 async def estimate_model_fit(

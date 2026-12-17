@@ -63,7 +63,7 @@ def _safe_path_seg(value: str, field: str) -> str:
     return quote(cleaned, safe="")
 
 
-def _client(base_url: str, api_key: str) -> httpx.Client:
+def _client(base_url: str, api_key: str, *, timeout: float = 30.0) -> httpx.Client:
     cleaned = base_url.rstrip("/")
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -77,7 +77,7 @@ def _client(base_url: str, api_key: str) -> httpx.Client:
             err=True,
         )
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    return httpx.Client(base_url=cleaned, headers=headers, timeout=30.0)
+    return httpx.Client(base_url=cleaned, headers=headers, timeout=timeout)
 
 
 def _default_url() -> str:
@@ -336,15 +336,113 @@ def list_endpoints(
         _handle_response(c.get("/api/v1/endpoints"), as_json)
 
 
-@endpoints_app.command("wake")
-def wake_endpoint(
+@endpoints_app.command("create")
+def create_endpoint(
+    endpoint_id: str = typer.Option(..., "--id", help="Endpoint URL slug"),
+    name: str | None = typer.Option(
+        None, "--name", help="Display name (defaults to model name + accelerator)"
+    ),
+    account: str = typer.Option(..., "--account", help="Compute account ID"),
+    model_name: str = typer.Option(..., "--model", help="Hugging Face repo ID (org/model)"),
+    capability: str = typer.Option("llm", "--capability", help="embedding | rerank | llm"),
+    accelerator: str = typer.Option("T4", "--accelerator", help="Accelerator (e.g. T4, L4)"),
+    quantization: str = typer.Option("auto", "--quantization", help="auto|fp16|bf16|awq|gptq|fp8"),
+    lifecycle_mode: str = typer.Option(
+        "scale_to_zero", "--mode", "--lifecycle-mode", help="scale_to_zero | always_on"
+    ),
+    idle_ttl_seconds: int = typer.Option(300, "--idle-ttl", help="Idle sleep TTL in seconds"),
+    max_daily_cu: float = typer.Option(5.0, "--max-daily-cu", help="Daily CU hard cap"),
+    max_model_len: int | None = typer.Option(None, "--max-model-len", help="Optional vLLM ctx cap"),
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Create a Scale-to-Zero or Always-On model endpoint."""
+    resolved_name = (name or "").strip() or f"{model_name.split('/')[-1]} ({accelerator})"
+    payload: dict[str, Any] = {
+        "id": endpoint_id,
+        "name": resolved_name[:80],
+        "capability": capability,
+        "account_id": account,
+        "model_name": model_name,
+        "accelerator": accelerator,
+        "quantization": quantization,
+        "lifecycle_mode": lifecycle_mode,
+        "idle_ttl_seconds": idle_ttl_seconds,
+        "max_daily_cu": max_daily_cu,
+    }
+    if max_model_len is not None:
+        payload["max_model_len"] = max_model_len
+    with _client(base_url, api_key, timeout=60.0) as c:
+        _handle_response(c.post("/api/v1/endpoints", json=payload), as_json)
+
+
+@endpoints_app.command("update")
+def update_endpoint(
+    endpoint_id: str,
+    lifecycle_mode: str | None = typer.Option(
+        None, "--mode", "--lifecycle-mode", help="scale_to_zero | always_on"
+    ),
+    idle_ttl_seconds: int | None = typer.Option(None, "--idle-ttl"),
+    max_daily_cu: float | None = typer.Option(None, "--max-daily-cu"),
+    max_model_len: int | None = typer.Option(None, "--max-model-len"),
+    model_name: str | None = typer.Option(None, "--model"),
+    quantization: str | None = typer.Option(None, "--quantization"),
+    accelerator: str | None = typer.Option(None, "--accelerator"),
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Update an existing model endpoint (PATCH)."""
+    payload: dict[str, Any] = {}
+    if lifecycle_mode is not None:
+        payload["lifecycle_mode"] = lifecycle_mode
+    if idle_ttl_seconds is not None:
+        payload["idle_ttl_seconds"] = idle_ttl_seconds
+    if max_daily_cu is not None:
+        payload["max_daily_cu"] = max_daily_cu
+    if max_model_len is not None:
+        payload["max_model_len"] = max_model_len
+    if model_name is not None:
+        payload["model_name"] = model_name
+    if quantization is not None:
+        payload["quantization"] = quantization
+    if accelerator is not None:
+        payload["accelerator"] = accelerator
+    with _client(base_url, api_key, timeout=60.0) as c:
+        seg = _safe_path_seg(endpoint_id, "endpoint_id")
+        _handle_response(c.patch(f"/api/v1/endpoints/{seg}", json=payload), as_json)
+
+
+@endpoints_app.command("delete")
+def delete_endpoint(
     endpoint_id: str,
     base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
     api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Wake a sleeping model endpoint."""
-    with _client(base_url, api_key) as c:
+    """Delete a model endpoint (stops active runtime first)."""
+    with _client(base_url, api_key, timeout=180.0) as c:
+        seg = _safe_path_seg(endpoint_id, "endpoint_id")
+        resp = c.delete(f"/api/v1/endpoints/{seg}")
+        if resp.status_code == 204:
+            _emit({"deleted": endpoint_id}, as_json)
+            return
+        _handle_response(resp, as_json)
+
+
+@endpoints_app.command("wake")
+def wake_endpoint(
+    endpoint_id: str,
+    timeout: float = typer.Option(
+        900.0, "--timeout", help="HTTP wait timeout in seconds (covers full Colab cold start)"
+    ),
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Wake a sleeping model endpoint (default 900s timeout covers full Colab cold start)."""
+    with _client(base_url, api_key, timeout=timeout) as c:
         seg = _safe_path_seg(endpoint_id, "endpoint_id")
         _handle_response(c.post(f"/api/v1/endpoints/{seg}/wake"), as_json)
 
@@ -356,8 +454,8 @@ def sleep_endpoint(
     api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Put a warm model endpoint to sleep (releases GPU)."""
-    with _client(base_url, api_key) as c:
+    """Put a warm model endpoint to sleep (releases GPU and pauses always-on)."""
+    with _client(base_url, api_key, timeout=180.0) as c:
         seg = _safe_path_seg(endpoint_id, "endpoint_id")
         _handle_response(c.post(f"/api/v1/endpoints/{seg}/sleep"), as_json)
 

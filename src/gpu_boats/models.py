@@ -392,11 +392,37 @@ class WebhookTestResponse(BaseModel):
     error_class: str | None = None
 
 
-# --- On-Demand Scale-to-Zero Model Endpoints ---
+# --- On-Demand & Always-On Model Endpoints ---
 
 EndpointCapability = Literal["embedding", "rerank", "llm"]
 EndpointEngine = Literal["auto", "vllm", "strata", "magnitude"]
 EndpointState = Literal["sleeping", "warming", "warm", "draining", "stopping", "error"]
+EndpointLifecycleMode = Literal["scale_to_zero", "always_on"]
+EndpointQuantization = Literal["auto", "fp16", "bf16", "awq", "gptq", "fp8"]
+EndpointPauseReason = Literal[
+    "manual",
+    "daily_budget",
+    "monthly_budget",
+    "kill_switch",
+    "self_heal_exhausted",
+    "account_inactive",
+]
+
+_HF_MODEL_NAME_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}/[a-zA-Z0-9._-]{1,128}$"
+
+
+def _validate_hf_model_name(value: str) -> str:
+    cleaned = value.strip()
+    if ".." in cleaned or not cleaned:
+        raise ValueError("model_name must be a valid Hugging Face 'org/model' repository ID")
+    import re
+
+    if not re.match(_HF_MODEL_NAME_PATTERN, cleaned):
+        raise ValueError(
+            "model_name must be a valid Hugging Face 'org/model' repository ID "
+            "(e.g. 'Qwen/Qwen2.5-7B-Instruct-AWQ')"
+        )
+    return cleaned
 
 
 class ModelEndpointRecord(BaseModel):
@@ -409,9 +435,13 @@ class ModelEndpointRecord(BaseModel):
     model_revision: str | None = None
     quantization: str = "auto"
     accelerator: str = "T4"
+    lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
+    keep_warm_active: bool = False
+    pause_reason: EndpointPauseReason | None = None
     idle_ttl_seconds: int = 300
     max_session_seconds: int = 3600
     max_daily_cu: float = 5.0
+    max_model_len: int | None = None
     daily_estimated_cu: float = 0.0
     daily_cu_date: str = ""
     state: EndpointState = "sleeping"
@@ -423,7 +453,10 @@ class ModelEndpointRecord(BaseModel):
     warmed_at: int | None = None
     last_invoked_at: int | None = None
     last_health_at: int | None = None
+    last_keepalive_at: int | None = None
     health_failures: int = 0
+    rewake_attempts: int = 0
+    next_rewake_at: int | None = None
     last_error: str | None = None
     created_at: int
     updated_at: int
@@ -435,13 +468,113 @@ class CreateEndpointRequest(BaseModel):
     capability: EndpointCapability
     engine: EndpointEngine = "auto"
     account_id: str = Field(min_length=2, max_length=64)
-    model_name: str = Field(min_length=2, max_length=256)
+    model_name: str = Field(min_length=3, max_length=256)
     model_revision: str | None = Field(default=None, max_length=128)
-    quantization: Literal["auto", "fp16", "bf16", "awq", "fp8"] = "auto"
+    quantization: EndpointQuantization = "auto"
     accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
-    idle_ttl_seconds: int = Field(default=300, ge=60, le=900)
+    lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
+    idle_ttl_seconds: int = Field(default=300, ge=60, le=7200)
     max_session_seconds: int = Field(default=3600, ge=300, le=7200)
     max_daily_cu: float = Field(default=5.0, gt=0, le=500.0)
+    max_model_len: int | None = Field(default=None, ge=512, le=131_072)
+
+    @field_validator("model_name")
+    @classmethod
+    def _validate_model_name(cls, v: str) -> str:
+        return _validate_hf_model_name(v)
+
+
+class UpdateEndpointRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    lifecycle_mode: EndpointLifecycleMode | None = None
+    keep_warm_active: bool | None = None
+    idle_ttl_seconds: int | None = Field(default=None, ge=60, le=7200)
+    max_session_seconds: int | None = Field(default=None, ge=300, le=7200)
+    max_daily_cu: float | None = Field(default=None, gt=0, le=500.0)
+    model_name: str | None = Field(default=None, min_length=3, max_length=256)
+    model_revision: str | None = Field(default=None, max_length=128)
+    quantization: EndpointQuantization | None = None
+    accelerator: str | None = Field(default=None, pattern=_ACCELERATOR_PATTERN)
+    engine: EndpointEngine | None = None
+    max_model_len: int | None = Field(default=None, ge=512, le=131_072)
+
+    @field_validator("model_name")
+    @classmethod
+    def _validate_optional_model_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_hf_model_name(v)
+
+
+class EndpointPreflightRequest(BaseModel):
+    model_name: str = Field(min_length=3, max_length=256)
+    model_revision: str | None = Field(default=None, max_length=128)
+    capability: EndpointCapability = "llm"
+    accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
+    quantization: EndpointQuantization = "auto"
+    engine: EndpointEngine = "auto"
+    max_model_len: int | None = Field(default=None, ge=512, le=131_072)
+    fetch_hf: bool = True
+
+    @field_validator("model_name")
+    @classmethod
+    def _validate_preflight_model_name(cls, v: str) -> str:
+        return _validate_hf_model_name(v)
+
+    @field_validator("model_revision")
+    @classmethod
+    def _validate_preflight_revision(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        import re
+
+        if ".." in cleaned or not re.match(r"^[a-zA-Z0-9._-]{1,128}$", cleaned):
+            raise ValueError("model_revision must be a safe branch/tag/commit ref")
+        return cleaned
+
+
+class EndpointPreflightFinding(BaseModel):
+    code: str
+    message: str
+    suggestion: str | None = None
+
+
+class EndpointPreflightResponse(BaseModel):
+    status: Literal["compatible", "warning", "incompatible"]
+    model_name: str
+    canonical_model_name: str | None = None
+    capability: EndpointCapability
+    accelerator: str
+    requested_quantization: EndpointQuantization
+    detected_quantization: str | None = None
+    recommended_quantization: EndpointQuantization
+    params_b: float | None = None
+    estimated_weights_gb: float | None = None
+    estimated_total_vram_gb: float | None = None
+    usable_vram_gb: float
+    native_max_position_embeddings: int | None = None
+    recommended_max_model_len: int | None = None
+    gated: bool = False
+    requires_trust_remote_code: bool = False
+    detected_revision: str | None = None
+    hf_reachable: bool = True
+    blockers: list[EndpointPreflightFinding] = Field(default_factory=list)
+    warnings: list[EndpointPreflightFinding] = Field(default_factory=list)
+
+
+class EndpointModelItem(BaseModel):
+    id: str
+    object: Literal["model"] = "model"
+    created: int
+    owned_by: str = "gpu-boats"
+
+
+class EndpointModelsResponse(BaseModel):
+    object: Literal["list"] = "list"
+    data: list[EndpointModelItem]
 
 
 class EndpointEmbeddingsRequest(BaseModel):
@@ -479,7 +612,7 @@ class EndpointEmbeddingsResponse(BaseModel):
     object: Literal["list"] = "list"
     model: str
     data: list[EndpointEmbeddingItem]
-    usage: dict[str, int]
+    usage: dict[str, Any] = Field(default_factory=dict)
 
 
 class EndpointRerankRequest(BaseModel):
@@ -514,22 +647,79 @@ class EndpointRerankResponse(BaseModel):
 
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: str = Field(min_length=1, max_length=32_768)
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str = Field(default="", max_length=32_768)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _normalize_content(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            return v
+        if isinstance(v, list):
+            parts: list[str] = []
+            for item in v:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") == "text":
+                    text_val = item.get("text")
+                    if not isinstance(text_val, str):
+                        raise ValueError("text content part must include string 'text'")
+                    parts.append(text_val)
+                else:
+                    raise ValueError(
+                        "Only text content parts ({'type': 'text', 'text': '...'}) are supported"
+                    )
+            return "\n".join(parts)
+        raise ValueError("message content must be a string or list of text content parts")
 
 
 class EndpointChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1, max_length=64)
     model: str | None = None
-    max_tokens: int = Field(default=512, ge=1, le=8192)
-    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, ge=1, le=8192)
+    max_completion_tokens: int | None = Field(default=None, ge=1, le=8192)
+    temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    stop: str | list[str] | None = None
+    frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    stream: bool = False
+    enable_thinking: bool | None = None
     wait: bool = True
+
+    @field_validator("stop")
+    @classmethod
+    def _validate_stop(cls, v: str | list[str] | None) -> str | list[str] | None:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            if len(v) > 256:
+                raise ValueError("stop sequence cannot exceed 256 characters")
+            return v
+        if len(v) > 16:
+            raise ValueError("stop list cannot exceed 16 sequences")
+        for seq in v:
+            if len(seq) > 256:
+                raise ValueError("each stop sequence cannot exceed 256 characters")
+        return v
+
+    def resolved_max_tokens(self) -> int:
+        if self.max_completion_tokens is not None:
+            return self.max_completion_tokens
+        if self.max_tokens is not None:
+            return self.max_tokens
+        return 512
+
+    def resolved_temperature(self) -> float:
+        return 0.7 if self.temperature is None else self.temperature
 
 
 class EndpointChatChoice(BaseModel):
     index: int = 0
     message: ChatMessage
-    finish_reason: str = "stop"
+    finish_reason: str | None = "stop"
 
 
 class EndpointChatResponse(BaseModel):
@@ -538,7 +728,7 @@ class EndpointChatResponse(BaseModel):
     created: int
     model: str
     choices: list[EndpointChatChoice]
-    usage: dict[str, int]
+    usage: dict[str, Any] = Field(default_factory=dict)
 
 
 # --- Web Authentication, Team Users & Self-Hosted ALTCHA ---

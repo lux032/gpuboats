@@ -61,8 +61,9 @@ class Settings(BaseSettings):
     bootstrap_api_key: str | None = None
     allow_private_webhooks: bool = False
     webhook_timeout_seconds: float = 10.0
-    max_warm_endpoints_per_account: int = 1
-    max_total_warm_endpoints: int = 2
+    max_warm_endpoints_per_account: int = 2
+    max_total_warm_endpoints: int = 4
+    endpoint_keepalive_interval_seconds: int = 480
     altcha_enabled: bool = True
     session_ttl_hours: int = 168
     cookie_secure: Literal["auto", "always", "never"] = "auto"

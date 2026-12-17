@@ -23,6 +23,7 @@ from gpu_boats.estimator import (
     estimate_model_fit,
     get_cu_rate_per_hour,
     list_model_presets,
+    preflight_endpoint_model,
     validate_accelerator_quantization,
 )
 from gpu_boats.models import (
@@ -52,6 +53,10 @@ from gpu_boats.models import (
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointModelItem,
+    EndpointModelsResponse,
+    EndpointPreflightRequest,
+    EndpointPreflightResponse,
     EndpointRerankRequest,
     EndpointRerankResponse,
     EstimateFitRequest,
@@ -65,6 +70,7 @@ from gpu_boats.models import (
     RuntimeState,
     SubmitJobRequest,
     TemplateInfo,
+    UpdateEndpointRequest,
     UpdateUserRequest,
     UsageSnapshot,
     UserRecord,
@@ -401,7 +407,7 @@ class ControlPlaneServices:
         import time as _time
 
         today = _time.strftime("%Y-%m-%d", _time.gmtime())
-        used_today = ep.daily_estimated_cu if ep.daily_cu_date == today else 0.0
+        used_today = ep.daily_estimated_cu if ep.daily_cu_date >= today else 0.0
         if ep.state != "warm" and used_today >= ep.max_daily_cu:
             raise ServiceError(
                 "BUDGET_EXCEEDED",
@@ -409,6 +415,12 @@ class ControlPlaneServices:
                 f"({used_today:.2f}/{ep.max_daily_cu:.2f} CU)",
                 status_code=422,
             )
+
+    async def preflight_endpoint(
+        self, req: EndpointPreflightRequest
+    ) -> EndpointPreflightResponse:
+        hf_transport = getattr(self, "_hf_transport", None)
+        return await preflight_endpoint_model(req, transport=hf_transport)
 
     async def list_endpoints(self) -> list[ModelEndpointRecord]:
         return await self.storage.list_endpoints()
@@ -424,7 +436,7 @@ class ControlPlaneServices:
         if not (caps.supports_endpoints and caps.supports_persistent_background_process):
             raise ServiceError(
                 "PROVIDER_ENDPOINTS_UNSUPPORTED",
-                f"Provider '{acc.provider}' does not support Scale-to-Zero model endpoints "
+                f"Provider '{acc.provider}' does not support model endpoints "
                 "(requires persistent background process support)",
                 status_code=400,
             )
@@ -439,6 +451,30 @@ class ControlPlaneServices:
             validate_accelerator_quantization(req.accelerator, req.quantization)
         except ValueError as exc:
             raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
+
+        resolved_max_model_len = req.max_model_len
+        hf_transport = getattr(self, "_hf_transport", None)
+        if self.settings.provider_mode != "mock" or hf_transport is not None:
+            pf = await preflight_endpoint_model(
+                EndpointPreflightRequest(
+                    model_name=req.model_name,
+                    model_revision=req.model_revision,
+                    capability=req.capability,
+                    accelerator=req.accelerator,
+                    quantization=req.quantization,
+                    engine=req.engine,
+                    max_model_len=req.max_model_len,
+                    fetch_hf=True,
+                ),
+                transport=hf_transport,
+            )
+            if pf.blockers:
+                first = pf.blockers[0]
+                detail = "; ".join(b.message for b in pf.blockers)
+                raise ServiceError(first.code, detail, status_code=422)
+            if resolved_max_model_len is None and pf.recommended_max_model_len is not None:
+                resolved_max_model_len = pf.recommended_max_model_len
+
         existing = await self.storage.get_endpoint(req.id)
         if existing is not None:
             raise ServiceError("CONFLICT", f"Endpoint '{req.id}' already exists", status_code=409)
@@ -455,6 +491,8 @@ class ControlPlaneServices:
             idle_ttl_seconds=req.idle_ttl_seconds,
             max_session_seconds=req.max_session_seconds,
             max_daily_cu=req.max_daily_cu,
+            lifecycle_mode=req.lifecycle_mode,
+            max_model_len=resolved_max_model_len,
         )
 
     @staticmethod
@@ -467,6 +505,99 @@ class ControlPlaneServices:
             retryable=exc.retry_after is not None or exc.status_code >= 500,
             headers=headers,
         )
+
+    async def update_endpoint(
+        self, endpoint_id: str, req: UpdateEndpointRequest
+    ) -> ModelEndpointRecord:
+        runtime_bound_fields = {
+            "model_name",
+            "model_revision",
+            "quantization",
+            "accelerator",
+            "engine",
+            "max_model_len",
+        }
+        runtime_changed = bool(req.model_fields_set & runtime_bound_fields)
+        hf_transport = getattr(self, "_hf_transport", None)
+
+        async def _validate_under_lock(ep: ModelEndpointRecord) -> tuple[int | None, bool]:
+            target_acc = req.accelerator or ep.accelerator
+            target_quant = req.quantization or ep.quantization
+            target_model = req.model_name or ep.model_name
+            target_rev = (
+                req.model_revision
+                if "model_revision" in req.model_fields_set
+                else ep.model_revision
+            )
+            target_engine = req.engine or ep.engine
+            target_max_len = (
+                req.max_model_len if "max_model_len" in req.model_fields_set else ep.max_model_len
+            )
+
+            acc = await self.storage.get_account(ep.account_id)
+            if acc is None:
+                raise ServiceError(
+                    "NOT_FOUND", f"Account '{ep.account_id}' not found", status_code=404
+                )
+            prov = self._resolve_provider(acc.provider)
+            caps = prov.capabilities()
+            if target_acc not in caps.accelerators:
+                raise ServiceError(
+                    "UNSUPPORTED_ACCELERATOR",
+                    f"Accelerator '{target_acc}' is not supported by provider '{acc.provider}'",
+                    status_code=422,
+                )
+            try:
+                get_cu_rate_per_hour(target_acc)
+                validate_accelerator_quantization(target_acc, target_quant)
+            except ValueError as exc:
+                raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
+
+            validated_max_len: int | None = None
+            set_validated_max_len = False
+            if runtime_changed and (
+                self.settings.provider_mode != "mock" or hf_transport is not None
+            ):
+                from typing import cast
+
+                from gpu_boats.models import EndpointQuantization
+
+                pf = await preflight_endpoint_model(
+                    EndpointPreflightRequest(
+                        model_name=target_model,
+                        model_revision=target_rev,
+                        capability=ep.capability,
+                        accelerator=target_acc,
+                        quantization=cast(EndpointQuantization, target_quant),
+                        engine=target_engine,
+                        max_model_len=target_max_len,
+                        fetch_hf=True,
+                    ),
+                    transport=hf_transport,
+                )
+                if pf.blockers:
+                    first = pf.blockers[0]
+                    detail = "; ".join(b.message for b in pf.blockers)
+                    raise ServiceError(first.code, detail, status_code=422)
+                # Preserve explicit operator max_model_len across unrelated PATCHes;
+                # auto-populate recommendation only when no explicit cap is set or cleared to None.
+                if "max_model_len" in req.model_fields_set:
+                    if req.max_model_len is None and pf.recommended_max_model_len is not None:
+                        validated_max_len = pf.recommended_max_model_len
+                        set_validated_max_len = True
+                elif ep.max_model_len is None and pf.recommended_max_model_len is not None:
+                    validated_max_len = pf.recommended_max_model_len
+                    set_validated_max_len = True
+            return validated_max_len, set_validated_max_len
+
+        try:
+            return await self._require_endpoints().update_endpoint(
+                endpoint_id,
+                req,
+                validator=_validate_under_lock,
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
 
     async def delete_endpoint(self, endpoint_id: str) -> None:
         mgr = self._require_endpoints()
@@ -511,6 +642,19 @@ class ControlPlaneServices:
             )
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc
+
+    async def get_endpoint_models(self, endpoint_id: str) -> EndpointModelsResponse:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        return EndpointModelsResponse(
+            data=[
+                EndpointModelItem(
+                    id=ep.model_name,
+                    created=max(0, ep.created_at // 1000),
+                )
+            ]
+        )
 
     async def invoke_endpoint_embeddings(
         self, endpoint_id: str, req: EndpointEmbeddingsRequest

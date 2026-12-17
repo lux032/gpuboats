@@ -195,6 +195,44 @@ export interface WebhookTestResponse {
   error_class: string | null;
 }
 
+export type EndpointLifecycleMode = 'scale_to_zero' | 'always_on';
+export type EndpointPauseReason =
+  | 'manual'
+  | 'daily_budget'
+  | 'monthly_budget'
+  | 'kill_switch'
+  | 'self_heal_exhausted'
+  | 'account_inactive';
+
+export interface EndpointPreflightFinding {
+  code: string;
+  message: string;
+  suggestion: string | null;
+}
+
+export interface EndpointPreflightResponse {
+  status: 'compatible' | 'warning' | 'incompatible';
+  model_name: string;
+  canonical_model_name: string | null;
+  capability: 'embedding' | 'rerank' | 'llm';
+  accelerator: string;
+  requested_quantization: string;
+  detected_quantization: string | null;
+  recommended_quantization: string;
+  params_b: number | null;
+  estimated_weights_gb: number | null;
+  estimated_total_vram_gb: number | null;
+  usable_vram_gb: number;
+  native_max_position_embeddings: number | null;
+  recommended_max_model_len: number | null;
+  gated: boolean;
+  requires_trust_remote_code: boolean;
+  detected_revision: string | null;
+  hf_reachable: boolean;
+  blockers: EndpointPreflightFinding[];
+  warnings: EndpointPreflightFinding[];
+}
+
 export interface ModelEndpointRecord {
   id: string;
   name: string;
@@ -205,20 +243,28 @@ export interface ModelEndpointRecord {
   model_revision: string | null;
   quantization: string;
   accelerator: string;
+  lifecycle_mode?: EndpointLifecycleMode;
+  keep_warm_active?: boolean;
+  pause_reason?: EndpointPauseReason | null;
   idle_ttl_seconds: number;
   max_session_seconds: number;
   max_daily_cu: number;
+  max_model_len?: number | null;
   daily_estimated_cu: number;
   daily_cu_date: string;
   state: 'sleeping' | 'warming' | 'warm' | 'draining' | 'stopping' | 'error';
   lease_epoch: number;
   provider_runtime_id: string | null;
   session_name: string | null;
+  provider_mode?: string;
   worker_port: number;
   warmed_at: number | null;
   last_invoked_at: number | null;
   last_health_at: number | null;
+  last_keepalive_at?: number | null;
   health_failures: number;
+  rewake_attempts?: number;
+  next_rewake_at?: number | null;
   last_error: string | null;
   created_at: number;
   updated_at: number;
@@ -888,7 +934,26 @@ export class ApiClient {
     );
   }
 
-  // --- Scale-to-Zero Model Endpoints ---
+  // --- Scale-to-Zero & Always-On Model Endpoints ---
+
+  preflightEndpoint(body: {
+    model_name: string;
+    capability: 'embedding' | 'rerank' | 'llm';
+    accelerator: string;
+    quantization?: string;
+    engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
+    max_model_len?: number | null;
+    fetch_hf?: boolean;
+  }): Promise<EndpointPreflightResponse> {
+    return this.request(
+      '/api/v1/endpoints/preflight',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      { timeoutMs: 20_000 }
+    );
+  }
 
   listEndpoints(): Promise<ModelEndpointRecord[]> {
     return this.request('/api/v1/endpoints');
@@ -901,14 +966,40 @@ export class ApiClient {
     engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
     account_id: string;
     model_name: string;
+    model_revision?: string | null;
     quantization: string;
     accelerator: string;
+    lifecycle_mode?: EndpointLifecycleMode;
     idle_ttl_seconds: number;
     max_session_seconds: number;
     max_daily_cu: number;
+    max_model_len?: number | null;
   }): Promise<ModelEndpointRecord> {
     return this.request('/api/v1/endpoints', {
       method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  updateEndpoint(
+    endpointId: string,
+    body: {
+      name?: string;
+      lifecycle_mode?: EndpointLifecycleMode;
+      keep_warm_active?: boolean;
+      idle_ttl_seconds?: number;
+      max_session_seconds?: number;
+      max_daily_cu?: number;
+      model_name?: string;
+      model_revision?: string | null;
+      quantization?: string;
+      accelerator?: string;
+      engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
+      max_model_len?: number | null;
+    }
+  ): Promise<ModelEndpointRecord> {
+    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}`, {
+      method: 'PATCH',
       body: JSON.stringify(body),
     });
   }

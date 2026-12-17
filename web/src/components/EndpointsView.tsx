@@ -23,17 +23,24 @@ import {
   ApiError,
   type AccountRecord,
   type ApiClient,
+  type EndpointLifecycleMode,
+  type EndpointPreflightResponse,
   type ModelEndpointRecord,
   ProviderInfo,
 } from '../lib/api';
-import { providerSupportsEndpoints } from '../lib/billing';
-import { formatEndpointState, type Locale } from '../lib/i18n';
-import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
 import {
-  formatEst15MinCu,
-  FULL_MODEL_CATALOG,
-  type EndpointPrefill,
-} from './QuickStartView';
+  formatEstDailyCu,
+  formatHoursForCu,
+  getEstimatedDailyCu,
+  providerSupportsEndpoints,
+} from '../lib/billing';
+import {
+  formatEndpointPauseReason,
+  formatEndpointState,
+  type Locale,
+} from '../lib/i18n';
+import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
+import { formatEst15MinCu, type EndpointPrefill } from './QuickStartView';
 import {
   Pagination,
   TABLE_PAGE_SIZES,
@@ -43,11 +50,11 @@ import { Badge, Button, Card, EmptyState, ErrorNotice } from './ui/primitives';
 
 type CapabilityKind = 'embedding' | 'rerank' | 'llm';
 type EngineKind = 'auto' | 'vllm' | 'strata' | 'magnitude';
-type PopoverKind = 'protocol' | 'idle' | 'cu' | null;
-type CodeLang = 'python' | 'curl' | 'ts';
+type PopoverKind = 'protocol' | 'mode' | 'idle' | 'cu' | null;
+type CodeLang = 'plugin' | 'python' | 'curl' | 'ts';
 type PageTab = 'create' | 'list';
 
-const MODAL_MODEL_PAGE_SIZES = [6, 12, 36] as const;
+const MODAL_MODEL_PAGE_SIZES = [8, 12] as const;
 
 interface EndpointPresetItem {
   id: string;
@@ -61,43 +68,141 @@ interface EndpointPresetItem {
   accelerator: 'T4' | 'L4' | 'A100' | 'G4';
   t4Fit: boolean;
   paramsLabel: string;
+  max_model_len: number | null;
   idle_ttl_seconds: number;
   max_daily_cu: number;
   descZh: string;
   descEn: string;
 }
 
-const ALL_ENDPOINT_PRESETS: EndpointPresetItem[] = FULL_MODEL_CATALOG.filter(
-  (m): m is typeof m & { endpointCap: CapabilityKind } => Boolean(m.endpointCap)
-).map((m) => {
-  const quant = m.defaultQuant === 'awq-4bit' ? 'awq' : m.defaultQuant;
-  const maxDailyCu =
-    m.preferredGpu === 'G4' || m.preferredGpu === 'A100'
-      ? 12.0
-      : m.preferredGpu === 'L4'
-        ? 8.0
-        : 4.0;
-  return {
-    id:
-      m.endpointSlug ??
-      `ep-${m.id.split('/').pop()?.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) ?? 'model'}`,
-    name: `${m.shortName} (${m.preferredGpu})`,
-    shortName: m.shortName,
-    vendor: m.vendor,
-    capability: m.endpointCap,
-    engine: m.endpointEngine ?? 'auto',
-    model_name: m.id,
-    quantization: quant,
-    accelerator: m.preferredGpu,
-    t4Fit: m.t4Fit,
-    paramsLabel: m.paramsLabel,
-    idle_ttl_seconds:
-      m.endpointEngine === 'strata' || m.endpointEngine === 'magnitude' ? 600 : 300,
-    max_daily_cu: maxDailyCu,
-    descZh: m.descZh,
-    descEn: m.descEn,
-  };
-});
+const ALL_ENDPOINT_PRESETS: EndpointPresetItem[] = [
+  {
+    id: 'ep-hy-mt3-1-8b',
+    name: 'Hy-MT3-1.8B (T4)',
+    shortName: 'Hy-MT3-1.8B',
+    vendor: 'Tencent Hunyuan',
+    capability: 'llm',
+    engine: 'auto',
+    model_name: 'tencent/Hy-MT3-1.8B',
+    quantization: 'fp16',
+    accelerator: 'T4',
+    t4Fit: true,
+    paramsLabel: '1.79B · FP16 ~3.6GB',
+    max_model_len: 4096,
+    idle_ttl_seconds: 300,
+    max_daily_cu: 50.0,
+    descZh: '专用轻量多语种翻译模型，原生无思考干扰，T4 极速低显存，非常适合常驻翻译 API。',
+    descEn: 'Dedicated 1.79B multilingual translator; ~3.6 GB FP16 on T4, ideal for always-on translation APIs.',
+  },
+  {
+    id: 'ep-qwen25-7b-awq',
+    name: 'Qwen2.5-7B-Instruct-AWQ (T4)',
+    shortName: 'Qwen2.5-7B-AWQ',
+    vendor: 'Alibaba Qwen',
+    capability: 'llm',
+    engine: 'auto',
+    model_name: 'Qwen/Qwen2.5-7B-Instruct-AWQ',
+    quantization: 'auto',
+    accelerator: 'T4',
+    t4Fit: true,
+    paramsLabel: '7.62B · 真 AWQ ~5.6GB',
+    max_model_len: 4096,
+    idle_ttl_seconds: 300,
+    max_daily_cu: 50.0,
+    descZh: '官方预量化 AWQ 4-bit（非假量化），无 <think> 污染，高质量中英/多语种翻译与对话主力。',
+    descEn: 'Official pre-quantized 7.6B AWQ (~5.6 GB); non-thinking, high-quality translation & chat on T4.',
+  },
+  {
+    id: 'ep-qwen25-3b',
+    name: 'Qwen2.5-3B-Instruct (T4)',
+    shortName: 'Qwen2.5-3B',
+    vendor: 'Alibaba Qwen',
+    capability: 'llm',
+    engine: 'auto',
+    model_name: 'Qwen/Qwen2.5-3B-Instruct',
+    quantization: 'fp16',
+    accelerator: 'T4',
+    t4Fit: true,
+    paramsLabel: '3.09B · FP16 ~6.2GB',
+    max_model_len: 8192,
+    idle_ttl_seconds: 300,
+    max_daily_cu: 50.0,
+    descZh: '零量化风险 FP16 轻量指令模型，支持 8K 上下文，冷启动快、兼容性极稳。',
+    descEn: 'Zero-quant-risk 3.09B FP16 instruct model with 8K context headroom and fast T4 cold start.',
+  },
+  {
+    id: 'ep-qwen3-4b',
+    name: 'Qwen3-4B-Instruct-2507 (T4)',
+    shortName: 'Qwen3-4B-2507',
+    vendor: 'Alibaba Qwen',
+    capability: 'llm',
+    engine: 'auto',
+    model_name: 'Qwen/Qwen3-4B-Instruct-2507',
+    quantization: 'fp16',
+    accelerator: 'T4',
+    t4Fit: true,
+    paramsLabel: '4.02B · FP16 ~8.0GB',
+    max_model_len: 4096,
+    idle_ttl_seconds: 300,
+    max_daily_cu: 50.0,
+    descZh: '新一代非思考版 Qwen3 4B 指令模型，原生无需 trust_remote_code，T4 稳定运行。',
+    descEn: 'Non-thinking Qwen3 4B instruct checkpoint (auto_map=false); clean FP16 output on T4.',
+  },
+  {
+    id: 'ep-bge-m3',
+    name: 'BGE-M3 (T4)',
+    shortName: 'BGE-M3',
+    vendor: 'BAAI',
+    capability: 'embedding',
+    engine: 'auto',
+    model_name: 'BAAI/bge-m3',
+    quantization: 'fp16',
+    accelerator: 'T4',
+    t4Fit: true,
+    paramsLabel: '0.57B · FP16 ~1.2GB',
+    max_model_len: null,
+    idle_ttl_seconds: 300,
+    max_daily_cu: 4.0,
+    descZh: 'MIT 商用无忧百语种检索向量基线，T4 FP16 极速启动与稳定推理。',
+    descEn: 'MIT 100+ language retrieval embedding baseline; fast & rock-solid FP16 on T4.',
+  },
+  {
+    id: 'ep-qwen3-embed-06b',
+    name: 'Qwen3-Embedding-0.6B (T4)',
+    shortName: 'Qwen3-Embed-0.6B',
+    vendor: 'Alibaba Qwen',
+    capability: 'embedding',
+    engine: 'auto',
+    model_name: 'Qwen/Qwen3-Embedding-0.6B',
+    quantization: 'fp16',
+    accelerator: 'T4',
+    t4Fit: true,
+    paramsLabel: '0.60B · FP16 ~1.2GB',
+    max_model_len: null,
+    idle_ttl_seconds: 300,
+    max_daily_cu: 4.0,
+    descZh: 'Apache 2.0 现代轻量向量模型，32K 上下文支持，仅占 ~1.2GB T4 显存。',
+    descEn: 'Apache 2.0 modern 0.6B embedding with 32K context support and tiny ~1.2 GB T4 footprint.',
+  },
+  {
+    id: 'ep-bge-rerank-v2',
+    name: 'BGE Reranker v2 M3 (T4)',
+    shortName: 'BGE Reranker v2',
+    vendor: 'BAAI',
+    capability: 'rerank',
+    engine: 'auto',
+    model_name: 'BAAI/bge-reranker-v2-m3',
+    quantization: 'fp16',
+    accelerator: 'T4',
+    t4Fit: true,
+    paramsLabel: '0.57B · FP16 ~1.2GB',
+    max_model_len: null,
+    idle_ttl_seconds: 300,
+    max_daily_cu: 4.0,
+    descZh: 'Apache 2.0 多语言 Cross-Encoder 搜索精排基线，T4 开箱即用。',
+    descEn: 'Apache 2.0 multilingual CrossEncoder reranker; works out-of-the-box on T4.',
+  },
+];
 
 const QUICK_SCENARIO_CHIPS: ReadonlyArray<{
   slug: string;
@@ -105,10 +210,10 @@ const QUICK_SCENARIO_CHIPS: ReadonlyArray<{
   tagEn: string;
   label: string;
 }> = [
-  { slug: 'ep-embeddinggemma-2', tagZh: '语义检索', tagEn: 'Embeddings', label: 'EmbeddingGemma 2' },
-  { slug: 'ep-jina-rerank-35', tagZh: '搜索精排', tagEn: 'Rerank', label: 'Jina Reranker v3.5' },
-  { slug: 'ep-qwen35-4b', tagZh: '轻量对话', tagEn: 'Light Chat', label: 'Qwen3.5-4B' },
-  { slug: 'ep-qwen4-35b-strata', tagZh: '分层 MoE', tagEn: 'Tiered MoE', label: 'Qwen4-35B' },
+  { slug: 'ep-hy-mt3-1-8b', tagZh: '极速翻译', tagEn: 'Fast Translate', label: 'Hy-MT3-1.8B' },
+  { slug: 'ep-qwen25-7b-awq', tagZh: '高质翻译/对话', tagEn: 'Quality AWQ', label: 'Qwen2.5-7B-AWQ' },
+  { slug: 'ep-bge-m3', tagZh: '语义检索', tagEn: 'Embeddings', label: 'BGE-M3' },
+  { slug: 'ep-bge-rerank-v2', tagZh: '搜索精排', tagEn: 'Rerank', label: 'BGE Reranker v2' },
 ];
 
 const PROTOCOL_OPTIONS: ReadonlyArray<{
@@ -154,8 +259,10 @@ const IDLE_TTL_OPTIONS: ReadonlyArray<{
 }> = [
   { seconds: 180, zh: '3 分钟', en: '3 min', hintZh: '极速回收 · 最省 CU', hintEn: 'Fastest sleep · lowest CU' },
   { seconds: 300, zh: '5 分钟', en: '5 min', hintZh: '推荐均衡 · 兼顾连调', hintEn: 'Balanced default' },
-  { seconds: 600, zh: '10 分钟', en: '10 min', hintZh: '适合批处理或大模型', hintEn: 'Great for batch / larger models' },
   { seconds: 900, zh: '15 分钟', en: '15 min', hintZh: '减少高频冷启动', hintEn: 'Fewer cold starts' },
+  { seconds: 1800, zh: '30 分钟', en: '30 min', hintZh: '适合间歇工作流', hintEn: 'Intermittent sessions' },
+  { seconds: 3600, zh: '60 分钟', en: '60 min', hintZh: '长尾等待窗口', hintEn: 'Extended warm window' },
+  { seconds: 7200, zh: '120 分钟', en: '120 min', hintZh: '按需模式最长闲置', hintEn: 'Max scale-to-zero TTL' },
 ];
 
 const DAILY_CU_OPTIONS: ReadonlyArray<{
@@ -165,10 +272,11 @@ const DAILY_CU_OPTIONS: ReadonlyArray<{
   hintZh: string;
   hintEn: string;
 }> = [
-  { value: 4, zh: '4 CU', en: '4 CU', hintZh: '轻量个人 / 日常检索', hintEn: 'Light personal usage' },
-  { value: 8, zh: '8 CU', en: '8 CU', hintZh: '中频站点 / L4 推荐', hintEn: 'Moderate traffic / L4' },
-  { value: 15, zh: '15 CU', en: '15 CU', hintZh: '高频批量 / 大卡突发', hintEn: 'Heavy burst / large GPU' },
-  { value: 30, zh: '30 CU', en: '30 CU', hintZh: '大额项目日熔断上限', hintEn: 'High daily cap' },
+  { value: 4, zh: '4 CU', en: '4 CU', hintZh: '按需轻量检索（T4 约 2h）', hintEn: 'Light on-demand (~2h T4)' },
+  { value: 15, zh: '15 CU', en: '15 CU', hintZh: '按需高频 / 日间工作（T4 约 7.5h）', hintEn: 'Workday burst (~7.5h T4)' },
+  { value: 24, zh: '24 CU', en: '24 CU', hintZh: '半天常驻（T4 约 12h）', hintEn: 'Half-day always-on (~12h T4)' },
+  { value: 50, zh: '50 CU', en: '50 CU', hintZh: 'T4 全天 24h 常驻推荐', hintEn: 'Full 24h T4 always-on' },
+  { value: 120, zh: '120 CU', en: '120 CU', hintZh: 'L4 全天 24h 常驻推荐', hintEn: 'Full 24h L4 always-on' },
 ];
 
 function sanitizeSlug(raw: string): string {
@@ -230,6 +338,7 @@ function buildIntegrationCode(
     model_name: string;
     accelerator: string;
     idle_ttl_seconds: number;
+    lifecycle_mode?: EndpointLifecycleMode;
   },
   lang: CodeLang,
   origin: string,
@@ -238,12 +347,55 @@ function buildIntegrationCode(
   const baseUrl = `${origin}/api/v1/endpoints/${ep.id}`;
   const fullUrl = `${baseUrl}/${protocolPath(ep.capability)}`;
   const idleMin = Math.max(1, Math.round(ep.idle_ttl_seconds / 60));
+  const isAlwaysOn = ep.lifecycle_mode === 'always_on';
+  const modeHintZh = isAlwaysOn
+    ? `Colab 常驻模式 (${ep.accelerator}) · 定时保活 + 掉线自愈`
+    : `空闲 ${idleMin} 分钟自动休眠回 0 CU (${ep.accelerator})`;
+  const modeHintEn = isAlwaysOn
+    ? `Colab Always-On (${ep.accelerator}) · periodic keep-alive + self-heal`
+    : `Auto-sleeps to 0 CU after ${idleMin}m idle (${ep.accelerator})`;
+
+  if (lang === 'plugin' && ep.capability === 'llm') {
+    return locale === 'zh'
+      ? `# 沉浸式翻译 / Bob / Pot / OpenAI 兼容客户端配置
+# 模式：${modeHintZh}
+
+OpenAI Base URL (API 地址):
+  ${baseUrl}
+
+API Key (建议签发仅含 endpoints:invoke 作用域密钥):
+  gb_live_YOUR_SCOPED_KEY
+
+Model (模型名):
+  ${ep.model_name}
+
+已内置兼容能力:
+  ✓ GET  ${baseUrl}/models            (测试连接 / 模型发现)
+  ✓ POST ${baseUrl}/chat/completions  (支持 stream: true SSE 与 CORS 跨域)
+  ✓ 提示：翻译模型若为 Qwen3 思考版，可在自定义参数中附带 "enable_thinking": false`
+      : `# Immersive Translate / Bob / Pot / OpenAI-Compatible Clients
+# Mode: ${modeHintEn}
+
+OpenAI Base URL:
+  ${baseUrl}
+
+API Key (use a scoped endpoints:invoke key):
+  gb_live_YOUR_SCOPED_KEY
+
+Model ID:
+  ${ep.model_name}
+
+Built-in Compatibility:
+  ✓ GET  ${baseUrl}/models            (connection test / model discovery)
+  ✓ POST ${baseUrl}/chat/completions  (stream: true SSE + Bearer CORS)
+  ✓ Tip: pass "enable_thinking": false for Qwen3 thinking checkpoints`;
+  }
 
   if (ep.capability === 'embedding') {
     if (lang === 'python') {
       return `from openai import OpenAI
 
-# ${locale === 'zh' ? `闲置 0 CU，请求到达自动唤醒 (${ep.accelerator})` : `0 CU idle, auto-wakes on request (${ep.accelerator})`}
+# ${locale === 'zh' ? modeHintZh : modeHintEn}
 client = OpenAI(
   base_url="${baseUrl}",
   api_key="gb_live_YOUR_SCOPED_KEY",
@@ -283,7 +435,7 @@ console.log(res.data[0].embedding.slice(0, 6));`;
     if (lang === 'python') {
       return `import httpx
 
-# ${locale === 'zh' ? `Cohere /rerank 协议兼容 · 空闲 ${idleMin} 分钟自动休眠` : `Cohere /rerank compatible · sleeps after ${idleMin}m idle`}
+# ${locale === 'zh' ? `Cohere /rerank 兼容 · ${modeHintZh}` : `Cohere /rerank compatible · ${modeHintEn}`}
 resp = httpx.post(
     "${fullUrl}",
     headers={"Authorization": "Bearer gb_live_YOUR_SCOPED_KEY"},
@@ -327,7 +479,7 @@ console.log(await res.json());`;
   if (lang === 'python') {
     return `from openai import OpenAI
 
-# ${locale === 'zh' ? `OpenAI Chat 兼容 · 空闲 ${idleMin} 分钟自动归零 (${ep.accelerator})` : `OpenAI Chat compatible · auto-sleeps after ${idleMin}m (${ep.accelerator})`}
+# ${locale === 'zh' ? `OpenAI Chat 兼容 · ${modeHintZh}` : `OpenAI Chat compatible · ${modeHintEn}`}
 client = OpenAI(
   base_url="${baseUrl}",
   api_key="gb_live_YOUR_SCOPED_KEY",
@@ -335,8 +487,12 @@ client = OpenAI(
 
 res = client.chat.completions.create(
   model="${ep.model_name}",
-  messages=[{"role": "user", "content": "Explain Scale-to-Zero GPU endpoints"}],
+  messages=[
+    {"role": "system", "content": "You are a precise technical translator."},
+    {"role": "user", "content": "Translate to Chinese: Always-on GPU endpoints eliminate cold starts."},
+  ],
   max_tokens=256,
+  stream=False,
 )
 print(res.choices[0].message.content)`;
   }
@@ -346,8 +502,9 @@ print(res.choices[0].message.content)`;
   -H "Content-Type: application/json" \\
   -d '{
     "model": "${ep.model_name}",
-    "messages": [{"role": "user", "content": "Explain Scale-to-Zero GPU endpoints"}],
-    "max_tokens": 256
+    "messages": [{"role": "user", "content": "Translate to Chinese: Hello world"}],
+    "max_tokens": 256,
+    "stream": true
   }'`;
   }
   return `import OpenAI from "openai";
@@ -359,7 +516,7 @@ const client = new OpenAI({
 
 const res = await client.chat.completions.create({
   model: "${ep.model_name}",
-  messages: [{ role: "user", content: "Explain Scale-to-Zero GPU endpoints" }],
+  messages: [{ role: "user", content: "Translate to Chinese: Hello world" }],
   max_tokens: 256,
 });
 console.log(res.choices[0].message.content);`;
@@ -398,29 +555,50 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [playgroundEpId, setPlaygroundEpId] = useState<string | null>(null);
   const [lastCreatedEp, setLastCreatedEp] = useState<ModelEndpointRecord | null>(null);
 
-  // Sentence Builder form state
-  const [epId, setEpId] = useState('ep-embeddinggemma-2');
-  const [epName, setEpName] = useState('EmbeddingGemma 2 (T4)');
-  const [capability, setCapability] = useState<CapabilityKind>('embedding');
+  // Sentence Builder form state (defaults to verified T4 translator)
+  const [epId, setEpId] = useState('ep-hy-mt3-1-8b');
+  const [epName, setEpName] = useState('Hy-MT3-1.8B (T4)');
+  const [capability, setCapability] = useState<CapabilityKind>('llm');
   const [engine, setEngine] = useState<EngineKind>('auto');
   const [accountId, setAccountId] = useState(accounts[0]?.id ?? '');
-  const [modelName, setModelName] = useState('google/embeddinggemma-2');
+  const [modelName, setModelName] = useState('tencent/Hy-MT3-1.8B');
   const [quantization, setQuantization] = useState('fp16');
   const [accelerator, setAccelerator] = useState('T4');
+  const [lifecycleMode, setLifecycleMode] = useState<EndpointLifecycleMode>('scale_to_zero');
   const [idleTtl, setIdleTtl] = useState(300);
   const [maxDailyCu, setMaxDailyCu] = useState(4.0);
+  const [maxModelLen, setMaxModelLen] = useState<number | null>(4096);
+  const userPickedQuantRef = useRef(false);
+  const userPickedMaxLenRef = useRef(false);
+
+  // Live pre-flight check state
+  const [preflight, setPreflight] = useState<EndpointPreflightResponse | null>(null);
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightErr, setPreflightErr] = useState<string | null>(null);
+  const preflightSeqRef = useRef(0);
+
+  // Edit endpoint modal state (PATCH /api/v1/endpoints/{id})
+  const [editingEp, setEditingEp] = useState<ModelEndpointRecord | null>(null);
+  const [editMode, setEditMode] = useState<EndpointLifecycleMode>('scale_to_zero');
+  const [editIdleTtl, setEditIdleTtl] = useState(300);
+  const [editMaxDailyCu, setEditMaxDailyCu] = useState(50.0);
+  const [editModelName, setEditModelName] = useState('');
+  const [editQuantization, setEditQuantization] = useState('auto');
+  const [editAccelerator, setEditAccelerator] = useState('T4');
+  const [editMaxModelLen, setEditMaxModelLen] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Interactive token popovers, modal & inline slug editing
   const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [editingSlug, setEditingSlug] = useState(false);
-  const [slugDraft, setSlugDraft] = useState('ep-embeddinggemma-2');
+  const [slugDraft, setSlugDraft] = useState('ep-hy-mt3-1-8b');
   const [customCuInput, setCustomCuInput] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  // 35-model picker modal filters
+  // Verified preset picker modal filters
   const [presetCapFilter, setPresetCapFilter] = useState<'all' | CapabilityKind>('all');
-  const [presetGpuFilter, setPresetGpuFilter] = useState<'all' | 'T4' | 'L4' | 'G4' | 'A100'>('all');
+  const [presetGpuFilter, setPresetGpuFilter] = useState<'all' | 'T4' | 'L4' | 'G4' | 'A100'>('T4');
   const [presetSearch, setPresetSearch] = useState('');
 
   // Async states (per-endpoint busy map + playground request seq guard, Pi P2-3)
@@ -448,11 +626,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [testOutput, setTestOutput] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [codeLang, setCodeLang] = useState<CodeLang>('python');
-  const [copiedTarget, setCopiedTarget] = useState<'url' | 'code' | null>(null);
+  const [copiedTarget, setCopiedTarget] = useState<'baseUrl' | 'model' | 'url' | 'code' | null>(null);
 
   const sentenceCardRef = useRef<HTMLDivElement | null>(null);
   const slugInputRef = useRef<HTMLInputElement | null>(null);
   const modalSearchRef = useRef<HTMLInputElement | null>(null);
+  const editModalPanelRef = useRef<HTMLDivElement | null>(null);
+  const editModalReturnFocusRef = useRef<HTMLElement | null>(null);
 
   const eligibleAccounts = useMemo(
     () => accounts.filter((a) => providerSupportsEndpoints(a.provider, providers)),
@@ -524,12 +704,111 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setModelName(prefill.model_name);
     setQuantization(prefill.quantization);
     setAccelerator(prefill.accelerator);
+    setLifecycleMode('scale_to_zero');
     setIdleTtl(prefill.idle_ttl_seconds);
     setMaxDailyCu(prefill.max_daily_cu);
+    setMaxModelLen(null);
+    userPickedQuantRef.current = false;
+    userPickedMaxLenRef.current = false;
     setActiveTab('create');
     setPlaygroundEpId(null);
     onConsumePrefill?.();
   }, [prefill, onConsumePrefill, endpoints]);
+
+  // Debounced live pre-flight check whenever custom model / capability / GPU / quant changes
+  useEffect(() => {
+    // Always invalidate prior in-flight responses and clear stale recommendations immediately
+    const seq = ++preflightSeqRef.current;
+    setPreflight(null);
+    setPreflightErr(null);
+
+    const trimmed = modelName.trim();
+    if (!trimmed || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\/[a-zA-Z0-9._-]{1,128}$/.test(trimmed)) {
+      setPreflightLoading(false);
+      return;
+    }
+    setPreflightLoading(true);
+    const timer = window.setTimeout(() => {
+      void client
+        .preflightEndpoint({
+          model_name: trimmed,
+          capability,
+          accelerator,
+          quantization,
+          engine,
+          max_model_len: maxModelLen,
+          fetch_hf: true,
+        })
+        .then((res) => {
+          if (preflightSeqRef.current !== seq) return;
+          setPreflight(res);
+          setPreflightErr(null);
+          // Automatically populate untouched recommendations for custom models
+          if (
+            res.status !== 'incompatible' &&
+            !userPickedQuantRef.current &&
+            res.recommended_quantization &&
+            res.recommended_quantization !== quantization &&
+            !matchedPreset
+          ) {
+            setQuantization(res.recommended_quantization);
+          }
+          if (
+            res.status !== 'incompatible' &&
+            !userPickedMaxLenRef.current &&
+            res.recommended_max_model_len != null &&
+            maxModelLen === null
+          ) {
+            setMaxModelLen(res.recommended_max_model_len);
+          }
+        })
+        .catch((err) => {
+          if (preflightSeqRef.current !== seq) return;
+          setPreflight(null);
+          setPreflightErr(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (preflightSeqRef.current === seq) {
+            setPreflightLoading(false);
+          }
+        });
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [client, modelName, capability, accelerator, quantization, engine, maxModelLen, matchedPreset]);
+
+  // Focus management & Tab trap for the Edit Endpoint modal
+  useEffect(() => {
+    if (!editingEp) return;
+    const panel = editModalPanelRef.current;
+    if (!panel) return;
+    const focusables = panel.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    if (focusables.length > 0) {
+      focusables[0].focus();
+    }
+    const onTrapKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || !editModalPanelRef.current) return;
+      const items = editModalPanelRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      );
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onTrapKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onTrapKeyDown);
+      editModalReturnFocusRef.current?.focus();
+    };
+  }, [editingEp]);
 
   // Focus slug input when entering inline edit
   useEffect(() => {
@@ -552,6 +831,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       if (e.key === 'Escape') {
         setOpenPopover(null);
         setModelModalOpen(false);
+        setEditingEp(null);
         setConfirmDeleteId(null);
         if (editingSlug) {
           setEditingSlug(false);
@@ -583,10 +863,88 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setModelName(p.model_name);
     setQuantization(p.quantization);
     setAccelerator(p.accelerator);
+    setMaxModelLen(p.max_model_len);
+    userPickedQuantRef.current = false;
+    userPickedMaxLenRef.current = false;
     setIdleTtl(p.idle_ttl_seconds);
-    setMaxDailyCu(p.max_daily_cu);
+    const estDaily = getEstimatedDailyCu(p.accelerator);
+    setMaxDailyCu(
+      lifecycleMode === 'always_on' && estDaily !== null
+        ? Math.max(Math.ceil(estDaily / 5) * 5, p.max_daily_cu)
+        : p.max_daily_cu
+    );
     setModelModalOpen(false);
     setOpenPopover(null);
+  };
+
+  const switchLifecycleMode = (nextMode: EndpointLifecycleMode) => {
+    setLifecycleMode(nextMode);
+    if (nextMode === 'always_on') {
+      const estDaily = getEstimatedDailyCu(accelerator);
+      if (estDaily !== null) {
+        const suggested = Math.ceil(estDaily / 5) * 5;
+        if (maxDailyCu < suggested) {
+          setMaxDailyCu(Math.min(500, suggested));
+        }
+      }
+    } else if (maxDailyCu === 50 && accelerator === 'T4') {
+      setMaxDailyCu(4.0);
+    }
+    setOpenPopover(null);
+  };
+
+  const openEditModal = (ep: ModelEndpointRecord) => {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      editModalReturnFocusRef.current = document.activeElement;
+    }
+    setEditingEp(ep);
+    setEditMode(ep.lifecycle_mode ?? 'scale_to_zero');
+    setEditIdleTtl(ep.idle_ttl_seconds);
+    setEditMaxDailyCu(ep.max_daily_cu);
+    setEditModelName(ep.model_name);
+    setEditQuantization(ep.quantization);
+    setEditAccelerator(ep.accelerator);
+    setEditMaxModelLen(ep.max_model_len ? String(ep.max_model_len) : '');
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editingEp) return;
+    setSavingEdit(true);
+    try {
+      const payload: Parameters<ApiClient['updateEndpoint']>[1] = {
+        lifecycle_mode: editMode,
+        idle_ttl_seconds: editIdleTtl,
+        max_daily_cu: editMaxDailyCu,
+      };
+      if (editingEp.state === 'sleeping') {
+        if (editModelName.trim() && editModelName.trim() !== editingEp.model_name) {
+          payload.model_name = editModelName.trim();
+        }
+        if (editQuantization !== editingEp.quantization) {
+          payload.quantization = editQuantization;
+        }
+        if (editAccelerator !== editingEp.accelerator) {
+          payload.accelerator = editAccelerator;
+        }
+        const parsedLen = editMaxModelLen.trim() ? Number(editMaxModelLen.trim()) : null;
+        if (parsedLen !== (editingEp.max_model_len ?? null)) {
+          payload.max_model_len =
+            parsedLen !== null && Number.isFinite(parsedLen) && parsedLen >= 512 ? parsedLen : null;
+        }
+      }
+      const updated = await client.updateEndpoint(editingEp.id, payload);
+      if (lastCreatedEp?.id === updated.id) setLastCreatedEp(updated);
+      setEditingEp(null);
+      onNotify(
+        'ok',
+        locale === 'zh' ? `端点 ${updated.id} 配置已更新` : `Updated endpoint ${updated.id}`
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify('danger', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   const commitSlugEdit = () => {
@@ -597,7 +955,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setEditingSlug(false);
   };
 
-  const copyText = (text: string, which: 'url' | 'code') => {
+  const copyText = (text: string, which: 'baseUrl' | 'model' | 'url' | 'code') => {
     void navigator.clipboard?.writeText(text);
     setCopiedTarget(which);
     window.setTimeout(() => {
@@ -612,6 +970,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setTesting(false);
     setTestOutput(null);
     setTestError(null);
+    setCodeLang(ep.capability === 'llm' ? 'plugin' : 'python');
     if (ep.capability === 'embedding') {
       setTestInput('Linux kernel epoll event loop optimization');
     } else if (ep.capability === 'rerank') {
@@ -683,15 +1042,28 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         model_name: modelName.trim(),
         quantization,
         accelerator,
+        lifecycle_mode: lifecycleMode,
         idle_ttl_seconds: idleTtl,
         max_session_seconds: 3600,
         max_daily_cu: maxDailyCu,
+        max_model_len:
+          maxModelLen ??
+          (preflight &&
+          !preflightLoading &&
+          preflight.model_name === modelName.trim() &&
+          preflight.accelerator.toUpperCase() === accelerator.toUpperCase()
+            ? preflight.recommended_max_model_len ?? null
+            : null),
       });
       onNotify(
         'ok',
         locale === 'zh'
-          ? `端点 ${created.id} 已创建（默认休眠 0 CU），现在可直接试跑或复制代码`
-          : `Endpoint ${created.id} created (sleeping, 0 CU). Ready to test or copy code.`
+          ? lifecycleMode === 'always_on'
+            ? `常驻端点 ${created.id} 已创建（点击「启动常驻」或发一条测试请求后开始持续保活）`
+            : `端点 ${created.id} 已创建（默认休眠 0 CU），现在可直接试跑或复制代码`
+          : lifecycleMode === 'always_on'
+            ? `Always-on endpoint ${created.id} created. Click Wake or send a test call to start continuous keep-alive.`
+            : `Endpoint ${created.id} created (sleeping, 0 CU). Ready to test or copy code.`
       );
       await onRefresh();
       openPlaygroundFor(created);
@@ -870,28 +1242,28 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
           <h1 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-ink">
             {activeTab === 'list'
               ? locale === 'zh'
-                ? '我的按需模型端点'
-                : 'My On-Demand Endpoints'
+                ? '我的模型端点'
+                : 'My Model Endpoints'
               : activePlaygroundEp
                 ? locale === 'zh'
                   ? '端点已就绪 · 在线试跑与接入'
                   : 'Endpoint Ready · Live Test & Integration'
                 : locale === 'zh'
-                  ? '用一句话配置按需模型端点'
-                  : 'Configure an On-Demand Endpoint in One Sentence'}
+                  ? '部署常驻或按需模型 API 端点'
+                  : 'Deploy Always-On or Scale-to-Zero Model Endpoints'}
           </h1>
           <p className="text-sm text-muted">
             {activeTab === 'list'
               ? locale === 'zh'
-                ? '闲置自动休眠回 0 CU，外部项目调用 OpenAI / Cohere 标准接口时自动按需唤醒'
-                : 'Auto-sleeps to 0 CU when idle; wakes on demand for OpenAI / Cohere requests'
+                ? '支持 Colab 常驻保活（翻译/轻量 API 免 15 分钟释放）与闲置 0 CU 自动休眠，兼容 OpenAI / Cohere 标准接口'
+                : 'Supports Colab Always-On keep-alive (no 15m idle eviction) and Scale-to-Zero auto-sleep, OpenAI / Cohere compatible'
               : activePlaygroundEp
                 ? locale === 'zh'
-                  ? '发一条真实测试请求验证按需唤醒，或直接复制标准兼容接入代码给外部项目'
-                  : 'Send a live request to verify auto-wake, or copy compatible SDK snippets'
+                  ? '发一条真实测试请求验证响应，或直接复制 OpenAI Base URL 与插件配置给翻译插件 / 外部项目'
+                  : 'Send a live request to verify serving, or copy OpenAI Base URL and snippets for translation plugins & apps'
                 : locale === 'zh'
-                  ? '点击句子里的任意高亮词即可修改；创建后默认 0 CU 休眠，首次调用自动按需唤醒'
-                  : 'Click any highlighted chip to customize; created sleeping at 0 CU and wakes on first call'}
+                  ? '直接填写任意 Hugging Face 模型 ID（自动执行 T4 显存与量化预检）或从实测精选挑一款，一键切换常驻 / 按需休眠'
+                  : 'Enter any Hugging Face model ID with live T4 VRAM & quantization pre-flight, or pick a verified T4 preset'}
           </p>
         </div>
 
@@ -957,8 +1329,8 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   <span className="h-2 w-2 rounded-full bg-brand" />
                   <span>
                     {locale === 'zh'
-                      ? `自然语言填空向导 · 全量 ${ALL_ENDPOINT_PRESETS.length} 款端点模型`
-                      : `Sentence Builder · ${ALL_ENDPOINT_PRESETS.length} Endpoint Models`}
+                      ? `自定义 HF 模型 + T4 实时预检 · ${ALL_ENDPOINT_PRESETS.length} 款实测精选`
+                      : `Custom HF Model + Live T4 Pre-flight · ${ALL_ENDPOINT_PRESETS.length} Verified Picks`}
                   </span>
                 </div>
 
@@ -966,6 +1338,138 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   <span className="font-semibold text-brand">POST</span>
                   <span className="truncate">{previewEndpointPath}</span>
                 </div>
+              </div>
+
+              {/* Primary Custom Hugging Face Model Input + Live Pre-flight Check Card */}
+              <div className="border-b border-hairline bg-canvas/55 px-6 sm:px-9 py-4 space-y-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative flex-1 min-w-[260px]">
+                    <MagnifyingGlass className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+                    <input
+                      type="text"
+                      data-testid="ep-hf-model-input"
+                      value={modelName}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setModelName(val);
+                        if (!userPickedQuantRef.current) {
+                          setQuantization('auto');
+                        }
+                        if (!userPickedMaxLenRef.current) {
+                          setMaxModelLen(null);
+                        }
+                        const tail = val.split('/').pop();
+                        if (tail && tail.trim().length >= 2) {
+                          const nextSlug = makeUniqueSlug(`ep-${tail}`, endpoints);
+                          setEpId(nextSlug);
+                          setSlugDraft(nextSlug);
+                          setEpName(`${tail.trim()} (${accelerator})`);
+                        }
+                      }}
+                      placeholder={
+                        locale === 'zh'
+                          ? '直接输入任意 Hugging Face 模型 ID（如 tencent/Hy-MT3-1.8B 或 Qwen/Qwen2.5-7B-Instruct-AWQ）'
+                          : 'Enter any Hugging Face model ID (e.g. tencent/Hy-MT3-1.8B or Qwen/Qwen2.5-7B-Instruct-AWQ)'
+                      }
+                      className="h-10 w-full rounded-xl border border-hairline bg-surface pl-9 pr-3 font-mono text-[13.5px] text-ink placeholder:text-muted focus:border-brand focus:outline-none transition-colors"
+                    />
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setOpenPopover(null);
+                      setModelModalOpen(true);
+                    }}
+                  >
+                    {locale === 'zh'
+                      ? `T4 已验证精选 (${ALL_ENDPOINT_PRESETS.length})`
+                      : `Verified T4 Picks (${ALL_ENDPOINT_PRESETS.length})`}
+                  </Button>
+                </div>
+
+                {/* Live Pre-flight Status Card */}
+                {(preflightLoading || preflight || preflightErr) && (
+                  <div
+                    data-testid="ep-preflight-card"
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-1.5 ${
+                      preflight?.status === 'incompatible'
+                        ? 'border-danger-border bg-danger-soft/40 text-ink'
+                        : preflight?.status === 'warning'
+                          ? 'border-warn/40 bg-warn-soft/35 text-ink'
+                          : 'border-ok/35 bg-ok-soft/35 text-ink'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 font-medium">
+                        <span data-testid="ep-preflight-status">
+                          {preflightLoading
+                            ? locale === 'zh'
+                              ? '正在向 Hugging Face 拉取 config.json 与显存预检…'
+                              : 'Running live Hugging Face & VRAM pre-flight…'
+                            : preflightErr
+                              ? locale === 'zh'
+                                ? `预检暂不可用：${preflightErr}`
+                                : `Pre-flight unavailable: ${preflightErr}`
+                              : preflight?.status === 'incompatible'
+                                ? locale === 'zh'
+                                  ? `不可在 ${preflight.accelerator} 部署（已拦截）`
+                                  : `Incompatible with ${preflight.accelerator} (blocked)`
+                                : preflight?.status === 'warning'
+                                  ? locale === 'zh'
+                                    ? `${preflight.accelerator} 可部署（附自动显存保护）`
+                                    : `Compatible with ${preflight.accelerator} (with guardrails)`
+                                  : locale === 'zh'
+                                    ? `${preflight?.accelerator ?? accelerator} 预检通过 · 可安全部署`
+                                    : `Pre-flight passed on ${preflight?.accelerator ?? accelerator}`}
+                        </span>
+                        {preflight?.detected_quantization && (
+                          <Badge tone="neutral">HF: {preflight.detected_quantization}</Badge>
+                        )}
+                        {preflight?.estimated_weights_gb != null && (
+                          <span className="font-mono text-secondary tabular">
+                            {locale === 'zh'
+                              ? `权重 ~${preflight.estimated_weights_gb} GiB / 总计 ~${preflight.estimated_total_vram_gb ?? preflight.estimated_weights_gb} GiB (可用 ${preflight.usable_vram_gb} GiB)`
+                              : `Weights ~${preflight.estimated_weights_gb} GiB / Total ~${preflight.estimated_total_vram_gb ?? preflight.estimated_weights_gb} GiB (${preflight.usable_vram_gb} GiB usable)`}
+                          </span>
+                        )}
+                        {preflight?.recommended_max_model_len != null && (
+                          <Badge tone="brand">ctx={preflight.recommended_max_model_len}</Badge>
+                        )}
+                      </div>
+
+                      {preflight &&
+                        (preflight.recommended_quantization !== quantization ||
+                          (preflight.recommended_max_model_len != null &&
+                            preflight.recommended_max_model_len !== maxModelLen)) && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setQuantization(preflight.recommended_quantization);
+                              if (preflight.recommended_max_model_len != null) {
+                                setMaxModelLen(preflight.recommended_max_model_len);
+                              }
+                            }}
+                          >
+                            {locale === 'zh' ? '一键应用推荐参数' : 'Apply Recommended'}
+                          </Button>
+                        )}
+                    </div>
+
+                    {preflight?.blockers.map((b, idx) => (
+                      <div key={`blk-${idx}`} className="text-danger leading-relaxed">
+                        <strong>[{b.code}]</strong> {b.message}
+                        {b.suggestion ? ` — ${b.suggestion}` : ''}
+                      </div>
+                    ))}
+                    {preflight?.warnings.map((w, idx) => (
+                      <div key={`warn-${idx}`} className="text-secondary leading-relaxed">
+                        <strong>[{w.code}]</strong> {w.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Four-line Breathing Natural Language Sentence */}
@@ -1095,59 +1599,134 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       )}
                     </div>
 
-                    {/* Line 3: Idle Auto-Sleep */}
+                    {/* Line 3: Always-On vs Scale-to-Zero Mode + Idle TTL */}
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
-                      <span>无人调用超过</span>
+                      <span>运行模式选择</span>
 
                       <span className="relative inline-flex" data-ep-popover-anchor>
                         <button
                           type="button"
-                          data-testid="token-idle"
-                          onClick={() => setOpenPopover((p) => (p === 'idle' ? null : 'idle'))}
+                          data-testid="token-mode"
+                          onClick={() => setOpenPopover((p) => (p === 'mode' ? null : 'mode'))}
                           className={brandTokenCls}
                         >
-                          <span>{formatIdleLabel(idleTtl, locale)}</span>
+                          <span>
+                            {lifecycleMode === 'always_on' ? 'Colab 常驻运行' : '按需休眠 (0 CU)'}
+                          </span>
                           <CaretDown className="h-3.5 w-3.5 opacity-75" weight="bold" />
                         </button>
 
-                        {openPopover === 'idle' && (
+                        {openPopover === 'mode' && (
                           <div
-                            className="absolute left-0 top-[calc(100%+8px)] z-40 w-[260px] rounded-2xl border border-hairline bg-elevated p-2 shadow-popover animate-panel"
+                            className="absolute left-0 top-[calc(100%+8px)] z-40 w-[300px] rounded-2xl border border-hairline bg-elevated p-2 shadow-popover animate-panel"
                             role="listbox"
                           >
-                            {IDLE_TTL_OPTIONS.map((opt) => {
-                              const selected = idleTtl === opt.seconds;
-                              return (
-                                <button
-                                  key={opt.seconds}
-                                  type="button"
-                                  onClick={() => {
-                                    setIdleTtl(opt.seconds);
-                                    setOpenPopover(null);
-                                  }}
-                                  className={`w-full rounded-xl px-3 py-2 text-left transition-colors cursor-pointer ${
-                                    selected
-                                      ? 'bg-brand-soft text-brand'
-                                      : 'hover:bg-subtle text-ink'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between text-sm font-semibold">
-                                    <span>{opt.zh}</span>
-                                    {selected && <Check className="h-3.5 w-3.5" weight="bold" />}
-                                  </div>
-                                  <div className="text-xs text-muted">{opt.hintZh}</div>
-                                </button>
-                              );
-                            })}
+                            <button
+                              type="button"
+                              onClick={() => switchLifecycleMode('always_on')}
+                              className={`w-full rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                                lifecycleMode === 'always_on'
+                                  ? 'bg-brand-soft text-brand'
+                                  : 'hover:bg-subtle text-ink'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between text-sm font-semibold">
+                                <span>Colab 常驻运行 (Always-On)</span>
+                                {lifecycleMode === 'always_on' && (
+                                  <Check className="h-3.5 w-3.5" weight="bold" />
+                                )}
+                              </div>
+                              <div className="text-xs text-muted">
+                                不因闲置释放 · 定时保活 + 12h 掉线自愈 · 适合翻译/轻量 API
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => switchLifecycleMode('scale_to_zero')}
+                              className={`w-full rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                                lifecycleMode === 'scale_to_zero'
+                                  ? 'bg-brand-soft text-brand'
+                                  : 'hover:bg-subtle text-ink'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between text-sm font-semibold">
+                                <span>按需休眠 (Scale-to-Zero)</span>
+                                {lifecycleMode === 'scale_to_zero' && (
+                                  <Check className="h-3.5 w-3.5" weight="bold" />
+                                )}
+                              </div>
+                              <div className="text-xs text-muted">
+                                无人调用超时自动归零 0 CU · 请求到达自动冷启动
+                              </div>
+                            </button>
                           </div>
                         )}
                       </span>
 
-                      <span>自动休眠回</span>
-                      <span className="inline-flex items-center rounded-xl border border-ok/25 bg-ok-soft px-2.5 py-0.5 font-mono text-[17px] font-semibold text-ok">
-                        0 CU
-                      </span>
-                      <span>，</span>
+                      {lifecycleMode === 'scale_to_zero' ? (
+                        <>
+                          <span>，无人调用超过</span>
+                          <span className="relative inline-flex" data-ep-popover-anchor>
+                            <button
+                              type="button"
+                              data-testid="token-idle"
+                              onClick={() => setOpenPopover((p) => (p === 'idle' ? null : 'idle'))}
+                              className={brandTokenCls}
+                            >
+                              <span>{formatIdleLabel(idleTtl, locale)}</span>
+                              <CaretDown className="h-3.5 w-3.5 opacity-75" weight="bold" />
+                            </button>
+
+                            {openPopover === 'idle' && (
+                              <div
+                                className="absolute left-0 top-[calc(100%+8px)] z-40 w-[260px] rounded-2xl border border-hairline bg-elevated p-2 shadow-popover animate-panel"
+                                role="listbox"
+                              >
+                                {IDLE_TTL_OPTIONS.map((opt) => {
+                                  const selected = idleTtl === opt.seconds;
+                                  return (
+                                    <button
+                                      key={opt.seconds}
+                                      type="button"
+                                      onClick={() => {
+                                        setIdleTtl(opt.seconds);
+                                        setOpenPopover(null);
+                                      }}
+                                      className={`w-full rounded-xl px-3 py-2 text-left transition-colors cursor-pointer ${
+                                        selected
+                                          ? 'bg-brand-soft text-brand'
+                                          : 'hover:bg-subtle text-ink'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between text-sm font-semibold">
+                                        <span>{opt.zh}</span>
+                                        {selected && <Check className="h-3.5 w-3.5" weight="bold" />}
+                                      </div>
+                                      <div className="text-xs text-muted">{opt.hintZh}</div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </span>
+                          <span>自动休眠回</span>
+                          <span className="inline-flex items-center rounded-xl border border-ok/25 bg-ok-soft px-2.5 py-0.5 font-mono text-[17px] font-semibold text-ok">
+                            0 CU
+                          </span>
+                          <span>，</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>（定时保活 + 掉线自愈，</span>
+                          <span
+                            data-testid="ep-daily-burn-estimate"
+                            className="inline-flex items-center rounded-xl border border-warn/30 bg-warn-soft/50 px-2.5 py-0.5 font-mono text-[15px] font-semibold text-ink"
+                          >
+                            {accelerator} {formatEstDailyCu(accelerator, locale)}
+                          </span>
+                          <span>），</span>
+                        </>
+                      )}
                     </div>
 
                     {/* Line 4: Daily CU Cap */}
@@ -1340,45 +1919,101 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
-                      <span>auto-sleep to</span>
-                      <span className="inline-flex items-center rounded-xl border border-ok/25 bg-ok-soft px-2.5 py-0.5 font-mono text-[17px] font-semibold text-ok">
-                        0 CU
-                      </span>
-                      <span>after</span>
+                      <span>running in</span>
                       <span className="relative inline-flex" data-ep-popover-anchor>
                         <button
                           type="button"
-                          data-testid="token-idle"
-                          onClick={() => setOpenPopover((p) => (p === 'idle' ? null : 'idle'))}
+                          data-testid="token-mode"
+                          onClick={() => setOpenPopover((p) => (p === 'mode' ? null : 'mode'))}
                           className={brandTokenCls}
                         >
-                          <span>{formatIdleLabel(idleTtl, locale)}</span>
+                          <span>
+                            {lifecycleMode === 'always_on' ? 'Always-On' : 'Scale-to-Zero'}
+                          </span>
                           <CaretDown className="h-3.5 w-3.5 opacity-75" weight="bold" />
                         </button>
-                        {openPopover === 'idle' && (
-                          <div className="absolute left-0 top-[calc(100%+8px)] z-40 w-[260px] rounded-2xl border border-hairline bg-elevated p-2 shadow-popover animate-panel">
-                            {IDLE_TTL_OPTIONS.map((opt) => (
-                              <button
-                                key={opt.seconds}
-                                type="button"
-                                onClick={() => {
-                                  setIdleTtl(opt.seconds);
-                                  setOpenPopover(null);
-                                }}
-                                className={`w-full rounded-xl px-3 py-2 text-left transition-colors cursor-pointer ${
-                                  idleTtl === opt.seconds
-                                    ? 'bg-brand-soft text-brand'
-                                    : 'hover:bg-subtle text-ink'
-                                }`}
-                              >
-                                <div className="text-sm font-semibold">{opt.en}</div>
-                                <div className="text-xs text-muted">{opt.hintEn}</div>
-                              </button>
-                            ))}
+                        {openPopover === 'mode' && (
+                          <div className="absolute left-0 top-[calc(100%+8px)] z-40 w-[300px] rounded-2xl border border-hairline bg-elevated p-2 shadow-popover animate-panel">
+                            <button
+                              type="button"
+                              onClick={() => switchLifecycleMode('always_on')}
+                              className={`w-full rounded-xl px-3 py-2 text-left cursor-pointer ${
+                                lifecycleMode === 'always_on'
+                                  ? 'bg-brand-soft text-brand'
+                                  : 'hover:bg-subtle text-ink'
+                              }`}
+                            >
+                              <div className="text-sm font-semibold">Always-On (Colab)</div>
+                              <div className="text-xs text-muted">
+                                Keep-alive pings + auto self-heal; no idle eviction
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => switchLifecycleMode('scale_to_zero')}
+                              className={`w-full rounded-xl px-3 py-2 text-left cursor-pointer ${
+                                lifecycleMode === 'scale_to_zero'
+                                  ? 'bg-brand-soft text-brand'
+                                  : 'hover:bg-subtle text-ink'
+                              }`}
+                            >
+                              <div className="text-sm font-semibold">Scale-to-Zero</div>
+                              <div className="text-xs text-muted">
+                                Auto-sleep to 0 CU when idle
+                              </div>
+                            </button>
                           </div>
                         )}
                       </span>
-                      <span>idle,</span>
+                      {lifecycleMode === 'scale_to_zero' ? (
+                        <>
+                          <span>mode, sleeping after</span>
+                          <span className="relative inline-flex" data-ep-popover-anchor>
+                            <button
+                              type="button"
+                              data-testid="token-idle"
+                              onClick={() => setOpenPopover((p) => (p === 'idle' ? null : 'idle'))}
+                              className={brandTokenCls}
+                            >
+                              <span>{formatIdleLabel(idleTtl, locale)}</span>
+                              <CaretDown className="h-3.5 w-3.5 opacity-75" weight="bold" />
+                            </button>
+                            {openPopover === 'idle' && (
+                              <div className="absolute left-0 top-[calc(100%+8px)] z-40 w-[260px] rounded-2xl border border-hairline bg-elevated p-2 shadow-popover animate-panel">
+                                {IDLE_TTL_OPTIONS.map((opt) => (
+                                  <button
+                                    key={opt.seconds}
+                                    type="button"
+                                    onClick={() => {
+                                      setIdleTtl(opt.seconds);
+                                      setOpenPopover(null);
+                                    }}
+                                    className={`w-full rounded-xl px-3 py-2 text-left transition-colors cursor-pointer ${
+                                      idleTtl === opt.seconds
+                                        ? 'bg-brand-soft text-brand'
+                                        : 'hover:bg-subtle text-ink'
+                                    }`}
+                                  >
+                                    <div className="text-sm font-semibold">{opt.en}</div>
+                                    <div className="text-xs text-muted">{opt.hintEn}</div>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </span>
+                          <span>idle,</span>
+                        </>
+                      ) : (
+                        <>
+                          <span
+                            data-testid="ep-daily-burn-estimate"
+                            className="inline-flex items-center rounded-xl border border-warn/30 bg-warn-soft/50 px-2.5 py-0.5 font-mono text-[15px] font-semibold text-ink"
+                          >
+                            {accelerator} {formatEstDailyCu(accelerator, locale)}
+                          </span>
+                          <span>,</span>
+                        </>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
@@ -1460,8 +2095,12 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       <span className="h-2 w-2 rounded-full bg-ok shrink-0" />
                       <span>
                         {locale === 'zh'
-                          ? `预计唤醒耗时 ~${estWake} 秒 · 唤醒后约 ${formatEst15MinCu(accelerator)} · 自动匹配 NVIDIA ${accelerator} · ${quantization}`
-                          : `Est. cold wake ~${estWake}s · ${formatEst15MinCu(accelerator)} · NVIDIA ${accelerator} · ${quantization}`}
+                          ? lifecycleMode === 'always_on'
+                            ? `常驻模式 · ${formatHoursForCu(maxDailyCu, accelerator, locale)} · 达到日上限自动休眠暂停（不跨天自动复启） · NVIDIA ${accelerator} · ${quantization}`
+                            : `预计唤醒耗时 ~${estWake} 秒 · 唤醒后约 ${formatEst15MinCu(accelerator)} · 自动匹配 NVIDIA ${accelerator} · ${quantization}`
+                          : lifecycleMode === 'always_on'
+                            ? `Always-On · ${formatHoursForCu(maxDailyCu, accelerator, locale)} · pauses on daily cap · NVIDIA ${accelerator} · ${quantization}`
+                            : `Est. cold wake ~${estWake}s · ${formatEst15MinCu(accelerator)} · NVIDIA ${accelerator} · ${quantization}`}
                       </span>
                       {engine !== 'auto' && <Badge tone="brand">{engine}</Badge>}
                     </div>
@@ -1517,7 +2156,8 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       !activeAcc ||
                       !sanitizeSlug(epId) ||
                       slugAlreadyExists ||
-                      !modelName.trim()
+                      !modelName.trim() ||
+                      preflight?.status === 'incompatible'
                     }
                     onClick={() => void handleCreate()}
                     className="h-11 px-6 text-sm"
@@ -1594,7 +2234,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       </label>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                       <label className="block space-y-1">
                         <span className="text-[13px] font-medium text-secondary">
                           {locale === 'zh' ? '显示名称' : 'Display Name'}
@@ -1634,10 +2274,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                         <div className="relative">
                           <select
                             value={quantization}
-                            onChange={(e) => setQuantization(e.target.value)}
+                            onChange={(e) => {
+                              userPickedQuantRef.current = true;
+                              setQuantization(e.target.value);
+                            }}
                             className="h-9 w-full appearance-none rounded-xl border border-hairline bg-surface pl-3 pr-7 font-mono text-[13px] text-ink focus:border-brand focus:outline-none cursor-pointer"
                           >
-                            {['auto', 'fp16', 'bf16', 'awq', 'fp8'].map((q) => (
+                            {['auto', 'fp16', 'bf16', 'awq', 'gptq', 'fp8'].map((q) => (
                               <option key={q} value={q}>
                                 {q}
                               </option>
@@ -1645,6 +2288,39 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           </select>
                           <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                         </div>
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="text-[13px] font-medium text-secondary">
+                          {locale === 'zh' ? '上下文长度 (max_model_len)' : 'Max Context Length'}
+                        </span>
+                        <input
+                          type="number"
+                          min={512}
+                          max={131072}
+                          step={512}
+                          data-testid="advanced-max-model-len-input"
+                          value={maxModelLen ?? ''}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            if (!raw) {
+                              userPickedMaxLenRef.current = false;
+                              setMaxModelLen(null);
+                            } else {
+                              const n = Number(raw);
+                              if (Number.isFinite(n)) {
+                                userPickedMaxLenRef.current = true;
+                                setMaxModelLen(Math.trunc(n));
+                              }
+                            }
+                          }}
+                          placeholder={
+                            preflight?.recommended_max_model_len
+                              ? String(preflight.recommended_max_model_len)
+                              : 'auto (e.g. 4096)'
+                          }
+                          className="h-9 w-full rounded-xl border border-hairline bg-surface px-3 font-mono text-[13px] text-ink focus:border-brand focus:outline-none"
+                        />
                       </label>
 
                       <label className="block space-y-1">
@@ -1727,19 +2403,56 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     <Badge tone={endpointTone(activePlaygroundEp.state)} mono={false}>
                       {formatEndpointState(activePlaygroundEp.state, locale)}
                     </Badge>
+                    {activePlaygroundEp.lifecycle_mode === 'always_on' && (
+                      <Badge
+                        tone={activePlaygroundEp.keep_warm_active ? 'ok' : 'warn'}
+                        mono={false}
+                      >
+                        {activePlaygroundEp.keep_warm_active
+                          ? locale === 'zh'
+                            ? '常驻保活中'
+                            : 'Always-On Active'
+                          : formatEndpointPauseReason(activePlaygroundEp.pause_reason, locale) ||
+                            (locale === 'zh' ? '常驻已暂停' : 'Always-On Paused')}
+                      </Badge>
+                    )}
                   </div>
                   <div className="mt-0.5 font-mono text-xs text-muted truncate">
                     {activePlaygroundEp.model_name} · {activePlaygroundEp.accelerator} (
-                    {activePlaygroundEp.quantization}) ·{' '}
-                    {formatIdleLabel(activePlaygroundEp.idle_ttl_seconds, locale)}{' '}
-                    {locale === 'zh' ? '自动休眠' : 'idle sleep'} ·{' '}
-                    {activePlaygroundEp.daily_estimated_cu.toFixed(2)}/
+                    {activePlaygroundEp.quantization})
+                    {activePlaygroundEp.max_model_len
+                      ? ` · ctx ${activePlaygroundEp.max_model_len}`
+                      : ''}{' '}
+                    ·{' '}
+                    {activePlaygroundEp.lifecycle_mode === 'always_on'
+                      ? locale === 'zh'
+                        ? '常驻保活（免空闲回收）'
+                        : 'Always-On keep-alive'
+                      : `${formatIdleLabel(activePlaygroundEp.idle_ttl_seconds, locale)} ${locale === 'zh' ? '自动休眠' : 'idle sleep'}`}{' '}
+                    · {activePlaygroundEp.daily_estimated_cu.toFixed(2)}/
                     {activePlaygroundEp.max_daily_cu.toFixed(1)} CU
                   </div>
+                  {activePlaygroundEp.last_error && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-xs text-danger">
+                      <WarningCircle className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{activePlaygroundEp.last_error}</span>
+                    </div>
+                  )}
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {hasAdminScope && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-testid="ep-playground-edit-btn"
+                    onClick={() => openEditModal(activePlaygroundEp)}
+                  >
+                    <PencilSimple className="h-3.5 w-3.5" />
+                    {locale === 'zh' ? '编辑配置' : 'Edit'}
+                  </Button>
+                )}
                 {activePlaygroundEp.state === 'draining' ||
                 activePlaygroundEp.state === 'stopping' ? (
                   <Button variant="secondary" size="sm" disabled>
@@ -1763,7 +2476,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     onClick={() => void handleWake(activePlaygroundEp)}
                   >
                     <Play className="h-3.5 w-3.5 text-brand" />
-                    {locale === 'zh' ? '手动预热' : 'Wake Now'}
+                    {activePlaygroundEp.lifecycle_mode === 'always_on'
+                      ? locale === 'zh'
+                        ? '启动 / 恢复常驻'
+                        : 'Start / Resume Always-On'
+                      : locale === 'zh'
+                        ? '手动预热'
+                        : 'Wake Now'}
                   </Button>
                 ) : (
                   <Button
@@ -1773,7 +2492,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     onClick={() => void handleSleep(activePlaygroundEp)}
                   >
                     <MoonStars className="h-3.5 w-3.5" />
-                    {locale === 'zh' ? '立即休眠 (0 CU)' : 'Sleep (0 CU)'}
+                    {activePlaygroundEp.lifecycle_mode === 'always_on'
+                      ? locale === 'zh'
+                        ? '暂停常驻 (0 CU)'
+                        : 'Pause Always-On (0 CU)'
+                      : locale === 'zh'
+                        ? '立即休眠 (0 CU)'
+                        : 'Sleep (0 CU)'}
                   </Button>
                 )}
 
@@ -1921,14 +2646,18 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 <div className="inline-flex items-center gap-1 rounded-xl border border-hairline bg-canvas p-0.5">
                   {(
                     [
-                      { id: 'python', label: 'Python' },
-                      { id: 'curl', label: 'cURL' },
-                      { id: 'ts', label: 'TypeScript' },
-                    ] as const
+                      ...(activePlaygroundEp.capability === 'llm'
+                        ? [{ id: 'plugin' as const, label: locale === 'zh' ? '翻译插件' : 'Plugin' }]
+                        : []),
+                      { id: 'python' as const, label: 'Python' },
+                      { id: 'curl' as const, label: 'cURL' },
+                      { id: 'ts' as const, label: 'TypeScript' },
+                    ]
                   ).map((lang) => (
                     <button
                       key={lang.id}
                       type="button"
+                      data-testid={`ep-code-tab-${lang.id}`}
                       onClick={() => setCodeLang(lang.id)}
                       className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                         codeLang === lang.id
@@ -1942,39 +2671,105 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 </div>
               </div>
 
-              {/* Endpoint URL Copy Bar */}
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-hairline bg-canvas px-3 py-2">
-                <div className="min-w-0 flex items-center gap-2 font-mono text-xs text-ink">
-                  <span className="font-semibold text-brand shrink-0">POST</span>
-                  <span className="truncate">
-                    {`${origin}/api/v1/endpoints/${activePlaygroundEp.id}/${protocolPath(activePlaygroundEp.capability)}`}
-                  </span>
+              {/* OpenAI Base URL + Model ID Copy Bars (for Immersive Translate / Bob / Pot / OpenAI SDK) */}
+              <div className="grid grid-cols-1 gap-2">
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-brand-border/50 bg-brand-soft/30 px-3 py-2">
+                  <div className="min-w-0 flex items-center gap-2 font-mono text-xs text-ink">
+                    <span className="font-semibold text-brand shrink-0">Base URL</span>
+                    <span className="truncate">
+                      {`${origin}/api/v1/endpoints/${activePlaygroundEp.id}`}
+                    </span>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid="ep-copy-base-url-btn"
+                    onClick={() =>
+                      copyText(
+                        `${origin}/api/v1/endpoints/${activePlaygroundEp.id}`,
+                        'baseUrl'
+                      )
+                    }
+                  >
+                    {copiedTarget === 'baseUrl' ? (
+                      <Check className="h-3.5 w-3.5 text-ok" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {copiedTarget === 'baseUrl'
+                        ? locale === 'zh'
+                          ? '已复制'
+                          : 'Copied'
+                        : locale === 'zh'
+                          ? '复制 Base URL'
+                          : 'Copy Base URL'}
+                    </span>
+                  </Button>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() =>
-                    copyText(
-                      `${origin}/api/v1/endpoints/${activePlaygroundEp.id}/${protocolPath(activePlaygroundEp.capability)}`,
-                      'url'
-                    )
-                  }
-                >
-                  {copiedTarget === 'url' ? (
-                    <Check className="h-3.5 w-3.5 text-ok" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>
-                    {copiedTarget === 'url'
-                      ? locale === 'zh'
-                        ? '已复制'
-                        : 'Copied'
-                      : locale === 'zh'
-                        ? '复制地址'
-                        : 'Copy URL'}
-                  </span>
-                </Button>
+
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-hairline bg-canvas px-3 py-2">
+                  <div className="min-w-0 flex items-center gap-2 font-mono text-xs text-ink">
+                    <span className="font-semibold text-secondary shrink-0">Model</span>
+                    <span className="truncate">{activePlaygroundEp.model_name}</span>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid="ep-copy-model-id-btn"
+                    onClick={() => copyText(activePlaygroundEp.model_name, 'model')}
+                  >
+                    {copiedTarget === 'model' ? (
+                      <Check className="h-3.5 w-3.5 text-ok" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {copiedTarget === 'model'
+                        ? locale === 'zh'
+                          ? '已复制'
+                          : 'Copied'
+                        : locale === 'zh'
+                          ? '复制模型名'
+                          : 'Copy Model'}
+                    </span>
+                  </Button>
+                </div>
+
+                {/* Endpoint Full POST URL Copy Bar */}
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-hairline bg-canvas px-3 py-2">
+                  <div className="min-w-0 flex items-center gap-2 font-mono text-xs text-ink">
+                    <span className="font-semibold text-brand shrink-0">POST</span>
+                    <span className="truncate">
+                      {`${origin}/api/v1/endpoints/${activePlaygroundEp.id}/${protocolPath(activePlaygroundEp.capability)}`}
+                    </span>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      copyText(
+                        `${origin}/api/v1/endpoints/${activePlaygroundEp.id}/${protocolPath(activePlaygroundEp.capability)}`,
+                        'url'
+                      )
+                    }
+                  >
+                    {copiedTarget === 'url' ? (
+                      <Check className="h-3.5 w-3.5 text-ok" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {copiedTarget === 'url'
+                        ? locale === 'zh'
+                          ? '已复制'
+                          : 'Copied'
+                        : locale === 'zh'
+                          ? '复制完整路径'
+                          : 'Copy Full URL'}
+                    </span>
+                  </Button>
+                </div>
               </div>
 
               {/* Code Block */}
@@ -2113,16 +2908,45 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                             <Badge tone={endpointTone(ep.state)} mono={false}>
                               {formatEndpointState(ep.state, locale)}
                             </Badge>
+                            {ep.lifecycle_mode === 'always_on' && (
+                              <Badge
+                                tone={ep.keep_warm_active ? 'ok' : 'warn'}
+                                mono={false}
+                              >
+                                {ep.keep_warm_active
+                                  ? (ep.rewake_attempts ?? 0) > 0 && ep.state !== 'warm'
+                                    ? locale === 'zh'
+                                      ? `常驻自愈重试 (${ep.rewake_attempts ?? 0}/3)`
+                                      : `Self-healing (${ep.rewake_attempts ?? 0}/3)`
+                                    : locale === 'zh'
+                                      ? '常驻保活'
+                                      : 'Always-On'
+                                  : formatEndpointPauseReason(ep.pause_reason, locale) ||
+                                    (locale === 'zh' ? '常驻已暂停' : 'Paused')}
+                              </Badge>
+                            )}
+                            {ep.health_failures > 0 && (
+                              <Badge tone="danger" mono={false}>
+                                {locale === 'zh'
+                                  ? `失败 ${ep.health_failures} 次`
+                                  : `${ep.health_failures} failures`}
+                              </Badge>
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-muted">
                             <span className="truncate max-w-[320px]">{ep.model_name}</span>
                             <span>
                               {ep.accelerator} · {ep.quantization}
+                              {ep.max_model_len ? ` · ctx ${ep.max_model_len}` : ''}
                             </span>
                             <span>
-                              {locale === 'zh'
-                                ? `空闲 ${formatIdleLabel(ep.idle_ttl_seconds, locale)} 休眠`
-                                : `TTL ${formatIdleLabel(ep.idle_ttl_seconds, locale)}`}
+                              {ep.lifecycle_mode === 'always_on'
+                                ? locale === 'zh'
+                                  ? '常驻保活（无空闲回收）'
+                                  : 'Always-On keep-alive'
+                                : locale === 'zh'
+                                  ? `空闲 ${formatIdleLabel(ep.idle_ttl_seconds, locale)} 休眠`
+                                  : `TTL ${formatIdleLabel(ep.idle_ttl_seconds, locale)}`}
                             </span>
                             <span className="inline-flex items-center gap-2 tabular">
                               <span>
@@ -2138,6 +2962,15 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               </span>
                             </span>
                           </div>
+                          {ep.last_error && (
+                            <div
+                              data-testid={`ep-last-error-${ep.id}`}
+                              className="flex items-center gap-1.5 text-xs text-danger"
+                            >
+                              <WarningCircle className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">{ep.last_error}</span>
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -2151,20 +2984,52 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                           {locale === 'zh' ? '试跑 & 代码' : 'Test & Code'}
                         </Button>
 
+                        {hasAdminScope && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            data-testid={`ep-edit-btn-${ep.id}`}
+                            onClick={() => openEditModal(ep)}
+                          >
+                            <PencilSimple className="h-3.5 w-3.5" />
+                            {locale === 'zh' ? '编辑' : 'Edit'}
+                          </Button>
+                        )}
+
                         {ep.state !== 'warm' && ep.state !== 'draining' ? (
                           <Button
                             variant="secondary"
                             size="sm"
-                            disabled={isEndpointBusy(ep.id) || ep.state === 'stopping'}
+                            data-testid={
+                              ep.lifecycle_mode === 'always_on'
+                                ? `ep-resume-btn-${ep.id}`
+                                : `ep-wake-btn-${ep.id}`
+                            }
+                            disabled={
+                              isEndpointBusy(ep.id) ||
+                              ep.state === 'stopping' ||
+                              ep.state === 'warming'
+                            }
                             onClick={() => void handleWake(ep)}
                           >
                             <Play className="h-3.5 w-3.5 text-brand" />
-                            {locale === 'zh' ? '预热' : 'Wake'}
+                            {ep.lifecycle_mode === 'always_on'
+                              ? locale === 'zh'
+                                ? '启动 / 恢复'
+                                : 'Resume'
+                              : locale === 'zh'
+                                ? '预热'
+                                : 'Wake'}
                           </Button>
                         ) : (
                           <Button
                             variant="secondary"
                             size="sm"
+                            data-testid={
+                              ep.lifecycle_mode === 'always_on'
+                                ? `ep-pause-btn-${ep.id}`
+                                : `ep-sleep-btn-${ep.id}`
+                            }
                             disabled={
                               isEndpointBusy(ep.id) || !hasAdminScope || ep.state === 'draining'
                             }
@@ -2175,9 +3040,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               ? locale === 'zh'
                                 ? '排空中…'
                                 : 'Draining…'
-                              : locale === 'zh'
-                                ? '休眠释放'
-                                : 'Sleep'}
+                              : ep.lifecycle_mode === 'always_on'
+                                ? locale === 'zh'
+                                  ? '暂停常驻'
+                                  : 'Pause'
+                                : locale === 'zh'
+                                  ? '休眠释放'
+                                  : 'Sleep'}
                           </Button>
                         )}
 
@@ -2257,13 +3126,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               <div>
                 <h2 className="text-base font-semibold text-ink">
                   {locale === 'zh'
-                    ? `选择开源模型（全量 ${ALL_ENDPOINT_PRESETS.length} 款端点支持）`
-                    : `Select Open-Source Model (${ALL_ENDPOINT_PRESETS.length} Endpoint-Ready)`}
+                    ? `T4 已验证精选模型（${ALL_ENDPOINT_PRESETS.length} 款实测通过）`
+                    : `Verified T4 Preset Models (${ALL_ENDPOINT_PRESETS.length} Live-Checked)`}
                 </h2>
                 <p className="text-xs text-muted mt-0.5">
                   {locale === 'zh'
-                    ? '选中后自动填充推荐协议、接口路径、显卡与休眠省钱规则'
-                    : 'Auto-fills protocol, slug, GPU, and auto-sleep guardrails on selection'}
+                    ? '以下模型均已通过 Hugging Face 配置与 T4 15 GiB 显存核验；也可直接在顶部输入框粘贴任意公开 HF 模型 ID'
+                    : 'All presets are verified against Hugging Face configs and Colab T4 15 GiB VRAM; or type any public HF model ID directly'}
                 </p>
               </div>
               <button
@@ -2419,8 +3288,12 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
                       <div className="flex items-center gap-3 shrink-0">
                         <div className="text-right font-mono text-xs text-secondary tabular whitespace-nowrap">
-                          <div className="font-semibold text-ink">{p.accelerator}</div>
-                          <div className="text-muted">{formatEst15MinCu(p.accelerator)}</div>
+                          <div className="font-semibold text-ink">
+                            {p.accelerator} · {p.quantization}
+                          </div>
+                          <div className="text-muted">
+                            {p.paramsLabel} · {formatEst15MinCu(p.accelerator)}
+                          </div>
                         </div>
                         {selected && (
                           <CheckCircle className="h-5 w-5 text-brand shrink-0" weight="fill" />
@@ -2445,6 +3318,244 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
               compact
               testId="pagination-endpoint-modal"
             />
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* =====================================================================
+          EDIT ENDPOINT MODAL (PATCH /api/v1/endpoints/{id})
+         ===================================================================== */}
+      {editingEp &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 p-4 backdrop-blur-xs"
+            role="dialog"
+            aria-modal="true"
+            aria-label={locale === 'zh' ? '编辑端点配置' : 'Edit Endpoint Configuration'}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setEditingEp(null);
+            }}
+            data-testid="ep-edit-modal"
+          >
+            <div
+              ref={editModalPanelRef}
+              className="flex max-h-[90vh] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl border border-hairline bg-surface shadow-popover animate-panel"
+            >
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-5 py-4">
+                <div>
+                  <h2 className="text-base font-semibold text-ink">
+                    {locale === 'zh'
+                      ? `编辑端点配置 · ${editingEp.id}`
+                      : `Edit Endpoint · ${editingEp.id}`}
+                  </h2>
+                  <p className="text-xs text-muted mt-0.5">
+                    {editingEp.state === 'sleeping'
+                      ? locale === 'zh'
+                        ? '当前处于休眠态，可修改运行模式、每日预算以及模型/量化/显卡参数'
+                        : 'Endpoint is sleeping — all lifecycle, budget, and runtime fields can be updated'
+                      : locale === 'zh'
+                        ? '当前处于活跃态：运行模式、空闲休眠时长与日 CU 上限可热修改；如需更换模型/量化/显卡，请先暂停休眠'
+                        : 'Endpoint is active — mode, idle TTL, and daily CU cap can be hot-edited; sleep first to change model/quantization/GPU'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingEp(null)}
+                  aria-label={locale === 'zh' ? '关闭弹窗' : 'Close dialog'}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink transition-colors cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-5 space-y-4">
+                {/* Lifecycle Mode */}
+                <div className="space-y-1.5">
+                  <span className="text-[13px] font-medium text-secondary">
+                    {locale === 'zh' ? '运行模式' : 'Lifecycle Mode'}
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        {
+                          id: 'always_on',
+                          zh: '常驻 API (Colab 保活)',
+                          en: 'Always-On (Colab)',
+                          descZh: '无 15 分钟空闲回收，自动保活与自愈',
+                          descEn: 'Keep-alive + self-heal, no idle eviction',
+                        },
+                        {
+                          id: 'scale_to_zero',
+                          zh: '按需自动休眠 (0 CU)',
+                          en: 'Scale-to-Zero',
+                          descZh: '空闲超时自动释放回 0 CU',
+                          descEn: 'Auto-sleeps to 0 CU when idle',
+                        },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        data-testid={`edit-mode-${m.id}`}
+                        onClick={() => setEditMode(m.id)}
+                        className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
+                          editMode === m.id
+                            ? 'border-brand-border bg-brand-soft/60 text-ink'
+                            : 'border-hairline bg-canvas text-secondary hover:bg-subtle'
+                        }`}
+                      >
+                        <div className="text-sm font-semibold">{locale === 'zh' ? m.zh : m.en}</div>
+                        <div className="text-xs text-muted mt-0.5">
+                          {locale === 'zh' ? m.descZh : m.descEn}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Hot-editable guardrails */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block space-y-1">
+                    <span className="text-[13px] font-medium text-secondary">
+                      {locale === 'zh' ? '每日 CU 上限 (0.5–500)' : 'Daily CU Cap (0.5–500)'}
+                    </span>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={500}
+                      step={0.5}
+                      data-testid="edit-max-daily-cu"
+                      value={editMaxDailyCu}
+                      onChange={(e) => setEditMaxDailyCu(Number(e.target.value))}
+                      className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none"
+                    />
+                    <span className="text-[11px] text-muted">
+                      {formatHoursForCu(editMaxDailyCu, editAccelerator, locale)}
+                    </span>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[13px] font-medium text-secondary">
+                      {locale === 'zh' ? '空闲休眠时长（按需模式生效）' : 'Idle Sleep TTL (Scale-to-Zero)'}
+                    </span>
+                    <div className="relative">
+                      <select
+                        value={editIdleTtl}
+                        onChange={(e) => setEditIdleTtl(Number(e.target.value))}
+                        className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 text-sm text-ink focus:border-brand focus:bg-surface focus:outline-none cursor-pointer"
+                      >
+                        {IDLE_TTL_OPTIONS.map((opt) => (
+                          <option key={opt.seconds} value={opt.seconds}>
+                            {locale === 'zh' ? opt.zh : opt.en}
+                          </option>
+                        ))}
+                      </select>
+                      <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                    </div>
+                  </label>
+                </div>
+
+                {/* Sleeping-only runtime fields */}
+                <div className="rounded-xl border border-hairline bg-canvas/70 p-3.5 space-y-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-secondary">
+                      {locale === 'zh' ? '模型与显存参数' : 'Model & Runtime Parameters'}
+                    </span>
+                    {editingEp.state !== 'sleeping' && (
+                      <span className="text-warn font-medium">
+                        {locale === 'zh' ? '需先休眠才能修改' : 'Sleep endpoint first to edit'}
+                      </span>
+                    )}
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-secondary">
+                      {locale === 'zh' ? 'Hugging Face 模型 ID' : 'Hugging Face Model ID'}
+                    </span>
+                    <input
+                      type="text"
+                      disabled={editingEp.state !== 'sleeping'}
+                      value={editModelName}
+                      onChange={(e) => setEditModelName(e.target.value)}
+                      className="h-9 w-full rounded-xl border border-hairline bg-surface px-3 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-secondary">GPU</span>
+                      <select
+                        disabled={editingEp.state !== 'sleeping'}
+                        value={editAccelerator}
+                        onChange={(e) => setEditAccelerator(e.target.value)}
+                        className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                      >
+                        {['T4', 'L4', 'G4', 'A100', 'H100'].map((g) => (
+                          <option key={g} value={g}>
+                            {g}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-secondary">
+                        {locale === 'zh' ? '量化' : 'Quant'}
+                      </span>
+                      <select
+                        disabled={editingEp.state !== 'sleeping'}
+                        value={editQuantization}
+                        onChange={(e) => setEditQuantization(e.target.value)}
+                        className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                      >
+                        {['auto', 'fp16', 'bf16', 'awq', 'gptq', 'fp8'].map((q) => (
+                          <option key={q} value={q}>
+                            {q}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-secondary">max_model_len</span>
+                      <input
+                        type="number"
+                        min={512}
+                        max={131072}
+                        step={512}
+                        disabled={editingEp.state !== 'sleeping'}
+                        value={editMaxModelLen}
+                        onChange={(e) => setEditMaxModelLen(e.target.value)}
+                        placeholder="auto"
+                        className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center justify-end gap-2 border-t border-hairline bg-canvas/60 px-5 py-3.5">
+                <Button variant="ghost" size="sm" onClick={() => setEditingEp(null)}>
+                  {locale === 'zh' ? '取消' : 'Cancel'}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid="ep-edit-save-btn"
+                  disabled={savingEdit || !Number.isFinite(editMaxDailyCu) || editMaxDailyCu < 0.5}
+                  onClick={() => void handleSaveEdit()}
+                >
+                  {savingEdit
+                    ? locale === 'zh'
+                      ? '保存中…'
+                      : 'Saving…'
+                    : locale === 'zh'
+                      ? '保存更改'
+                      : 'Save Changes'}
+                </Button>
+              </div>
             </div>
           </div>,
           document.body

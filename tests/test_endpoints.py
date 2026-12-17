@@ -282,6 +282,7 @@ def test_vllm_worker_script_sets_half_dtype_for_fp16_and_pre_ampere_gpus() -> No
     )
     script = _build_remote_worker_script(ep)
     ast.parse(script)
-    assert "elif QUANT == 'fp16':" in script
-    assert "kwargs['dtype'] = 'half'" in script
+    assert "vllm.entrypoints.openai.api_server" in script
+    assert "'--dtype', 'half'" in script
+    assert "'--enforce-eager'" in script
     assert "torch.cuda.get_device_capability(0)" in script

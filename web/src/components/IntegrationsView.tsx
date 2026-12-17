@@ -170,7 +170,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   const origin =
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000';
   const activeEp = endpoints.find((e) => e.id === snippetEpId) ?? endpoints[0] ?? null;
-  const epIdForCode = activeEp?.id ?? 'ep-embeddinggemma-2';
+  const epIdForCode = activeEp?.id ?? 'ep-bge-m3';
   const epCap = activeEp?.capability ?? 'embedding';
 
   const keyForSnippet =
@@ -293,10 +293,12 @@ client = OpenAI(
   api_key="${keyForSnippet}",
 )
 resp = client.chat.completions.create(
-  model="${activeEp?.model_name ?? 'Qwen/Qwen3.8-27B'}",
-  messages=[{"role": "user", "content": "Explain Linux cgroups v2"}],
+  model="${activeEp?.model_name ?? 'tencent/Hy-MT3-1.8B'}",
+  messages=[{"role": "user", "content": "Translate to Chinese: Hello world"}],
+  stream=True,
 )
-print(resp.choices[0].message.content)`;
+for chunk in resp:
+  print(chunk.choices[0].delta.content or "", end="")`;
       }
       return `from openai import OpenAI
 
@@ -305,7 +307,7 @@ client = OpenAI(
   api_key="${keyForSnippet}",
 )
 resp = client.embeddings.create(
-  model="${activeEp?.model_name ?? 'google/embeddinggemma-2'}",
+  model="${activeEp?.model_name ?? 'BAAI/bge-m3'}",
   input=["Linux kernel networking", "systemd unit files"],
 )
 print(len(resp.data[0].embedding))`;

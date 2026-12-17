@@ -24,6 +24,8 @@ from gpu_boats.models import (
     CleanupState,
     EndpointCapability,
     EndpointEngine,
+    EndpointLifecycleMode,
+    EndpointPauseReason,
     EndpointState,
     JobRecord,
     JobStatus,
@@ -227,10 +229,15 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     quantization TEXT NOT NULL DEFAULT 'auto',
     accelerator TEXT NOT NULL DEFAULT 'T4',
     idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
-        CHECK(idle_ttl_seconds BETWEEN 60 AND 900),
+        CHECK(idle_ttl_seconds BETWEEN 60 AND 7200),
     max_session_seconds INTEGER NOT NULL DEFAULT 3600
         CHECK(max_session_seconds BETWEEN 300 AND 7200),
     max_daily_cu REAL NOT NULL DEFAULT 5.0,
+    lifecycle_mode TEXT NOT NULL DEFAULT 'scale_to_zero'
+        CHECK(lifecycle_mode IN ('scale_to_zero','always_on')),
+    keep_warm_active INTEGER NOT NULL DEFAULT 0,
+    pause_reason TEXT,
+    max_model_len INTEGER,
     daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
     daily_cu_date TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
@@ -244,7 +251,10 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     warmed_at INTEGER,
     last_invoked_at INTEGER,
     last_health_at INTEGER,
+    last_keepalive_at INTEGER,
     health_failures INTEGER NOT NULL DEFAULT 0,
+    rewake_attempts INTEGER NOT NULL DEFAULT 0,
+    next_rewake_at INTEGER,
     last_error TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -386,6 +396,65 @@ def _safe_truncate_json(raw_json: str, max_len: int) -> str:
         # Shrink proportionally if JSON escaping expanded non-ASCII/quotes
         overflow = len(encoded) - max_len
         preview = preview[: max(0, len(preview) - max(1, overflow))]
+
+
+# Static column list shared by all model_endpoints queries so positional indices in
+# _row_to_endpoint never drift (zero dynamic input; S608 does not apply to static constants).
+_ENDPOINT_SELECT_COLS = (
+    "id, name, capability, engine, account_id, model_name, model_revision, "
+    "quantization, accelerator, idle_ttl_seconds, max_session_seconds, "
+    "max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch, "
+    "provider_runtime_id, session_name, worker_port, warmed_at, "
+    "last_invoked_at, last_health_at, health_failures, last_error, "
+    "created_at, updated_at, provider_mode, lifecycle_mode, keep_warm_active, "
+    "pause_reason, max_model_len, last_keepalive_at, rewake_attempts, next_rewake_at"
+)
+
+_SQL_LIST_ENDPOINTS = (
+    "SELECT " + _ENDPOINT_SELECT_COLS + " FROM model_endpoints ORDER BY created_at DESC"  # noqa: S608
+)
+_SQL_LIST_ALWAYS_ON_ENDPOINTS = (
+    "SELECT "  # noqa: S608
+    + _ENDPOINT_SELECT_COLS
+    + " FROM model_endpoints WHERE lifecycle_mode = 'always_on' ORDER BY created_at DESC"
+)
+_SQL_GET_ENDPOINT_BY_ID = (
+    "SELECT " + _ENDPOINT_SELECT_COLS + " FROM model_endpoints WHERE id = ?"  # noqa: S608
+)
+_SQL_LIST_WARM_ENDPOINTS = (
+    "SELECT " + _ENDPOINT_SELECT_COLS + " FROM model_endpoints WHERE state IN ('warm', 'draining')"  # noqa: S608
+)
+_SQL_FIND_ENDPOINTS_CLEANUP_WITH_WARMING = (
+    "SELECT "  # noqa: S608
+    + _ENDPOINT_SELECT_COLS
+    + " FROM model_endpoints "
+    "WHERE state IN ('warming', 'draining', 'stopping', 'error') "
+    "AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)"
+)
+_SQL_FIND_ENDPOINTS_CLEANUP = (
+    "SELECT "  # noqa: S608
+    + _ENDPOINT_SELECT_COLS
+    + " FROM model_endpoints "
+    "WHERE state IN ('draining', 'stopping', 'error') "
+    "AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)"
+)
+_SQL_FIND_STALE_ENDPOINTS = (
+    "SELECT "  # noqa: S608
+    + _ENDPOINT_SELECT_COLS
+    + " FROM model_endpoints "
+    "WHERE state IN ('warm', 'warming', 'draining') "
+    "AND ("
+    "  state = 'draining' "
+    "  OR ("
+    "    NOT (lifecycle_mode = 'always_on' AND keep_warm_active = 1) "
+    "    AND ("
+    "      (warmed_at IS NOT NULL AND warmed_at + max_session_seconds * 1000 < ?) "
+    "      OR (last_invoked_at IS NOT NULL AND last_invoked_at + idle_ttl_seconds * 1000 < ?) "
+    "      OR (warmed_at IS NULL AND updated_at + idle_ttl_seconds * 1000 < ?)"
+    "    )"
+    "  )"
+    ")"
+)
 
 
 class Storage:
@@ -695,6 +764,122 @@ class Storage:
                     FROM model_endpoints;
                     DROP TABLE model_endpoints;
                     ALTER TABLE model_endpoints_migrated RENAME TO model_endpoints;
+                    COMMIT;
+                    """
+                )
+            finally:
+                await conn.execute("PRAGMA foreign_keys=ON;")
+        # Migration v3: Always-On lifecycle columns & relaxed idle_ttl_seconds CHECK (60..7200).
+        # Placed strictly AFTER the legacy 'draining'/provider_mode rebuild block above so
+        # legacy DB upgrades never lose newly added columns.
+        cur_ep_sql_v3 = await conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='model_endpoints'"
+        )
+        ep_sql_v3_row = await cur_ep_sql_v3.fetchone()
+        await cur_ep_sql_v3.close()
+        ep_sql_v3_str = str(ep_sql_v3_row[0]) if ep_sql_v3_row and ep_sql_v3_row[0] else ""
+        if (
+            "lifecycle_mode" not in ep_sql_v3_str
+            or "last_keepalive_at" not in ep_sql_v3_str
+            or "BETWEEN 60 AND 7200" not in ep_sql_v3_str
+        ):
+            cur_ep_cols_v3 = await conn.execute("PRAGMA table_info(model_endpoints)")
+            ep_cols_v3 = {str(r[1]) for r in await cur_ep_cols_v3.fetchall()}
+            await cur_ep_cols_v3.close()
+            if "lifecycle_mode" not in ep_cols_v3:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN "
+                    "lifecycle_mode TEXT NOT NULL DEFAULT 'scale_to_zero'"
+                )
+            if "keep_warm_active" not in ep_cols_v3:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN "
+                    "keep_warm_active INTEGER NOT NULL DEFAULT 0"
+                )
+            if "pause_reason" not in ep_cols_v3:
+                await conn.execute("ALTER TABLE model_endpoints ADD COLUMN pause_reason TEXT")
+            if "max_model_len" not in ep_cols_v3:
+                await conn.execute("ALTER TABLE model_endpoints ADD COLUMN max_model_len INTEGER")
+            if "last_keepalive_at" not in ep_cols_v3:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN last_keepalive_at INTEGER"
+                )
+            if "rewake_attempts" not in ep_cols_v3:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN "
+                    "rewake_attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            if "next_rewake_at" not in ep_cols_v3:
+                await conn.execute("ALTER TABLE model_endpoints ADD COLUMN next_rewake_at INTEGER")
+            await conn.commit()
+            await conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                await conn.executescript(
+                    """
+                    BEGIN;
+                    CREATE TABLE model_endpoints_v3_migrated (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm')),
+                        engine TEXT NOT NULL DEFAULT 'auto'
+                            CHECK(engine IN ('auto','vllm','strata','magnitude')),
+                        account_id TEXT NOT NULL REFERENCES accounts(id),
+                        model_name TEXT NOT NULL,
+                        model_revision TEXT,
+                        quantization TEXT NOT NULL DEFAULT 'auto',
+                        accelerator TEXT NOT NULL DEFAULT 'T4',
+                        idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
+                            CHECK(idle_ttl_seconds BETWEEN 60 AND 7200),
+                        max_session_seconds INTEGER NOT NULL DEFAULT 3600
+                            CHECK(max_session_seconds BETWEEN 300 AND 7200),
+                        max_daily_cu REAL NOT NULL DEFAULT 5.0,
+                        lifecycle_mode TEXT NOT NULL DEFAULT 'scale_to_zero'
+                            CHECK(lifecycle_mode IN ('scale_to_zero','always_on')),
+                        keep_warm_active INTEGER NOT NULL DEFAULT 0,
+                        pause_reason TEXT,
+                        max_model_len INTEGER,
+                        daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
+                        daily_cu_date TEXT NOT NULL DEFAULT '',
+                        state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
+                            'sleeping','warming','warm','draining','stopping','error'
+                        )),
+                        lease_epoch INTEGER NOT NULL DEFAULT 0,
+                        provider_runtime_id TEXT,
+                        session_name TEXT,
+                        provider_mode TEXT NOT NULL DEFAULT 'live',
+                        worker_port INTEGER NOT NULL DEFAULT 18491,
+                        warmed_at INTEGER,
+                        last_invoked_at INTEGER,
+                        last_health_at INTEGER,
+                        last_keepalive_at INTEGER,
+                        health_failures INTEGER NOT NULL DEFAULT 0,
+                        rewake_attempts INTEGER NOT NULL DEFAULT 0,
+                        next_rewake_at INTEGER,
+                        last_error TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        UNIQUE(account_id, name)
+                    );
+                    INSERT INTO model_endpoints_v3_migrated (
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                        max_daily_cu, lifecycle_mode, keep_warm_active, pause_reason,
+                        max_model_len, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                        provider_runtime_id, session_name, provider_mode, worker_port, warmed_at,
+                        last_invoked_at, last_health_at, last_keepalive_at, health_failures,
+                        rewake_attempts, next_rewake_at, last_error, created_at, updated_at
+                    )
+                    SELECT
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                        max_daily_cu, lifecycle_mode, keep_warm_active, pause_reason,
+                        max_model_len, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                        provider_runtime_id, session_name, provider_mode, worker_port, warmed_at,
+                        last_invoked_at, last_health_at, last_keepalive_at, health_failures,
+                        rewake_attempts, next_rewake_at, last_error, created_at, updated_at
+                    FROM model_endpoints;
+                    DROP TABLE model_endpoints;
+                    ALTER TABLE model_endpoints_v3_migrated RENAME TO model_endpoints;
                     COMMIT;
                     """
                 )
@@ -3242,6 +3427,9 @@ class Storage:
         idle_ttl_seconds: int,
         max_session_seconds: int,
         max_daily_cu: float,
+        lifecycle_mode: EndpointLifecycleMode = "scale_to_zero",
+        keep_warm_active: bool = False,
+        max_model_len: int | None = None,
     ) -> ModelEndpointRecord:
         now = now_ms()
         today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -3251,10 +3439,13 @@ class Storage:
                 INSERT INTO model_endpoints (
                     id, name, capability, engine, account_id, model_name, model_revision,
                     quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                    max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                    max_daily_cu, lifecycle_mode, keep_warm_active, max_model_len,
+                    daily_estimated_cu, daily_cu_date, state, lease_epoch,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?)
+                VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?
+                )
                 """,
                 (
                     endpoint_id,
@@ -3269,6 +3460,9 @@ class Storage:
                     idle_ttl_seconds,
                     max_session_seconds,
                     max_daily_cu,
+                    lifecycle_mode,
+                    1 if keep_warm_active else 0,
+                    max_model_len,
                     today,
                     now,
                     now,
@@ -3283,40 +3477,179 @@ class Storage:
 
     async def list_endpoints(self) -> list[ModelEndpointRecord]:
         conn = self._require_read_conn()
-        cur = await conn.execute(
-            """
-            SELECT id, name, capability, engine, account_id, model_name, model_revision,
-                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                   provider_runtime_id, session_name, worker_port, warmed_at,
-                   last_invoked_at, last_health_at, health_failures, last_error,
-                   created_at, updated_at, provider_mode
-            FROM model_endpoints
-            ORDER BY created_at DESC
-            """
-        )
+        cur = await conn.execute(_SQL_LIST_ENDPOINTS)
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
+
+    async def list_always_on_endpoints(self) -> list[ModelEndpointRecord]:
+        conn = self._require_read_conn()
+        cur = await conn.execute(_SQL_LIST_ALWAYS_ON_ENDPOINTS)
         rows = await cur.fetchall()
         await cur.close()
         return [self._row_to_endpoint(r) for r in rows]
 
     async def get_endpoint(self, endpoint_id: str) -> ModelEndpointRecord | None:
         conn = self._require_read_conn()
-        cur = await conn.execute(
-            """
-            SELECT id, name, capability, engine, account_id, model_name, model_revision,
-                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                   provider_runtime_id, session_name, worker_port, warmed_at,
-                   last_invoked_at, last_health_at, health_failures, last_error,
-                   created_at, updated_at, provider_mode
-            FROM model_endpoints
-            WHERE id = ?
-            """,
-            (endpoint_id,),
-        )
+        cur = await conn.execute(_SQL_GET_ENDPOINT_BY_ID, (endpoint_id,))
         row = await cur.fetchone()
         await cur.close()
         return self._row_to_endpoint(row) if row is not None else None
+
+    async def update_endpoint_config(
+        self,
+        endpoint_id: str,
+        *,
+        name: str | None = None,
+        lifecycle_mode: EndpointLifecycleMode | None = None,
+        keep_warm_active: bool | None = None,
+        pause_reason: EndpointPauseReason | None = None,
+        clear_pause_reason: bool = False,
+        idle_ttl_seconds: int | None = None,
+        max_session_seconds: int | None = None,
+        max_daily_cu: float | None = None,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        set_model_revision: bool = False,
+        quantization: str | None = None,
+        accelerator: str | None = None,
+        engine: EndpointEngine | None = None,
+        max_model_len: int | None = None,
+        set_max_model_len: bool = False,
+        reset_rewake: bool = False,
+    ) -> ModelEndpointRecord | None:
+        now = now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET name = COALESCE(?, name),
+                    lifecycle_mode = COALESCE(?, lifecycle_mode),
+                    keep_warm_active = CASE
+                        WHEN ? IS NULL THEN keep_warm_active
+                        ELSE ?
+                    END,
+                    pause_reason = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, pause_reason)
+                    END,
+                    idle_ttl_seconds = COALESCE(?, idle_ttl_seconds),
+                    max_session_seconds = COALESCE(?, max_session_seconds),
+                    max_daily_cu = COALESCE(?, max_daily_cu),
+                    model_name = COALESCE(?, model_name),
+                    model_revision = CASE
+                        WHEN ? THEN ?
+                        ELSE model_revision
+                    END,
+                    quantization = COALESCE(?, quantization),
+                    accelerator = COALESCE(?, accelerator),
+                    engine = COALESCE(?, engine),
+                    max_model_len = CASE
+                        WHEN ? THEN ?
+                        ELSE max_model_len
+                    END,
+                    rewake_attempts = CASE WHEN ? THEN 0 ELSE rewake_attempts END,
+                    next_rewake_at = CASE WHEN ? THEN NULL ELSE next_rewake_at END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name,
+                    lifecycle_mode,
+                    None if keep_warm_active is None else (1 if keep_warm_active else 0),
+                    None if keep_warm_active is None else (1 if keep_warm_active else 0),
+                    1 if clear_pause_reason else 0,
+                    pause_reason,
+                    idle_ttl_seconds,
+                    max_session_seconds,
+                    max_daily_cu,
+                    model_name,
+                    1 if set_model_revision else 0,
+                    model_revision,
+                    quantization,
+                    accelerator,
+                    engine,
+                    1 if set_max_model_len else 0,
+                    max_model_len,
+                    1 if reset_rewake else 0,
+                    1 if reset_rewake else 0,
+                    now,
+                    endpoint_id,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return await self.get_endpoint(endpoint_id)
+
+    async def update_endpoint_keepalive(
+        self,
+        endpoint_id: str,
+        *,
+        expected_epoch: int,
+        keepalive_at: int | None = None,
+    ) -> bool:
+        """Record successful /healthz keep-alive probe without mutating CU watermark."""
+        ts = keepalive_at if keepalive_at is not None else now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET last_keepalive_at = ?,
+                    health_failures = 0,
+                    updated_at = ?
+                WHERE id = ? AND state = 'warm' AND lease_epoch = ?
+                """,
+                (ts, ts, endpoint_id, expected_epoch),
+            )
+            updated = cur.rowcount > 0
+            await cur.close()
+            await conn.commit()
+        return updated
+
+    async def update_endpoint_always_on_state(
+        self,
+        endpoint_id: str,
+        *,
+        keep_warm_active: bool | None = None,
+        pause_reason: EndpointPauseReason | None = None,
+        clear_pause_reason: bool = False,
+        rewake_attempts: int | None = None,
+        next_rewake_at: int | None = None,
+        clear_next_rewake_at: bool = False,
+    ) -> ModelEndpointRecord | None:
+        now = now_ms()
+        kwa_val = None if keep_warm_active is None else (1 if keep_warm_active else 0)
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET keep_warm_active = COALESCE(?, keep_warm_active),
+                    pause_reason = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, pause_reason)
+                    END,
+                    rewake_attempts = COALESCE(?, rewake_attempts),
+                    next_rewake_at = CASE
+                        WHEN ? THEN NULL
+                        ELSE COALESCE(?, next_rewake_at)
+                    END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    kwa_val,
+                    1 if clear_pause_reason else 0,
+                    pause_reason,
+                    rewake_attempts,
+                    1 if clear_next_rewake_at else 0,
+                    next_rewake_at,
+                    now,
+                    endpoint_id,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return await self.get_endpoint(endpoint_id)
 
     async def delete_endpoint_if_clean(self, endpoint_id: str) -> bool:
         """Delete an endpoint row only if it has no active or lingering runtime."""
@@ -3410,6 +3743,10 @@ class Storage:
                         WHEN ? THEN NULL
                         ELSE COALESCE(?, last_health_at)
                     END,
+                    last_keepalive_at = CASE
+                        WHEN ? THEN NULL
+                        ELSE last_keepalive_at
+                    END,
                     health_failures = COALESCE(?, health_failures),
                     last_error = CASE
                         WHEN ? THEN NULL
@@ -3432,6 +3769,7 @@ class Storage:
                     last_invoked_at,
                     1 if clear_runtime else 0,
                     last_health_at,
+                    1 if clear_runtime else 0,
                     health_failures,
                     1 if clear_error else 0,
                     last_error,
@@ -3843,18 +4181,7 @@ class Storage:
 
     async def list_warm_endpoints(self) -> list[ModelEndpointRecord]:
         conn = self._require_read_conn()
-        cur = await conn.execute(
-            """
-            SELECT id, name, capability, engine, account_id, model_name, model_revision,
-                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                   provider_runtime_id, session_name, worker_port, warmed_at,
-                   last_invoked_at, last_health_at, health_failures, last_error,
-                   created_at, updated_at, provider_mode
-            FROM model_endpoints
-            WHERE state IN ('warm', 'draining')
-            """
-        )
+        cur = await conn.execute(_SQL_LIST_WARM_ENDPOINTS)
         rows = await cur.fetchall()
         await cur.close()
         return [self._row_to_endpoint(r) for r in rows]
@@ -4282,19 +4609,7 @@ class Storage:
         """Atomically verify account/global capacity, daily & monthly CU caps, and reserve wake."""
         now = now_ms()
         async with self._write_tx() as conn:
-            cur = await conn.execute(
-                """
-                SELECT id, name, capability, engine, account_id, model_name, model_revision,
-                       quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                       max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                       provider_runtime_id, session_name, worker_port, warmed_at,
-                       last_invoked_at, last_health_at, health_failures, last_error,
-                       created_at, updated_at, provider_mode
-                FROM model_endpoints
-                WHERE id = ?
-                """,
-                (endpoint_id,),
-            )
+            cur = await conn.execute(_SQL_GET_ENDPOINT_BY_ID, (endpoint_id,))
             ep_row = await cur.fetchone()
             await cur.close()
             if ep_row is None:
@@ -4404,34 +4719,12 @@ class Storage:
     ) -> list[ModelEndpointRecord]:
         """Return endpoints with unconfirmed runtime/session IDs requiring reconciliation."""
         conn = self._require_read_conn()
-        if include_warming:
-            cur = await conn.execute(
-                """
-                SELECT id, name, capability, engine, account_id, model_name, model_revision,
-                       quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                       max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                       provider_runtime_id, session_name, worker_port, warmed_at,
-                       last_invoked_at, last_health_at, health_failures, last_error,
-                       created_at, updated_at, provider_mode
-                FROM model_endpoints
-                WHERE state IN ('warming', 'draining', 'stopping', 'error')
-                  AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)
-                """
-            )
-        else:
-            cur = await conn.execute(
-                """
-                SELECT id, name, capability, engine, account_id, model_name, model_revision,
-                       quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                       max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                       provider_runtime_id, session_name, worker_port, warmed_at,
-                       last_invoked_at, last_health_at, health_failures, last_error,
-                       created_at, updated_at, provider_mode
-                FROM model_endpoints
-                WHERE state IN ('draining', 'stopping', 'error')
-                  AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)
-                """
-            )
+        sql = (
+            _SQL_FIND_ENDPOINTS_CLEANUP_WITH_WARMING
+            if include_warming
+            else _SQL_FIND_ENDPOINTS_CLEANUP
+        )
+        cur = await conn.execute(sql)
         rows = await cur.fetchall()
         await cur.close()
         return [self._row_to_endpoint(r) for r in rows]
@@ -4439,25 +4732,7 @@ class Storage:
     async def find_stale_endpoints(self, *, now: int | None = None) -> list[ModelEndpointRecord]:
         ts = now if now is not None else now_ms()
         conn = self._require_read_conn()
-        cur = await conn.execute(
-            """
-            SELECT id, name, capability, engine, account_id, model_name, model_revision,
-                   quantization, accelerator, idle_ttl_seconds, max_session_seconds,
-                   max_daily_cu, daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                   provider_runtime_id, session_name, worker_port, warmed_at,
-                   last_invoked_at, last_health_at, health_failures, last_error,
-                   created_at, updated_at, provider_mode
-            FROM model_endpoints
-            WHERE state IN ('warm', 'warming', 'draining')
-              AND (
-                    (warmed_at IS NOT NULL AND warmed_at + max_session_seconds * 1000 < ?)
-                 OR (last_invoked_at IS NOT NULL AND last_invoked_at + idle_ttl_seconds * 1000 < ?)
-                 OR (warmed_at IS NULL AND updated_at + idle_ttl_seconds * 1000 < ?)
-                 OR state = 'draining'
-              )
-            """,
-            (ts, ts, ts),
-        )
+        cur = await conn.execute(_SQL_FIND_STALE_ENDPOINTS, (ts, ts, ts))
         rows = await cur.fetchall()
         await cur.close()
         return [self._row_to_endpoint(r) for r in rows]
@@ -4484,11 +4759,25 @@ class Storage:
             provider_runtime_id=str(row[16]) if row[16] is not None else None,
             session_name=str(row[17]) if row[17] is not None else None,
             provider_mode=str(row[26]) if len(row) > 26 and row[26] is not None else "live",
+            lifecycle_mode=cast(
+                EndpointLifecycleMode,
+                str(row[27]) if len(row) > 27 and row[27] is not None else "scale_to_zero",
+            ),
+            keep_warm_active=bool(row[28]) if len(row) > 28 and row[28] is not None else False,
+            pause_reason=(
+                cast(EndpointPauseReason, str(row[29]))
+                if len(row) > 29 and row[29] is not None
+                else None
+            ),
+            max_model_len=int(row[30]) if len(row) > 30 and row[30] is not None else None,
             worker_port=int(row[18]),
             warmed_at=int(row[19]) if row[19] is not None else None,
             last_invoked_at=int(row[20]) if row[20] is not None else None,
             last_health_at=int(row[21]) if row[21] is not None else None,
+            last_keepalive_at=int(row[31]) if len(row) > 31 and row[31] is not None else None,
             health_failures=int(row[22]),
+            rewake_attempts=int(row[32]) if len(row) > 32 and row[32] is not None else 0,
+            next_rewake_at=int(row[33]) if len(row) > 33 and row[33] is not None else None,
             last_error=str(row[23]) if row[23] is not None else None,
             created_at=int(row[24]),
             updated_at=int(row[25]),

@@ -429,6 +429,7 @@ export const App: React.FC = () => {
   const client = useMemo(() => new ApiClient(), []);
   const sessionKey = authUser?.id ?? '';
   const hasAdminScope = authScopes.includes('admin');
+  const canManageEndpoints = hasAdminScope || authScopes.includes('endpoints:manage');
   const canWriteJobs = hasAdminScope || authScopes.includes('jobs:write');
   // Members can stop their OWN job-associated runtimes (backend enforces ownership — P2-06)
   const canStopVisibleRuntime = canWriteJobs || authScopes.includes('templates:run');
@@ -1505,7 +1506,7 @@ export const App: React.FC = () => {
                 <EndpointsView
                   client={client}
                   locale={locale}
-                  hasAdminScope={hasAdminScope}
+                  hasAdminScope={canManageEndpoints}
                   accounts={accounts}
                   providers={providers}
                   endpoints={endpoints}

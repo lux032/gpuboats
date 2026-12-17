@@ -12,7 +12,7 @@ import secrets
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -30,20 +30,34 @@ from gpu_boats.models import (
     EndpointEmbeddingItem,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointPauseReason,
     EndpointRerankRequest,
     EndpointRerankResponse,
     EndpointRerankResult,
     ModelEndpointRecord,
+    UpdateEndpointRequest,
 )
 from gpu_boats.providers.base import ComputeProvider
 from gpu_boats.providers.registry import ProviderRegistry
+from gpu_boats.security import CredentialVault, LogSanitizer, VaultLockTimeoutError
 from gpu_boats.storage import Storage, now_ms
 
 logger = logging.getLogger(__name__)
 
+
+def _sanitize_error_text(msg: str, *, max_len: int = 500) -> str:
+    return LogSanitizer().sanitize_line(msg).strip()[:max_len]
+
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MB hard cap on downloaded inference JSON
 _MAX_HEALTH_FAILURES = 3  # Consecutive remote worker failures before circuit-breaker drain (Pi P2)
 _REMOTE_CONTENT_DIR = "/content"  # Maps to /content on Colab or $GPUBOATS_WORKDIR elsewhere
+ENDPOINT_TOKEN_VAULT_NAMESPACE = "endpoint_token"
+_SELF_HEAL_BACKOFF_SECONDS: tuple[int, ...] = (60, 180, 600)
+_MAX_SELF_HEAL_ATTEMPTS = len(_SELF_HEAL_BACKOFF_SECONDS)
+
+
+def _is_active_always_on(ep: ModelEndpointRecord) -> bool:
+    return ep.lifecycle_mode == "always_on" and ep.keep_warm_active
 
 
 def _rate_for_accelerator(accelerator: str) -> float:
@@ -89,11 +103,14 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "model_revision": ep.model_revision,
         "quantization": ep.quantization,
         "port": ep.worker_port,
+        "max_model_len": ep.max_model_len,
+        "accelerator": ep.accelerator,
     }
     cfg_json_literal = repr(json.dumps(worker_cfg, ensure_ascii=True))
     lines = [
         '"""GPU.Boats ephemeral loopback-only model worker (never binds 0.0.0.0)."""',
-        "import json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.request",
+        "import atexit, inspect, json, os, shutil, signal, subprocess, sys, tempfile, "
+        "threading, time, urllib.error, urllib.request",
         "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
         "from pathlib import Path",
         "",
@@ -111,9 +128,23 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "MODEL_REV = _WORKER_CFG['model_revision']",
         "QUANT = _WORKER_CFG['quantization']",
         "PORT = int(_WORKER_CFG['port'])",
+        "MAX_MODEL_LEN = _WORKER_CFG.get('max_model_len')",
+        "ACCELERATOR = str(_WORKER_CFG.get('accelerator') or 'T4').upper()",
         "_model = None",
+        "_model_lock = threading.Lock()",
         "_engine_proc = None",
         "_engine_base_url = None",
+        "",
+        "def _pip_install(pkg):",
+        "    uv_bin = shutil.which('uv')",
+        "    if uv_bin:",
+        "        try:",
+        "            subprocess.check_call([uv_bin, 'pip', 'install', '--python', "
+        "sys.executable, '-q', pkg])",
+        "            return",
+        "        except subprocess.CalledProcessError:",
+        "            pass",
+        "    subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', pkg])",
         "",
         "def _ensure_tiered_binary(name):",
         "    existing = shutil.which(name)",
@@ -138,6 +169,58 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "            return cand",
         "    raise RuntimeError(f'Missing {name} binary after install')",
         "",
+        "def _cleanup_engine():",
+        "    global _engine_proc",
+        "    proc = _engine_proc",
+        "    if proc is None:",
+        "        return",
+        "    _engine_proc = None",
+        "    if proc.poll() is None:",
+        "        try:",
+        "            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)",
+        "        except Exception:",
+        "            try:",
+        "                proc.terminate()",
+        "            except Exception:",
+        "                pass",
+        "        try:",
+        "            proc.wait(timeout=5)",
+        "        except Exception:",
+        "            try:",
+        "                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)",
+        "            except Exception:",
+        "                try:",
+        "                    proc.kill()",
+        "                except Exception:",
+        "                    pass",
+        "            try:",
+        "                proc.wait(timeout=3)",
+        "            except Exception:",
+        "                pass",
+        "",
+        "atexit.register(_cleanup_engine)",
+        "",
+        "def _handle_term_signal(_signum, _frame):",
+        "    _cleanup_engine()",
+        "    raise SystemExit(143)",
+        "",
+        "signal.signal(signal.SIGTERM, _handle_term_signal)",
+        "signal.signal(signal.SIGINT, _handle_term_signal)",
+        "",
+        "def _wait_loopback_health(health_url, proc, timeout_s=540):",
+        "    deadline = time.time() + timeout_s",
+        "    while time.time() < deadline:",
+        "        rc = proc.poll()",
+        "        if rc is not None:",
+        "            raise RuntimeError(f'Engine process exited early with rc={rc}')",
+        "        try:",
+        "            with urllib.request.urlopen(health_url, timeout=3) as r:",
+        "                if r.status == 200:",
+        "                    return",
+        "        except Exception:",
+        "            time.sleep(1.5)",
+        "    raise TimeoutError(f'Engine loopback server did not become ready in {timeout_s}s')",
+        "",
         "def _load_model():",
         "    global _model, _engine_proc, _engine_base_url",
         "    if _model is not None or _engine_base_url is not None:",
@@ -146,22 +229,37 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "        try:",
         "            import sentence_transformers",
         "        except ImportError:",
-        "            subprocess.check_call(",
-        "                [sys.executable, '-m', 'pip', 'install', '-q',",
-        "                 'sentence-transformers==3.4.1']",
-        "            )",
+        "            _pip_install('sentence-transformers>=3.4.1,<6')",
         "        import torch",
         "        dev = 'cuda' if torch.cuda.is_available() else 'cpu'",
         "        if CAPABILITY == 'embedding':",
         "            from sentence_transformers import SentenceTransformer",
-        "            _model = SentenceTransformer(",
-        "                MODEL_NAME, revision=MODEL_REV, device=dev, trust_remote_code=False",
-        "            )",
+        "            st_params = inspect.signature(SentenceTransformer.__init__).parameters",
+        "            st_kwargs = {",
+        "                'revision': MODEL_REV, 'device': dev, 'trust_remote_code': False,",
+        "            }",
+        "            if dev == 'cuda':",
+        "                if 'model_kwargs' in st_params:",
+        "                    st_kwargs['model_kwargs'] = {'torch_dtype': torch.float16}",
+        "                elif 'automodel_args' in st_params:",
+        "                    st_kwargs['automodel_args'] = {'torch_dtype': torch.float16}",
+        "            _model = SentenceTransformer(MODEL_NAME, **st_kwargs)",
+        "            if dev == 'cuda' and hasattr(_model, 'half'):",
+        "                _model = _model.half()",
         "        else:",
         "            from sentence_transformers import CrossEncoder",
-        "            _model = CrossEncoder(",
-        "                MODEL_NAME, revision=MODEL_REV, device=dev, trust_remote_code=False",
-        "            )",
+        "            ce_params = inspect.signature(CrossEncoder.__init__).parameters",
+        "            ce_kwargs = {",
+        "                'revision': MODEL_REV, 'device': dev, 'trust_remote_code': False,",
+        "            }",
+        "            if dev == 'cuda':",
+        "                if 'model_kwargs' in ce_params:",
+        "                    ce_kwargs['model_kwargs'] = {'torch_dtype': torch.float16}",
+        "                elif 'automodel_args' in ce_params:",
+        "                    ce_kwargs['automodel_args'] = {'torch_dtype': torch.float16}",
+        "            _model = CrossEncoder(MODEL_NAME, **ce_kwargs)",
+        "            if dev == 'cuda' and hasattr(getattr(_model, 'model', None), 'half'):",
+        "                _model.model.half()",
         "    elif ENGINE in ('strata', 'magnitude'):",
         "        binary = _ensure_tiered_binary(ENGINE)",
         "        if ENGINE == 'strata':",
@@ -175,51 +273,51 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "            health_url = 'http://127.0.0.1:10100/inference/v1/models'",
         "            _engine_base_url = 'http://127.0.0.1:10100/inference/v1'",
         "        _engine_proc = subprocess.Popen(cmd, start_new_session=True)",
-        "        deadline = time.time() + 420",
-        "        while time.time() < deadline:",
-        "            try:",
-        "                with urllib.request.urlopen(health_url, timeout=3) as r:",
-        "                    if r.status == 200:",
-        "                        break",
-        "            except Exception:",
-        "                time.sleep(1.5)",
-        "        else:",
-        "            raise TimeoutError(f'{ENGINE} loopback server did not become ready')",
+        "        try:",
+        "            _wait_loopback_health(health_url, _engine_proc, timeout_s=420)",
+        "        except BaseException:",
+        "            _cleanup_engine()",
+        "            raise",
         "    else:",
         "        try:",
         "            import vllm",
         "        except ImportError:",
-        "            uv_bin = shutil.which('uv')",
-        "            installed = False",
-        "            if uv_bin:",
-        "                try:",
-        "                    subprocess.check_call(",
-        "                        [",
-        "                            uv_bin, 'pip', 'install',",
-        "                            '--python', sys.executable, '-q', 'vllm',",
-        "                        ]",
-        "                    )",
-        "                    installed = True",
-        "                except subprocess.CalledProcessError:",
-        "                    pass",
-        "            if not installed:",
-        "                subprocess.check_call(",
-        "                    [sys.executable, '-m', 'pip', 'install', '-q', 'vllm']",
-        "                )",
+        "            _pip_install('vllm')",
         "        import torch",
-        "        from vllm import LLM",
-        "        kwargs = {'model': MODEL_NAME, 'trust_remote_code': False}",
+        "        vllm_port = PORT + 1",
+        "        cmd = [",
+        "            sys.executable, '-m', 'vllm.entrypoints.openai.api_server',",
+        "            '--host', '127.0.0.1',",
+        "            '--port', str(vllm_port),",
+        "            '--model', MODEL_NAME,",
+        "            '--gpu-memory-utilization', '0.88',",
+        "            '--max-num-seqs', '4',",
+        "        ]",
         "        if MODEL_REV:",
-        "            kwargs['revision'] = MODEL_REV",
-        "        if QUANT in ('awq', 'fp8'):",
-        "            kwargs['quantization'] = QUANT",
-        "        elif QUANT == 'fp16':",
-        "            kwargs['dtype'] = 'half'",
-        "        if 'dtype' not in kwargs and torch.cuda.is_available():",
+        "            cmd.extend(['--revision', str(MODEL_REV)])",
+        "        is_turing = False",
+        "        if torch.cuda.is_available():",
         "            major, _ = torch.cuda.get_device_capability(0)",
-        "            if major < 8:",
-        "                kwargs['dtype'] = 'half'",
-        "        _model = LLM(**kwargs)",
+        "            is_turing = major < 8",
+        "        default_ctx = 4096 if (is_turing or ACCELERATOR == 'T4') else None",
+        "        effective_max_len = MAX_MODEL_LEN or default_ctx",
+        "        if effective_max_len:",
+        "            cmd.extend(['--max-model-len', str(int(effective_max_len))])",
+        "        if QUANT in ('awq', 'gptq', 'fp8'):",
+        "            cmd.extend(['--quantization', QUANT])",
+        "        if QUANT == 'fp16' or is_turing:",
+        "            cmd.extend(['--dtype', 'half', '--enforce-eager'])",
+        "        elif QUANT == 'bf16':",
+        "            cmd.extend(['--dtype', 'bfloat16'])",
+        "        _engine_proc = subprocess.Popen(cmd, start_new_session=True)",
+        "        _engine_base_url = f'http://127.0.0.1:{vllm_port}/v1'",
+        "        try:",
+        "            _wait_loopback_health(",
+        "                f'http://127.0.0.1:{vllm_port}/health', _engine_proc, timeout_s=540",
+        "            )",
+        "        except BaseException:",
+        "            _cleanup_engine()",
+        "            raise",
         "    return _model",
         "",
         "class Handler(BaseHTTPRequestHandler):",
@@ -237,6 +335,11 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "            self._send(403, {'error': 'forbidden'})",
         "            return",
         "        if self.path == '/healthz':",
+        "            if _engine_proc is not None and _engine_proc.poll() is not None:",
+        "                self._send(503, {",
+        "                    'status': 'engine_exited', 'rc': _engine_proc.returncode,",
+        "                })",
+        "                return",
         "            self._send(200, {'status': 'ok', 'model': MODEL_NAME, 'engine': ENGINE})",
         "            return",
         "        self._send(404, {'error': 'not_found'})",
@@ -244,95 +347,97 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "        if self.headers.get('X-Worker-Token') != WORKER_TOKEN:",
         "            self._send(403, {'error': 'forbidden'})",
         "            return",
-        "        length = int(self.headers.get('Content-Length', '0'))",
-        "        body = json.loads(self.rfile.read(length).decode('utf-8'))",
-        "        m = _load_model()",
-        "        if self.path == '/embeddings':",
-        "            texts = body['input']",
-        "            if isinstance(texts, str):",
-        "                texts = [texts]",
-        "            norm = bool(body.get('normalize', True))",
-        "            vecs = m.encode(texts, normalize_embeddings=norm, show_progress_bar=False)",
-        "            data = [{'object': 'embedding', 'index': i, 'embedding': v.tolist()}",
-        "                    for i, v in enumerate(vecs)]",
-        "            usage = {'prompt_tokens': len(texts), 'total_tokens': len(texts)}",
-        "            self._send(200, {'object': 'list', 'model': MODEL_NAME,",
-        "                             'data': data, 'usage': usage})",
+        "        try:",
+        "            length = int(self.headers.get('Content-Length', '0'))",
+        "            body = json.loads(self.rfile.read(length).decode('utf-8'))",
+        "        except Exception as exc:",
+        "            self._send(400, {'error': 'invalid_json', 'message': str(exc)})",
         "            return",
-        "        if self.path == '/rerank':",
-        "            query = body['query']",
-        "            docs = body['documents']",
-        "            scores = m.predict([(query, d) for d in docs])",
-        "            ranked = sorted(enumerate(scores), key=lambda x: float(x[1]), reverse=True)",
-        "            top_n = body.get('top_n') or len(ranked)",
-        "            results = []",
-        "            for idx, sc in ranked[:top_n]:",
-        "                item = {'index': idx, 'relevance_score': float(sc)}",
-        "                if body.get('return_documents'):",
-        "                    item['document'] = {'text': docs[idx]}",
-        "                results.append(item)",
-        "            self._send(200, {'model': MODEL_NAME, 'results': results})",
-        "            return",
-        "        if self.path == '/chat/completions':",
-        "            if _engine_base_url is not None:",
-        "                payload = json.dumps({",
+        "        try:",
+        "            m = _load_model()",
+        "            if self.path == '/embeddings':",
+        "                texts = body['input']",
+        "                if isinstance(texts, str):",
+        "                    texts = [texts]",
+        "                norm = bool(body.get('normalize', True))",
+        "                with _model_lock:",
+        "                    vecs = m.encode(",
+        "                        texts, normalize_embeddings=norm, show_progress_bar=False",
+        "                    )",
+        "                data = [{'object': 'embedding', 'index': i, 'embedding': v.tolist()}",
+        "                        for i, v in enumerate(vecs)]",
+        "                usage = {'prompt_tokens': len(texts), 'total_tokens': len(texts)}",
+        "                self._send(200, {'object': 'list', 'model': MODEL_NAME,",
+        "                                 'data': data, 'usage': usage})",
+        "                return",
+        "            if self.path == '/rerank':",
+        "                query = body['query']",
+        "                docs = body['documents']",
+        "                with _model_lock:",
+        "                    scores = m.predict([(query, d) for d in docs])",
+        "                ranked = sorted(",
+        "                    enumerate(scores), key=lambda x: float(x[1]), reverse=True",
+        "                )",
+        "                top_n = body.get('top_n') or len(ranked)",
+        "                results = []",
+        "                for idx, sc in ranked[:top_n]:",
+        "                    item = {'index': idx, 'relevance_score': float(sc)}",
+        "                    if body.get('return_documents'):",
+        "                        item['document'] = {'text': docs[idx]}",
+        "                    results.append(item)",
+        "                self._send(200, {'model': MODEL_NAME, 'results': results})",
+        "                return",
+        "            if self.path == '/chat/completions':",
+        "                msgs = body['messages']",
+        "                if any(",
+        "                    not isinstance(x, dict) or not isinstance(x.get('content'), str)",
+        "                    for x in msgs",
+        "                ):",
+        "                    self._send(400, {",
+        "                        'error': 'multimodal_content_unsupported',",
+        "                        'message': 'Only text string message content is supported',",
+        "                    })",
+        "                    return",
+        "                chat_payload = {",
         "                    'model': MODEL_NAME,",
-        "                    'messages': body['messages'],",
+        "                    'messages': msgs,",
         "                    'max_tokens': int(body.get('max_tokens', 512)),",
         "                    'temperature': float(body.get('temperature', 0.7)),",
-        "                }).encode('utf-8')",
+        "                }",
+        "                for opt_k in ('top_p', 'stop', 'frequency_penalty', 'presence_penalty'):",
+        "                    if body.get(opt_k) is not None:",
+        "                        chat_payload[opt_k] = body[opt_k]",
+        "                if body.get('enable_thinking') is not None:",
+        "                    chat_payload['chat_template_kwargs'] = {",
+        "                        'enable_thinking': bool(body['enable_thinking'])}",
         "                req = urllib.request.Request(",
         "                    f'{_engine_base_url}/chat/completions',",
-        "                    data=payload,",
+        "                    data=json.dumps(chat_payload, ensure_ascii=False).encode('utf-8'),",
         "                    headers={'Content-Type': 'application/json'},",
         "                    method='POST',",
         "                )",
-        "                with urllib.request.urlopen(req, timeout=300) as resp:",
-        "                    self._send(200, json.loads(resp.read().decode('utf-8')))",
+        "                try:",
+        "                    with urllib.request.urlopen(req, timeout=300) as resp:",
+        "                        self._send(200, json.loads(resp.read().decode('utf-8')))",
+        "                except urllib.error.HTTPError as he:",
+        "                    err_raw = he.read().decode('utf-8', errors='replace')[:1000]",
+        "                    code = he.code if 400 <= he.code < 500 else 502",
+        "                    self._send(code, {'error': 'engine_http_error', 'message': err_raw})",
         "                return",
-        "            from vllm import SamplingParams",
-        "            msgs = body['messages']",
-        "            for x in msgs:",
-        "                if not isinstance(x.get('content'), str):",
-        "                    self._send(422, {",
-        "                        'error': 'multimodal_content_unsupported',",
-        "                        'message': 'Chat worker accepts text-only string content.',",
-        "                    })",
-        "                    return",
-        "            prompt = '\\n'.join(f\"{x['role']}: {x['content']}\" for x in msgs)",
-        "            prompt += '\\nassistant:'",
-        "            sp = SamplingParams(",
-        "                max_tokens=int(body.get('max_tokens', 512)),",
-        "                temperature=float(body.get('temperature', 0.7)),",
-        "            )",
-        "            outs = m.generate([prompt], sp)",
-        "            text = outs[0].outputs[0].text.strip()",
-        "            pt = len(prompt.split())",
-        "            ct = len(text.split())",
-        "            choice = {'index': 0, 'message': {'role': 'assistant', 'content': text},",
-        "                      'finish_reason': 'stop'}",
-        "            self._send(200, {",
-        "                'id': f'chatcmpl-{int(time.time())}',",
-        "                'object': 'chat.completion',",
-        "                'created': int(time.time()),",
-        "                'model': MODEL_NAME,",
-        "                'choices': [choice],",
-        "                'usage': {'prompt_tokens': pt, 'completion_tokens': ct,",
-        "                          'total_tokens': pt + ct},",
+        "            self._send(404, {'error': 'not_found'})",
+        "        except (KeyError, ValueError, TypeError) as exc:",
+        "            self._send(400, {'error': 'invalid_request', 'message': str(exc)})",
+        "        except Exception as exc:",
+        "            self._send(500, {",
+        "                'error': 'worker_internal_error', 'message': str(exc)[:500],",
         "            })",
-        "            return",
-        "        self._send(404, {'error': 'not_found'})",
         "",
         "_load_model()",
         "srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)",
         "try:",
         "    srv.serve_forever()",
         "finally:",
-        "    if _engine_proc is not None:",
-        "        try:",
-        "            os.killpg(os.getpgid(_engine_proc.pid), signal.SIGTERM)",
-        "        except Exception:",
-        "            _engine_proc.terminate()",
+        "    _cleanup_engine()",
     ]
     return "\n".join(lines) + "\n"
 
@@ -345,7 +450,7 @@ def _deterministic_mock_embedding(text: str, dim: int = 384) -> list[float]:
 
 
 class EndpointManager:
-    """Manages Scale-to-Zero endpoint cold start, warm reuse, and idle reaping."""
+    """Manages Scale-to-Zero & Always-On endpoint wake, keep-alive, self-heal, and reaping."""
 
     def __init__(
         self,
@@ -353,6 +458,7 @@ class EndpointManager:
         storage: Storage,
         providers: ProviderRegistry,
         *,
+        vault: CredentialVault | None = None,
         absence_verify_attempts: int = 3,
         absence_verify_delay: float = 0.25,
         max_drain_seconds: float = 160.0,
@@ -361,6 +467,7 @@ class EndpointManager:
         self.settings = settings
         self.storage = storage
         self.providers = providers
+        self.vault = vault
         self._absence_verify_attempts = max(1, absence_verify_attempts)
         self._absence_verify_delay = max(0.0, absence_verify_delay)
         self._max_drain_seconds = max(0.05, max_drain_seconds)
@@ -369,10 +476,131 @@ class EndpointManager:
         self._worker_tokens: dict[str, str] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._drain_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._self_heal_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._unverified_startup_endpoints: set[str] = set()
         self._inflight: dict[str, int] = {}
         self._inflight_zero: dict[str, asyncio.Event] = {}
         self._inflight_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+
+    async def _save_worker_token(
+        self,
+        endpoint_id: str,
+        token: str,
+        *,
+        lease_epoch: int,
+        provider_runtime_id: str,
+    ) -> None:
+        self._worker_tokens[endpoint_id] = token
+        if self.vault is not None:
+            payload = {
+                "token": token,
+                "lease_epoch": lease_epoch,
+                "provider_runtime_id": provider_runtime_id,
+            }
+            await asyncio.to_thread(
+                self.vault.save_account_secret_json,
+                endpoint_id,
+                ENDPOINT_TOKEN_VAULT_NAMESPACE,
+                payload,
+            )
+
+    async def _load_worker_token(
+        self, ep: ModelEndpointRecord, *, cache: bool = True
+    ) -> str | None:
+        cached = self._worker_tokens.get(ep.id)
+        if cached:
+            return cached
+        if self.vault is None or not ep.provider_runtime_id or ep.lifecycle_mode != "always_on":
+            return None
+        try:
+            payload = await asyncio.to_thread(
+                self.vault.load_account_secret_json,
+                ep.id,
+                ENDPOINT_TOKEN_VAULT_NAMESPACE,
+            )
+        except Exception:
+            return None
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("token"), str)
+            and payload["token"]
+            and payload.get("lease_epoch") == ep.lease_epoch
+            and payload.get("provider_runtime_id") == ep.provider_runtime_id
+        ):
+            tok = str(payload["token"])
+            if cache:
+                self._worker_tokens[ep.id] = tok
+            return tok
+        return None
+
+    async def _delete_worker_token(self, endpoint_id: str) -> None:
+        self._worker_tokens.pop(endpoint_id, None)
+        if self.vault is not None:
+            try:
+                await asyncio.to_thread(
+                    self.vault.delete_account_secret_json,
+                    endpoint_id,
+                    ENDPOINT_TOKEN_VAULT_NAMESPACE,
+                )
+            except Exception:
+                logger.debug("Ignoring vault token cleanup error for endpoint %s", endpoint_id)
+
+    async def _probe_remote_healthz(
+        self,
+        provider: ComputeProvider,
+        ep: ModelEndpointRecord,
+        worker_token: str | None,
+    ) -> str:
+        """Probe remote worker /healthz. Returns 'ok', 'lock_busy', or 'failed'."""
+        caps = provider.capabilities()
+        if caps.name == "mock":
+            try:
+                sessions = await provider.list_sessions(ep.account_id)
+            except VaultLockTimeoutError:
+                return "lock_busy"
+            except Exception:
+                return "failed"
+            present = any(
+                (ep.provider_runtime_id and s.endpoint_id == ep.provider_runtime_id)
+                or (ep.session_name and s.local_name == ep.session_name)
+                for s in sessions
+            )
+            return "ok" if present else "failed"
+
+        if not worker_token or not ep.session_name:
+            return "failed"
+
+        with tempfile.TemporaryDirectory(prefix="boats-ep-ping-") as tmp:
+            ping_script = Path(tmp) / "ping.py"
+            ping_script.write_text(
+                "import os, sys, urllib.request\n"
+                "tok = os.environ.get('GPUBOATS_EP_TOKEN', '').strip()\n"
+                f"req = urllib.request.Request('http://127.0.0.1:{ep.worker_port}/healthz', "
+                "headers={'X-Worker-Token': tok})\n"
+                "with urllib.request.urlopen(req, timeout=8) as r:\n"
+                "    if r.status != 200:\n"
+                "        sys.exit(1)\n"
+                "print('OK')\n",
+                encoding="utf-8",
+            )
+            try:
+                res = await provider.execute_script(
+                    ep.account_id,
+                    ep.session_name,
+                    ping_script,
+                    job_id=f"ep-{ep.id[:12]}-ping",
+                    env_vars={"GPUBOATS_EP_TOKEN": worker_token},
+                    timeout_seconds=20,
+                )
+            except VaultLockTimeoutError:
+                return "lock_busy"
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "vault lock" in msg and "timed out" in msg:
+                    return "lock_busy"
+                return "failed"
+            return "ok" if res.returncode == 0 else "failed"
 
     async def shutdown(self, *, timeout_seconds: float = 30.0) -> None:
         """Cancel and drain ALL background, in-flight, and cleanup tasks within a bounded cap."""
@@ -539,16 +767,54 @@ class EndpointManager:
         session_name: str | None,
         *,
         job_id: str,
+        allow_reclaimed_absence: bool = False,
     ) -> tuple[bool, str | None]:
         """Stop remote runtime and verify absence before claiming release."""
         try:
             res = await provider.stop_runtime(ep.account_id, target, job_id=job_id)
         except Exception as exc:
             return False, f"stop_runtime raised: {exc}"
+        caps = provider.capabilities()
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+            # When Colab reclaims a long-running VM (~12h), stop_runtime may exit non-zero
+            # ("session not found"). Confirm absence via bounded list_sessions checks ONLY
+            # when zero unnamed sessions exist so we don't falsely freeze the account.
+            if (
+                allow_reclaimed_absence
+                and caps.supports_session_list
+                and caps.supports_named_sessions
+            ):
+                for attempt in range(self._absence_verify_attempts):
+                    try:
+                        sessions = await provider.list_sessions(ep.account_id)
+                    except Exception as list_exc:
+                        return False, f"stop_runtime failed ({res.returncode}); {list_exc}"
+                    still_present = any(
+                        s.endpoint_id == target
+                        or (session_name is not None and s.local_name == session_name)
+                        for s in sessions
+                    )
+                    if still_present:
+                        return (
+                            False,
+                            f"stop_runtime failed ({res.returncode}) and runtime '{target}' "
+                            f"is still present: {detail}",
+                        )
+                    untracked = [s for s in sessions if s.local_name is None]
+                    if untracked:
+                        return (
+                            False,
+                            "stop_runtime failed and untracked unnamed remote session present",
+                        )
+                    if (
+                        attempt + 1 < self._absence_verify_attempts
+                        and self._absence_verify_delay > 0
+                    ):
+                        await asyncio.sleep(self._absence_verify_delay)
+                return True, None
             return False, f"stop_runtime failed ({res.returncode}): {detail}"
-        if provider.capabilities().supports_session_list:
+        if caps.supports_session_list:
             try:
                 sessions = await provider.list_sessions(ep.account_id)
             except Exception as exc:
@@ -580,9 +846,10 @@ class EndpointManager:
                     f"cannot reuse in '{self._current_provider_mode()}' mode",
                     status_code=409,
                 )
-            if caps.name == "mock" or ep.id in self._worker_tokens:
+            loaded_tok = await self._load_worker_token(ep)
+            if caps.name == "mock" or loaded_tok is not None:
                 return ep
-            # BUG-008: Control Plane restarted and lost the in-memory worker token for a
+            # BUG-008: Control Plane restarted and lost/mismatched the worker token for a
             # non-mock warm runtime. Fail-closed: stop and confirm release of the orphaned
             # remote runtime BEFORE creating a fresh one (never spawn a second billing GPU).
             ep = await self._sleep_unlocked(ep)
@@ -673,7 +940,15 @@ class EndpointManager:
                 session_name=session_name,
             )
             worker_token = secrets.token_urlsafe(32)
-            self._worker_tokens[ep.id] = worker_token
+            if ep.lifecycle_mode == "always_on":
+                await self._save_worker_token(
+                    ep.id,
+                    worker_token,
+                    lease_epoch=reserved_ep.lease_epoch,
+                    provider_runtime_id=provider_rt_id,
+                )
+            else:
+                self._worker_tokens[ep.id] = worker_token
 
             if caps.name != "mock":
                 await self._bootstrap_remote_worker(
@@ -704,7 +979,7 @@ class EndpointManager:
                 self._emit_state_change(updated)
             new_used = updated.daily_estimated_cu
         except BaseException as exc:
-            self._worker_tokens.pop(ep.id, None)
+            await self._delete_worker_token(ep.id)
             if provider_rt_id is not None:
                 stopped, stop_err = await self._stop_and_verify_runtime(
                     provider,
@@ -722,7 +997,9 @@ class EndpointManager:
                         min_cu=0.0,
                         target_state="error",
                         clear_runtime=True,
-                        last_error=f"bootstrap_failed_rolled_back: {exc!r}"[:500],
+                        last_error=_sanitize_error_text(
+                            f"bootstrap_failed_rolled_back: {exc!r}"
+                        ),
                     )
                     self._emit_state_change(err_ep)
                 else:
@@ -736,10 +1013,10 @@ class EndpointManager:
                         clear_runtime=False,
                         provider_runtime_id=provider_rt_id,
                         session_name=session_name,
-                        last_error=(
+                        last_error=_sanitize_error_text(
                             f"CLEANUP_UNKNOWN: wake failed ({exc!r}); "
                             f"rollback failed ({stop_err})"
-                        )[:500],
+                        ),
                     )
                     self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
@@ -772,7 +1049,7 @@ class EndpointManager:
                         min_cu=0.0,
                         target_state="error",
                         clear_runtime=True,
-                        last_error=repr(exc)[:500],
+                        last_error=_sanitize_error_text(repr(exc)),
                     )
                     self._emit_state_change(err_ep)
                 else:
@@ -785,10 +1062,10 @@ class EndpointManager:
                         clear_runtime=False,
                         provider_runtime_id=matched_rt_id,
                         session_name=session_name,
-                        last_error=(
+                        last_error=_sanitize_error_text(
                             f"CLEANUP_UNKNOWN: create failed ({exc!r}); "
                             f"verification/rollback failed ({stop_err})"
-                        )[:500],
+                        ),
                     )
                     self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
@@ -809,7 +1086,7 @@ class EndpointManager:
         if updated.state == "stopping":
             # Monthly CU cap was exceeded atomically INSIDE finalize before publishing 'warm'
             # (P2-01): sleep runtime immediately and return 422 MONTHLY_BUDGET_EXCEEDED.
-            await self._sleep_unlocked(updated, now_ts=now)
+            await self._sleep_unlocked(updated, now_ts=now, pause_reason="monthly_budget")
             _, m_used, m_cap = await self.storage.is_account_monthly_budget_exhausted(
                 ep.account_id, now_ts=now
             )
@@ -820,7 +1097,7 @@ class EndpointManager:
                 status_code=422,
             )
         if new_used > updated.max_daily_cu:
-            await self._sleep_unlocked(updated, now_ts=now)
+            await self._sleep_unlocked(updated, now_ts=now, pause_reason="daily_budget")
             raise EndpointError(
                 "BUDGET_EXCEEDED",
                 f"Endpoint '{ep.id}' startup exceeded daily CU cap "
@@ -832,7 +1109,7 @@ class EndpointManager:
             ep.account_id, now_ts=now
         )
         if monthly_over and m_cap is not None:
-            await self._sleep_unlocked(updated, now_ts=now)
+            await self._sleep_unlocked(updated, now_ts=now, pause_reason="monthly_budget")
             raise EndpointError(
                 "MONTHLY_BUDGET_EXCEEDED",
                 f"Endpoint '{ep.id}' startup exceeded account monthly CU cap "
@@ -849,7 +1126,19 @@ class EndpointManager:
                 raise EndpointError(
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
-            return await self._wake_unlocked(ep)
+            woken = await self._wake_unlocked(ep)
+            if woken.lifecycle_mode == "always_on":
+                resumed = await self.storage.update_endpoint_always_on_state(
+                    woken.id,
+                    keep_warm_active=True,
+                    clear_pause_reason=True,
+                    rewake_attempts=0,
+                    clear_next_rewake_at=True,
+                )
+                if resumed is not None:
+                    woken = resumed
+                    self._emit_state_change(woken)
+            return woken
 
     async def _bootstrap_remote_worker(
         self,
@@ -886,7 +1175,7 @@ class EndpointManager:
                 raise RuntimeError(f"Failed to upload worker script (rc={up_worker.returncode})")
             launcher = tmp_dir / "start.py"
             launcher.write_text(
-                "import os, pathlib, subprocess, sys, time, urllib.request\n"
+                "import os, pathlib, signal, subprocess, sys, time, urllib.request\n"
                 "base = pathlib.Path(\n"
                 f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                 ")\n"
@@ -910,31 +1199,42 @@ class EndpointManager:
                 "            print(txt, file=sys.stderr)\n"
                 "    except Exception:\n"
                 "        pass\n"
-                "for _ in range(540):\n"
+                "t0 = time.monotonic()\n"
+                "last_beat = t0\n"
+                "deadline = t0 + 660\n"
+                "while time.monotonic() < deadline:\n"
                 "    rc = proc.poll()\n"
                 "    if rc is not None:\n"
                 "        print(f'WORKER_EXITED:{rc}', file=sys.stderr)\n"
                 "        _dump_log()\n"
                 "        raise SystemExit(rc or 1)\n"
+                "    now_m = time.monotonic()\n"
+                "    if now_m - last_beat >= 15:\n"
+                "        print(f'WAITING:{int(now_m - t0)}s', flush=True)\n"
+                "        last_beat = now_m\n"
                 "    try:\n"
                 f"        req = urllib.request.Request('http://127.0.0.1:{ep.worker_port}/healthz',"
                 " headers={'X-Worker-Token': worker_tok})\n"
                 "        with urllib.request.urlopen(req, timeout=2) as r:\n"
                 "            if r.status == 200:\n"
-                "                print('WORKER_READY')\n"
+                "                print('WORKER_READY', flush=True)\n"
                 "                raise SystemExit(0)\n"
                 "    except Exception:\n"
                 "        time.sleep(1)\n"
-                "print('WORKER_TIMEOUT:540s', file=sys.stderr)\n"
+                "try:\n"
+                "    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)\n"
+                "except Exception:\n"
+                "    proc.terminate()\n"
+                "print('WORKER_TIMEOUT:660s', file=sys.stderr)\n"
                 "_dump_log()\n"
                 "raise SystemExit(1)\n",
                 encoding="utf-8",
             )
             res = await provider.execute_script(
-                ep.account_id, session_name, launcher, job_id=job_id, timeout_seconds=600
+                ep.account_id, session_name, launcher, job_id=job_id, timeout_seconds=720
             )
             if res.returncode != 0:
-                detail = (res.stderr or res.stdout or "").strip()[-400:]
+                detail = (res.stderr or res.stdout or "").strip()[-2000:]
                 suffix = f": {detail}" if detail else ""
                 raise RuntimeError(f"Remote worker bootstrap exited {res.returncode}{suffix}")
 
@@ -944,6 +1244,8 @@ class EndpointManager:
         *,
         now_ts: int | None = None,
         force_drain: bool = False,
+        pause_reason: EndpointPauseReason | None = None,
+        allow_reclaimed_absence: bool = False,
     ) -> ModelEndpointRecord:
         """Internal fail-closed stop executed while caller holds `_lock_for(ep.id)`."""
         if not force_drain:
@@ -957,6 +1259,19 @@ class EndpointManager:
                 f"while Control Plane is running in '{self._current_provider_mode()}' mode",
                 status_code=502,
             )
+        # Persist operator / budget / kill-switch pause intent BEFORE remote cleanup so a
+        # stop failure, cancellation, or crash can never trigger unintended self-healing.
+        if pause_reason is not None and ep.lifecycle_mode == "always_on":
+            paused_pre = await self.storage.update_endpoint_always_on_state(
+                ep.id,
+                keep_warm_active=False,
+                pause_reason=pause_reason,
+                rewake_attempts=0,
+                clear_next_rewake_at=True,
+            )
+            if paused_pre is not None:
+                ep = paused_pre
+        self._unverified_startup_endpoints.discard(ep.id)
         rate = _rate_for_accelerator(ep.accelerator)
         has_runtime = bool(target)
         if ep.state in ("warm", "warming", "draining", "stopping") or (
@@ -977,7 +1292,7 @@ class EndpointManager:
                 err_ep = await self.storage.update_endpoint_state(
                     ep.id,
                     state="error",
-                    last_error=f"CLEANUP_UNKNOWN: {exc.message}"[:500],
+                    last_error=_sanitize_error_text(f"CLEANUP_UNKNOWN: {exc.message}"),
                 )
                 self._emit_state_change(err_ep)
                 raise EndpointError(
@@ -1019,7 +1334,7 @@ class EndpointManager:
                         state="error",
                         provider_runtime_id=matched_rt,
                         session_name=ep.session_name,
-                        last_error=f"CLEANUP_UNKNOWN: {verify_err}"[:500],
+                        last_error=_sanitize_error_text(f"CLEANUP_UNKNOWN: {verify_err}"),
                     )
                     self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
@@ -1040,6 +1355,7 @@ class EndpointManager:
                     resolved_target,
                     ep.session_name,
                     job_id=f"ep-{ep.id}-sleep",
+                    allow_reclaimed_absence=allow_reclaimed_absence,
                 )
                 post_stop_ts = None if now_ts is None else max(now_ts, now_ms())
                 await self.storage.atomic_accrue_idle_warm_cu(
@@ -1054,7 +1370,7 @@ class EndpointManager:
                         state="error",
                         provider_runtime_id=ep.provider_runtime_id or resolved_target,
                         session_name=ep.session_name,
-                        last_error=f"CLEANUP_UNKNOWN: {stop_err}"[:500],
+                        last_error=_sanitize_error_text(f"CLEANUP_UNKNOWN: {stop_err}"),
                     )
                     self._emit_state_change(err_ep)
                     await self.storage.update_account_status(
@@ -1069,7 +1385,7 @@ class EndpointManager:
                         status_code=502,
                     )
 
-        self._worker_tokens.pop(ep.id, None)
+        await self._delete_worker_token(ep.id)
         updated = await self.storage.update_endpoint_state(
             ep.id,
             state="sleeping",
@@ -1078,6 +1394,16 @@ class EndpointManager:
         )
         if updated is None:
             raise RuntimeError("Endpoint disappeared during sleep")
+        if pause_reason is not None and updated.lifecycle_mode == "always_on":
+            paused = await self.storage.update_endpoint_always_on_state(
+                updated.id,
+                keep_warm_active=False,
+                pause_reason=pause_reason,
+                rewake_attempts=0,
+                clear_next_rewake_at=True,
+            )
+            if paused is not None:
+                updated = paused
         self._emit_state_change(updated)
         return updated
 
@@ -1146,7 +1472,7 @@ class EndpointManager:
             drain_task = self._drain_tasks.pop(endpoint_id, None)
             if drain_task is not None and not drain_task.done():
                 drain_task.cancel()
-            self._worker_tokens.pop(ep.id, None)
+            await self._delete_worker_token(ep.id)
             updated = await self.storage.update_endpoint_state(
                 ep.id,
                 state="sleeping",
@@ -1180,7 +1506,7 @@ class EndpointManager:
             lock.release()
 
     async def sleep(self, endpoint_id: str) -> ModelEndpointRecord:
-        """Fail-closed stop of remote runtime; only marks sleeping once release is confirmed."""
+        """Fail-closed stop of remote runtime; pauses always-on auto-keep-warm."""
         orig_epoch: int | None = None
         orig_rt_id: str | None = None
         async with self._bounded_lock_for(endpoint_id):
@@ -1190,9 +1516,17 @@ class EndpointManager:
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
             if self._inflight.get(endpoint_id, 0) <= 0:
-                return await self._sleep_unlocked(ep)
+                return await self._sleep_unlocked(ep, pause_reason="manual")
             orig_epoch = ep.lease_epoch
             orig_rt_id = ep.provider_runtime_id
+            if ep.lifecycle_mode == "always_on":
+                await self.storage.update_endpoint_always_on_state(
+                    ep.id,
+                    keep_warm_active=False,
+                    pause_reason="manual",
+                    rewake_attempts=0,
+                    clear_next_rewake_at=True,
+                )
             if ep.state == "warm":
                 draining_ep = await self.storage.update_endpoint_state(
                     ep.id,
@@ -1219,7 +1553,156 @@ class EndpointManager:
             # Lease-epoch CAS guard (R-09): do not stop a freshly re-woken runtime
             if ep.lease_epoch != orig_epoch or ep.provider_runtime_id != orig_rt_id:
                 return ep
-            return await self._sleep_unlocked(ep)
+            return await self._sleep_unlocked(ep, pause_reason="manual")
+
+    async def update_endpoint(
+        self,
+        endpoint_id: str,
+        req: UpdateEndpointRequest,
+        *,
+        validated_max_model_len: int | None = None,
+        set_validated_max_model_len: bool = False,
+        validator: Callable[[ModelEndpointRecord], Awaitable[tuple[int | None, bool]]]
+        | None = None,
+    ) -> ModelEndpointRecord:
+        """Atomically update endpoint config under per-endpoint lock."""
+        runtime_bound_fields = {
+            "model_name",
+            "model_revision",
+            "quantization",
+            "accelerator",
+            "engine",
+            "max_model_len",
+        }
+        mutating_runtime = bool(req.model_fields_set & runtime_bound_fields)
+        async with self._bounded_lock_for(endpoint_id):
+            ep = await self.storage.get_endpoint(endpoint_id)
+            if ep is None:
+                raise EndpointError(
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+            if mutating_runtime and ep.state != "sleeping":
+                raise EndpointError(
+                    "ENDPOINT_MUST_BE_SLEEPING",
+                    f"Endpoint '{endpoint_id}' is '{ep.state}'; sleep it before changing "
+                    "model, quantization, accelerator, engine, or max_model_len",
+                    status_code=409,
+                )
+            if ep.state in ("warming", "draining", "stopping"):
+                raise EndpointError(
+                    "ENDPOINT_BUSY",
+                    f"Endpoint '{endpoint_id}' is transitioning ('{ep.state}'); retry shortly",
+                    status_code=409,
+                )
+            if validator is not None:
+                validated_max_model_len, set_validated_max_model_len = await validator(ep)
+
+            target_mode = req.lifecycle_mode or ep.lifecycle_mode
+            keep_warm_val: bool | None = None
+            pause_reason_val: EndpointPauseReason | None = None
+            clear_pause = False
+            reset_rewake = False
+
+            if target_mode == "scale_to_zero":
+                keep_warm_val = False
+                clear_pause = True
+                reset_rewake = True
+            else:
+                if "keep_warm_active" in req.model_fields_set and req.keep_warm_active is not None:
+                    keep_warm_val = req.keep_warm_active
+                    if req.keep_warm_active:
+                        clear_pause = True
+                        reset_rewake = True
+                    else:
+                        pause_reason_val = "manual"
+                elif ep.lifecycle_mode != "always_on" and ep.state == "warm":
+                    keep_warm_val = True
+                    clear_pause = True
+                    reset_rewake = True
+
+            set_max_len = (
+                "max_model_len" in req.model_fields_set or set_validated_max_model_len
+            )
+            eff_max_len = (
+                validated_max_model_len
+                if set_validated_max_model_len
+                else (
+                    req.max_model_len
+                    if "max_model_len" in req.model_fields_set
+                    else validated_max_model_len
+                )
+            )
+            updated = await self.storage.update_endpoint_config(
+                endpoint_id,
+                name=req.name,
+                lifecycle_mode=req.lifecycle_mode,
+                keep_warm_active=keep_warm_val,
+                pause_reason=pause_reason_val,
+                clear_pause_reason=clear_pause,
+                idle_ttl_seconds=req.idle_ttl_seconds,
+                max_session_seconds=req.max_session_seconds,
+                max_daily_cu=req.max_daily_cu,
+                model_name=req.model_name,
+                model_revision=req.model_revision,
+                set_model_revision="model_revision" in req.model_fields_set,
+                quantization=req.quantization,
+                accelerator=req.accelerator,
+                engine=req.engine,
+                max_model_len=eff_max_len,
+                set_max_model_len=set_max_len,
+                reset_rewake=reset_rewake,
+            )
+            if updated is None:
+                raise EndpointError(
+                    "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                )
+
+            # If max_daily_cu was lowered to/below today's accrued usage while warm, stop now.
+            today = time.strftime("%Y-%m-%d", time.gmtime())
+            used_today = updated.daily_estimated_cu if updated.daily_cu_date >= today else 0.0
+            if updated.state == "warm" and used_today >= updated.max_daily_cu:
+                if updated.lifecycle_mode == "always_on":
+                    paused = await self.storage.update_endpoint_always_on_state(
+                        updated.id,
+                        keep_warm_active=False,
+                        pause_reason="daily_budget",
+                        rewake_attempts=0,
+                        clear_next_rewake_at=True,
+                    )
+                    if paused is not None:
+                        updated = paused
+                if self._inflight.get(endpoint_id, 0) > 0:
+                    draining = await self.storage.update_endpoint_state(
+                        updated.id, state="draining"
+                    )
+                    if draining is not None:
+                        updated = draining
+                    self._emit_state_change(updated)
+                    self._schedule_drain_sleep(
+                        updated.id,
+                        expected_epoch=updated.lease_epoch,
+                        expected_rt_id=updated.provider_runtime_id,
+                    )
+                else:
+                    updated = await self._sleep_unlocked(updated, pause_reason="daily_budget")
+                return updated
+
+            # If upgraded from scale_to_zero -> always_on while warm, persist its token to vault
+            if (
+                updated.lifecycle_mode == "always_on"
+                and updated.state == "warm"
+                and updated.provider_runtime_id
+                and updated.id in self._worker_tokens
+            ):
+                await self._save_worker_token(
+                    updated.id,
+                    self._worker_tokens[updated.id],
+                    lease_epoch=updated.lease_epoch,
+                    provider_runtime_id=updated.provider_runtime_id,
+                )
+
+            self._emit_state_change(updated)
+            return updated
 
     async def delete_endpoint(self, endpoint_id: str) -> None:
         """Atomically stop any active/unverified runtime and delete endpoint under one lock."""
@@ -1288,7 +1771,7 @@ class EndpointManager:
             drain_task = self._drain_tasks.pop(endpoint_id, None)
             if drain_task is not None and not drain_task.done():
                 drain_task.cancel()
-            self._worker_tokens.pop(endpoint_id, None)
+            await self._delete_worker_token(ep.id)
             self._inflight.pop(endpoint_id, None)
             self._inflight_zero.pop(endpoint_id, None)
         if self._locks.get(endpoint_id) is lock_obj and not lock_obj.locked():
@@ -1308,6 +1791,7 @@ class EndpointManager:
                 ep.id,
                 expected_epoch=updated.lease_epoch,
                 expected_rt_id=updated.provider_runtime_id,
+                allow_reclaimed_absence=True,
             )
 
     async def _record_worker_success(self, ep: ModelEndpointRecord) -> None:
@@ -1321,6 +1805,12 @@ class EndpointManager:
         try:
             validated = model_cls.model_validate(raw)
         except ValidationError as exc:
+            logger.warning(
+                "Remote runtime response validation failed for endpoint %s (%s): %s",
+                ep.id,
+                model_cls.__name__,
+                exc.errors(include_url=False, include_input=False),
+            )
             await self._record_worker_failure(ep, "ENDPOINT_INVALID_RESPONSE")
             raise EndpointError(
                 "ENDPOINT_INVALID_RESPONSE",
@@ -1364,7 +1854,7 @@ class EndpointManager:
 
                 caller = tmp_dir / "call.py"
                 caller.write_text(
-                    "import os, pathlib, sys, urllib.request\n"
+                    "import json, os, pathlib, sys, time, urllib.error, urllib.request\n"
                     "base = pathlib.Path(\n"
                     f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                     ")\n"
@@ -1379,14 +1869,32 @@ class EndpointManager:
                     "    req = urllib.request.Request(\n"
                     "        url, data=data, headers=hdrs, method='POST'\n"
                     "    )\n"
-                    "    with urllib.request.urlopen(req, timeout=120) as r:\n"
-                    "        raw_out = r.read(max_b + 1)\n"
-                    "        if len(raw_out) > max_b:\n"
-                    "            sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
-                    "            sys.exit(2)\n"
-                    "        resp_p.write_bytes(raw_out)\n"
+                    "    try:\n"
+                    "        with urllib.request.urlopen(req, timeout=120) as r:\n"
+                    "            raw_out = r.read(max_b + 1)\n"
+                    "            if len(raw_out) > max_b:\n"
+                    "                sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
+                    "                sys.exit(2)\n"
+                    "            resp_p.write_bytes(raw_out)\n"
+                    "    except urllib.error.HTTPError as he:\n"
+                    "        if he.code in (400, 422):\n"
+                    "            err_txt = he.read(4096).decode('utf-8', errors='replace')\n"
+                    "            resp_p.write_text(json.dumps({\n"
+                    "                '__gpuboats_client_error__': he.code,\n"
+                    "                'message': err_txt,\n"
+                    "            }), encoding='utf-8')\n"
+                    "        else:\n"
+                    "            raise\n"
                     "finally:\n"
-                    "    req_p.unlink(missing_ok=True)\n",
+                    "    req_p.unlink(missing_ok=True)\n"
+                    "    now_s = time.time()\n"
+                    "    for stale in base.glob('gpuboats_ep_*_*.json'):\n"
+                    "        try:\n"
+                    "            age_s = now_s - stale.stat().st_mtime\n"
+                    "            if stale.name != resp_p.name and age_s > 300:\n"
+                    "                stale.unlink(missing_ok=True)\n"
+                    "        except OSError:\n"
+                    "            pass\n",
                     encoding="utf-8",
                 )
                 res = await provider.execute_script(
@@ -1451,11 +1959,20 @@ class EndpointManager:
                         "Remote runtime returned invalid JSON response",
                         status_code=502,
                     ) from exc
+                client_err_code = parsed.get("__gpuboats_client_error__")
+                if isinstance(client_err_code, int) and 400 <= client_err_code < 500:
+                    # Remote 4xx client input errors MUST NOT trip the worker circuit breaker.
+                    detail_msg = str(parsed.get("message") or "Invalid inference request")[:500]
+                    raise EndpointError(
+                        "ENDPOINT_BAD_REQUEST",
+                        detail_msg,
+                        status_code=client_err_code,
+                    )
                 return parsed
             finally:
-                # Track remote JSON cleanup with its OWN self-contained temp directory so outer
-                # cancellation cannot unlink clean.py prematurely; propagate caller CancelledError
-                # while keeping clean_task tracked for shutdown() to drain cleanly (P2-06, P2-12).
+                # Run remote JSON cleanup asynchronously so HTTP inference latency is not
+                # blocked by an extra Colab CLI round-trip, while keeping clean_task tracked
+                # for graceful drain in shutdown() (P2-06, P2-12).
                 clean_task = asyncio.create_task(
                     self._cleanup_remote_json_files(
                         provider, ep.account_id, session, job_id, req_name, resp_name
@@ -1463,7 +1980,6 @@ class EndpointManager:
                 )
                 self._cleanup_tasks.add(clean_task)
                 clean_task.add_done_callback(self._cleanup_tasks.discard)
-                await asyncio.shield(clean_task)
 
     async def _cleanup_remote_json_files(
         self,
@@ -1532,6 +2048,7 @@ class EndpointManager:
         *,
         expected_epoch: int | None = None,
         expected_rt_id: str | None = None,
+        allow_reclaimed_absence: bool = False,
     ) -> None:
         existing = self._drain_tasks.get(endpoint_id)
         if existing is not None and not existing.done():
@@ -1572,7 +2089,23 @@ class EndpointManager:
                         return
                     if not force_stop and self._inflight.get(endpoint_id, 0) > 0:
                         return
-                    await self._sleep_unlocked(ep, force_drain=force_stop)
+                    reclaimed_ok = allow_reclaimed_absence or (
+                        ep.health_failures >= _MAX_HEALTH_FAILURES
+                    )
+                    slept = await self._sleep_unlocked(
+                        ep,
+                        force_drain=force_stop,
+                        allow_reclaimed_absence=reclaimed_ok,
+                    )
+                    if (
+                        slept.lifecycle_mode == "always_on"
+                        and slept.keep_warm_active
+                        and slept.pause_reason is None
+                    ):
+                        await self.storage.update_endpoint_always_on_state(
+                            slept.id,
+                            next_rewake_at=now_ms() + _SELF_HEAL_BACKOFF_SECONDS[0] * 1000,
+                        )
             finally:
                 if self._drain_tasks.get(endpoint_id) is asyncio.current_task():
                     self._drain_tasks.pop(endpoint_id, None)
@@ -1581,6 +2114,108 @@ class EndpointManager:
         self._drain_tasks[endpoint_id] = task
         self._bg_tasks.add(task)
         task.add_done_callback(self._on_bg_wake_done)
+
+    def _schedule_self_heal_wake(
+        self, endpoint_id: str, *, reference_now_ms: int | None = None
+    ) -> None:
+        existing = self._self_heal_tasks.get(endpoint_id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _run_self_heal() -> None:
+            try:
+                async with self._lock_for(endpoint_id):
+                    ep = await self.storage.get_endpoint(endpoint_id)
+                    if ep is None:
+                        return
+                    if (
+                        not _is_active_always_on(ep)
+                        or ep.pause_reason is not None
+                        or ep.provider_mode != self._current_provider_mode()
+                        or ep.state not in ("sleeping", "error")
+                        or ep.provider_runtime_id
+                        or ep.session_name
+                    ):
+                        return
+                    if self.settings.gpu_kill_switch and ep.accelerator.upper() != "CPU":
+                        paused = await self.storage.update_endpoint_always_on_state(
+                            ep.id,
+                            keep_warm_active=False,
+                            pause_reason="kill_switch",
+                            rewake_attempts=0,
+                            clear_next_rewake_at=True,
+                        )
+                        self._emit_state_change(paused)
+                        return
+                    check_ts = reference_now_ms if reference_now_ms is not None else now_ms()
+                    if ep.next_rewake_at is not None and check_ts < ep.next_rewake_at:
+                        return
+                    try:
+                        woken = await self._wake_unlocked(ep)
+                        healed = await self.storage.update_endpoint_always_on_state(
+                            woken.id,
+                            keep_warm_active=True,
+                            clear_pause_reason=True,
+                            rewake_attempts=0,
+                            clear_next_rewake_at=True,
+                        )
+                        self._emit_state_change(healed)
+                    except EndpointError as wake_exc:
+                        terminal_pause_map: dict[str, EndpointPauseReason] = {
+                            "BUDGET_EXCEEDED": "daily_budget",
+                            "MONTHLY_BUDGET_EXCEEDED": "monthly_budget",
+                            "ACCOUNT_NOT_ACTIVE": "account_inactive",
+                            "GPU_KILL_SWITCH_ACTIVE": "kill_switch",
+                        }
+                        mapped = terminal_pause_map.get(wake_exc.error_code)
+                        if mapped is not None:
+                            paused = await self.storage.update_endpoint_always_on_state(
+                                ep.id,
+                                keep_warm_active=False,
+                                pause_reason=mapped,
+                                rewake_attempts=0,
+                                clear_next_rewake_at=True,
+                            )
+                            self._emit_state_change(paused)
+                        else:
+                            attempts = ep.rewake_attempts + 1
+                            if attempts >= _MAX_SELF_HEAL_ATTEMPTS:
+                                exhausted_ep = (
+                                    await self.storage.update_endpoint_always_on_state(
+                                        ep.id,
+                                        keep_warm_active=False,
+                                        pause_reason="self_heal_exhausted",
+                                        rewake_attempts=attempts,
+                                        clear_next_rewake_at=True,
+                                    )
+                                )
+                                self._emit_state_change(exhausted_ep)
+                            else:
+                                backoff_s = _SELF_HEAL_BACKOFF_SECONDS[attempts]
+                                done_ts = (
+                                    max(now_ms(), reference_now_ms)
+                                    if reference_now_ms is not None
+                                    else now_ms()
+                                )
+                                await self.storage.update_endpoint_always_on_state(
+                                    ep.id,
+                                    rewake_attempts=attempts,
+                                    next_rewake_at=done_ts + backoff_s * 1000,
+                                )
+            finally:
+                if self._self_heal_tasks.get(endpoint_id) is asyncio.current_task():
+                    self._self_heal_tasks.pop(endpoint_id, None)
+
+        task = asyncio.create_task(_run_self_heal())
+        self._self_heal_tasks[endpoint_id] = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._on_bg_wake_done)
+
+    async def wait_self_heal_tasks(self, *, timeout_seconds: float = 30.0) -> None:
+        """Await any in-flight self-heal recovery tasks (primarily for tests & diagnostics)."""
+        tasks = [t for t in list(self._self_heal_tasks.values()) if not t.done()]
+        if tasks:
+            await asyncio.wait(tasks, timeout=timeout_seconds)
 
     @asynccontextmanager
     async def _acquire_invoke_lease(
@@ -1607,6 +2242,24 @@ class EndpointManager:
                 f"Endpoint '{snap.id}' is draining active requests before sleep; retry shortly",
                 status_code=503,
                 retry_after=15,
+            )
+        if snap.id in self._unverified_startup_endpoints:
+            raise EndpointError(
+                "ENDPOINT_VERIFYING",
+                f"Endpoint '{snap.id}' is verifying its remote worker after restart; retry shortly",
+                status_code=503,
+                retry_after=5,
+            )
+        if (
+            snap.lifecycle_mode == "always_on"
+            and snap.pause_reason is not None
+            and snap.state != "warm"
+        ):
+            raise EndpointError(
+                "ENDPOINT_PAUSED",
+                f"Always-on endpoint '{snap.id}' is paused ({snap.pause_reason}); "
+                "resume it explicitly via POST /wake before invoking.",
+                status_code=503,
             )
         if not wait and (
             snap.state == "warming"
@@ -1649,9 +2302,11 @@ class EndpointManager:
                 )
 
             # Enforce max_session_seconds BEFORE admitting new requests (P1-11 / R-09)
+            # Active always_on endpoints intentionally bypass max_session_seconds eviction.
             now_invoke_ms = now_ms()
             if (
-                ep.state == "warm"
+                not _is_active_always_on(ep)
+                and ep.state == "warm"
                 and ep.warmed_at is not None
                 and ep.warmed_at + ep.max_session_seconds * 1000 <= now_invoke_ms
             ):
@@ -1675,11 +2330,35 @@ class EndpointManager:
                 ep = await self._sleep_unlocked(ep, now_ts=now_invoke_ms)
 
             provider = await self._provider_for_endpoint(ep)
+            loaded_tok = (
+                await self._load_worker_token(ep)
+                if ep.state == "warm" and provider.capabilities().name != "mock"
+                else None
+            )
             needs_token_recycle = (
                 ep.state == "warm"
                 and provider.capabilities().name != "mock"
-                and ep.id not in self._worker_tokens
+                and loaded_tok is None
             )
+            if ep.id in self._unverified_startup_endpoints:
+                raise EndpointError(
+                    "ENDPOINT_VERIFYING",
+                    f"Endpoint '{ep.id}' is verifying its remote worker after restart; "
+                    "retry shortly",
+                    status_code=503,
+                    retry_after=5,
+                )
+            if (
+                ep.lifecycle_mode == "always_on"
+                and ep.pause_reason is not None
+                and ep.state != "warm"
+            ):
+                raise EndpointError(
+                    "ENDPOINT_PAUSED",
+                    f"Always-on endpoint '{ep.id}' is paused ({ep.pause_reason}); "
+                    "resume it explicitly via POST /wake before invoking.",
+                    status_code=503,
+                )
             if ep.state != "warm" or not ep.provider_runtime_id or needs_token_recycle:
                 if not wait:
                     task = asyncio.create_task(self.wake(ep.id))
@@ -1692,6 +2371,16 @@ class EndpointManager:
                         retry_after=45,
                     )
                 ep = await self._wake_unlocked(ep)
+                if ep.lifecycle_mode == "always_on" and ep.pause_reason is None:
+                    resumed = await self.storage.update_endpoint_always_on_state(
+                        ep.id,
+                        keep_warm_active=True,
+                        clear_pause_reason=True,
+                        rewake_attempts=0,
+                        clear_next_rewake_at=True,
+                    )
+                    if resumed is not None:
+                        ep = resumed
 
             assert ep.provider_runtime_id is not None
             rate = _rate_for_accelerator(ep.accelerator)
@@ -1705,6 +2394,19 @@ class EndpointManager:
                 )
             )
             if meter_status in ("budget_exceeded", "monthly_budget_exceeded"):
+                p_reason: EndpointPauseReason = (
+                    "monthly_budget"
+                    if meter_status == "monthly_budget_exceeded"
+                    else "daily_budget"
+                )
+                if ep.lifecycle_mode == "always_on":
+                    await self.storage.update_endpoint_always_on_state(
+                        ep.id,
+                        keep_warm_active=False,
+                        pause_reason=p_reason,
+                        rewake_attempts=0,
+                        clear_next_rewake_at=True,
+                    )
                 if self._inflight.get(ep.id, 0) > 0:
                     draining_ep = await self.storage.update_endpoint_state(
                         ep.id, state="draining"
@@ -1716,7 +2418,7 @@ class EndpointManager:
                         expected_rt_id=ep.provider_runtime_id,
                     )
                 else:
-                    await self._sleep_unlocked(ep)
+                    await self._sleep_unlocked(ep, pause_reason=p_reason)
                 err_code = (
                     "MONTHLY_BUDGET_EXCEEDED"
                     if meter_status == "monthly_budget_exceeded"
@@ -1849,30 +2551,46 @@ class EndpointManager:
                         "total_tokens": len(last_user.split()) + len(reply.split()),
                     },
                 )
-            raw = await self._invoke_remote_json(
-                ep,
-                "/chat/completions",
+            norm_messages = [
                 {
-                    "messages": [m.model_dump() for m in req.messages],
-                    "max_tokens": req.max_tokens,
-                    "temperature": req.temperature,
-                },
-            )
+                    "role": "system" if m.role == "developer" else m.role,
+                    "content": m.content,
+                }
+                for m in req.messages
+            ]
+            chat_payload: dict[str, Any] = {
+                "messages": norm_messages,
+                "max_tokens": req.resolved_max_tokens(),
+                "temperature": req.resolved_temperature(),
+            }
+            if req.top_p is not None:
+                chat_payload["top_p"] = req.top_p
+            if req.stop is not None:
+                chat_payload["stop"] = req.stop
+            if req.frequency_penalty is not None:
+                chat_payload["frequency_penalty"] = req.frequency_penalty
+            if req.presence_penalty is not None:
+                chat_payload["presence_penalty"] = req.presence_penalty
+            if req.enable_thinking is not None:
+                chat_payload["enable_thinking"] = req.enable_thinking
+            raw = await self._invoke_remote_json(ep, "/chat/completions", chat_payload)
             return await self._validate_remote_response(ep, EndpointChatResponse, raw)
 
     async def reap_stale_endpoints(
         self, *, now: int | None = None, include_warming: bool = False
     ) -> int:
-        """Accrue idle warm CU, stop stale/over-budget endpoints, and retry failed cleanup."""
+        """Accrue idle warm CU, run always-on keep-alive/self-heal, stop stale/over-budget,
+        and retry failed cleanup."""
         scan_ts = now if now is not None else now_ms()
         stale = await self.storage.find_stale_endpoints(now=scan_ts)
         needing_cleanup = await self.storage.find_endpoints_needing_cleanup(
             include_warming=True
         )
         warm_eps = await self.storage.list_warm_endpoints()
+        always_on_eps = await self.storage.list_always_on_endpoints()
         seen: set[str] = set()
         reaped = 0
-        for cand in [*stale, *needing_cleanup, *warm_eps]:
+        for cand in [*stale, *needing_cleanup, *warm_eps, *always_on_eps]:
             if cand.id in seen:
                 continue
             seen.add(cand.id)
@@ -1885,69 +2603,208 @@ class EndpointManager:
                     if ep is None:
                         continue
                     # Never accrue CU or mutate cross-mode endpoints during reap (R-05 P1-B)
-                    if ep.provider_mode != self._current_provider_mode():
+                    if ep.state != "sleeping" and ep.provider_mode != self._current_provider_mode():
                         continue
                     # Re-read wall clock AFTER acquiring per-endpoint lock (P1-12)
                     ep_ts = now if now is not None else now_ms()
+                    active_always_on = _is_active_always_on(ep)
                     should_sleep = False
+                    sleep_pause_reason: EndpointPauseReason | None = None
+                    allow_reclaimed = False
+
                     if ep.state in ("warm", "draining"):
-                        rate = _rate_for_accelerator(ep.accelerator)
-                        exhausted, _used, _cap = await self.storage.atomic_accrue_idle_warm_cu(
-                            ep.id, rate_per_hr=rate, now_ts=ep_ts
-                        )
-                        max_sess_expired = (
-                            ep.warmed_at is not None
-                            and ep.warmed_at + ep.max_session_seconds * 1000 < ep_ts
-                        )
-                        idle_expired = (
-                            ep.last_invoked_at is not None
-                            and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ep_ts
-                        )
-                        kill_switch_hit = (
-                            self.settings.gpu_kill_switch
-                            and ep.accelerator.upper() != "CPU"
-                        )
-                        if self._inflight.get(cand.id, 0) > 0:
-                            # Stop admitting new requests once max_session/budget/kill-switch hits
+                        # On Control Plane startup (or deferred lock_busy retry), probe remote
+                        # /healthz BEFORE caching vault token, accruing CU, or serving traffic.
+                        startup_probed_ok = False
+                        needs_startup_verify = (
+                            include_warming or ep.id in self._unverified_startup_endpoints
+                        ) and ep.state == "warm"
+                        if needs_startup_verify:
+                            provider = await self._provider_for_endpoint(ep)
+                            caps = provider.capabilities()
+                            if caps.name != "mock":
+                                tok = await self._load_worker_token(ep, cache=False)
+                                if tok is None:
+                                    self._unverified_startup_endpoints.discard(ep.id)
+                                    should_sleep = True
+                                else:
+                                    probe = await self._probe_remote_healthz(provider, ep, tok)
+                                    if probe == "ok":
+                                        self._worker_tokens[ep.id] = tok
+                                        self._unverified_startup_endpoints.discard(ep.id)
+                                        await self.storage.update_endpoint_keepalive(
+                                            ep.id,
+                                            expected_epoch=ep.lease_epoch,
+                                            keepalive_at=ep_ts,
+                                        )
+                                        ep = ep.model_copy(update={"last_keepalive_at": ep_ts})
+                                        startup_probed_ok = True
+                                    elif probe == "lock_busy":
+                                        self._unverified_startup_endpoints.add(ep.id)
+                                        continue
+                                    else:
+                                        self._unverified_startup_endpoints.discard(ep.id)
+                                        should_sleep = True
+                                        allow_reclaimed = True
+
+                        if not should_sleep:
+                            rate = _rate_for_accelerator(ep.accelerator)
+                            exhausted, used_cu, cap_cu = (
+                                await self.storage.atomic_accrue_idle_warm_cu(
+                                    ep.id, rate_per_hr=rate, now_ts=ep_ts
+                                )
+                            )
+                            max_sess_expired = (
+                                not active_always_on
+                                and ep.warmed_at is not None
+                                and ep.warmed_at + ep.max_session_seconds * 1000 < ep_ts
+                            )
+                            idle_expired = (
+                                not active_always_on
+                                and ep.last_invoked_at is not None
+                                and ep.last_invoked_at + ep.idle_ttl_seconds * 1000 < ep_ts
+                            )
+                            kill_switch_hit = (
+                                self.settings.gpu_kill_switch
+                                and ep.accelerator.upper() != "CPU"
+                            )
+                            if kill_switch_hit:
+                                sleep_pause_reason = "kill_switch"
+                            elif exhausted:
+                                sleep_pause_reason = (
+                                    "daily_budget" if used_cu >= cap_cu else "monthly_budget"
+                                )
+
+                            if self._inflight.get(cand.id, 0) > 0:
+                                if (
+                                    exhausted or max_sess_expired or kill_switch_hit
+                                ) and ep.state == "warm":
+                                    if active_always_on and sleep_pause_reason is not None:
+                                        await self.storage.update_endpoint_always_on_state(
+                                            ep.id,
+                                            keep_warm_active=False,
+                                            pause_reason=sleep_pause_reason,
+                                            rewake_attempts=0,
+                                            clear_next_rewake_at=True,
+                                        )
+                                    draining_ep = await self.storage.update_endpoint_state(
+                                        ep.id, state="draining"
+                                    )
+                                    self._emit_state_change(draining_ep)
+                                    self._schedule_drain_sleep(
+                                        ep.id,
+                                        expected_epoch=ep.lease_epoch,
+                                        expected_rt_id=ep.provider_runtime_id,
+                                    )
+                                elif ep.state == "draining":
+                                    self._schedule_drain_sleep(
+                                        ep.id,
+                                        expected_epoch=ep.lease_epoch,
+                                        expected_rt_id=ep.provider_runtime_id,
+                                    )
+                                continue
+
+                            should_sleep = (
+                                ep.state == "draining"
+                                or exhausted
+                                or max_sess_expired
+                                or idle_expired
+                                or kill_switch_hit
+                            )
+
+                            # Periodic lightweight /healthz keep-alive probe for idle active
+                            # always-on endpoints (never writes last_health_at CU watermark).
                             if (
-                                exhausted or max_sess_expired or kill_switch_hit
-                            ) and ep.state == "warm":
-                                draining_ep = await self.storage.update_endpoint_state(
-                                    ep.id, state="draining"
+                                not should_sleep
+                                and not startup_probed_ok
+                                and active_always_on
+                                and ep.state == "warm"
+                            ):
+                                last_act = max(
+                                    ep.last_invoked_at or 0,
+                                    ep.last_keepalive_at or 0,
+                                    ep.warmed_at or 0,
                                 )
-                                self._emit_state_change(draining_ep)
-                                self._schedule_drain_sleep(
-                                    ep.id,
-                                    expected_epoch=ep.lease_epoch,
-                                    expected_rt_id=ep.provider_runtime_id,
-                                )
-                            elif ep.state == "draining":
-                                # Guarantee even manually-initiated draining always has a bounded
-                                # force-stop owner (R-09 P1-A, G-07).
-                                self._schedule_drain_sleep(
-                                    ep.id,
-                                    expected_epoch=ep.lease_epoch,
-                                    expected_rt_id=ep.provider_runtime_id,
-                                )
-                            continue
-                        should_sleep = (
-                            ep.state == "draining"
-                            or exhausted
-                            or max_sess_expired
-                            or idle_expired
-                            or kill_switch_hit
-                        )
+                                ka_ms = self.settings.endpoint_keepalive_interval_seconds * 1000
+                                if ep_ts - last_act >= ka_ms:
+                                    provider = await self._provider_for_endpoint(ep)
+                                    tok = await self._load_worker_token(ep)
+                                    probe = await self._probe_remote_healthz(provider, ep, tok)
+                                    if probe == "ok":
+                                        await self.storage.update_endpoint_keepalive(
+                                            ep.id,
+                                            expected_epoch=ep.lease_epoch,
+                                            keepalive_at=ep_ts,
+                                        )
+                                    elif probe == "failed":
+                                        rec_fn = self.storage.atomic_record_endpoint_worker_failure
+                                        updated_f, tripped = await rec_fn(
+                                            ep.id,
+                                            expected_epoch=ep.lease_epoch,
+                                            threshold=_MAX_HEALTH_FAILURES,
+                                            err_code="KEEPALIVE_FAILED",
+                                        )
+                                        if tripped and updated_f is not None:
+                                            ep = updated_f
+                                            should_sleep = True
+                                            allow_reclaimed = True
+
                     elif ep.state in ("warming", "stopping", "error") and (
                         ep.provider_runtime_id or ep.session_name
                     ):
-                        # Holding _lock_for(cand.id) guarantees no active wake is in progress,
-                        # so any 'warming' row seen here is orphaned and must be reaped.
                         if self._inflight.get(cand.id, 0) > 0:
                             continue
                         should_sleep = True
+                        allow_reclaimed = ep.state in ("stopping", "error")
+
                     if should_sleep:
-                        await self._sleep_unlocked(ep, now_ts=ep_ts)
+                        ep = await self._sleep_unlocked(
+                            ep,
+                            now_ts=ep_ts,
+                            pause_reason=sleep_pause_reason,
+                            allow_reclaimed_absence=allow_reclaimed,
+                        )
                         reaped += 1
+                        # If an active always-on endpoint was cleaned up after unexpected drop
+                        # (no manual/budget/kill-switch pause), arm bounded self-heal retry.
+                        if (
+                            ep.lifecycle_mode == "always_on"
+                            and ep.keep_warm_active
+                            and ep.pause_reason is None
+                        ):
+                            backoff_s = _SELF_HEAL_BACKOFF_SECONDS[
+                                min(ep.rewake_attempts, _MAX_SELF_HEAL_ATTEMPTS - 1)
+                            ]
+                            ep_armed = await self.storage.update_endpoint_always_on_state(
+                                ep.id,
+                                next_rewake_at=ep_ts + backoff_s * 1000,
+                            )
+                            if ep_armed is not None:
+                                ep = ep_armed
+                        continue
+
+                    # Self-heal re-wake scheduling (fenced to matching provider_mode, non-blocking)
+                    if (
+                        _is_active_always_on(ep)
+                        and ep.pause_reason is None
+                        and ep.provider_mode == self._current_provider_mode()
+                        and ep.state in ("sleeping", "error")
+                        and not ep.provider_runtime_id
+                        and not ep.session_name
+                    ):
+                        if self.settings.gpu_kill_switch and ep.accelerator.upper() != "CPU":
+                            paused = await self.storage.update_endpoint_always_on_state(
+                                ep.id,
+                                keep_warm_active=False,
+                                pause_reason="kill_switch",
+                                rewake_attempts=0,
+                                clear_next_rewake_at=True,
+                            )
+                            self._emit_state_change(paused)
+                            continue
+                        if ep.next_rewake_at is not None and ep_ts < ep.next_rewake_at:
+                            continue
+                        self._schedule_self_heal_wake(ep.id, reference_now_ms=now)
             except EndpointError as exc:
                 logger.warning("Reap/cleanup deferred for endpoint %s: %s", cand.id, exc.message)
         return reaped

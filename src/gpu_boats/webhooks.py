@@ -29,7 +29,7 @@ from gpu_boats.models import (
     WebhookRecord,
     WebhookTestResponse,
 )
-from gpu_boats.security import CredentialVault
+from gpu_boats.security import CredentialVault, LogSanitizer
 from gpu_boats.storage import Storage, now_ms
 
 WEBHOOK_VAULT_NAMESPACE = "webhook"
@@ -191,6 +191,9 @@ def build_endpoint_event_payload(
     ep: ModelEndpointRecord, event_type: str = "endpoint.state_changed"
 ) -> dict[str, Any]:
     """Strict whitelist payload for model endpoint lifecycle events."""
+    safe_error: str | None = None
+    if ep.last_error:
+        safe_error = LogSanitizer().sanitize_line(ep.last_error).strip()[:500] or None
     return {
         "event_id": f"evt_{uuid.uuid4().hex[:16]}",
         "event_type": event_type,
@@ -201,9 +204,13 @@ def build_endpoint_event_payload(
             "account_id": ep.account_id,
             "capability": ep.capability,
             "accelerator": ep.accelerator,
+            "lifecycle_mode": ep.lifecycle_mode,
+            "keep_warm_active": ep.keep_warm_active,
+            "pause_reason": ep.pause_reason,
             "state": ep.state,
             "daily_estimated_cu": ep.daily_estimated_cu,
             "max_daily_cu": ep.max_daily_cu,
+            "last_error": safe_error,
             "updated_at": ep.updated_at,
         },
     }

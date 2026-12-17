@@ -209,6 +209,10 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+class VaultLockTimeoutError(TimeoutError):
+    """Raised when acquiring the per-account CredentialVault flock times out."""
+
+
 class CredentialVault:
     """AES-256-GCM vault with per-account mutex, dual-dir isolation, and PID-safe tmpfs sweep."""
 
@@ -402,7 +406,7 @@ class CredentialVault:
                         break
                     except BlockingIOError:
                         if time.monotonic() >= lock_deadline:
-                            raise TimeoutError(
+                            raise VaultLockTimeoutError(
                                 f"Timed out after {lock_timeout_seconds:.1f}s waiting for "
                                 f"account vault lock '{account_id}'"
                             ) from None

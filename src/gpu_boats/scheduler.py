@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from gpu_boats.config import Settings
-from gpu_boats.endpoints import EndpointManager
+from gpu_boats.endpoints import ENDPOINT_TOKEN_VAULT_NAMESPACE, EndpointManager
 from gpu_boats.estimator import get_cu_rate_per_hour
 from gpu_boats.models import (
     AccountStatus,
@@ -151,6 +151,7 @@ class Scheduler:
                     if deleted_ids:
                         await self.storage.delete_staged_uploads_by_ids(deleted_ids)
                     await self._sweep_orphan_env_vault_refs()
+                    await self._sweep_orphan_endpoint_token_vault_refs()
                     await self._sweep_provider_staging_dirs()
                     self._last_auth_prune_monotonic = now_mono
             except asyncio.CancelledError:
@@ -913,6 +914,41 @@ class Scheduler:
                 with contextlib.suppress(Exception):
                     assert self.vault is not None
                     self.vault.delete_account_secret_json(ref_id, JOB_ENV_VAULT_NAMESPACE)
+                    removed += 1
+            return removed
+
+        return await asyncio.to_thread(_scan_and_delete)
+
+    async def _sweep_orphan_endpoint_token_vault_refs(self) -> int:
+        """Remove orphan endpoint_token vault files whose endpoint no longer exists or is asleep."""
+        if self.vault is None:
+            return 0
+        endpoints = await self.storage.list_endpoints()
+        active_ep_ids = {
+            e.id for e in endpoints if e.state != "sleeping" or e.provider_runtime_id is not None
+        }
+        vault_dir = self.vault.vault_dir
+        cutoff = time.time() - 300.0
+
+        def _scan_and_delete() -> int:
+            if not vault_dir.exists():
+                return 0
+            suffix = f".{ENDPOINT_TOKEN_VAULT_NAMESPACE}.enc"
+            removed = 0
+            for path in list(vault_dir.iterdir()):
+                if not path.name.endswith(suffix):
+                    continue
+                ep_id = path.name[: -len(suffix)]
+                if ep_id in active_ep_ids:
+                    continue
+                try:
+                    if path.stat().st_mtime > cutoff:
+                        continue
+                except OSError:
+                    continue
+                with contextlib.suppress(Exception):
+                    assert self.vault is not None
+                    self.vault.delete_account_secret_json(ep_id, ENDPOINT_TOKEN_VAULT_NAMESPACE)
                     removed += 1
             return removed
 

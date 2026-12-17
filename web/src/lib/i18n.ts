@@ -70,6 +70,20 @@ export function formatEndpointState(state: string, locale: Locale): string {
   return ENDPOINT_STATE_LABELS[state]?.[locale] ?? state;
 }
 
+const PAUSE_REASON_LABELS: Record<string, { zh: string; en: string }> = {
+  manual: { zh: '手动暂停', en: 'Manually Paused' },
+  daily_budget: { zh: '日 CU 熔断暂停', en: 'Daily Budget Paused' },
+  monthly_budget: { zh: '月 CU 熔断暂停', en: 'Monthly Budget Paused' },
+  kill_switch: { zh: 'GPU 熔断开关暂停', en: 'Kill-Switch Paused' },
+  self_heal_exhausted: { zh: '自愈 3 次失败已暂停', en: 'Self-Heal Exhausted' },
+  account_inactive: { zh: '账号异常已暂停', en: 'Account Inactive' },
+};
+
+export function formatEndpointPauseReason(reason: string | null | undefined, locale: Locale): string {
+  if (!reason) return '';
+  return PAUSE_REASON_LABELS[reason]?.[locale] ?? reason;
+}
+
 export function formatJobStatus(status: string, locale: Locale): string {
   return JOB_STATUS_LABELS[status]?.[locale] ?? status;
 }
@@ -107,7 +121,7 @@ export const copy = {
     titles: {
       quickstart: '快速开始',
       overview: '算力总览',
-      endpoints: '按需模型端点',
+      endpoints: '模型端点',
       jobs: '计算任务',
       runtimes: '运行实例',
       accounts: '算力平台',
@@ -117,7 +131,7 @@ export const copy = {
     subtitles: {
       quickstart: '选择模型或计算场景，完成显存与 CU 预检并安全启动 GPU 任务',
       overview: '实时监控多算力源余额、实例生命周期与近期任务流',
-      endpoints: 'Scale-to-Zero 按需推理端点（OpenAI / Cohere 兼容），空闲自动休眠归零消耗',
+      endpoints: 'Colab 按需休眠 / 常驻推理端点（OpenAI / Cohere 兼容），支持自定义 HF 模型与 T4 实时预检',
       jobs: '查看全部任务执行状态、脱敏日志、Checkpoint 与产物校验',
       runtimes: '追踪远端计算实例与释放审计，防止孤儿实例持续计费',
       accounts: '统一管理已接入的算力平台账号、实时余额与本地加密授权凭据',

@@ -137,6 +137,150 @@ class _BodySizeLimitMiddleware:
 logger = logging.getLogger(__name__)
 
 
+_ENDPOINT_CORS_RE_SUFFIXES: tuple[str, ...] = (
+    "/chat/completions",
+    "/embeddings",
+    "/rerank",
+    "/models",
+)
+
+
+def _is_endpoint_invoke_cors_path(path: str) -> bool:
+    if not path.startswith("/api/v1/endpoints/"):
+        return False
+    return any(path.endswith(suffix) for suffix in _ENDPOINT_CORS_RE_SUFFIXES)
+
+
+class _EndpointCorsMiddleware:
+    """Bearer-only route-scoped CORS strictly for OpenAI/Cohere endpoint invoke & /models routes.
+
+    Never sets Access-Control-Allow-Credentials, strips Cookie headers on cross-origin requests,
+    and requires Authorization: Bearer for cross-origin invocations so session-cookie / CSRF
+    boundaries remain strictly isolated.
+    """
+
+    def __init__(self, app: Any, *, allowed_origins: str = "") -> None:
+        self.app = app
+        self._allowed: set[str] = {
+            o.strip().rstrip("/") for o in allowed_origins.split(",") if o.strip()
+        }
+
+    def _resolve_origin(self, request_origin: str | None) -> str | None:
+        if not request_origin:
+            return None
+        if not self._allowed:
+            return "*"
+        cleaned = request_origin.strip().rstrip("/")
+        return cleaned if cleaned in self._allowed else None
+
+    @staticmethod
+    def _is_same_origin(scope: dict[str, Any], request_origin: str, host_header: str) -> bool:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(request_origin.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        o_scheme = parsed.scheme.lower()
+        o_host = parsed.hostname.lower()
+        o_port = parsed.port or (443 if o_scheme == "https" else 80)
+
+        req_scheme = str(scope.get("scheme") or "http").lower()
+        h_parsed = urlsplit(f"{req_scheme}://{host_header.strip()}")
+        if not h_parsed.hostname:
+            return False
+        h_host = h_parsed.hostname.lower()
+        h_port = h_parsed.port or (443 if req_scheme == "https" else 80)
+        return o_scheme == req_scheme and o_host == h_host and o_port == h_port
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        if not _is_endpoint_invoke_cors_path(path):
+            await self.app(scope, receive, send)
+            return
+
+        req_origin: str | None = None
+        req_host = ""
+        auth_header = ""
+        raw_headers = list(scope.get("headers") or [])
+        for hk, hv in raw_headers:
+            kl = hk.lower()
+            if kl == b"origin":
+                req_origin = hv.decode("latin-1", errors="ignore")
+            elif kl == b"host":
+                req_host = hv.decode("latin-1", errors="ignore")
+            elif kl == b"authorization":
+                auth_header = hv.decode("latin-1", errors="ignore").strip()
+        allow_origin = self._resolve_origin(req_origin)
+
+        if str(scope.get("method") or "").upper() == "OPTIONS":
+            hdrs: list[tuple[bytes, bytes]] = [
+                (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
+                (
+                    b"access-control-allow-headers",
+                    b"Authorization, Content-Type, X-Requested-With",
+                ),
+                (b"access-control-max-age", b"600"),
+            ]
+            if allow_origin is not None:
+                hdrs.append((b"access-control-allow-origin", allow_origin.encode("latin-1")))
+                if allow_origin != "*":
+                    hdrs.append((b"vary", b"Origin"))
+            await send({"type": "http.response.start", "status": 204, "headers": hdrs})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        if req_origin is None:
+            await self.app(scope, receive, send)
+            return
+
+        # Same-origin browser requests keep normal session-cookie + CSRF handling untouched.
+        if req_host and self._is_same_origin(scope, req_origin, req_host):
+            await self.app(scope, receive, send)
+            return
+
+        # Cross-origin requests MUST authenticate strictly via Bearer token (never session cookie).
+        has_bearer = auth_header.lower().startswith("bearer ") and len(auth_header[7:].strip()) > 0
+        if not has_bearer:
+            body = (
+                b'{"error_code":"BEARER_REQUIRED_FOR_CORS",'
+                b'"message":"Cross-origin endpoint requests require '
+                b'Authorization: Bearer authentication"}'
+            )
+            err_hdrs: list[tuple[bytes, bytes]] = [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ]
+            if allow_origin is not None:
+                err_hdrs.append((b"access-control-allow-origin", allow_origin.encode("latin-1")))
+                if allow_origin != "*":
+                    err_hdrs.append((b"vary", b"Origin"))
+            await send({"type": "http.response.start", "status": 401, "headers": err_hdrs})
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        # Strip Cookie so mixed-credential cross-origin requests can never fall back to cookie
+        sanitized_headers = [(hk, hv) for hk, hv in raw_headers if hk.lower() != b"cookie"]
+        sanitized_scope = {**scope, "headers": sanitized_headers}
+
+        if allow_origin is None:
+            await self.app(sanitized_scope, receive, send)
+            return
+
+        async def _send_with_cors(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or [])
+                headers.append((b"access-control-allow-origin", allow_origin.encode("latin-1")))
+                if allow_origin != "*":
+                    headers.append((b"vary", b"Origin"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(sanitized_scope, receive, _send_with_cors)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -269,6 +413,7 @@ def create_app(
                 cfg,
                 storage,
                 registry,
+                vault=vault,
                 on_state_change=lambda ep: webhooks.dispatch_endpoint_event(
                     ep, "endpoint.state_changed"
                 ),
@@ -320,6 +465,10 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="GPU.Boats Control Plane", version=_app_version(), lifespan=lifespan
+    )
+    fastapi_app.add_middleware(
+        _EndpointCorsMiddleware,
+        allowed_origins=cfg.allowed_origins,
     )
     fastapi_app.add_middleware(
         _BodySizeLimitMiddleware,

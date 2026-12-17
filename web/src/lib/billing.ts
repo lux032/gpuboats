@@ -14,6 +14,41 @@ const DEFAULT_PROVIDER_UNIT: Record<string, BillingUnit> = {
   ssh: 'SELF_HOSTED',
 };
 
+export const GPU_CU_RATES: Record<string, number> = {
+  CPU: 0.1,
+  T4: 1.96,
+  L4: 4.82,
+  G4: 10.5,
+  A100: 11.77,
+  H100: 22.0,
+};
+
+export function getEstimatedDailyCu(gpu: string): number | null {
+  const rate = GPU_CU_RATES[gpu.toUpperCase()];
+  if (rate === undefined) return null;
+  return Number((rate * 24).toFixed(1));
+}
+
+export function formatEstDailyCu(gpu: string, locale: Locale): string {
+  const daily = getEstimatedDailyCu(gpu);
+  if (daily === null) {
+    return locale === 'zh' ? '按平台实时费率计费' : 'Rate varies by platform';
+  }
+  return locale === 'zh' ? `约 ${daily.toFixed(1)} CU / 24h` : `~${daily.toFixed(1)} CU / 24h`;
+}
+
+export function formatHoursForCu(cu: number, gpu: string, locale: Locale): string {
+  const rate = GPU_CU_RATES[gpu.toUpperCase()];
+  if (rate === undefined || rate <= 0) {
+    return locale === 'zh' ? '在线时长按平台实际费率核算' : 'Runtime varies by platform rate';
+  }
+  const hrs = cu / rate;
+  if (hrs >= 24) {
+    return locale === 'zh' ? '可覆盖全天 24 小时' : 'Covers full 24h/day';
+  }
+  return locale === 'zh' ? `约可连续在线 ${hrs.toFixed(1)} 小时` : `~${hrs.toFixed(1)}h continuous`;
+}
+
 export function resolveBillingUnit(
   account: Pick<AccountRecord, 'provider' | 'billing_unit'>,
   providers: ProviderInfo[]

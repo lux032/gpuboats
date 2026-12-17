@@ -12,7 +12,7 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
@@ -41,6 +41,9 @@ from gpu_boats.models import (
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointModelsResponse,
+    EndpointPreflightRequest,
+    EndpointPreflightResponse,
     EndpointRerankRequest,
     EndpointRerankResponse,
     ErrorResponse,
@@ -54,6 +57,7 @@ from gpu_boats.models import (
     RuntimeRecord,
     SubmitJobRequest,
     TemplateInfo,
+    UpdateEndpointRequest,
     UpdateUserRequest,
     UsageSnapshot,
     UserRecord,
@@ -1395,6 +1399,15 @@ async def list_webhook_deliveries(
 # --- On-Demand Scale-to-Zero Model Endpoints ---
 
 
+@router.post("/api/v1/endpoints/preflight", response_model=EndpointPreflightResponse)
+async def preflight_endpoint(
+    req: EndpointPreflightRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_any_scope("endpoints:manage", "jobs:read")],
+) -> EndpointPreflightResponse:
+    return await services.preflight_endpoint(req)
+
+
 @router.get("/api/v1/endpoints", response_model=list[ModelEndpointRecord])
 async def list_endpoints(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
@@ -1410,6 +1423,16 @@ async def create_endpoint(
     _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
 ) -> ModelEndpointRecord:
     return await services.create_endpoint(req)
+
+
+@router.patch("/api/v1/endpoints/{endpoint_id}", response_model=ModelEndpointRecord)
+async def update_endpoint(
+    endpoint_id: str,
+    req: UpdateEndpointRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> ModelEndpointRecord:
+    return await services.update_endpoint(endpoint_id, req)
 
 
 @router.delete("/api/v1/endpoints/{endpoint_id}", status_code=204)
@@ -1478,6 +1501,18 @@ async def endpoint_rerank(
     return await services.invoke_endpoint_rerank(endpoint_id, req)
 
 
+@router.get(
+    "/api/v1/endpoints/{endpoint_id}/models",
+    response_model=EndpointModelsResponse,
+)
+async def endpoint_models(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
+) -> EndpointModelsResponse:
+    return await services.get_endpoint_models(endpoint_id)
+
+
 @router.post(
     "/api/v1/endpoints/{endpoint_id}/chat/completions",
     response_model=EndpointChatResponse,
@@ -1487,5 +1522,49 @@ async def endpoint_chat_completions(
     req: EndpointChatRequest,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
-) -> EndpointChatResponse:
-    return await services.invoke_endpoint_chat(endpoint_id, req)
+) -> EndpointChatResponse | StreamingResponse:
+    res = await services.invoke_endpoint_chat(endpoint_id, req)
+    if not req.stream:
+        return res
+
+    choice0 = res.choices[0] if res.choices else None
+    content = choice0.message.content if choice0 is not None else ""
+    finish_reason = choice0.finish_reason if choice0 is not None else "stop"
+
+    async def _sse_chunks() -> AsyncGenerator[str]:
+        chunk1 = {
+            "id": res.id,
+            "object": "chat.completion.chunk",
+            "created": res.created,
+            "model": res.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": content},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n"
+        chunk2 = {
+            "id": res.id,
+            "object": "chat.completion.chunk",
+            "created": res.created,
+            "model": res.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": res.usage,
+        }
+        yield f"data: {json.dumps(chunk2, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        _sse_chunks(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
