@@ -91,7 +91,7 @@ export interface EndpointPrefill {
   id: string;
   name: string;
   capability: 'embedding' | 'rerank' | 'llm';
-  engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
+  engine?: 'auto' | 'vllm' | 'llamacpp' | 'strata' | 'magnitude';
   model_name: string;
   quantization: string;
   accelerator: string;

@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -157,13 +158,21 @@ class ColabProvider:
         cmd_timeout: float = 120.0,
         cancel_event: asyncio.Event | None = None,
         extra_secrets: list[str] | None = None,
+        concurrent_env: bool = False,
+        on_stdout_line: Callable[[str], Awaitable[None]] | None = None,
+        log_stdout_to_disk: bool = True,
     ) -> ExecResult:
         exe = shutil.which(self.colab_bin) or self.colab_bin
         self.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.log_dir, 0o700)
         sanitizer = LogSanitizer(extra_secrets or None)
 
-        async with self.vault.isolated_env(account_id) as (_run_dir, env):
+        env_ctx = (
+            self.vault.isolated_readonly_env(account_id)
+            if concurrent_env
+            else self.vault.isolated_env(account_id)
+        )
+        async with env_ctx as (_run_dir, env):
             return await run_sanitized_subprocess(
                 [exe, "--auth", "oauth2", *args],
                 sanitizer=sanitizer,
@@ -172,6 +181,8 @@ class ColabProvider:
                 timeout_seconds=max(1, int(cmd_timeout)),
                 cancel_event=cancel_event,
                 env=env,
+                on_stdout_line=on_stdout_line,
+                log_stdout_to_disk=log_stdout_to_disk,
             )
 
     async def whoami(self, account_id: str) -> WhoamiInfo:
@@ -258,6 +269,7 @@ class ColabProvider:
             ["upload", "--session", session_name, str(local_path), safe_remote],
             job_id=job_id,
             cmd_timeout=120.0,
+            concurrent_env=True,
         )
 
     async def execute_script(
@@ -271,6 +283,57 @@ class ColabProvider:
         timeout_seconds: int = 300,
         cancel_event: asyncio.Event | None = None,
     ) -> ExecResult:
+        return await self._execute_script_impl(
+            account_id,
+            session_name,
+            local_script,
+            job_id=job_id,
+            env_vars=env_vars,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+            concurrent_env=True,
+        )
+
+    async def execute_script_stream(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        on_stdout_line: Callable[[str], Awaitable[None]],
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult:
+        """Stream stdout line-by-line without logging inference payloads to disk."""
+        return await self._execute_script_impl(
+            account_id,
+            session_name,
+            local_script,
+            job_id=job_id,
+            env_vars=env_vars,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+            concurrent_env=True,
+            on_stdout_line=on_stdout_line,
+            log_stdout_to_disk=False,
+        )
+
+    async def _execute_script_impl(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+        concurrent_env: bool = True,
+        on_stdout_line: Callable[[str], Awaitable[None]] | None = None,
+        log_stdout_to_disk: bool = True,
+    ) -> ExecResult:
         clean_env: dict[str, str] = {}
         secret_vals: list[str] = []
         for k, v in (env_vars or {}).items():
@@ -282,8 +345,6 @@ class ColabProvider:
             if len(v) >= 6:
                 secret_vals.append(v)
 
-        # Avoid passing secret values via `--env K=V` in argv (/proc/<pid>/cmdline exposure,
-        # Pi P1-5): inject env_vars inside an ephemeral 0600 tmpfs wrapper script wiped on exit.
         tmp_wrapper: Path | None = None
         exec_file = local_script
         try:
@@ -309,6 +370,9 @@ class ColabProvider:
                 cmd_timeout=float(timeout_seconds + 30),
                 cancel_event=cancel_event,
                 extra_secrets=secret_vals,
+                concurrent_env=concurrent_env,
+                on_stdout_line=on_stdout_line,
+                log_stdout_to_disk=log_stdout_to_disk,
             )
         finally:
             if tmp_wrapper is not None:
@@ -389,6 +453,7 @@ class ColabProvider:
             ["download", "--session", session_name, safe_remote, str(local_path)],
             job_id=job_id,
             cmd_timeout=120.0,
+            concurrent_env=True,
         )
         oversized = await asyncio.to_thread(enforce_local_file_max_bytes, local_path, max_bytes)
         if oversized is not None:

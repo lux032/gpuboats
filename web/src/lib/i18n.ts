@@ -84,6 +84,42 @@ export function formatEndpointPauseReason(reason: string | null | undefined, loc
   return PAUSE_REASON_LABELS[reason]?.[locale] ?? reason;
 }
 
+const VERIFICATION_STATUS_LABELS: Record<string, { zh: string; en: string }> = {
+  verified: { zh: '已实测', en: 'Verified' },
+  theoretical: { zh: '理论兼容', en: 'Theoretical' },
+  risky: { zh: '试部署风险', en: 'Risky Trial' },
+  incompatible: { zh: '不兼容', en: 'Incompatible' },
+};
+
+export function formatVerificationStatus(status: string | null | undefined, locale: Locale): string {
+  if (!status) return '';
+  return VERIFICATION_STATUS_LABELS[status]?.[locale] ?? status;
+}
+
+const T4_TIER_LABELS: Record<string, { zh: string; en: string }> = {
+  speed: { zh: '极速优先', en: 'Speed' },
+  balanced: { zh: '均衡优先', en: 'Balanced' },
+  quality: { zh: '质量优先', en: 'Quality' },
+  extreme: { zh: '极限部署', en: 'Extreme' },
+};
+
+export function formatT4StrategyTier(tier: string, locale: Locale): string {
+  return T4_TIER_LABELS[tier]?.[locale] ?? tier;
+}
+
+const ENGINE_LABELS: Record<string, { zh: string; en: string }> = {
+  auto: { zh: '自动路由 (auto)', en: 'Auto Route (auto)' },
+  llamacpp: { zh: 'llama.cpp (GGUF CUDA)', en: 'llama.cpp (GGUF CUDA)' },
+  vllm: { zh: 'vLLM (SafeTensors/AWQ/GPTQ)', en: 'vLLM (SafeTensors/AWQ/GPTQ)' },
+  'sentence-transformers': { zh: 'SentenceTransformers', en: 'SentenceTransformers' },
+  tgi: { zh: 'TGI', en: 'TGI' },
+};
+
+export function formatEngineLabel(engine: string | null | undefined, locale: Locale): string {
+  if (!engine) return '';
+  return ENGINE_LABELS[engine]?.[locale] ?? engine;
+}
+
 export function formatJobStatus(status: string, locale: Locale): string {
   return JOB_STATUS_LABELS[status]?.[locale] ?? status;
 }

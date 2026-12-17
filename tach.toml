@@ -39,8 +39,12 @@ path = "gpu_boats.object_store"
 depends_on = ["gpu_boats.config", "gpu_boats.security"]
 
 [[modules]]
-path = "gpu_boats.estimator"
+path = "gpu_boats.gguf_probe"
 depends_on = ["gpu_boats.models"]
+
+[[modules]]
+path = "gpu_boats.estimator"
+depends_on = ["gpu_boats.gguf_probe", "gpu_boats.models"]
 
 [[modules]]
 path = "gpu_boats.templates"

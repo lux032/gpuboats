@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -83,15 +84,55 @@ class EndpointError(Exception):
         self.retry_after = retry_after
 
 
+_LLAMA_CPP_PINNED_TAG = "b13409"
+
+
 def _resolve_endpoint_engine(ep: ModelEndpointRecord) -> str:
     if ep.engine != "auto":
         return ep.engine
+    if ep.model_file and ep.model_file.lower().endswith(".gguf"):
+        return "llamacpp"
     low = ep.model_name.lower()
     if "strata" in low or "qwen4-35b-a3b" in low:
         return "strata"
     if "magnitude" in low:
         return "magnitude"
     return "vllm"
+
+
+class ChatStreamHandle:
+    """Independently closable handle owning an eagerly acquired stream lease & slot."""
+
+    def __init__(
+        self,
+        stream_factory: Callable[[], AsyncGenerator[str]],
+        release_fn: Callable[[], Awaitable[None]],
+    ) -> None:
+        self._stream_factory = stream_factory
+        self._release_fn = release_fn
+        self._gen: AsyncGenerator[str] | None = None
+        self._released = False
+
+    def __aiter__(self) -> AsyncGenerator[str]:
+        async def _iter() -> AsyncGenerator[str]:
+            self._gen = self._stream_factory()
+            try:
+                async for item in self._gen:
+                    yield item
+            finally:
+                await self.aclose()
+
+        return _iter()
+
+    async def aclose(self) -> None:
+        gen = self._gen
+        self._gen = None
+        if gen is not None:
+            with contextlib.suppress(Exception):
+                await gen.aclose()
+        if not self._released:
+            self._released = True
+            await self._release_fn()
 
 
 def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
@@ -101,16 +142,20 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "engine": _resolve_endpoint_engine(ep),
         "model_name": ep.model_name,
         "model_revision": ep.model_revision,
+        "model_file": ep.model_file,
         "quantization": ep.quantization,
         "port": ep.worker_port,
         "max_model_len": ep.max_model_len,
         "accelerator": ep.accelerator,
+        "engine_config": ep.engine_config or {},
+        "llama_cpp_tag": _LLAMA_CPP_PINNED_TAG,
     }
     cfg_json_literal = repr(json.dumps(worker_cfg, ensure_ascii=True))
     lines = [
         '"""GPU.Boats ephemeral loopback-only model worker (never binds 0.0.0.0)."""',
-        "import atexit, inspect, json, os, shutil, signal, subprocess, sys, tempfile, "
-        "threading, time, urllib.error, urllib.request",
+        "import atexit, collections, hashlib, http.client, inspect, json, os, re, shutil, "
+        "signal, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, "
+        "urllib.parse, urllib.request",
         "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
         "from pathlib import Path",
         "",
@@ -126,14 +171,299 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "ENGINE = _WORKER_CFG['engine']",
         "MODEL_NAME = _WORKER_CFG['model_name']",
         "MODEL_REV = _WORKER_CFG['model_revision']",
+        "MODEL_FILE = _WORKER_CFG.get('model_file')",
         "QUANT = _WORKER_CFG['quantization']",
         "PORT = int(_WORKER_CFG['port'])",
         "MAX_MODEL_LEN = _WORKER_CFG.get('max_model_len')",
         "ACCELERATOR = str(_WORKER_CFG.get('accelerator') or 'T4').upper()",
+        "ENGINE_CFG = _WORKER_CFG.get('engine_config') or {}",
+        "LLAMA_CPP_TAG = str(_WORKER_CFG.get('llama_cpp_tag') or 'b13409')",
         "_model = None",
         "_model_lock = threading.Lock()",
         "_engine_proc = None",
         "_engine_base_url = None",
+        "_engine_diag_ring = collections.deque(maxlen=200)",
+        "_engine_diag_lock = threading.Lock()",
+        "_active_upstream_conns = {}",
+        "_active_conns_lock = threading.Lock()",
+        "",
+        "def _sanitize_diag_line(text):",
+        "    s = re.sub(r'(?i)(bearer|token|authorization|apikey|api_key)[=:\\s]+\\S+',",
+        "               '\\1=[REDACTED]', text)",
+        "    s = re.sub(r'https?://[^\\s]+', '[URL_REDACTED]', s)",
+        "    return s[:400]",
+        "",
+        "def _drain_engine_pipe(stream):",
+        "    try:",
+        "        for raw in stream:",
+        "            line = raw.decode('utf-8', errors='replace').rstrip()",
+        "            if line:",
+        "                with _engine_diag_lock:",
+        "                    _engine_diag_ring.append(_sanitize_diag_line(line))",
+        "    except Exception:",
+        "        pass",
+        "",
+        "def _detect_cuda_gpu():",
+        "    info = {'name': '', 'sm': 75, 'cuda_major': 12, 'cuda_minor': 8, 'vram_mb': 0}",
+        "    try:",
+        "        out = subprocess.check_output(",
+        "            ['nvidia-smi', '--query-gpu=name,compute_cap,memory.total',",
+        "             '--format=csv,noheader,nounits'],",
+        "            text=True, timeout=10,",
+        "        ).strip().splitlines()[0]",
+        "        parts = [p.strip() for p in out.split(',')]",
+        "        if len(parts) >= 3:",
+        "            info['name'] = parts[0]",
+        "            cap_parts = parts[1].split('.')",
+        "            if len(cap_parts) == 2:",
+        "                info['sm'] = int(cap_parts[0]) * 10 + int(cap_parts[1])",
+        "            info['vram_mb'] = int(float(parts[2]))",
+        "    except Exception:",
+        "        try:",
+        "            import torch",
+        "            if torch.cuda.is_available():",
+        "                maj, mn = torch.cuda.get_device_capability(0)",
+        "                info['sm'] = maj * 10 + mn",
+        "                info['name'] = torch.cuda.get_device_name(0)",
+        "        except Exception:",
+        "            pass",
+        "    try:",
+        "        smi_txt = subprocess.check_output(['nvidia-smi'], text=True, timeout=10)",
+        "        m = re.search(r'CUDA Version:\\s*(\\d+)\\.(\\d+)', smi_txt)",
+        "        if m:",
+        "            info['cuda_major'] = int(m.group(1))",
+        "            info['cuda_minor'] = int(m.group(2))",
+        "    except Exception:",
+        "        pass",
+        "    return info",
+        "",
+        "def _safe_extract_tar(tar_path, dest_dir):",
+        "    dest_resolved = Path(dest_dir).resolve()",
+        "    with tarfile.open(tar_path, 'r:*') as tf:",
+        "        for member in tf.getmembers():",
+        "            if member.isdev() or member.islnk():",
+        "                continue",
+        "            if member.issym():",
+        "                lt = member.linkname",
+        "                if lt.startswith('/') or '..' in Path(lt).parts:",
+        "                    continue",
+        "            target = (dest_resolved / member.name).resolve()",
+        "            if not str(target).startswith(str(dest_resolved)):",
+        "                continue",
+        "            tf.extract(member, dest_resolved)",
+        "",
+        "def _find_llama_server_bin(root_dir):",
+        "    for cand in Path(root_dir).rglob('llama-server'):",
+        "        if cand.is_file():",
+        "            os.chmod(cand, 0o755)",
+        "            return cand",
+        "    return None",
+        "",
+        "def _llama_env(lib_dirs):",
+        "    env = dict(os.environ)",
+        "    cur_ld = env.get('LD_LIBRARY_PATH', '')",
+        "    extra = [str(d) for d in lib_dirs if Path(d).exists()]",
+        "    for std in ('/usr/local/cuda/lib64', '/usr/lib/x86_64-linux-gnu'):",
+        "        if Path(std).exists() and std not in extra:",
+        "            extra.append(std)",
+        "    env['LD_LIBRARY_PATH'] = ':'.join(extra + ([cur_ld] if cur_ld else []))",
+        "    return env",
+        "",
+        "def _probe_llama_cuda(bin_path, lib_dirs):",
+        "    env = _llama_env(lib_dirs)",
+        "    try:",
+        "        p = subprocess.run(",
+        "            [str(bin_path), '--list-devices'],",
+        "            capture_output=True, text=True, timeout=20, env=env,",
+        "        )",
+        "        combined = (p.stdout or '') + '\\n' + (p.stderr or '')",
+        "        low = combined.lower()",
+        "        if p.returncode != 0 or '(none)' in low:",
+        "            return False, combined",
+        "        if 'no cuda devices' in low or 'initialization failed' in low:",
+        "            return False, combined",
+        "        if re.search(r'(?m)^\\s*CUDA\\d+\\s*:', combined):",
+        "            return True, combined",
+        "        return False, combined",
+        "    except Exception as exc:",
+        "        return False, str(exc)",
+        "",
+        "def _download_url_to(url, dest_path):",
+        "    req = urllib.request.Request(url, headers={'User-Agent': 'gpu-boats/llamacpp'})",
+        "    with urllib.request.urlopen(req, timeout=180) as resp:",
+        "        with open(dest_path, 'wb') as out_f:",
+        "            while True:",
+        "                chunk = resp.read(1024 * 1024)",
+        "                if not chunk:",
+        "                    break",
+        "                out_f.write(chunk)",
+        "",
+        "def _collect_so_dirs(root_dir):",
+        "    dirs = {Path(root_dir)}",
+        "    for p in Path(root_dir).rglob('*.so*'):",
+        "        if p.is_file() or p.is_symlink():",
+        "            dirs.add(p.parent)",
+        "    return sorted(dirs, key=lambda x: str(x))",
+        "",
+        "def _query_gpu_vram_mb():",
+        "    try:",
+        "        out = subprocess.check_output(",
+        "            ['nvidia-smi', '--query-gpu=name,memory.used,memory.total',",
+        "             '--format=csv,noheader,nounits'],",
+        "            text=True, timeout=10,",
+        "        ).strip().splitlines()[0]",
+        "        parts = [p.strip() for p in out.split(',')]",
+        "        return {'gpu': parts[0], 'used_mb': int(float(parts[1])),",
+        "                'total_mb': int(float(parts[2]))}",
+        "    except Exception:",
+        "        return None",
+        "",
+        "_startup_timings = {}",
+        "",
+        "def _ensure_llama_server(gpu_info):",
+        "    cache_root = BASE_DIR / '.cache' / 'gpuboats' / 'llama-cpp' / LLAMA_CPP_TAG",
+        "    cache_root.mkdir(parents=True, exist_ok=True)",
+        "    existing = _find_llama_server_bin(cache_root)",
+        "    if existing is not None:",
+        "        lib_dirs = _collect_so_dirs(cache_root)",
+        "        ok, _ = _probe_llama_cuda(existing, lib_dirs)",
+        "        if ok:",
+        "            return str(existing), lib_dirs",
+        "    cver = (gpu_info['cuda_major'], gpu_info['cuda_minor'])",
+        "    cuda_flavor = '13.5' if cver >= (13, 5) else '12.8'",
+        "    base_dl = f'https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}'",
+        "    bin_tar = cache_root / f'llama-{LLAMA_CPP_TAG}-cuda-{cuda_flavor}.tar.gz'",
+        "    bin_url = f'{base_dl}/llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-{cuda_flavor}-x64.tar.gz'",
+        "    try:",
+        "        print(f'LLAMACPP_DOWNLOAD_PREBUILT:{LLAMA_CPP_TAG}:cuda-{cuda_flavor}',",
+        "              flush=True)",
+        "        _download_url_to(bin_url, bin_tar)",
+        "        _safe_extract_tar(bin_tar, cache_root)",
+        "        bin_tar.unlink(missing_ok=True)",
+        "        srv_bin = _find_llama_server_bin(cache_root)",
+        "        if srv_bin is not None:",
+        "            lib_dirs = _collect_so_dirs(cache_root)",
+        "            ok, out_txt = _probe_llama_cuda(srv_bin, lib_dirs)",
+        "            if ok:",
+        "                return str(srv_bin), lib_dirs",
+        "            rt_tar = cache_root / f'cudart-{LLAMA_CPP_TAG}.tar.gz'",
+        "            rt_url = (f'{base_dl}/cudart-llama-{LLAMA_CPP_TAG}-'",
+        "                      f'bin-ubuntu-cuda-{cuda_flavor}-x64.tar.gz')",
+        "            print(f'LLAMACPP_DOWNLOAD_CUDART:{cuda_flavor}', flush=True)",
+        "            _download_url_to(rt_url, rt_tar)",
+        "            _safe_extract_tar(rt_tar, srv_bin.parent)",
+        "            rt_tar.unlink(missing_ok=True)",
+        "            lib_dirs = _collect_so_dirs(cache_root)",
+        "            ok2, out_txt2 = _probe_llama_cuda(srv_bin, lib_dirs)",
+        "            if ok2:",
+        "                return str(srv_bin), lib_dirs",
+        "            print(f'LLAMACPP_PREBUILT_PROBE_FAILED:{out_txt2[:300]}',",
+        "                  file=sys.stderr, flush=True)",
+        "    except Exception as pre_exc:",
+        "        print(f'LLAMACPP_PREBUILT_FALLBACK:{pre_exc}', file=sys.stderr, flush=True)",
+        "    src_dir = cache_root / 'src'",
+        "    if not src_dir.exists():",
+        "        print(f'LLAMACPP_CLONE_SOURCE:{LLAMA_CPP_TAG}', flush=True)",
+        "        subprocess.check_call([",
+        "            'git', 'clone', '--depth', '1', '--branch', LLAMA_CPP_TAG,",
+        "            'https://github.com/ggml-org/llama.cpp.git', str(src_dir),",
+        "        ])",
+        "    build_dir = src_dir / 'build'",
+        "    sm_arch = str(gpu_info.get('sm') or 75)",
+        "    print(f'LLAMACPP_BUILD_CUDA:SM{sm_arch}', flush=True)",
+        "    subprocess.check_call([",
+        "        'cmake', '-S', str(src_dir), '-B', str(build_dir),",
+        "        '-DGGML_CUDA=ON', f'-DCMAKE_CUDA_ARCHITECTURES={sm_arch}',",
+        "        '-DLLAMA_CURL=OFF', '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF',",
+        "    ])",
+        "    jobs = str(max(2, os.cpu_count() or 2))",
+        "    subprocess.check_call([",
+        "        'cmake', '--build', str(build_dir), '--target', 'llama-server', '-j', jobs,",
+        "    ])",
+        "    built = _find_llama_server_bin(build_dir)",
+        "    if built is None:",
+        "        raise RuntimeError('llama-server binary missing after CUDA source build')",
+        "    lib_dirs = list({built.parent, build_dir / 'bin'})",
+        "    ok3, diag3 = _probe_llama_cuda(built, lib_dirs)",
+        "    if not ok3:",
+        "        raise RuntimeError(f'Built llama-server failed CUDA check: {diag3[:400]}')",
+        "    return str(built), lib_dirs",
+        "",
+        "def _verify_gguf_file(local_path, expected_sha256=None):",
+        "    p = Path(local_path)",
+        "    if not p.is_file() or p.stat().st_size < 24:",
+        "        raise RuntimeError(f'Downloaded GGUF missing or truncated: {p.name}')",
+        "    with p.open('rb') as fp:",
+        "        if fp.read(4) != b'GGUF':",
+        "            raise RuntimeError(f'Downloaded file is not valid GGUF: {p.name}')",
+        "    if expected_sha256:",
+        "        h = hashlib.sha256()",
+        "        with p.open('rb') as fp:",
+        "            while True:",
+        "                b = fp.read(4 * 1024 * 1024)",
+        "                if not b:",
+        "                    break",
+        "                h.update(b)",
+        "        if h.hexdigest().lower() != str(expected_sha256).lower():",
+        "            raise RuntimeError(f'GGUF SHA256 checksum mismatch for {p.name}')",
+        "",
+        "def _download_and_verify_gguf():",
+        "    try:",
+        "        from huggingface_hub import hf_hub_download",
+        "    except ImportError:",
+        "        _pip_install('huggingface_hub>=0.25.0')",
+        "        from huggingface_hub import hf_hub_download",
+        "    if not MODEL_FILE:",
+        "        raise RuntimeError('Missing model_file for llama.cpp GGUF deployment')",
+        "    hf_cache = str(BASE_DIR / '.cache' / 'huggingface')",
+        "    Path(hf_cache).mkdir(parents=True, exist_ok=True)",
+        "    shards = ENGINE_CFG.get('shard_files') or [MODEL_FILE]",
+        "    if MODEL_FILE not in shards:",
+        "        shards = [MODEL_FILE] + list(shards)",
+        "    entry_local = None",
+        "    total_bytes = 0",
+        "    shard_sizes_map = ENGINE_CFG.get('shard_sizes') or {}",
+        "    shard_shas_map = ENGINE_CFG.get('shard_sha256s') or {}",
+        "    for idx, fname in enumerate(shards):",
+        "        print(f'GGUF_DOWNLOAD:{idx+1}/{len(shards)}:{fname}', flush=True)",
+        "        local_p = hf_hub_download(",
+        "            repo_id=MODEL_NAME, filename=fname, revision=MODEL_REV, cache_dir=hf_cache",
+        "        )",
+        "        exp_sha = shard_shas_map.get(fname)",
+        "        if not exp_sha and fname == MODEL_FILE:",
+        "            exp_sha = ENGINE_CFG.get('expected_sha256')",
+        "        _verify_gguf_file(local_p, expected_sha256=exp_sha)",
+        "        actual_sz = Path(local_p).stat().st_size",
+        "        exp_shard_sz = shard_sizes_map.get(fname)",
+        "        if (isinstance(exp_shard_sz, int) and exp_shard_sz > 0",
+        "                and actual_sz != exp_shard_sz):",
+        "            raise RuntimeError(",
+        "                f'GGUF shard size mismatch for {fname}: got {actual_sz}, '",
+        "                f'expected {exp_shard_sz}')",
+        "        total_bytes += actual_sz",
+        "        if fname == MODEL_FILE:",
+        "            entry_local = local_p",
+        "    exp_sz = ENGINE_CFG.get('expected_size_bytes')",
+        "    if isinstance(exp_sz, int) and exp_sz > 0 and total_bytes != exp_sz:",
+        "        raise RuntimeError(",
+        "            f'GGUF total size mismatch: got {total_bytes}, expected {exp_sz}')",
+        "    return entry_local",
+        "",
+        "def _classify_llama_startup_error(prefix_msg):",
+        "    with _engine_diag_lock:",
+        "        tail = '\\n'.join(_engine_diag_ring)[-1500:]",
+        "    low = tail.lower()",
+        "    if ('out of memory' in low or 'failed to allocate' in low",
+        "            or 'cuda_error_out_of_memory' in low):",
+        "        hint = ('CUDA OOM loading GGUF; lower max_model_len, reduce parallel_slots, '",
+        "                'switch kv_cache_type to q8_0/q4_0, or choose a smaller quant.')",
+        "        return f'LLAMACPP_OOM: {hint} | {tail[-600:]}'",
+        "    if 'unknown model architecture' in low or 'unsupported architecture' in low:",
+        "        return (f'LLAMACPP_UNSUPPORTED_ARCH: Architecture unsupported by llama.cpp. '",
+        "                f'| {tail[-600:]}')",
+        "    if 'unsupported' in low and 'quant' in low:",
+        "        return f'LLAMACPP_UNSUPPORTED_QUANT: Quant unsupported. | {tail[-600:]}'",
+        "    return f'{prefix_msg} | {tail[-800:]}' if tail else prefix_msg",
         "",
         "def _pip_install(pkg):",
         "    uv_bin = shutil.which('uv')",
@@ -260,6 +590,80 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "            _model = CrossEncoder(MODEL_NAME, **ce_kwargs)",
         "            if dev == 'cuda' and hasattr(getattr(_model, 'model', None), 'half'):",
         "                _model.model.half()",
+        "    elif ENGINE == 'llamacpp':",
+        "        gpu_info = _detect_cuda_gpu()",
+        "        _t_bin = time.monotonic()",
+        "        llama_bin, lib_dirs = _ensure_llama_server(gpu_info)",
+        "        _startup_timings['binary_s'] = round(time.monotonic() - _t_bin, 2)",
+        "        _t_dl = time.monotonic()",
+        "        gguf_path = _download_and_verify_gguf()",
+        "        _startup_timings['download_s'] = round(time.monotonic() - _t_dl, 2)",
+        "        _t_ld = time.monotonic()",
+        "        llama_port = PORT + 1",
+        "        ngl_raw = int(ENGINE_CFG.get('n_gpu_layers', -1))",
+        "        ngl = 999 if ngl_raw < 0 else ngl_raw",
+        "        slots = max(1, int(ENGINE_CFG.get('parallel_slots', 2)))",
+        "        ctx_per_slot = int(MAX_MODEL_LEN or 4096)",
+        "        total_ctx = ctx_per_slot * slots",
+        "        batch_sz = max(64, int(ENGINE_CFG.get('batch_size', 512)))",
+        "        ubatch_sz = min(batch_sz, max(32, int(ENGINE_CFG.get('ubatch_size', 256))))",
+        "        kv_type = str(ENGINE_CFG.get('kv_cache_type') or 'f16').lower()",
+        "        flash_attn = bool(ENGINE_CFG.get('flash_attn', True)) or kv_type != 'f16'",
+        "        cmd = [",
+        "            llama_bin,",
+        "            '--host', '127.0.0.1',",
+        "            '--port', str(llama_port),",
+        "            '--model', str(gguf_path),",
+        "            '--alias', MODEL_NAME,",
+        "            '--n-gpu-layers', str(ngl),",
+        "            '--ctx-size', str(total_ctx),",
+        "            '--parallel', str(slots),",
+        "            '--batch-size', str(batch_sz),",
+        "            '--ubatch-size', str(ubatch_sz),",
+        "            '--cache-type-k', kv_type,",
+        "            '--cache-type-v', kv_type,",
+        "            '--jinja',",
+        "            '--no-webui',",
+        "            '--metrics',",
+        "        ]",
+        "        if flash_attn:",
+        "            cmd.extend(['--flash-attn', 'on'])",
+        "        _engine_proc = subprocess.Popen(",
+        "            cmd,",
+        "            stdout=subprocess.PIPE,",
+        "            stderr=subprocess.STDOUT,",
+        "            start_new_session=True,",
+        "            env=_llama_env(lib_dirs),",
+        "        )",
+        "        if _engine_proc.stdout is not None:",
+        "            threading.Thread(",
+        "                target=_drain_engine_pipe, args=(_engine_proc.stdout,), daemon=True",
+        "            ).start()",
+        "        _engine_base_url = f'http://127.0.0.1:{llama_port}/v1'",
+        "        try:",
+        "            _wait_loopback_health(",
+        "                f'http://127.0.0.1:{llama_port}/health', _engine_proc, timeout_s=360",
+        "            )",
+        "            try:",
+        "                _warm_body = json.dumps({",
+        "                    'model': MODEL_NAME,",
+        "                    'messages': [{'role': 'user', 'content': 'hi'}],",
+        "                    'max_tokens': 1, 'temperature': 0.0,",
+        "                }).encode('utf-8')",
+        "                _warm_req = urllib.request.Request(",
+        "                    f'{_engine_base_url}/chat/completions',",
+        "                    data=_warm_body,",
+        "                    headers={'Content-Type': 'application/json'},",
+        "                    method='POST',",
+        "                )",
+        "                with urllib.request.urlopen(_warm_req, timeout=120) as _wr:",
+        "                    _wr.read(4096)",
+        "            except Exception:",
+        "                pass",
+        "            _startup_timings['load_s'] = round(time.monotonic() - _t_ld, 2)",
+        "        except BaseException as exc:",
+        "            _cleanup_engine()",
+        "            raise RuntimeError(_classify_llama_startup_error(str(exc))) from exc",
         "    elif ENGINE in ('strata', 'magnitude'):",
         "        binary = _ensure_tiered_binary(ENGINE)",
         "        if ENGINE == 'strata':",
@@ -340,7 +744,11 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "                    'status': 'engine_exited', 'rc': _engine_proc.returncode,",
         "                })",
         "                return",
-        "            self._send(200, {'status': 'ok', 'model': MODEL_NAME, 'engine': ENGINE})",
+        "            self._send(200, {",
+        "                'status': 'ok', 'model': MODEL_NAME,",
+        "                'engine': ENGINE, 'model_file': MODEL_FILE,",
+        "                'timings': _startup_timings, 'gpu_vram': _query_gpu_vram_mb(),",
+        "            })",
         "            return",
         "        self._send(404, {'error': 'not_found'})",
         "    def do_POST(self):",
@@ -387,6 +795,20 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "                    results.append(item)",
         "                self._send(200, {'model': MODEL_NAME, 'results': results})",
         "                return",
+        "            if self.path == '/cancel':",
+        "                req_key = str(body.get('request_id') or '').strip()",
+        "                cancelled = False",
+        "                if req_key:",
+        "                    with _active_conns_lock:",
+        "                        conn_obj = _active_upstream_conns.pop(req_key, None)",
+        "                    if conn_obj is not None:",
+        "                        try:",
+        "                            conn_obj.close()",
+        "                            cancelled = True",
+        "                        except Exception:",
+        "                            pass",
+        "                self._send(200, {'cancelled': cancelled})",
+        "                return",
         "            if self.path == '/chat/completions':",
         "                msgs = body['messages']",
         "                if any(",
@@ -398,31 +820,73 @@ def _build_remote_worker_script(ep: ModelEndpointRecord) -> str:
         "                        'message': 'Only text string message content is supported',",
         "                    })",
         "                    return",
+        "                want_stream = bool(body.get('stream', False))",
         "                chat_payload = {",
         "                    'model': MODEL_NAME,",
         "                    'messages': msgs,",
         "                    'max_tokens': int(body.get('max_tokens', 512)),",
         "                    'temperature': float(body.get('temperature', 0.7)),",
+        "                    'stream': want_stream,",
         "                }",
+        "                if want_stream:",
+        "                    chat_payload['stream_options'] = {'include_usage': True}",
         "                for opt_k in ('top_p', 'stop', 'frequency_penalty', 'presence_penalty'):",
         "                    if body.get(opt_k) is not None:",
         "                        chat_payload[opt_k] = body[opt_k]",
         "                if body.get('enable_thinking') is not None:",
         "                    chat_payload['chat_template_kwargs'] = {",
         "                        'enable_thinking': bool(body['enable_thinking'])}",
-        "                req = urllib.request.Request(",
-        "                    f'{_engine_base_url}/chat/completions',",
-        "                    data=json.dumps(chat_payload, ensure_ascii=False).encode('utf-8'),",
-        "                    headers={'Content-Type': 'application/json'},",
-        "                    method='POST',",
+        "                req_key = (self.headers.get('X-Request-Id') or '').strip()",
+        "                up_parsed = urllib.parse.urlparse(f'{_engine_base_url}/chat/completions')",
+        "                up_conn = http.client.HTTPConnection(",
+        "                    up_parsed.hostname or '127.0.0.1',",
+        "                    up_parsed.port or 80,",
+        "                    timeout=300,",
         "                )",
+        "                if req_key:",
+        "                    with _active_conns_lock:",
+        "                        _active_upstream_conns[req_key] = up_conn",
         "                try:",
-        "                    with urllib.request.urlopen(req, timeout=300) as resp:",
+        "                    payload_b = json.dumps(chat_payload, ensure_ascii=False)",
+        "                    up_conn.request(",
+        "                        'POST',",
+        "                        up_parsed.path or '/v1/chat/completions',",
+        "                        body=payload_b.encode('utf-8'),",
+        "                        headers={'Content-Type': 'application/json'},",
+        "                    )",
+        "                    resp = up_conn.getresponse()",
+        "                    if resp.status >= 400:",
+        "                        err_raw = resp.read(2048).decode(",
+        "                            'utf-8', errors='replace')[:1000]",
+        "                        code = resp.status if 400 <= resp.status < 500 else 502",
+        "                        self._send(",
+        "                            code, {'error': 'engine_http_error', 'message': err_raw})",
+        "                    elif not want_stream:",
         "                        self._send(200, json.loads(resp.read().decode('utf-8')))",
-        "                except urllib.error.HTTPError as he:",
-        "                    err_raw = he.read().decode('utf-8', errors='replace')[:1000]",
-        "                    code = he.code if 400 <= he.code < 500 else 502",
-        "                    self._send(code, {'error': 'engine_http_error', 'message': err_raw})",
+        "                    else:",
+        "                        self.send_response(200)",
+        "                        self.send_header('Content-Type', 'text/event-stream')",
+        "                        self.send_header('Cache-Control', 'no-cache')",
+        "                        self.end_headers()",
+        "                        while True:",
+        "                            raw_line = resp.readline()",
+        "                            if not raw_line:",
+        "                                break",
+        "                            try:",
+        "                                self.wfile.write(raw_line)",
+        "                                self.wfile.flush()",
+        "                            except (BrokenPipeError, ConnectionResetError):",
+        "                                break",
+        "                except OSError:",
+        "                    pass",
+        "                finally:",
+        "                    if req_key:",
+        "                        with _active_conns_lock:",
+        "                            _active_upstream_conns.pop(req_key, None)",
+        "                    try:",
+        "                        up_conn.close()",
+        "                    except Exception:",
+        "                        pass",
         "                return",
         "            self._send(404, {'error': 'not_found'})",
         "        except (KeyError, ValueError, TypeError) as exc:",
@@ -482,6 +946,8 @@ class EndpointManager:
         self._inflight_zero: dict[str, asyncio.Event] = {}
         self._inflight_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._concurrency_counts: dict[str, int] = {}
+        self._concurrency_events: dict[str, asyncio.Event] = {}
 
     async def _save_worker_token(
         self,
@@ -611,7 +1077,7 @@ class EndpointManager:
                 t
                 for task_set in list(self._inflight_tasks.values())
                 for t in list(task_set)
-                if not t.done()
+                if not t.done() and t is not asyncio.current_task()
             ]
             cleanup_tasks = [t for t in list(self._cleanup_tasks) if not t.done()]
             if not bg_tasks and not inflight_tasks and not cleanup_tasks:
@@ -1173,6 +1639,9 @@ class EndpointManager:
             )
             if up_worker.returncode != 0:
                 raise RuntimeError(f"Failed to upload worker script (rc={up_worker.returncode})")
+            is_llama = _resolve_endpoint_engine(ep) == "llamacpp"
+            boot_deadline_s = 1080 if is_llama else 660
+            exec_timeout_s = 1140 if is_llama else 720
             launcher = tmp_dir / "start.py"
             launcher.write_text(
                 "import os, pathlib, signal, subprocess, sys, time, urllib.request\n"
@@ -1201,7 +1670,7 @@ class EndpointManager:
                 "        pass\n"
                 "t0 = time.monotonic()\n"
                 "last_beat = t0\n"
-                "deadline = t0 + 660\n"
+                f"deadline = t0 + {boot_deadline_s}\n"
                 "while time.monotonic() < deadline:\n"
                 "    rc = proc.poll()\n"
                 "    if rc is not None:\n"
@@ -1217,7 +1686,8 @@ class EndpointManager:
                 " headers={'X-Worker-Token': worker_tok})\n"
                 "        with urllib.request.urlopen(req, timeout=2) as r:\n"
                 "            if r.status == 200:\n"
-                "                print('WORKER_READY', flush=True)\n"
+                "                body_txt = r.read().decode('utf-8', errors='replace')[:500]\n"
+                "                print('WORKER_READY:' + body_txt, flush=True)\n"
                 "                raise SystemExit(0)\n"
                 "    except Exception:\n"
                 "        time.sleep(1)\n"
@@ -1225,13 +1695,17 @@ class EndpointManager:
                 "    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)\n"
                 "except Exception:\n"
                 "    proc.terminate()\n"
-                "print('WORKER_TIMEOUT:660s', file=sys.stderr)\n"
+                f"print('WORKER_TIMEOUT:{boot_deadline_s}s', file=sys.stderr)\n"
                 "_dump_log()\n"
                 "raise SystemExit(1)\n",
                 encoding="utf-8",
             )
             res = await provider.execute_script(
-                ep.account_id, session_name, launcher, job_id=job_id, timeout_seconds=720
+                ep.account_id,
+                session_name,
+                launcher,
+                job_id=job_id,
+                timeout_seconds=exec_timeout_s,
             )
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()[-2000:]
@@ -1562,17 +2036,18 @@ class EndpointManager:
         *,
         validated_max_model_len: int | None = None,
         set_validated_max_model_len: bool = False,
-        validator: Callable[[ModelEndpointRecord], Awaitable[tuple[int | None, bool]]]
-        | None = None,
+        validator: Callable[[ModelEndpointRecord], Awaitable[dict[str, Any]]] | None = None,
     ) -> ModelEndpointRecord:
         """Atomically update endpoint config under per-endpoint lock."""
         runtime_bound_fields = {
             "model_name",
             "model_revision",
+            "model_file",
             "quantization",
             "accelerator",
             "engine",
             "max_model_len",
+            "engine_config",
         }
         mutating_runtime = bool(req.model_fields_set & runtime_bound_fields)
         async with self._bounded_lock_for(endpoint_id):
@@ -1585,7 +2060,8 @@ class EndpointManager:
                 raise EndpointError(
                     "ENDPOINT_MUST_BE_SLEEPING",
                     f"Endpoint '{endpoint_id}' is '{ep.state}'; sleep it before changing "
-                    "model, quantization, accelerator, engine, or max_model_len",
+                    "model, model_file, quantization, accelerator, engine, max_model_len, "
+                    "or engine_config",
                     status_code=409,
                 )
             if ep.state in ("warming", "draining", "stopping"):
@@ -1594,8 +2070,9 @@ class EndpointManager:
                     f"Endpoint '{endpoint_id}' is transitioning ('{ep.state}'); retry shortly",
                     status_code=409,
                 )
+            overrides: dict[str, Any] = {}
             if validator is not None:
-                validated_max_model_len, set_validated_max_model_len = await validator(ep)
+                overrides = await validator(ep)
 
             target_mode = req.lifecycle_mode or ep.lifecycle_mode
             keep_warm_val: bool | None = None
@@ -1621,17 +2098,46 @@ class EndpointManager:
                     reset_rewake = True
 
             set_max_len = (
-                "max_model_len" in req.model_fields_set or set_validated_max_model_len
+                "max_model_len" in req.model_fields_set
+                or set_validated_max_model_len
+                or bool(overrides.get("set_max_model_len"))
             )
             eff_max_len = (
-                validated_max_model_len
-                if set_validated_max_model_len
+                overrides["max_model_len"]
+                if overrides.get("set_max_model_len")
                 else (
-                    req.max_model_len
-                    if "max_model_len" in req.model_fields_set
-                    else validated_max_model_len
+                    validated_max_model_len
+                    if set_validated_max_model_len
+                    else (
+                        req.max_model_len
+                        if "max_model_len" in req.model_fields_set
+                        else validated_max_model_len
+                    )
                 )
             )
+            set_rev = "model_revision" in req.model_fields_set or bool(
+                overrides.get("set_model_revision")
+            )
+            eff_rev = (
+                overrides["model_revision"]
+                if overrides.get("set_model_revision")
+                else req.model_revision
+            )
+            set_file = "model_file" in req.model_fields_set or bool(
+                overrides.get("set_model_file")
+            )
+            eff_file = (
+                overrides["model_file"] if overrides.get("set_model_file") else req.model_file
+            )
+            set_cfg = "engine_config" in req.model_fields_set or bool(
+                overrides.get("set_engine_config")
+            )
+            eff_cfg = (
+                overrides["engine_config"]
+                if overrides.get("set_engine_config")
+                else req.engine_config
+            )
+            eff_engine = overrides.get("engine") or req.engine
             updated = await self.storage.update_endpoint_config(
                 endpoint_id,
                 name=req.name,
@@ -1643,13 +2149,17 @@ class EndpointManager:
                 max_session_seconds=req.max_session_seconds,
                 max_daily_cu=req.max_daily_cu,
                 model_name=req.model_name,
-                model_revision=req.model_revision,
-                set_model_revision="model_revision" in req.model_fields_set,
+                model_revision=eff_rev,
+                set_model_revision=set_rev,
+                model_file=eff_file,
+                set_model_file=set_file,
                 quantization=req.quantization,
                 accelerator=req.accelerator,
-                engine=req.engine,
+                engine=eff_engine,
                 max_model_len=eff_max_len,
                 set_max_model_len=set_max_len,
+                engine_config=eff_cfg,
+                set_engine_config=set_cfg,
                 reset_rewake=reset_rewake,
             )
             if updated is None:
@@ -1825,6 +2335,8 @@ class EndpointManager:
         ep: ModelEndpointRecord,
         path: str,
         payload: dict[str, Any],
+        *,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         """Send JSON to remote loopback worker and download raw JSON response (never via stdout)."""
         provider = await self._provider_for_endpoint(ep)
@@ -1835,6 +2347,117 @@ class EndpointManager:
         remote_req = f"{_REMOTE_CONTENT_DIR}/{req_name}"
         remote_resp = f"{_REMOTE_CONTENT_DIR}/{resp_name}"
         session = ep.session_name or ep.id
+        payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        stream_fn = getattr(provider, "execute_script_stream", None)
+
+        # Single-roundtrip inline fast path for <= 48 KiB chat/translation requests:
+        # collapses upload + exec + download + cleanup (4 CLIs) into 1 exec with
+        # log_stdout_to_disk=False (zero prompt/response ever touches disk).
+        if stream_fn is not None and len(payload_bytes) <= 48_000 and path == "/chat/completions":
+            import base64
+
+            b64_payload = base64.b64encode(payload_bytes).decode("ascii")
+            resp_b64_chunks: list[str] = []
+
+            async def _on_inline_line(line: str) -> None:
+                s = line.strip()
+                if s.startswith("GPUBOATS_JSON_B64:"):
+                    resp_b64_chunks.append(s[len("GPUBOATS_JSON_B64:") :])
+
+            with tempfile.TemporaryDirectory(prefix="boats-ep-fast-") as tmp:
+                caller = Path(tmp) / "call_inline.py"
+                caller.write_text(
+                    "import base64, json, os, pathlib, sys, urllib.error, urllib.request\n"
+                    "base = pathlib.Path(\n"
+                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
+                    ")\n"
+                    "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+                    f"data = base64.b64decode({b64_payload!r})\n"
+                    "hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok, "
+                    f"'X-Request-Id': {req_id!r}}}\n"
+                    f"url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
+                    "req = urllib.request.Request(url, data=data, headers=hdrs, method='POST')\n"
+                    "try:\n"
+                    "    with urllib.request.urlopen(req, timeout=150) as r:\n"
+                    f"        raw_out = r.read({MAX_RESPONSE_BYTES} + 1)\n"
+                    f"        if len(raw_out) > {MAX_RESPONSE_BYTES}:\n"
+                    "            sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
+                    "            sys.exit(2)\n"
+                    "        enc = base64.b64encode(raw_out).decode('ascii')\n"
+                    "        print('GPUBOATS_JSON_B64:' + enc, flush=True)\n"
+                    "except urllib.error.HTTPError as he:\n"
+                    "    if he.code in (400, 422):\n"
+                    "        err_txt = he.read(4096).decode('utf-8', errors='replace')\n"
+                    "        err_b = json.dumps({'__gpuboats_client_error__': he.code, "
+                    "'message': err_txt}).encode('utf-8')\n"
+                    "        print('GPUBOATS_JSON_B64:' + base64.b64encode(err_b).decode('ascii'), "
+                    "flush=True)\n"
+                    "    else:\n"
+                    "        raise\n",
+                    encoding="utf-8",
+                )
+                res = await stream_fn(
+                    ep.account_id,
+                    session,
+                    caller,
+                    job_id=job_id,
+                    on_stdout_line=_on_inline_line,
+                    timeout_seconds=165,
+                    cancel_event=cancel_event,
+                )
+                if res.cancelled:
+                    abort_t = asyncio.create_task(
+                        self._send_remote_cancel(provider, ep, session, req_id)
+                    )
+                    self._cleanup_tasks.add(abort_t)
+                    abort_t.add_done_callback(self._cleanup_tasks.discard)
+                    raise EndpointError(
+                        "REQUEST_CANCELLED",
+                        "Inference request was cancelled by caller",
+                        status_code=499,
+                    )
+                if res.returncode != 0:
+                    if "RESPONSE_TOO_LARGE" in (res.stderr or ""):
+                        raise EndpointError(
+                            "RESPONSE_TOO_LARGE",
+                            f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
+                            status_code=502,
+                        )
+                    await self._record_worker_failure(ep, "ENDPOINT_INVOKE_FAILED")
+                    raise EndpointError(
+                        "ENDPOINT_INVOKE_FAILED",
+                        f"Remote worker call failed (rc={res.returncode})",
+                        status_code=502,
+                    )
+                if not resp_b64_chunks:
+                    await self._record_worker_failure(ep, "ENDPOINT_RESPONSE_MISSING")
+                    raise EndpointError(
+                        "ENDPOINT_RESPONSE_MISSING",
+                        "Remote runtime returned empty inline response",
+                        status_code=502,
+                    )
+                try:
+                    raw_bytes = base64.b64decode("".join(resp_b64_chunks))
+                    raw_obj = json.loads(raw_bytes.decode("utf-8"))
+                    if not isinstance(raw_obj, dict):
+                        raise TypeError("Remote worker JSON root must be an object")
+                    parsed = dict(raw_obj)
+                except (ValueError, TypeError) as exc:
+                    await self._record_worker_failure(ep, "ENDPOINT_INVALID_RESPONSE")
+                    raise EndpointError(
+                        "ENDPOINT_INVALID_RESPONSE",
+                        "Remote runtime returned invalid JSON response",
+                        status_code=502,
+                    ) from exc
+                client_err_code = parsed.get("__gpuboats_client_error__")
+                if isinstance(client_err_code, int) and 400 <= client_err_code < 500:
+                    detail_msg = str(parsed.get("message") or "Invalid inference request")[:500]
+                    raise EndpointError(
+                        "ENDPOINT_BAD_REQUEST",
+                        detail_msg,
+                        status_code=client_err_code,
+                    )
+                return parsed
 
         with tempfile.TemporaryDirectory(prefix="boats-ep-call-") as tmp:
             tmp_dir = Path(tmp)
@@ -1903,7 +2526,14 @@ class EndpointManager:
                     caller,
                     job_id=job_id,
                     timeout_seconds=150,
+                    cancel_event=cancel_event,
                 )
+                if res.cancelled:
+                    raise EndpointError(
+                        "REQUEST_CANCELLED",
+                        "Inference request was cancelled by caller",
+                        status_code=499,
+                    )
                 if res.returncode != 0:
                     if "RESPONSE_TOO_LARGE" in (res.stderr or ""):
                         raise EndpointError(
@@ -2440,20 +3070,22 @@ class EndpointManager:
                 )
             self._inflight[endpoint_id] = self._inflight.get(endpoint_id, 0) + 1
             self._inflight_event(endpoint_id).clear()
-            cur_task = asyncio.current_task()
-            if cur_task is not None:
-                self._inflight_tasks.setdefault(endpoint_id, set()).add(cur_task)
+            owner_task = asyncio.current_task()
+            if owner_task is not None:
+                self._inflight_tasks.setdefault(endpoint_id, set()).add(owner_task)
 
         try:
             yield ep
         finally:
             cur_task = asyncio.current_task()
-            if cur_task is not None:
-                tset = self._inflight_tasks.get(endpoint_id)
-                if tset is not None:
+            tset = self._inflight_tasks.get(endpoint_id)
+            if tset is not None:
+                if owner_task is not None:
+                    tset.discard(owner_task)
+                if cur_task is not None:
                     tset.discard(cur_task)
-                    if not tset:
-                        self._inflight_tasks.pop(endpoint_id, None)
+                if not tset:
+                    self._inflight_tasks.pop(endpoint_id, None)
             rem = max(0, self._inflight.get(endpoint_id, 0) - 1)
             self._inflight[endpoint_id] = rem
             if rem == 0:
@@ -2521,60 +3153,518 @@ class EndpointManager:
             )
             return await self._validate_remote_response(ep, EndpointRerankResponse, raw)
 
+    @staticmethod
+    def _max_concurrency_for(ep: ModelEndpointRecord) -> int:
+        if _resolve_endpoint_engine(ep) == "llamacpp":
+            raw = ep.engine_config.get("parallel_slots")
+            if isinstance(raw, int) and 1 <= raw <= 16:
+                return raw
+            return 2
+        if ep.capability in ("embedding", "rerank"):
+            return 4
+        return 4
+
+    @staticmethod
+    def _build_chat_payload(req: EndpointChatRequest, *, stream: bool) -> dict[str, Any]:
+        norm_messages = [
+            {
+                "role": "system" if m.role == "developer" else m.role,
+                "content": m.content,
+            }
+            for m in req.messages
+        ]
+        chat_payload: dict[str, Any] = {
+            "messages": norm_messages,
+            "max_tokens": req.resolved_max_tokens(),
+            "temperature": req.resolved_temperature(),
+            "stream": stream,
+        }
+        if req.top_p is not None:
+            chat_payload["top_p"] = req.top_p
+        if req.stop is not None:
+            chat_payload["stop"] = req.stop
+        if req.frequency_penalty is not None:
+            chat_payload["frequency_penalty"] = req.frequency_penalty
+        if req.presence_penalty is not None:
+            chat_payload["presence_penalty"] = req.presence_penalty
+        if req.enable_thinking is not None:
+            chat_payload["enable_thinking"] = req.enable_thinking
+        return chat_payload
+
+    async def _acquire_concurrency_slot(
+        self,
+        ep: ModelEndpointRecord,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        wait_seconds: float = 45.0,
+    ) -> None:
+        """Acquire a concurrency slot, queuing briefly for bursts (e.g. webpage translators)."""
+        max_conc = self._max_concurrency_for(ep)
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            cur_conc = self._concurrency_counts.get(ep.id, 0)
+            if cur_conc < max_conc:
+                self._concurrency_counts[ep.id] = cur_conc + 1
+                return
+            if cancel_event is not None and cancel_event.is_set():
+                raise EndpointError(
+                    "REQUEST_CANCELLED",
+                    "Inference request was cancelled while waiting for a slot",
+                    status_code=499,
+                )
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise EndpointError(
+                    "ENDPOINT_CONCURRENCY_EXCEEDED",
+                    f"Endpoint '{ep.id}' concurrency limit ({max_conc}) reached; retry shortly",
+                    status_code=429,
+                    retry_after=2,
+                )
+            ev = self._concurrency_events.get(ep.id)
+            if ev is None:
+                ev = asyncio.Event()
+                self._concurrency_events[ep.id] = ev
+            ev.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(ev.wait(), timeout=min(rem, 0.5))
+
     async def invoke_chat(
-        self, endpoint_id: str, req: EndpointChatRequest
+        self,
+        endpoint_id: str,
+        req: EndpointChatRequest,
+        *,
+        cancel_event: asyncio.Event | None = None,
     ) -> EndpointChatResponse:
         async with self._acquire_invoke_lease(
             endpoint_id, expected_cap="llm", wait=req.wait
         ) as ep:
+            await self._acquire_concurrency_slot(ep, cancel_event=cancel_event)
+            try:
+                provider = await self._provider_for_endpoint(ep)
+                if provider.capabilities().name == "mock":
+                    last_user = next(
+                        (m.content for m in reversed(req.messages) if m.role == "user"),
+                        req.messages[-1].content,
+                    )
+                    reply = f"[mock {ep.model_name}] Received: {last_user[:160]}"
+                    return EndpointChatResponse(
+                        id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                        created=int(time.time()),
+                        model=ep.model_name,
+                        choices=[
+                            EndpointChatChoice(
+                                index=0,
+                                message=ChatMessage(role="assistant", content=reply),
+                                finish_reason="stop",
+                            )
+                        ],
+                        usage={
+                            "prompt_tokens": len(last_user.split()),
+                            "completion_tokens": len(reply.split()),
+                            "total_tokens": len(last_user.split()) + len(reply.split()),
+                        },
+                    )
+                chat_payload = self._build_chat_payload(req, stream=False)
+                raw = await self._invoke_remote_json(
+                    ep, "/chat/completions", chat_payload, cancel_event=cancel_event
+                )
+                return await self._validate_remote_response(ep, EndpointChatResponse, raw)
+            finally:
+                self._release_concurrency(ep.id)
+
+    async def open_chat_stream(
+        self,
+        endpoint_id: str,
+        req: EndpointChatRequest,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ChatStreamHandle:
+        """Acquire endpoint lease & slot eagerly; return independently closable handle."""
+        lease_cm = self._acquire_invoke_lease(endpoint_id, expected_cap="llm", wait=req.wait)
+        ep = await lease_cm.__aenter__()
+        try:
+            await self._acquire_concurrency_slot(ep, cancel_event=cancel_event)
+        except BaseException:
+            await lease_cm.__aexit__(None, None, None)
+            raise
+        try:
             provider = await self._provider_for_endpoint(ep)
+        except BaseException:
+            self._release_concurrency(ep.id)
+            await lease_cm.__aexit__(None, None, None)
+            raise
+
+        async def _release_handle() -> None:
+            self._release_concurrency(ep.id)
+            await lease_cm.__aexit__(None, None, None)
+
+        async def _stream_gen() -> AsyncGenerator[str]:
             if provider.capabilities().name == "mock":
                 last_user = next(
                     (m.content for m in reversed(req.messages) if m.role == "user"),
                     req.messages[-1].content,
                 )
                 reply = f"[mock {ep.model_name}] Received: {last_user[:160]}"
-                return EndpointChatResponse(
-                    id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
-                    created=int(time.time()),
-                    model=ep.model_name,
-                    choices=[
-                        EndpointChatChoice(
-                            index=0,
-                            message=ChatMessage(role="assistant", content=reply),
-                            finish_reason="stop",
-                        )
-                    ],
-                    usage={
+                cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                ts = int(time.time())
+                words = reply.split(" ")
+                for idx, word in enumerate(words):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    piece = word if idx == 0 else f" {word}"
+                    delta: dict[str, Any] = {"content": piece}
+                    if idx == 0:
+                        delta["role"] = "assistant"
+                    chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": ts,
+                        "model": ep.model_name,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                final_chunk = {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": ts,
+                    "model": ep.model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {
                         "prompt_tokens": len(last_user.split()),
-                        "completion_tokens": len(reply.split()),
-                        "total_tokens": len(last_user.split()) + len(reply.split()),
+                        "completion_tokens": len(words),
+                        "total_tokens": len(last_user.split()) + len(words),
                     },
-                )
-            norm_messages = [
-                {
-                    "role": "system" if m.role == "developer" else m.role,
-                    "content": m.content,
                 }
-                for m in req.messages
-            ]
-            chat_payload: dict[str, Any] = {
-                "messages": norm_messages,
-                "max_tokens": req.resolved_max_tokens(),
-                "temperature": req.resolved_temperature(),
-            }
-            if req.top_p is not None:
-                chat_payload["top_p"] = req.top_p
-            if req.stop is not None:
-                chat_payload["stop"] = req.stop
-            if req.frequency_penalty is not None:
-                chat_payload["frequency_penalty"] = req.frequency_penalty
-            if req.presence_penalty is not None:
-                chat_payload["presence_penalty"] = req.presence_penalty
-            if req.enable_thinking is not None:
-                chat_payload["enable_thinking"] = req.enable_thinking
-            raw = await self._invoke_remote_json(ep, "/chat/completions", chat_payload)
-            return await self._validate_remote_response(ep, EndpointChatResponse, raw)
+                yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            stream_fn = getattr(provider, "execute_script_stream", None)
+            chat_payload = self._build_chat_payload(req, stream=True)
+            if stream_fn is None:
+                chat_payload["stream"] = False
+                raw = await self._invoke_remote_json(
+                    ep, "/chat/completions", chat_payload, cancel_event=cancel_event
+                )
+                res = await self._validate_remote_response(ep, EndpointChatResponse, raw)
+                choice0 = res.choices[0] if res.choices else None
+                content = choice0.message.content if choice0 is not None else ""
+                finish_reason = choice0.finish_reason if choice0 is not None else "stop"
+                c1 = {
+                    "id": res.id,
+                    "object": "chat.completion.chunk",
+                    "created": res.created,
+                    "model": res.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": content},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                c2 = {
+                    "id": res.id,
+                    "object": "chat.completion.chunk",
+                    "created": res.created,
+                    "model": res.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    "usage": res.usage,
+                }
+                yield f"data: {json.dumps(c1, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(c2, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            async for sse_line in self._invoke_remote_sse_stream(
+                ep,
+                provider,
+                stream_fn,
+                "/chat/completions",
+                chat_payload,
+                cancel_event=cancel_event,
+            ):
+                yield sse_line
+
+        return ChatStreamHandle(_stream_gen, _release_handle)
+
+    async def _send_remote_cancel(
+        self,
+        provider: ComputeProvider,
+        ep: ModelEndpointRecord,
+        session: str,
+        req_id: str,
+    ) -> None:
+        """Best-effort abort of an active upstream generation inside the remote worker."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="boats-ep-cancel-") as tmp:
+                sc = Path(tmp) / "cancel.py"
+                sc.write_text(
+                    "import json, os, pathlib, urllib.request\n"
+                    "base = pathlib.Path(\n"
+                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
+                    ")\n"
+                    "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+                    f"data = json.dumps({{'request_id': {req_id!r}}}).encode('utf-8')\n"
+                    f"req = urllib.request.Request('http://127.0.0.1:{ep.worker_port}/cancel', "
+                    "data=data, headers={'Content-Type': 'application/json', "
+                    "'X-Worker-Token': tok}, method='POST')\n"
+                    "try:\n"
+                    "    urllib.request.urlopen(req, timeout=5).read()\n"
+                    "except Exception:\n"
+                    "    pass\n",
+                    encoding="utf-8",
+                )
+                await provider.execute_script(
+                    ep.account_id,
+                    session,
+                    sc,
+                    job_id=f"ep-{ep.id}-cancel-{req_id}",
+                    timeout_seconds=15,
+                )
+        except Exception:
+            logger.debug("Best-effort remote cancel skipped for %s/%s", ep.id, req_id)
+
+    def _release_concurrency(self, endpoint_id: str) -> None:
+        rem = max(0, self._concurrency_counts.get(endpoint_id, 1) - 1)
+        if rem == 0:
+            self._concurrency_counts.pop(endpoint_id, None)
+        else:
+            self._concurrency_counts[endpoint_id] = rem
+        ev = self._concurrency_events.get(endpoint_id)
+        if ev is not None:
+            ev.set()
+
+    async def _invoke_remote_sse_stream(
+        self,
+        ep: ModelEndpointRecord,
+        provider: ComputeProvider,
+        stream_fn: Callable[..., Awaitable[Any]],
+        path: str,
+        payload: dict[str, Any],
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncGenerator[str]:
+        """Relay true incremental SSE lines from remote loopback worker over stdout framing."""
+        req_id = uuid.uuid4().hex[:10]
+        job_id = f"ep-{ep.id}-{req_id}"
+        req_name = f"gpuboats_ep_req_{req_id}.json"
+        remote_req = f"{_REMOTE_CONTENT_DIR}/{req_name}"
+        session = ep.session_name or ep.id
+        local_cancel = cancel_event or asyncio.Event()
+        # Bounded queue propagates backpressure from slow HTTP clients
+        queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=64)
+        uploaded_attempted = False
+        task: asyncio.Task[None] | None = None
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="boats-ep-stream-") as tmp:
+                tmp_dir = Path(tmp)
+                payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                inline_stream = len(payload_bytes) <= 48_000
+                if not inline_stream:
+                    req_file = tmp_dir / "req.json"
+                    req_file.write_bytes(payload_bytes)
+                    uploaded_attempted = True
+                    up_req = await provider.upload(
+                        ep.account_id, session, req_file, remote_req, job_id=job_id
+                    )
+                    if up_req.returncode != 0:
+                        await self._record_worker_failure(ep, "ENDPOINT_UPLOAD_FAILED")
+                        err_ev = {
+                            "error": {
+                                "code": "ENDPOINT_UPLOAD_FAILED",
+                                "message": "Failed to upload streaming payload to worker.",
+                            }
+                        }
+                        yield f"data: {json.dumps(err_ev)}\n\n"
+                        return
+
+                caller = tmp_dir / "call_stream.py"
+                if inline_stream:
+                    import base64
+
+                    b64_payload = base64.b64encode(payload_bytes).decode("ascii")
+                    data_loader = f"    data = base64.b64decode({b64_payload!r})\n"
+                    cleanup_line = "    pass\n"
+                else:
+                    data_loader = "    data = req_p.read_bytes()\n"
+                    cleanup_line = "    req_p.unlink(missing_ok=True)\n"
+                caller.write_text(
+                    "import base64, json, os, pathlib, sys, urllib.error, urllib.request\n"
+                    "base = pathlib.Path(\n"
+                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
+                    ")\n"
+                    "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+                    f"req_p = base / {req_name!r}\n"
+                    "try:\n"
+                    f"{data_loader}"
+                    "    hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok, "
+                    f"'X-Request-Id': {req_id!r}}}\n"
+                    f"    url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
+                    "    req = urllib.request.Request(\n"
+                    "        url, data=data, headers=hdrs, method='POST'\n"
+                    "    )\n"
+                    "    try:\n"
+                    "        with urllib.request.urlopen(req, timeout=240) as r:\n"
+                    "            for raw in r:\n"
+                    "                line = raw.decode('utf-8', errors='replace').strip()\n"
+                    "                if not line:\n"
+                    "                    continue\n"
+                    "                if line.startswith('data:'):\n"
+                    "                    val = line[5:].strip()\n"
+                    "                    if val == '[DONE]':\n"
+                    "                        print('GPUBOATS_DONE', flush=True)\n"
+                    "                        break\n"
+                    "                    print('GPUBOATS_SSE:' + val, flush=True)\n"
+                    "    except urllib.error.HTTPError as he:\n"
+                    "        err_txt = he.read(2048).decode('utf-8', errors='replace')\n"
+                    "        err_obj = {'status': he.code, 'message': err_txt}\n"
+                    "        print('GPUBOATS_ERR:' + json.dumps(err_obj), flush=True)\n"
+                    "        if he.code >= 500:\n"
+                    "            sys.exit(1)\n"
+                    "finally:\n"
+                    f"{cleanup_line}",
+                    encoding="utf-8",
+                )
+
+                async def _enqueue(item: tuple[str, str]) -> None:
+                    while not local_cancel.is_set():
+                        try:
+                            await asyncio.wait_for(queue.put(item), timeout=1.0)
+                            return
+                        except TimeoutError:
+                            continue
+
+                async def _on_line(line: str) -> None:
+                    stripped = line.strip()
+                    if stripped.startswith("GPUBOATS_SSE:"):
+                        await _enqueue(("sse", stripped[len("GPUBOATS_SSE:") :]))
+                    elif stripped == "GPUBOATS_DONE":
+                        await _enqueue(("done", ""))
+                    elif stripped.startswith("GPUBOATS_ERR:"):
+                        await _enqueue(("err", stripped[len("GPUBOATS_ERR:") :]))
+
+                async def _runner() -> None:
+                    try:
+                        res = await stream_fn(
+                            ep.account_id,
+                            session,
+                            caller,
+                            job_id=job_id,
+                            on_stdout_line=_on_line,
+                            timeout_seconds=260,
+                            cancel_event=local_cancel,
+                        )
+                        await _enqueue(("exit", str(res.returncode)))
+                    except Exception:
+                        logger.warning(
+                            "Streaming transport error on endpoint '%s' (req=%s)",
+                            ep.id,
+                            req_id,
+                            exc_info=False,
+                        )
+                        await _enqueue(("exc", "Streaming transport error; retry request."))
+
+                task = asyncio.create_task(_runner())
+                saw_done = False
+                saw_err = False
+                saw_client_err = False
+                outcome_recorded = False
+                while True:
+                    kind, data_str = await queue.get()
+                    if kind == "sse":
+                        yield f"data: {data_str}\n\n"
+                    elif kind == "done":
+                        saw_done = True
+                        yield "data: [DONE]\n\n"
+                    elif kind == "err":
+                        saw_err = True
+                        try:
+                            err_obj = json.loads(data_str)
+                            st_code = int(err_obj.get("status", 502))
+                            msg = str(err_obj.get("message", "Engine error"))[:500]
+                        except ValueError:
+                            st_code, msg = 502, "Engine returned an invalid error response."
+                        if 400 <= st_code < 500:
+                            saw_client_err = True
+                        elif not outcome_recorded:
+                            outcome_recorded = True
+                            await self._record_worker_failure(ep, "ENDPOINT_STREAM_ERROR")
+                        yield (
+                            "data: "
+                            + json.dumps(
+                                {"error": {"code": f"HTTP_{st_code}", "message": msg}},
+                                ensure_ascii=False,
+                            )
+                            + "\n\n"
+                        )
+                    elif kind == "exc":
+                        saw_err = True
+                        if not outcome_recorded:
+                            outcome_recorded = True
+                            await self._record_worker_failure(ep, "ENDPOINT_STREAM_FAILED")
+                        yield (
+                            "data: "
+                            + json.dumps(
+                                {"error": {"code": "ENDPOINT_STREAM_FAILED", "message": data_str}},
+                                ensure_ascii=False,
+                            )
+                            + "\n\n"
+                        )
+                        break
+                    elif kind == "exit":
+                        rc = int(data_str)
+                        if rc == 0 and saw_done and not saw_err:
+                            if not outcome_recorded:
+                                outcome_recorded = True
+                                await self._record_worker_success(ep)
+                        elif not local_cancel.is_set() and not saw_client_err and not saw_err:
+                            if not outcome_recorded:
+                                outcome_recorded = True
+                                await self._record_worker_failure(ep, "ENDPOINT_INVOKE_FAILED")
+                            err_code = (
+                                "ENDPOINT_STREAM_TRUNCATED"
+                                if rc == 0
+                                else "ENDPOINT_STREAM_ERROR"
+                            )
+                            err_msg = (
+                                "Stream ended prematurely without completion marker."
+                                if rc == 0
+                                else "Remote inference stream terminated unexpectedly."
+                            )
+                            yield (
+                                "data: "
+                                + json.dumps(
+                                    {"error": {"code": err_code, "message": err_msg}},
+                                    ensure_ascii=False,
+                                )
+                                + "\n\n"
+                            )
+                        break
+        finally:
+            if task is not None and not task.done():
+                local_cancel.set()
+                try:
+                    await asyncio.wait_for(task, timeout=5.0)
+                except TimeoutError:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            if local_cancel.is_set():
+                abort_task = asyncio.create_task(
+                    self._send_remote_cancel(provider, ep, session, req_id)
+                )
+                self._cleanup_tasks.add(abort_task)
+                abort_task.add_done_callback(self._cleanup_tasks.discard)
+            if uploaded_attempted:
+                clean_task = asyncio.create_task(
+                    self._cleanup_remote_json_files(
+                        provider, ep.account_id, session, job_id, req_name, f"unused_{req_id}.json"
+                    )
+                )
+                self._cleanup_tasks.add(clean_task)
+                clean_task.add_done_callback(self._cleanup_tasks.discard)
 
     async def reap_stale_endpoints(
         self, *, now: int | None = None, include_warming: bool = False

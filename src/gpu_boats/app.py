@@ -159,11 +159,48 @@ class _EndpointCorsMiddleware:
     boundaries remain strictly isolated.
     """
 
-    def __init__(self, app: Any, *, allowed_origins: str = "") -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        allowed_origins: str = "",
+        trust_proxy_headers: bool = False,
+        trusted_proxy_cidrs: str = "",
+    ) -> None:
+        import ipaddress
+
         self.app = app
         self._allowed: set[str] = {
             o.strip().rstrip("/") for o in allowed_origins.split(",") if o.strip()
         }
+        self._trust_proxy_headers = bool(trust_proxy_headers)
+        nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for item in trusted_proxy_cidrs.split(","):
+            raw = item.strip()
+            if not raw:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(raw, strict=False))
+            except ValueError:
+                continue
+        self._trusted_proxy_nets = nets
+
+    def _peer_is_trusted_proxy(self, scope: dict[str, Any]) -> bool:
+        if not self._trust_proxy_headers or not self._trusted_proxy_nets:
+            return False
+        import ipaddress
+
+        client = scope.get("client")
+        peer_raw = str(client[0]) if client and client[0] else ""
+        if peer_raw == "testclient":
+            peer_raw = "127.0.0.1"
+        try:
+            addr = ipaddress.ip_address(peer_raw)
+        except ValueError:
+            return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in self._trusted_proxy_nets)
 
     def _resolve_origin(self, request_origin: str | None) -> str | None:
         if not request_origin:
@@ -173,8 +210,15 @@ class _EndpointCorsMiddleware:
         cleaned = request_origin.strip().rstrip("/")
         return cleaned if cleaned in self._allowed else None
 
-    @staticmethod
-    def _is_same_origin(scope: dict[str, Any], request_origin: str, host_header: str) -> bool:
+    def _is_same_origin(
+        self,
+        scope: dict[str, Any],
+        request_origin: str,
+        host_header: str,
+        *,
+        xf_proto: str = "",
+        xf_host: str = "",
+    ) -> bool:
         from urllib.parse import urlsplit
 
         parsed = urlsplit(request_origin.strip())
@@ -185,7 +229,17 @@ class _EndpointCorsMiddleware:
         o_port = parsed.port or (443 if o_scheme == "https" else 80)
 
         req_scheme = str(scope.get("scheme") or "http").lower()
-        h_parsed = urlsplit(f"{req_scheme}://{host_header.strip()}")
+        eff_host = host_header.strip()
+        if self._peer_is_trusted_proxy(scope):
+            first_proto = xf_proto.split(",", 1)[0].strip().lower()
+            if first_proto in ("http", "https"):
+                req_scheme = first_proto
+            first_host = xf_host.split(",", 1)[0].strip()
+            if first_host:
+                eff_host = first_host
+        if not eff_host:
+            return False
+        h_parsed = urlsplit(f"{req_scheme}://{eff_host}")
         if not h_parsed.hostname:
             return False
         h_host = h_parsed.hostname.lower()
@@ -203,6 +257,8 @@ class _EndpointCorsMiddleware:
 
         req_origin: str | None = None
         req_host = ""
+        xf_proto = ""
+        xf_host = ""
         auth_header = ""
         raw_headers = list(scope.get("headers") or [])
         for hk, hv in raw_headers:
@@ -211,6 +267,10 @@ class _EndpointCorsMiddleware:
                 req_origin = hv.decode("latin-1", errors="ignore")
             elif kl == b"host":
                 req_host = hv.decode("latin-1", errors="ignore")
+            elif kl == b"x-forwarded-proto":
+                xf_proto = hv.decode("latin-1", errors="ignore")
+            elif kl == b"x-forwarded-host":
+                xf_host = hv.decode("latin-1", errors="ignore")
             elif kl == b"authorization":
                 auth_header = hv.decode("latin-1", errors="ignore").strip()
         allow_origin = self._resolve_origin(req_origin)
@@ -237,7 +297,9 @@ class _EndpointCorsMiddleware:
             return
 
         # Same-origin browser requests keep normal session-cookie + CSRF handling untouched.
-        if req_host and self._is_same_origin(scope, req_origin, req_host):
+        if (req_host or xf_host) and self._is_same_origin(
+            scope, req_origin, req_host, xf_proto=xf_proto, xf_host=xf_host
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -469,6 +531,8 @@ def create_app(
     fastapi_app.add_middleware(
         _EndpointCorsMiddleware,
         allowed_origins=cfg.allowed_origins,
+        trust_proxy_headers=cfg.trust_proxy_headers,
+        trusted_proxy_cidrs=cfg.trusted_proxy_cidrs,
     )
     fastapi_app.add_middleware(
         _BodySizeLimitMiddleware,

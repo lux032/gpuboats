@@ -468,6 +468,134 @@ class CredentialVault:
                     fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
                 lock_fp.close()
 
+    @asynccontextmanager
+    async def isolated_readonly_env(
+        self, account_id: str, *, lock_timeout_seconds: float = 15.0
+    ) -> AsyncGenerator[tuple[Path, dict[str, str]]]:
+        """Materialize a per-call tmpfs keyring snapshot for concurrent Colab inference calls.
+
+        Holds the per-account vault lock ONLY during brief decrypt (~ms) and conditional
+        re-encrypt (only if the CLI refreshed the OAuth token), allowing concurrent
+        `colab exec` calls on the same account to utilize remote engine parallel slots.
+        """
+        self.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.run_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.run_root, 0o700)
+
+        safe_acc = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
+        aad = f"gpu-boats:v1:{safe_acc}".encode()
+        run_dir = self.run_root / f"{safe_acc}-ro-{os.getpid()}-{secrets.token_hex(6)}"
+        run_dir.mkdir(mode=0o700)
+        orig_digest: str | None = None
+        blob_path = self._account_blob_path(account_id)
+        keyring_file = run_dir / "data" / "python_keyring" / "keyring_pass.cfg"
+
+        async def _acquire_file_lock(fp: Any) -> None:
+            deadline = time.monotonic() + max(0.1, lock_timeout_seconds)
+            while True:
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise VaultLockTimeoutError(
+                            f"Timed out after {lock_timeout_seconds:.1f}s waiting for "
+                            f"account vault lock '{account_id}'"
+                        ) from None
+                    await asyncio.sleep(0.01)
+
+        orig_ciphertext: bytes | None = None
+        try:
+            async with self._get_account_lock(account_id):
+                lock_fp = self._account_lock_file(account_id).open("a+", encoding="utf-8")
+                locked = False
+                try:
+                    await _acquire_file_lock(lock_fp)
+                    locked = True
+                    xdg_data = run_dir / "data"
+                    xdg_data.mkdir(mode=0o700)
+                    acc_home = self.account_home_dir(account_id)
+                    xdg_config = acc_home / ".config"
+                    xdg_config.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    os.chmod(acc_home, 0o700)
+                    (xdg_config / "colab-cli" / "token.json").unlink(missing_ok=True)
+                    # Snapshot Colab session state into per-call tmpfs HOME to avoid races
+                    home_snap = run_dir / "home"
+                    snap_cfg_dir = home_snap / ".config" / "colab-cli"
+                    snap_cfg_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    os.chmod(home_snap, 0o700)
+                    os.chmod(home_snap / ".config", 0o700)
+                    src_sessions = xdg_config / "colab-cli" / "sessions.json"
+                    if src_sessions.is_file():
+                        dst_sessions = snap_cfg_dir / "sessions.json"
+                        sess_bytes = src_sessions.read_bytes()
+                        sfd = os.open(dst_sessions, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        try:
+                            os.write(sfd, sess_bytes)
+                        finally:
+                            os.close(sfd)
+                    if blob_path.exists():
+                        keyring_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        orig_ciphertext = blob_path.read_bytes()
+                        pt = self.decrypt_bytes(orig_ciphertext, aad=aad)
+                        orig_digest = hashlib.sha256(pt).hexdigest()
+                        fd = os.open(keyring_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        try:
+                            os.write(fd, pt)
+                        finally:
+                            os.close(fd)
+                finally:
+                    if locked:
+                        with suppress(OSError):
+                            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                    lock_fp.close()
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(run_dir / "home"),
+                "XDG_DATA_HOME": str(run_dir / "data"),
+                "XDG_CONFIG_HOME": str(run_dir / "home" / ".config"),
+                "PYTHON_KEYRING_BACKEND": KEYRING_BACKEND,
+            }
+            try:
+                yield run_dir, env
+            finally:
+                if orig_ciphertext is not None and keyring_file.exists():
+                    new_bytes = keyring_file.read_bytes()
+                    new_digest = hashlib.sha256(new_bytes).hexdigest()
+                    if new_digest != orig_digest:
+                        async with self._get_account_lock(account_id):
+                            lock_fp = self._account_lock_file(account_id).open(
+                                "a+", encoding="utf-8"
+                            )
+                            locked = False
+                            try:
+                                await _acquire_file_lock(lock_fp)
+                                locked = True
+                                # Ciphertext CAS: discard stale writeback if blob changed/deleted
+                                if (
+                                    blob_path.exists()
+                                    and blob_path.read_bytes() == orig_ciphertext
+                                ):
+                                    enc = self.encrypt_bytes(new_bytes, aad=aad)
+                                    tmp_blob = blob_path.with_suffix(".tmp")
+                                    fd = os.open(
+                                        tmp_blob, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                                    )
+                                    try:
+                                        os.write(fd, enc)
+                                        os.fsync(fd)
+                                    finally:
+                                        os.close(fd)
+                                    os.replace(tmp_blob, blob_path)
+                            finally:
+                                if locked:
+                                    with suppress(OSError):
+                                        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                                lock_fp.close()
+        finally:
+            self._secure_rmtree(run_dir)
+
     @staticmethod
     def _secure_rmtree(path: Path) -> None:
         if path.is_file() or path.is_symlink():

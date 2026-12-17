@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import signal
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import IO, Any
 
@@ -178,6 +179,8 @@ async def run_sanitized_subprocess(
     stdin_bytes: bytes | None = None,
     extra_secrets: list[str] | None = None,
     capture_raw_stdout: bool = False,
+    on_stdout_line: Callable[[str], Awaitable[None]] | None = None,
+    log_stdout_to_disk: bool = True,
 ) -> ExecResult:
     """Execute argv without a shell, streaming sanitized logs with concurrent stdin & PG kill."""
     log_fp: IO[str] | None = None
@@ -219,7 +222,12 @@ async def run_sanitized_subprocess(
             piece = clean[:rem]
             bucket.append(piece)
             capture_sizes[key] += len(piece)
-        if log_fp is not None and not log_truncated and not (capture_raw_stdout and key == "out"):
+        if (
+            log_fp is not None
+            and not log_truncated
+            and not (capture_raw_stdout and key == "out")
+            and (log_stdout_to_disk or key != "out")
+        ):
             out_line = f"{prefix}{clean}"
             encoded_len = len(out_line.encode("utf-8", errors="replace"))
             if log_written + encoded_len > _MAX_LOG_FILE_BYTES:
@@ -236,6 +244,26 @@ async def run_sanitized_subprocess(
     ) -> None:
         nonlocal raw_stdout_bytes
         if stream is None:
+            return
+        if on_stdout_line is not None and key == "out":
+            line_buf = bytearray()
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    break
+                line_buf.extend(chunk)
+                while True:
+                    nl = line_buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    raw_line = bytes(line_buf[: nl + 1]).decode("utf-8", errors="replace")
+                    del line_buf[: nl + 1]
+                    await on_stdout_line(raw_line)
+                if len(line_buf) > 1_048_576:
+                    # Drop pathological unbounded line without OOM
+                    line_buf.clear()
+            if line_buf:
+                await on_stdout_line(bytes(line_buf).decode("utf-8", errors="replace"))
             return
         if capture_raw_stdout and key == "out":
             while True:

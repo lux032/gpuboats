@@ -204,6 +204,73 @@ export type EndpointPauseReason =
   | 'self_heal_exhausted'
   | 'account_inactive';
 
+export type EndpointEngineKind = 'auto' | 'vllm' | 'llamacpp' | 'strata' | 'magnitude';
+export type KvCacheType = 'f16' | 'q8_0' | 'q4_0';
+export type VerificationStatus = 'verified' | 'theoretical' | 'risky' | 'incompatible';
+export type T4StrategyTier = 'speed' | 'balanced' | 'quality' | 'extreme';
+
+export interface LlamaCppEngineConfig {
+  n_gpu_layers?: number;
+  parallel_slots?: number;
+  batch_size?: number;
+  ubatch_size?: number;
+  kv_cache_type?: KvCacheType;
+  flash_attn?: boolean;
+  shard_files?: string[];
+  expected_size_bytes?: number;
+  expected_sha256?: string;
+}
+
+export interface VramBreakdown {
+  weights_total_gb: number;
+  weights_gpu_gb: number;
+  kv_cache_gb: number;
+  cuda_runtime_gb: number;
+  compute_buffer_gb: number;
+  safety_margin_gb: number;
+  total_vram_gb: number;
+  usable_vram_gb: number;
+  headroom_gb: number;
+  offload_ratio: number;
+}
+
+export interface GgufVariantInfo {
+  model_file: string;
+  quant_type: string;
+  total_size_bytes: number;
+  size_gb: number;
+  shard_count: number;
+  shard_files: string[];
+  shards_complete: boolean;
+  missing_shards: number[];
+  sha256: string | null;
+  estimated_total_vram_gb: number | null;
+  headroom_gb: number | null;
+  recommended_max_model_len: number | null;
+  verification_status: VerificationStatus;
+  compatible: boolean;
+  note: string | null;
+}
+
+export interface AuxiliaryFileInfo {
+  path: string;
+  kind: 'mmproj' | 'imatrix' | 'adapter' | 'auxiliary';
+  size_bytes: number;
+}
+
+export interface T4RecommendationProfile {
+  tier: T4StrategyTier;
+  label: string;
+  model_file: string;
+  quant_type: string;
+  max_model_len: number;
+  engine_config: Record<string, unknown>;
+  estimated_total_vram_gb: number;
+  headroom_gb: number;
+  performance_note: string;
+  requires_risky_override: boolean;
+}
+
 export interface EndpointPreflightFinding {
   code: string;
   message: string;
@@ -212,35 +279,53 @@ export interface EndpointPreflightFinding {
 
 export interface EndpointPreflightResponse {
   status: 'compatible' | 'warning' | 'incompatible';
+  verification_status?: VerificationStatus;
   model_name: string;
   canonical_model_name: string | null;
   capability: 'embedding' | 'rerank' | 'llm';
   accelerator: string;
+  requested_engine?: EndpointEngineKind;
+  resolved_engine?: string;
+  routing_reason?: string | null;
   requested_quantization: string;
   detected_quantization: string | null;
   recommended_quantization: string;
+  detected_formats?: string[];
+  selected_model_file?: string | null;
+  recommended_model_file?: string | null;
+  gguf_variants?: GgufVariantInfo[];
+  auxiliary_files?: AuxiliaryFileInfo[];
+  gguf_architecture?: string | null;
+  has_chat_template?: boolean | null;
   params_b: number | null;
   estimated_weights_gb: number | null;
   estimated_total_vram_gb: number | null;
   usable_vram_gb: number;
+  vram_breakdown?: VramBreakdown | null;
   native_max_position_embeddings: number | null;
   recommended_max_model_len: number | null;
+  recommended_engine_config?: Record<string, unknown> | null;
+  t4_recommendations?: T4RecommendationProfile[];
   gated: boolean;
   requires_trust_remote_code: boolean;
   detected_revision: string | null;
   hf_reachable: boolean;
+  can_trial_deploy?: boolean;
   blockers: EndpointPreflightFinding[];
+  risks?: EndpointPreflightFinding[];
   warnings: EndpointPreflightFinding[];
+  oom_suggestions?: string[];
 }
 
 export interface ModelEndpointRecord {
   id: string;
   name: string;
   capability: 'embedding' | 'rerank' | 'llm';
-  engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
+  engine?: EndpointEngineKind;
   account_id: string;
   model_name: string;
   model_revision: string | null;
+  model_file?: string | null;
   quantization: string;
   accelerator: string;
   lifecycle_mode?: EndpointLifecycleMode;
@@ -250,6 +335,7 @@ export interface ModelEndpointRecord {
   max_session_seconds: number;
   max_daily_cu: number;
   max_model_len?: number | null;
+  engine_config?: Record<string, unknown>;
   daily_estimated_cu: number;
   daily_cu_date: string;
   state: 'sleeping' | 'warming' | 'warm' | 'draining' | 'stopping' | 'error';
@@ -938,11 +1024,14 @@ export class ApiClient {
 
   preflightEndpoint(body: {
     model_name: string;
+    model_revision?: string | null;
+    model_file?: string | null;
     capability: 'embedding' | 'rerank' | 'llm';
     accelerator: string;
     quantization?: string;
-    engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
+    engine?: EndpointEngineKind;
     max_model_len?: number | null;
+    engine_config?: Record<string, unknown> | null;
     fetch_hf?: boolean;
   }): Promise<EndpointPreflightResponse> {
     return this.request(
@@ -963,10 +1052,11 @@ export class ApiClient {
     id: string;
     name: string;
     capability: 'embedding' | 'rerank' | 'llm';
-    engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
+    engine?: EndpointEngineKind;
     account_id: string;
     model_name: string;
     model_revision?: string | null;
+    model_file?: string | null;
     quantization: string;
     accelerator: string;
     lifecycle_mode?: EndpointLifecycleMode;
@@ -974,6 +1064,8 @@ export class ApiClient {
     max_session_seconds: number;
     max_daily_cu: number;
     max_model_len?: number | null;
+    engine_config?: Record<string, unknown> | null;
+    allow_risky_deploy?: boolean;
   }): Promise<ModelEndpointRecord> {
     return this.request('/api/v1/endpoints', {
       method: 'POST',
@@ -992,10 +1084,13 @@ export class ApiClient {
       max_daily_cu?: number;
       model_name?: string;
       model_revision?: string | null;
+      model_file?: string | null;
       quantization?: string;
       accelerator?: string;
-      engine?: 'auto' | 'vllm' | 'strata' | 'magnitude';
+      engine?: EndpointEngineKind;
       max_model_len?: number | null;
+      engine_config?: Record<string, unknown> | null;
+      allow_risky_deploy?: boolean;
     }
   ): Promise<ModelEndpointRecord> {
     return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}`, {

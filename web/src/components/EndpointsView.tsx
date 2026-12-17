@@ -23,9 +23,13 @@ import {
   ApiError,
   type AccountRecord,
   type ApiClient,
+  type EndpointEngineKind,
   type EndpointLifecycleMode,
   type EndpointPreflightResponse,
+  type KvCacheType,
+  type LlamaCppEngineConfig,
   type ModelEndpointRecord,
+  type T4RecommendationProfile,
   ProviderInfo,
 } from '../lib/api';
 import {
@@ -37,6 +41,9 @@ import {
 import {
   formatEndpointPauseReason,
   formatEndpointState,
+  formatEngineLabel,
+  formatT4StrategyTier,
+  formatVerificationStatus,
   type Locale,
 } from '../lib/i18n';
 import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
@@ -49,7 +56,7 @@ import {
 import { Badge, Button, Card, EmptyState, ErrorNotice } from './ui/primitives';
 
 type CapabilityKind = 'embedding' | 'rerank' | 'llm';
-type EngineKind = 'auto' | 'vllm' | 'strata' | 'magnitude';
+type EngineKind = EndpointEngineKind;
 type PopoverKind = 'protocol' | 'mode' | 'idle' | 'cu' | null;
 type CodeLang = 'plugin' | 'python' | 'curl' | 'ts';
 type PageTab = 'create' | 'list';
@@ -317,11 +324,31 @@ function formatIdleLabel(seconds: number, locale: Locale): string {
 }
 
 function estWakeSeconds(accelerator: string, engine: EngineKind): number {
+  if (engine === 'llamacpp') return 40;
   if (engine === 'strata' || engine === 'magnitude') return 55;
   if (accelerator === 'A100' || accelerator === 'G4' || accelerator === 'H100') return 45;
   if (accelerator === 'L4') return 35;
   if (accelerator === 'CPU') return 15;
   return 25;
+}
+
+function verificationTone(status: string | null | undefined) {
+  if (status === 'verified') return 'ok' as const;
+  if (status === 'theoretical') return 'brand' as const;
+  if (status === 'risky') return 'warn' as const;
+  if (status === 'incompatible') return 'danger' as const;
+  return 'neutral' as const;
+}
+
+function parseKvCacheType(val: unknown): KvCacheType | null {
+  if (val === 'f16' || val === 'q8_0' || val === 'q4_0') return val;
+  return null;
+}
+
+function formatShortFileName(path: string | null | undefined): string {
+  if (!path) return '';
+  const parts = path.split('/');
+  return parts[parts.length - 1] || path;
 }
 
 function endpointTone(state: string) {
@@ -568,8 +595,20 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [idleTtl, setIdleTtl] = useState(300);
   const [maxDailyCu, setMaxDailyCu] = useState(4.0);
   const [maxModelLen, setMaxModelLen] = useState<number | null>(4096);
+  const [modelFile, setModelFile] = useState<string | null>(null);
+  const [modelRevision, setModelRevision] = useState('');
+  const [nGpuLayers, setNGpuLayers] = useState(-1);
+  const [parallelSlots, setParallelSlots] = useState(2);
+  const [batchSize, setBatchSize] = useState(512);
+  const [ubatchSize, setUbatchSize] = useState(256);
+  const [kvCacheType, setKvCacheType] = useState<KvCacheType>('f16');
+  const [flashAttn, setFlashAttn] = useState(true);
+  const [allowRiskyDeploy, setAllowRiskyDeploy] = useState(false);
+  const [activeT4Tier, setActiveT4Tier] = useState<string | null>(null);
   const userPickedQuantRef = useRef(false);
   const userPickedMaxLenRef = useRef(false);
+  const userPickedFileRef = useRef(false);
+  const llamaParamsTouchedRef = useRef(false);
 
   // Live pre-flight check state
   const [preflight, setPreflight] = useState<EndpointPreflightResponse | null>(null);
@@ -582,10 +621,18 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   const [editMode, setEditMode] = useState<EndpointLifecycleMode>('scale_to_zero');
   const [editIdleTtl, setEditIdleTtl] = useState(300);
   const [editMaxDailyCu, setEditMaxDailyCu] = useState(50.0);
+  const [editEngine, setEditEngine] = useState<EngineKind>('auto');
   const [editModelName, setEditModelName] = useState('');
+  const [editModelFile, setEditModelFile] = useState('');
+  const [editModelRevision, setEditModelRevision] = useState('');
   const [editQuantization, setEditQuantization] = useState('auto');
   const [editAccelerator, setEditAccelerator] = useState('T4');
   const [editMaxModelLen, setEditMaxModelLen] = useState('');
+  const [editNGpuLayers, setEditNGpuLayers] = useState(-1);
+  const [editParallelSlots, setEditParallelSlots] = useState(2);
+  const [editKvCacheType, setEditKvCacheType] = useState<KvCacheType>('f16');
+  const [editFlashAttn, setEditFlashAttn] = useState(true);
+  const [editAllowRiskyDeploy, setEditAllowRiskyDeploy] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Interactive token popovers, modal & inline slug editing
@@ -692,6 +739,60 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     return null;
   }, [endpoints, playgroundEpId, lastCreatedEp]);
 
+  const effectiveEngine: string =
+    engine === 'auto'
+      ? preflight?.resolved_engine ??
+        (modelFile?.toLowerCase().endsWith('.gguf')
+          ? 'llamacpp'
+          : capability === 'llm'
+            ? 'vllm'
+            : 'sentence-transformers')
+      : engine;
+  const isLlamaCpp = effectiveEngine === 'llamacpp';
+  const selectedModelFile = modelFile ?? preflight?.recommended_model_file ?? null;
+
+  const llamaCppConfig = useMemo<LlamaCppEngineConfig>(
+    () => ({
+      n_gpu_layers: nGpuLayers,
+      parallel_slots: parallelSlots,
+      batch_size: batchSize,
+      ubatch_size: ubatchSize,
+      kv_cache_type: kvCacheType,
+      flash_attn: flashAttn,
+    }),
+    [nGpuLayers, parallelSlots, batchSize, ubatchSize, kvCacheType, flashAttn]
+  );
+
+  // Invalidate risk consent whenever any deployment input changes
+  useEffect(() => {
+    setAllowRiskyDeploy(false);
+  }, [
+    modelName,
+    modelFile,
+    modelRevision,
+    capability,
+    accelerator,
+    quantization,
+    engine,
+    maxModelLen,
+    llamaCppConfig,
+  ]);
+
+  const resetLlamaFormState = () => {
+    setModelFile(null);
+    setModelRevision('');
+    setNGpuLayers(-1);
+    setParallelSlots(2);
+    setBatchSize(512);
+    setUbatchSize(256);
+    setKvCacheType('f16');
+    setFlashAttn(true);
+    setAllowRiskyDeploy(false);
+    setActiveT4Tier(null);
+    userPickedFileRef.current = false;
+    llamaParamsTouchedRef.current = false;
+  };
+
   // Sync incoming prefill from QuickStart ("部署为按需端点")
   useEffect(() => {
     if (!prefill) return;
@@ -710,12 +811,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setMaxModelLen(null);
     userPickedQuantRef.current = false;
     userPickedMaxLenRef.current = false;
+    resetLlamaFormState();
     setActiveTab('create');
     setPlaygroundEpId(null);
     onConsumePrefill?.();
   }, [prefill, onConsumePrefill, endpoints]);
 
-  // Debounced live pre-flight check whenever custom model / capability / GPU / quant changes
+  // Debounced live pre-flight check whenever custom model / capability / GPU / quant / GGUF params change
   useEffect(() => {
     // Always invalidate prior in-flight responses and clear stale recommendations immediately
     const seq = ++preflightSeqRef.current;
@@ -728,15 +830,22 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
       return;
     }
     setPreflightLoading(true);
+    const shouldSendLlamaCfg =
+      engine === 'llamacpp' || Boolean(modelFile) || llamaParamsTouchedRef.current;
     const timer = window.setTimeout(() => {
       void client
         .preflightEndpoint({
           model_name: trimmed,
+          model_file: modelFile,
+          model_revision: modelRevision.trim() || null,
           capability,
           accelerator,
           quantization,
           engine,
           max_model_len: maxModelLen,
+          engine_config: shouldSendLlamaCfg
+            ? ({ ...llamaCppConfig } as Record<string, unknown>)
+            : null,
           fetch_hf: true,
         })
         .then((res) => {
@@ -746,6 +855,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
           // Automatically populate untouched recommendations for custom models
           if (
             res.status !== 'incompatible' &&
+            res.resolved_engine !== 'llamacpp' &&
             !userPickedQuantRef.current &&
             res.recommended_quantization &&
             res.recommended_quantization !== quantization &&
@@ -774,7 +884,19 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         });
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [client, modelName, capability, accelerator, quantization, engine, maxModelLen, matchedPreset]);
+  }, [
+    client,
+    modelName,
+    modelFile,
+    modelRevision,
+    capability,
+    accelerator,
+    quantization,
+    engine,
+    maxModelLen,
+    llamaCppConfig,
+    matchedPreset,
+  ]);
 
   // Focus management & Tab trap for the Edit Endpoint modal
   useEffect(() => {
@@ -866,6 +988,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setMaxModelLen(p.max_model_len);
     userPickedQuantRef.current = false;
     userPickedMaxLenRef.current = false;
+    resetLlamaFormState();
     setIdleTtl(p.idle_ttl_seconds);
     const estDaily = getEstimatedDailyCu(p.accelerator);
     setMaxDailyCu(
@@ -875,6 +998,64 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     );
     setModelModalOpen(false);
     setOpenPopover(null);
+  };
+
+  const applyT4Profile = (profile: T4RecommendationProfile) => {
+    if (profile.model_file) {
+      userPickedFileRef.current = true;
+      setModelFile(profile.model_file);
+    }
+    userPickedMaxLenRef.current = true;
+    setMaxModelLen(profile.max_model_len);
+    if (profile.engine_config) {
+      const cfg = profile.engine_config;
+      llamaParamsTouchedRef.current = true;
+      if (typeof cfg.n_gpu_layers === 'number') setNGpuLayers(cfg.n_gpu_layers);
+      if (typeof cfg.parallel_slots === 'number') setParallelSlots(cfg.parallel_slots);
+      if (typeof cfg.batch_size === 'number') setBatchSize(cfg.batch_size);
+      if (typeof cfg.ubatch_size === 'number') setUbatchSize(cfg.ubatch_size);
+      const kv = parseKvCacheType(cfg.kv_cache_type);
+      if (kv) setKvCacheType(kv);
+      if (typeof cfg.flash_attn === 'boolean') setFlashAttn(cfg.flash_attn);
+    }
+    setActiveT4Tier(profile.tier);
+    setAllowRiskyDeploy(false);
+  };
+
+  const applyPreflightRecommendations = () => {
+    if (!preflight) return;
+    if (preflight.resolved_engine === 'llamacpp') {
+      if (preflight.recommended_model_file) {
+        userPickedFileRef.current = true;
+        setModelFile(preflight.recommended_model_file);
+      }
+      if (preflight.recommended_max_model_len != null) {
+        userPickedMaxLenRef.current = true;
+        setMaxModelLen(preflight.recommended_max_model_len);
+      }
+      if (preflight.recommended_engine_config) {
+        const cfg = preflight.recommended_engine_config;
+        llamaParamsTouchedRef.current = true;
+        if (typeof cfg.n_gpu_layers === 'number') setNGpuLayers(cfg.n_gpu_layers);
+        if (typeof cfg.parallel_slots === 'number') setParallelSlots(cfg.parallel_slots);
+        if (typeof cfg.batch_size === 'number') setBatchSize(cfg.batch_size);
+        if (typeof cfg.ubatch_size === 'number') setUbatchSize(cfg.ubatch_size);
+        const kv = parseKvCacheType(cfg.kv_cache_type);
+        if (kv) setKvCacheType(kv);
+        if (typeof cfg.flash_attn === 'boolean') setFlashAttn(cfg.flash_attn);
+      }
+      if (preflight.detected_revision && !modelRevision.trim()) {
+        setModelRevision(preflight.detected_revision);
+      }
+    } else {
+      userPickedQuantRef.current = true;
+      setQuantization(preflight.recommended_quantization);
+      if (preflight.recommended_max_model_len != null) {
+        userPickedMaxLenRef.current = true;
+        setMaxModelLen(preflight.recommended_max_model_len);
+      }
+    }
+    setActiveT4Tier(null);
   };
 
   const switchLifecycleMode = (nextMode: EndpointLifecycleMode) => {
@@ -901,10 +1082,19 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     setEditMode(ep.lifecycle_mode ?? 'scale_to_zero');
     setEditIdleTtl(ep.idle_ttl_seconds);
     setEditMaxDailyCu(ep.max_daily_cu);
+    setEditEngine(ep.engine ?? 'auto');
     setEditModelName(ep.model_name);
+    setEditModelFile(ep.model_file ?? '');
+    setEditModelRevision(ep.model_revision ?? '');
     setEditQuantization(ep.quantization);
     setEditAccelerator(ep.accelerator);
     setEditMaxModelLen(ep.max_model_len ? String(ep.max_model_len) : '');
+    const cfg = (ep.engine_config ?? {}) as LlamaCppEngineConfig;
+    setEditNGpuLayers(typeof cfg.n_gpu_layers === 'number' ? cfg.n_gpu_layers : -1);
+    setEditParallelSlots(typeof cfg.parallel_slots === 'number' ? cfg.parallel_slots : 2);
+    setEditKvCacheType(parseKvCacheType(cfg.kv_cache_type) ?? 'f16');
+    setEditFlashAttn(typeof cfg.flash_attn === 'boolean' ? cfg.flash_attn : true);
+    setEditAllowRiskyDeploy(false);
   };
 
   const handleSaveEdit = async () => {
@@ -917,11 +1107,46 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         max_daily_cu: editMaxDailyCu,
       };
       if (editingEp.state === 'sleeping') {
+        if (editEngine !== editingEp.engine) {
+          payload.engine = editEngine;
+        }
         if (editModelName.trim() && editModelName.trim() !== editingEp.model_name) {
           payload.model_name = editModelName.trim();
         }
-        if (editQuantization !== editingEp.quantization) {
+        const trimmedFile = editModelFile.trim() || null;
+        if (trimmedFile !== (editingEp.model_file ?? null)) {
+          payload.model_file = trimmedFile;
+        }
+        const trimmedRev = editModelRevision.trim() || null;
+        if (trimmedRev !== (editingEp.model_revision ?? null)) {
+          payload.model_revision = trimmedRev;
+        }
+        const editIsLlama =
+          editEngine === 'llamacpp' || Boolean(trimmedFile?.toLowerCase().endsWith('.gguf'));
+        if (!editIsLlama && editQuantization !== editingEp.quantization) {
           payload.quantization = editQuantization;
+        }
+        if (editIsLlama) {
+          const prevCfg = (editingEp.engine_config ?? {}) as LlamaCppEngineConfig;
+          const prevNgl = typeof prevCfg.n_gpu_layers === 'number' ? prevCfg.n_gpu_layers : -1;
+          const prevSlots = typeof prevCfg.parallel_slots === 'number' ? prevCfg.parallel_slots : 2;
+          const prevKv = parseKvCacheType(prevCfg.kv_cache_type) ?? 'f16';
+          const prevFa = typeof prevCfg.flash_attn === 'boolean' ? prevCfg.flash_attn : true;
+          const llamaCfgChanged =
+            editNGpuLayers !== prevNgl ||
+            editParallelSlots !== prevSlots ||
+            editKvCacheType !== prevKv ||
+            editFlashAttn !== prevFa;
+          if (llamaCfgChanged) {
+            payload.engine_config = {
+              n_gpu_layers: editNGpuLayers,
+              parallel_slots: editParallelSlots,
+              batch_size: typeof prevCfg.batch_size === 'number' ? prevCfg.batch_size : 512,
+              ubatch_size: typeof prevCfg.ubatch_size === 'number' ? prevCfg.ubatch_size : 256,
+              kv_cache_type: editKvCacheType,
+              flash_attn: editFlashAttn,
+            };
+          }
         }
         if (editAccelerator !== editingEp.accelerator) {
           payload.accelerator = editAccelerator;
@@ -930,6 +1155,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         if (parsedLen !== (editingEp.max_model_len ?? null)) {
           payload.max_model_len =
             parsedLen !== null && Number.isFinite(parsedLen) && parsedLen >= 512 ? parsedLen : null;
+        }
+        if (editAllowRiskyDeploy) {
+          payload.allow_risky_deploy = true;
         }
       }
       const updated = await client.updateEndpoint(editingEp.id, payload);
@@ -1033,6 +1261,16 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
     }
     setCreating(true);
     try {
+      const preflightMatches =
+        Boolean(preflight) &&
+        !preflightLoading &&
+        preflight?.model_name === modelName.trim() &&
+        preflight?.accelerator.toUpperCase() === accelerator.toUpperCase();
+      const resolvedFile =
+        modelFile ?? (preflightMatches ? preflight?.recommended_model_file ?? null : null);
+      const resolvedRevision =
+        modelRevision.trim() ||
+        (preflightMatches ? preflight?.detected_revision ?? null : null);
       const created = await client.createEndpoint({
         id: cleanId,
         name: epName.trim() || `${displayModelShort} (${accelerator})`,
@@ -1040,7 +1278,9 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         engine,
         account_id: activeAcc,
         model_name: modelName.trim(),
-        quantization,
+        model_file: isLlamaCpp ? resolvedFile : null,
+        model_revision: resolvedRevision,
+        quantization: isLlamaCpp ? 'auto' : quantization,
         accelerator,
         lifecycle_mode: lifecycleMode,
         idle_ttl_seconds: idleTtl,
@@ -1048,12 +1288,11 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
         max_daily_cu: maxDailyCu,
         max_model_len:
           maxModelLen ??
-          (preflight &&
-          !preflightLoading &&
-          preflight.model_name === modelName.trim() &&
-          preflight.accelerator.toUpperCase() === accelerator.toUpperCase()
-            ? preflight.recommended_max_model_len ?? null
-            : null),
+          (preflightMatches ? preflight?.recommended_max_model_len ?? null : null),
+        engine_config: isLlamaCpp
+          ? ({ ...llamaCppConfig } as Record<string, unknown>)
+          : null,
+        allow_risky_deploy: allowRiskyDeploy,
       });
       onNotify(
         'ok',
@@ -1352,6 +1591,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       onChange={(e) => {
                         const val = e.target.value;
                         setModelName(val);
+                        resetLlamaFormState();
                         if (!userPickedQuantRef.current) {
                           setQuantization('auto');
                         }
@@ -1368,8 +1608,8 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       }}
                       placeholder={
                         locale === 'zh'
-                          ? '直接输入任意 Hugging Face 模型 ID（如 tencent/Hy-MT3-1.8B 或 Qwen/Qwen2.5-7B-Instruct-AWQ）'
-                          : 'Enter any Hugging Face model ID (e.g. tencent/Hy-MT3-1.8B or Qwen/Qwen2.5-7B-Instruct-AWQ)'
+                          ? '直接输入任意 Hugging Face 模型 ID（如 tencent/Hy-MT3-7B-GGUF、tencent/Hy-MT3-1.8B 或 Qwen/Qwen2.5-7B-Instruct-AWQ）'
+                          : 'Enter any Hugging Face model ID (e.g. tencent/Hy-MT3-7B-GGUF, tencent/Hy-MT3-1.8B, or Qwen/Qwen2.5-7B-Instruct-AWQ)'
                       }
                       className="h-10 w-full rounded-xl border border-hairline bg-surface pl-9 pr-3 font-mono text-[13.5px] text-ink placeholder:text-muted focus:border-brand focus:outline-none transition-colors"
                     />
@@ -1392,46 +1632,69 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 {(preflightLoading || preflight || preflightErr) && (
                   <div
                     data-testid="ep-preflight-card"
-                    className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-1.5 ${
-                      preflight?.status === 'incompatible'
+                    className={`rounded-xl border px-4 py-3 text-xs space-y-2.5 ${
+                      preflight?.status === 'incompatible' || (preflight?.blockers.length ?? 0) > 0
                         ? 'border-danger-border bg-danger-soft/40 text-ink'
-                        : preflight?.status === 'warning'
+                        : (preflight?.risks?.length ?? 0) > 0 || preflight?.status === 'warning'
                           ? 'border-warn/40 bg-warn-soft/35 text-ink'
                           : 'border-ok/35 bg-ok-soft/35 text-ink'
                     }`}
                   >
+                    {/* Header Row: Status + Badges + One-Click Apply */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 font-medium">
+                      <div className="flex flex-wrap items-center gap-1.5 font-medium">
                         <span data-testid="ep-preflight-status">
                           {preflightLoading
                             ? locale === 'zh'
-                              ? '正在向 Hugging Face 拉取 config.json 与显存预检…'
-                              : 'Running live Hugging Face & VRAM pre-flight…'
+                              ? '正在向 Hugging Face 探测模型格式、GGUF 元数据与显存预算…'
+                              : 'Probing Hugging Face formats, GGUF metadata & VRAM budget…'
                             : preflightErr
                               ? locale === 'zh'
                                 ? `预检暂不可用：${preflightErr}`
                                 : `Pre-flight unavailable: ${preflightErr}`
-                              : preflight?.status === 'incompatible'
+                              : preflight?.status === 'incompatible' ||
+                                  (preflight?.blockers.length ?? 0) > 0
                                 ? locale === 'zh'
-                                  ? `不可在 ${preflight.accelerator} 部署（已拦截）`
-                                  : `Incompatible with ${preflight.accelerator} (blocked)`
-                                : preflight?.status === 'warning'
+                                  ? `不可在 ${preflight?.accelerator ?? accelerator} 部署（确定性拦截）`
+                                  : `Incompatible with ${preflight?.accelerator ?? accelerator} (blocked)`
+                                : (preflight?.risks?.length ?? 0) > 0
                                   ? locale === 'zh'
-                                    ? `${preflight.accelerator} 可部署（附自动显存保护）`
-                                    : `Compatible with ${preflight.accelerator} (with guardrails)`
-                                  : locale === 'zh'
-                                    ? `${preflight?.accelerator ?? accelerator} 预检通过 · 可安全部署`
-                                    : `Pre-flight passed on ${preflight?.accelerator ?? accelerator}`}
+                                    ? `${preflight?.accelerator ?? accelerator} 存在非确定性风险（可勾选试部署）`
+                                    : `${preflight?.accelerator ?? accelerator} has trial-deploy risks`
+                                  : preflight?.status === 'warning'
+                                    ? locale === 'zh'
+                                      ? `${preflight.accelerator} 可部署（附显存与上下文保护）`
+                                      : `Compatible with ${preflight.accelerator} (with guardrails)`
+                                    : locale === 'zh'
+                                      ? `${preflight?.accelerator ?? accelerator} 预检通过 · 可安全部署`
+                                      : `Pre-flight passed on ${preflight?.accelerator ?? accelerator}`}
                         </span>
-                        {preflight?.detected_quantization && (
+                        {preflight?.verification_status && (
+                          <Badge
+                            tone={verificationTone(preflight.verification_status)}
+                            mono={false}
+                            data-testid="ep-verification-badge"
+                          >
+                            {formatVerificationStatus(preflight.verification_status, locale)}
+                          </Badge>
+                        )}
+                        {preflight?.resolved_engine && (
+                          <Badge tone="brand" data-testid="ep-resolved-engine-badge">
+                            {preflight.resolved_engine}
+                          </Badge>
+                        )}
+                        {preflight?.detected_formats && preflight.detected_formats.length > 0 && (
+                          <Badge tone="neutral">
+                            {preflight.detected_formats.join(' / ').toUpperCase()}
+                          </Badge>
+                        )}
+                        {preflight?.detected_quantization && !isLlamaCpp && (
                           <Badge tone="neutral">HF: {preflight.detected_quantization}</Badge>
                         )}
-                        {preflight?.estimated_weights_gb != null && (
-                          <span className="font-mono text-secondary tabular">
-                            {locale === 'zh'
-                              ? `权重 ~${preflight.estimated_weights_gb} GiB / 总计 ~${preflight.estimated_total_vram_gb ?? preflight.estimated_weights_gb} GiB (可用 ${preflight.usable_vram_gb} GiB)`
-                              : `Weights ~${preflight.estimated_weights_gb} GiB / Total ~${preflight.estimated_total_vram_gb ?? preflight.estimated_weights_gb} GiB (${preflight.usable_vram_gb} GiB usable)`}
-                          </span>
+                        {preflight?.detected_revision && (
+                          <Badge tone="neutral">
+                            rev:{preflight.detected_revision.slice(0, 8)}
+                          </Badge>
                         )}
                         {preflight?.recommended_max_model_len != null && (
                           <Badge tone="brand">ctx={preflight.recommended_max_model_len}</Badge>
@@ -1439,35 +1702,349 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       </div>
 
                       {preflight &&
-                        (preflight.recommended_quantization !== quantization ||
-                          (preflight.recommended_max_model_len != null &&
-                            preflight.recommended_max_model_len !== maxModelLen)) && (
+                        preflight.blockers.length === 0 &&
+                        ((preflight.resolved_engine === 'llamacpp' &&
+                          (preflight.recommended_model_file !== selectedModelFile ||
+                            (preflight.recommended_max_model_len != null &&
+                              preflight.recommended_max_model_len !== maxModelLen) ||
+                            (preflight.detected_revision && !modelRevision.trim()))) ||
+                          (preflight.resolved_engine !== 'llamacpp' &&
+                            (preflight.recommended_quantization !== quantization ||
+                              (preflight.recommended_max_model_len != null &&
+                                preflight.recommended_max_model_len !== maxModelLen)))) && (
                           <Button
                             variant="secondary"
                             size="sm"
-                            onClick={() => {
-                              setQuantization(preflight.recommended_quantization);
-                              if (preflight.recommended_max_model_len != null) {
-                                setMaxModelLen(preflight.recommended_max_model_len);
-                              }
-                            }}
+                            data-testid="ep-apply-recommended-btn"
+                            onClick={applyPreflightRecommendations}
                           >
                             {locale === 'zh' ? '一键应用推荐参数' : 'Apply Recommended'}
                           </Button>
                         )}
                     </div>
 
+                    {/* Explainable Auto-Routing Reason */}
+                    {preflight?.routing_reason && (
+                      <div
+                        data-testid="ep-routing-reason"
+                        className="text-secondary leading-relaxed"
+                      >
+                        <span className="font-medium text-ink">
+                          {locale === 'zh' ? '引擎路由说明：' : 'Routing reason: '}
+                        </span>
+                        {preflight.routing_reason}
+                      </div>
+                    )}
+
+                    {/* Structured VRAM Breakdown Strip */}
+                    {preflight?.vram_breakdown ? (
+                      <div
+                        data-testid="ep-vram-breakdown"
+                        className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-hairline/70 bg-surface/75 px-3 py-1.5 font-mono text-[11.5px] text-secondary tabular"
+                      >
+                        <span>
+                          {locale === 'zh' ? 'GPU 权重' : 'GPU Weights'}:{' '}
+                          <strong className="text-ink">
+                            {preflight.vram_breakdown.weights_gpu_gb.toFixed(2)} GiB
+                          </strong>
+                          {preflight.vram_breakdown.weights_total_gb -
+                            preflight.vram_breakdown.weights_gpu_gb >
+                            0.05 && (
+                            <span className="text-warn">
+                              {' '}
+                              (+
+                              {(
+                                preflight.vram_breakdown.weights_total_gb -
+                                preflight.vram_breakdown.weights_gpu_gb
+                              ).toFixed(2)}{' '}
+                              GiB CPU)
+                            </span>
+                          )}
+                        </span>
+                        <span>
+                          KV Cache:{' '}
+                          <strong className="text-ink">
+                            {preflight.vram_breakdown.kv_cache_gb.toFixed(2)} GiB
+                          </strong>
+                        </span>
+                        <span>
+                          {locale === 'zh' ? '运行时+缓冲' : 'Runtime+Buf'}:{' '}
+                          <strong className="text-ink">
+                            {(
+                              preflight.vram_breakdown.cuda_runtime_gb +
+                              preflight.vram_breakdown.compute_buffer_gb
+                            ).toFixed(2)}{' '}
+                            GiB
+                          </strong>
+                        </span>
+                        <span>
+                          {locale === 'zh' ? '预计总显存' : 'Est. Total'}:{' '}
+                          <strong className="text-ink">
+                            {preflight.vram_breakdown.total_vram_gb.toFixed(2)} /{' '}
+                            {preflight.vram_breakdown.usable_vram_gb.toFixed(1)} GiB
+                          </strong>
+                        </span>
+                        <span
+                          className={
+                            preflight.vram_breakdown.headroom_gb < 0.8
+                              ? 'text-danger font-semibold'
+                              : preflight.vram_breakdown.headroom_gb < 2.0
+                                ? 'text-warn font-semibold'
+                                : 'text-ok font-semibold'
+                          }
+                        >
+                          {locale === 'zh' ? '预计剩余' : 'Headroom'}:{' '}
+                          {preflight.vram_breakdown.headroom_gb >= 0 ? '+' : ''}
+                          {preflight.vram_breakdown.headroom_gb.toFixed(2)} GiB
+                        </span>
+                      </div>
+                    ) : (
+                      preflight?.estimated_weights_gb != null && (
+                        <div className="font-mono text-[11.5px] text-secondary tabular">
+                          {locale === 'zh'
+                            ? `权重 ~${preflight.estimated_weights_gb} GiB / 总计 ~${preflight.estimated_total_vram_gb ?? preflight.estimated_weights_gb} GiB (可用 ${preflight.usable_vram_gb} GiB)`
+                            : `Weights ~${preflight.estimated_weights_gb} GiB / Total ~${preflight.estimated_total_vram_gb ?? preflight.estimated_weights_gb} GiB (${preflight.usable_vram_gb} GiB usable)`}
+                        </div>
+                      )
+                    )}
+
+                    {/* T4 Dynamic 4-Tier Strategy Recommendations */}
+                    {preflight?.t4_recommendations && preflight.t4_recommendations.length > 0 && (
+                      <div className="space-y-1.5" data-testid="ep-t4-recommendations">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11.5px] font-medium text-secondary">
+                            {locale === 'zh' ? 'T4 智能推荐策略：' : 'T4 Strategy Presets:'}
+                          </span>
+                          {preflight.t4_recommendations.map((rec) => {
+                            const isPicked = activeT4Tier === rec.tier;
+                            return (
+                              <button
+                                key={rec.tier}
+                                type="button"
+                                data-testid={`t4-tier-${rec.tier}`}
+                                onClick={() => applyT4Profile(rec)}
+                                title={rec.performance_note || rec.label}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] transition-all cursor-pointer ${
+                                  isPicked
+                                    ? 'border-brand bg-brand-soft text-brand font-semibold shadow-xs'
+                                    : 'border-hairline bg-surface text-ink hover:border-brand-border hover:bg-brand-soft/40'
+                                }`}
+                              >
+                                <span>{formatT4StrategyTier(rec.tier, locale)}</span>
+                                <span className="font-mono text-[11px] opacity-80">
+                                  {rec.quant_type} · ctx {rec.max_model_len}
+                                </span>
+                                {rec.requires_risky_override && (
+                                  <span className="text-warn font-medium">
+                                    {locale === 'zh' ? '试部署' : 'risk'}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {activeT4Tier &&
+                          (() => {
+                            const activeRec = preflight.t4_recommendations?.find(
+                              (r) => r.tier === activeT4Tier
+                            );
+                            if (!activeRec) return null;
+                            return (
+                              <div className="text-[11.5px] text-secondary">
+                                <span className="font-medium text-ink">{activeRec.label}：</span>
+                                {activeRec.performance_note} (VRAM ~
+                                {activeRec.estimated_total_vram_gb.toFixed(2)} GiB,{' '}
+                                {locale === 'zh' ? '余量' : 'headroom'}{' '}
+                                {activeRec.headroom_gb >= 0 ? '+' : ''}
+                                {activeRec.headroom_gb.toFixed(2)} GiB)
+                              </div>
+                            );
+                          })()}
+                      </div>
+                    )}
+
+                    {/* GGUF Quantization Variants Selector */}
+                    {preflight?.gguf_variants && preflight.gguf_variants.length > 0 && (
+                      <div className="space-y-1.5" data-testid="ep-gguf-variants">
+                        <div className="flex items-center justify-between text-[11.5px]">
+                          <span className="font-medium text-secondary">
+                            {locale === 'zh'
+                              ? `仓库可用 GGUF 量化文件（${preflight.gguf_variants.length} 个，点击切换）：`
+                              : `Available GGUF Quantizations (${preflight.gguf_variants.length}, click to select):`}
+                          </span>
+                          {selectedModelFile && (
+                            <span className="font-mono text-[11px] text-brand truncate max-w-[260px]">
+                              {formatShortFileName(selectedModelFile)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                          {preflight.gguf_variants.map((v) => {
+                            const isSelected = selectedModelFile === v.model_file;
+                            const disabled = !v.shards_complete;
+                            return (
+                              <button
+                                key={v.model_file}
+                                type="button"
+                                disabled={disabled}
+                                data-testid={`gguf-variant-${v.quant_type}`}
+                                onClick={() => {
+                                  userPickedFileRef.current = true;
+                                  setModelFile(v.model_file);
+                                  if (engine !== 'auto' && engine !== 'llamacpp') {
+                                    setEngine('llamacpp');
+                                  }
+                                  setActiveT4Tier(null);
+                                  setAllowRiskyDeploy(false);
+                                  if (
+                                    !userPickedMaxLenRef.current &&
+                                    v.recommended_max_model_len != null
+                                  ) {
+                                    setMaxModelLen(v.recommended_max_model_len);
+                                  }
+                                }}
+                                className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed ${
+                                  isSelected
+                                    ? 'border-brand bg-brand-soft/65 shadow-xs'
+                                    : 'border-hairline bg-surface hover:border-brand-border hover:bg-brand-soft/30'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="font-mono text-xs font-semibold text-ink">
+                                      {v.quant_type}
+                                    </span>
+                                    {v.shard_count > 1 && (
+                                      <Badge tone="neutral">
+                                        {locale === 'zh'
+                                          ? `${v.shard_count} 分片`
+                                          : `${v.shard_count} shards`}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <Badge
+                                    tone={verificationTone(v.verification_status)}
+                                    mono={false}
+                                  >
+                                    {formatVerificationStatus(v.verification_status, locale)}
+                                  </Badge>
+                                </div>
+                                <div className="mt-1 truncate font-mono text-[11px] text-muted">
+                                  {formatShortFileName(v.model_file)}
+                                </div>
+                                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-secondary tabular">
+                                  <span>
+                                    {locale === 'zh' ? '文件' : 'File'} {v.size_gb.toFixed(2)} GiB
+                                  </span>
+                                  {v.estimated_total_vram_gb != null && (
+                                    <span>
+                                      VRAM ~{v.estimated_total_vram_gb.toFixed(1)}G
+                                      {v.headroom_gb != null
+                                        ? ` (${v.headroom_gb >= 0 ? '+' : ''}${v.headroom_gb.toFixed(1)}G)`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 flex items-center justify-between font-mono text-[11px] text-muted">
+                                  <span>
+                                    {v.recommended_max_model_len != null
+                                      ? locale === 'zh'
+                                        ? `推荐 ctx ${v.recommended_max_model_len}`
+                                        : `Safe ctx ${v.recommended_max_model_len}`
+                                      : locale === 'zh'
+                                        ? '需降 ctx / offload'
+                                        : 'Needs lower ctx / offload'}
+                                  </span>
+                                  {!v.shards_complete && (
+                                    <span className="text-danger">
+                                      {locale === 'zh' ? '分片缺失' : 'Missing shards'}
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Auxiliary Files Note (mmproj / imatrix / adapters) */}
+                    {preflight?.auxiliary_files && preflight.auxiliary_files.length > 0 && (
+                      <div className="text-[11.5px] text-muted">
+                        {locale === 'zh'
+                          ? `已自动分离 ${preflight.auxiliary_files.length} 个辅助文件（非主权重）：`
+                          : `Separated ${preflight.auxiliary_files.length} auxiliary file(s): `}
+                        <span className="font-mono">
+                          {preflight.auxiliary_files
+                            .slice(0, 3)
+                            .map((f) => `${formatShortFileName(f.path)} (${f.kind})`)
+                            .join(', ')}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Deterministic Blockers (Non-bypassable) */}
                     {preflight?.blockers.map((b, idx) => (
                       <div key={`blk-${idx}`} className="text-danger leading-relaxed">
                         <strong>[{b.code}]</strong> {b.message}
                         {b.suggestion ? ` — ${b.suggestion}` : ''}
                       </div>
                     ))}
+
+                    {/* Non-deterministic Trial-Deploy Risks (Opt-in checkbox) */}
+                    {preflight && preflight.risks && preflight.risks.length > 0 && (
+                      <div className="space-y-1.5 rounded-lg border border-warn/40 bg-surface/80 p-2.5">
+                        {preflight.risks.map((r, idx) => (
+                          <div key={`risk-${idx}`} className="text-warn leading-relaxed">
+                            <strong>[{r.code}]</strong> {r.message}
+                            {r.suggestion ? ` — ${r.suggestion}` : ''}
+                          </div>
+                        ))}
+                        {preflight.blockers.length === 0 && (
+                          <label className="mt-1 flex items-center gap-2 text-xs font-medium text-ink cursor-pointer">
+                            <input
+                              type="checkbox"
+                              data-testid="ep-allow-risky-checkbox"
+                              checked={allowRiskyDeploy}
+                              onChange={(e) => setAllowRiskyDeploy(e.target.checked)}
+                              className="h-4 w-4 rounded border-hairline accent-brand cursor-pointer"
+                            />
+                            <span>
+                              {locale === 'zh'
+                                ? '我已知晓上述非确定性风险，允许尝试试部署（不会绕过确定性格式/架构拦截）'
+                                : 'I understand these non-deterministic risks and opt in to a trial deployment'}
+                            </span>
+                          </label>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Warnings */}
                     {preflight?.warnings.map((w, idx) => (
                       <div key={`warn-${idx}`} className="text-secondary leading-relaxed">
                         <strong>[{w.code}]</strong> {w.message}
+                        {w.suggestion ? ` — ${w.suggestion}` : ''}
                       </div>
                     ))}
+
+                    {/* Actionable OOM Suggestions */}
+                    {preflight?.oom_suggestions && preflight.oom_suggestions.length > 0 && (
+                      <div
+                        data-testid="ep-oom-suggestions"
+                        className="rounded-lg border border-hairline bg-surface/75 px-3 py-2 space-y-1"
+                      >
+                        <div className="font-medium text-ink">
+                          {locale === 'zh'
+                            ? '可执行显存优化建议：'
+                            : 'Actionable VRAM Optimization Suggestions:'}
+                        </div>
+                        <ul className="list-disc pl-4 space-y-0.5 text-secondary">
+                          {preflight.oom_suggestions.map((tip, idx) => (
+                            <li key={`oom-${idx}`}>{tip}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -2096,13 +2673,37 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       <span>
                         {locale === 'zh'
                           ? lifecycleMode === 'always_on'
-                            ? `常驻模式 · ${formatHoursForCu(maxDailyCu, accelerator, locale)} · 达到日上限自动休眠暂停（不跨天自动复启） · NVIDIA ${accelerator} · ${quantization}`
-                            : `预计唤醒耗时 ~${estWake} 秒 · 唤醒后约 ${formatEst15MinCu(accelerator)} · 自动匹配 NVIDIA ${accelerator} · ${quantization}`
+                            ? `常驻模式 · ${formatHoursForCu(maxDailyCu, accelerator, locale)} · 达到日上限自动休眠暂停（不跨天自动复启） · NVIDIA ${accelerator} · ${
+                                isLlamaCpp
+                                  ? selectedModelFile
+                                    ? formatShortFileName(selectedModelFile)
+                                    : 'GGUF'
+                                  : quantization
+                              }`
+                            : `预计唤醒耗时 ~${estWake} 秒 · 唤醒后约 ${formatEst15MinCu(accelerator)} · 自动匹配 NVIDIA ${accelerator} · ${
+                                isLlamaCpp
+                                  ? selectedModelFile
+                                    ? formatShortFileName(selectedModelFile)
+                                    : 'GGUF'
+                                  : quantization
+                              }`
                           : lifecycleMode === 'always_on'
-                            ? `Always-On · ${formatHoursForCu(maxDailyCu, accelerator, locale)} · pauses on daily cap · NVIDIA ${accelerator} · ${quantization}`
-                            : `Est. cold wake ~${estWake}s · ${formatEst15MinCu(accelerator)} · NVIDIA ${accelerator} · ${quantization}`}
+                            ? `Always-On · ${formatHoursForCu(maxDailyCu, accelerator, locale)} · pauses on daily cap · NVIDIA ${accelerator} · ${
+                                isLlamaCpp
+                                  ? selectedModelFile
+                                    ? formatShortFileName(selectedModelFile)
+                                    : 'GGUF'
+                                  : quantization
+                              }`
+                            : `Est. cold wake ~${estWake}s · ${formatEst15MinCu(accelerator)} · NVIDIA ${accelerator} · ${
+                                isLlamaCpp
+                                  ? selectedModelFile
+                                    ? formatShortFileName(selectedModelFile)
+                                    : 'GGUF'
+                                  : quantization
+                              }`}
                       </span>
-                      {engine !== 'auto' && <Badge tone="brand">{engine}</Badge>}
+                      <Badge tone="brand">{effectiveEngine}</Badge>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3">
@@ -2152,12 +2753,15 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     data-testid="ep-create-submit"
                     disabled={
                       creating ||
+                      preflightLoading ||
                       !hasAdminScope ||
                       !activeAcc ||
                       !sanitizeSlug(epId) ||
                       slugAlreadyExists ||
                       !modelName.trim() ||
-                      preflight?.status === 'incompatible'
+                      preflight?.status === 'incompatible' ||
+                      (preflight?.blockers.length ?? 0) > 0 ||
+                      ((preflight?.risks?.length ?? 0) > 0 && !allowRiskyDeploy)
                     }
                     onClick={() => void handleCreate()}
                     className="h-11 px-6 text-sm"
@@ -2269,22 +2873,20 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
                       <label className="block space-y-1">
                         <span className="text-[13px] font-medium text-secondary">
-                          {locale === 'zh' ? '精度 / 量化' : 'Quantization'}
+                          {locale === 'zh' ? '推理引擎' : 'Inference Engine'}
                         </span>
                         <div className="relative">
                           <select
-                            value={quantization}
-                            onChange={(e) => {
-                              userPickedQuantRef.current = true;
-                              setQuantization(e.target.value);
-                            }}
+                            data-testid="advanced-engine-select"
+                            value={engine}
+                            onChange={(e) => setEngine(e.target.value as EngineKind)}
                             className="h-9 w-full appearance-none rounded-xl border border-hairline bg-surface pl-3 pr-7 font-mono text-[13px] text-ink focus:border-brand focus:outline-none cursor-pointer"
                           >
-                            {['auto', 'fp16', 'bf16', 'awq', 'gptq', 'fp8'].map((q) => (
-                              <option key={q} value={q}>
-                                {q}
-                              </option>
-                            ))}
+                            <option value="auto">{formatEngineLabel('auto', locale)}</option>
+                            <option value="llamacpp">{formatEngineLabel('llamacpp', locale)}</option>
+                            <option value="vllm">{formatEngineLabel('vllm', locale)}</option>
+                            <option value="strata">strata</option>
+                            <option value="magnitude">magnitude</option>
                           </select>
                           <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                         </div>
@@ -2292,7 +2894,13 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
                       <label className="block space-y-1">
                         <span className="text-[13px] font-medium text-secondary">
-                          {locale === 'zh' ? '上下文长度 (max_model_len)' : 'Max Context Length'}
+                          {isLlamaCpp
+                            ? locale === 'zh'
+                              ? '单槽位上下文 (max_model_len)'
+                              : 'Per-Slot Context'
+                            : locale === 'zh'
+                              ? '上下文长度 (max_model_len)'
+                              : 'Max Context Length'}
                         </span>
                         <input
                           type="number"
@@ -2323,25 +2931,258 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                         />
                       </label>
 
-                      <label className="block space-y-1">
-                        <span className="text-[13px] font-medium text-secondary">
-                          {locale === 'zh' ? '推理引擎' : 'Inference Engine'}
-                        </span>
-                        <div className="relative">
-                          <select
-                            value={engine}
-                            onChange={(e) => setEngine(e.target.value as EngineKind)}
-                            className="h-9 w-full appearance-none rounded-xl border border-hairline bg-surface pl-3 pr-7 font-mono text-[13px] text-ink focus:border-brand focus:outline-none cursor-pointer"
-                          >
-                            <option value="auto">auto</option>
-                            <option value="vllm">vllm</option>
-                            <option value="strata">strata</option>
-                            <option value="magnitude">magnitude</option>
-                          </select>
-                          <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                        </div>
-                      </label>
+                      {!isLlamaCpp ? (
+                        <label className="block space-y-1">
+                          <span className="text-[13px] font-medium text-secondary">
+                            {locale === 'zh' ? 'vLLM 精度 / 量化' : 'vLLM Quantization'}
+                          </span>
+                          <div className="relative">
+                            <select
+                              data-testid="advanced-vllm-quant-select"
+                              value={quantization}
+                              onChange={(e) => {
+                                userPickedQuantRef.current = true;
+                                setQuantization(e.target.value);
+                              }}
+                              className="h-9 w-full appearance-none rounded-xl border border-hairline bg-surface pl-3 pr-7 font-mono text-[13px] text-ink focus:border-brand focus:outline-none cursor-pointer"
+                            >
+                              {['auto', 'fp16', 'bf16', 'awq', 'gptq', 'fp8'].map((q) => (
+                                <option key={q} value={q}>
+                                  {q}
+                                </option>
+                              ))}
+                            </select>
+                            <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                          </div>
+                        </label>
+                      ) : (
+                        <label className="block space-y-1">
+                          <span className="text-[13px] font-medium text-secondary">
+                            {locale === 'zh' ? '仓库 Revision 固定' : 'Pinned Revision'}
+                          </span>
+                          <input
+                            type="text"
+                            data-testid="advanced-model-revision-input"
+                            value={modelRevision}
+                            onChange={(e) => setModelRevision(e.target.value)}
+                            placeholder={
+                              preflight?.detected_revision
+                                ? preflight.detected_revision.slice(0, 12)
+                                : 'main / commit sha'
+                            }
+                            className="h-9 w-full rounded-xl border border-hairline bg-surface px-3 font-mono text-[13px] text-ink focus:border-brand focus:outline-none"
+                          />
+                        </label>
+                      )}
                     </div>
+
+                    {/* Engine-specific llama.cpp GGUF parameters (never leaks vLLM quant here) */}
+                    {isLlamaCpp ? (
+                      <div
+                        data-testid="advanced-llamacpp-params"
+                        className="rounded-xl border border-brand-border/40 bg-surface/80 p-3 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-brand">
+                            {locale === 'zh'
+                              ? 'llama.cpp (GGUF CUDA) 专属推理参数'
+                              : 'llama.cpp (GGUF CUDA) Engine Parameters'}
+                          </span>
+                          <span className="font-mono text-[11px] text-muted">
+                            {locale === 'zh'
+                              ? '总 KV 缓冲 = 单槽位上下文 × 并发槽位数'
+                              : 'Total KV budget = per-slot ctx × parallel slots'}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                          <label className="block space-y-1 sm:col-span-2 lg:col-span-2">
+                            <span className="text-xs font-medium text-secondary">
+                              {locale === 'zh'
+                                ? 'GGUF 权重文件 (model_file)'
+                                : 'GGUF Weight File (model_file)'}
+                            </span>
+                            {preflight?.gguf_variants && preflight.gguf_variants.length > 0 ? (
+                              <div className="relative">
+                                <select
+                                  data-testid="advanced-gguf-file-select"
+                                  value={selectedModelFile ?? ''}
+                                  onChange={(e) => {
+                                    const v = e.target.value || null;
+                                    userPickedFileRef.current = Boolean(v);
+                                    setModelFile(v);
+                                    setActiveT4Tier(null);
+                                  }}
+                                  className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                                >
+                                  {preflight.gguf_variants.map((v) => (
+                                    <option
+                                      key={v.model_file}
+                                      value={v.model_file}
+                                      disabled={!v.shards_complete}
+                                    >
+                                      {v.quant_type} — {v.model_file} ({v.size_gb.toFixed(2)} GiB)
+                                    </option>
+                                  ))}
+                                </select>
+                                <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                              </div>
+                            ) : (
+                              <input
+                                type="text"
+                                data-testid="advanced-gguf-file-input"
+                                value={modelFile ?? ''}
+                                onChange={(e) => {
+                                  const v = e.target.value.trim() || null;
+                                  userPickedFileRef.current = Boolean(v);
+                                  setModelFile(v);
+                                }}
+                                placeholder="e.g. Hy-MT3-7B-Q4_K_M.gguf"
+                                className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                              />
+                            )}
+                          </label>
+
+                          <label className="block space-y-1">
+                            <span className="text-xs font-medium text-secondary">
+                              {locale === 'zh'
+                                ? 'GPU 卸载层数 (-ngl，-1=全部)'
+                                : 'GPU Offload Layers (-1=All)'}
+                            </span>
+                            <input
+                              type="number"
+                              min={-1}
+                              max={256}
+                              step={1}
+                              data-testid="advanced-llamacpp-ngl"
+                              value={nGpuLayers}
+                              onChange={(e) => {
+                                llamaParamsTouchedRef.current = true;
+                                const n = Number(e.target.value);
+                                if (Number.isFinite(n)) setNGpuLayers(Math.trunc(n));
+                              }}
+                              className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            />
+                          </label>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3">
+                          <label className="block space-y-1">
+                            <span className="text-xs font-medium text-secondary">
+                              {locale === 'zh' ? '并发槽位 (--parallel)' : 'Parallel Slots'}
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={16}
+                              step={1}
+                              data-testid="advanced-llamacpp-slots"
+                              value={parallelSlots}
+                              onChange={(e) => {
+                                llamaParamsTouchedRef.current = true;
+                                const n = Number(e.target.value);
+                                if (Number.isFinite(n) && n >= 1) setParallelSlots(Math.trunc(n));
+                              }}
+                              className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            />
+                          </label>
+
+                          <label className="block space-y-1">
+                            <span className="text-xs font-medium text-secondary">
+                              {locale === 'zh' ? '批处理 (batch_size)' : 'Batch Size'}
+                            </span>
+                            <input
+                              type="number"
+                              min={64}
+                              max={4096}
+                              step={64}
+                              value={batchSize}
+                              onChange={(e) => {
+                                llamaParamsTouchedRef.current = true;
+                                const n = Number(e.target.value);
+                                if (Number.isFinite(n) && n >= 64) setBatchSize(Math.trunc(n));
+                              }}
+                              className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            />
+                          </label>
+
+                          <label className="block space-y-1">
+                            <span className="text-xs font-medium text-secondary">
+                              {locale === 'zh' ? '微批 (ubatch_size)' : 'Micro-Batch'}
+                            </span>
+                            <input
+                              type="number"
+                              min={32}
+                              max={2048}
+                              step={32}
+                              value={ubatchSize}
+                              onChange={(e) => {
+                                llamaParamsTouchedRef.current = true;
+                                const n = Number(e.target.value);
+                                if (Number.isFinite(n) && n >= 32) setUbatchSize(Math.trunc(n));
+                              }}
+                              className="h-9 w-full rounded-xl border border-hairline bg-canvas px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                            />
+                          </label>
+
+                          <label className="block space-y-1">
+                            <span className="text-xs font-medium text-secondary">
+                              {locale === 'zh' ? 'KV Cache 精度' : 'KV Cache Type'}
+                            </span>
+                            <div className="relative">
+                              <select
+                                data-testid="advanced-llamacpp-kv-type"
+                                value={kvCacheType}
+                                onChange={(e) => {
+                                  llamaParamsTouchedRef.current = true;
+                                  setKvCacheType(e.target.value as KvCacheType);
+                                }}
+                                className="h-9 w-full appearance-none rounded-xl border border-hairline bg-canvas pl-3 pr-7 font-mono text-xs text-ink focus:border-brand focus:outline-none cursor-pointer"
+                              >
+                                <option value="f16">f16 (原精度)</option>
+                                <option value="q8_0">q8_0 (省 ~50% KV)</option>
+                                <option value="q4_0">q4_0 (极限省 KV)</option>
+                              </select>
+                              <CaretDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                            </div>
+                          </label>
+
+                          <label className="flex items-end pb-2 gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={flashAttn}
+                              onChange={(e) => {
+                                llamaParamsTouchedRef.current = true;
+                                setFlashAttn(e.target.checked);
+                              }}
+                              className="h-4 w-4 rounded border-hairline accent-brand cursor-pointer"
+                            />
+                            <span className="text-xs font-medium text-secondary">Flash Attn</span>
+                          </label>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label className="block space-y-1">
+                          <span className="text-xs font-medium text-secondary">
+                            {locale === 'zh'
+                              ? '仓库 Revision（可选，固定提交哈希保证可复现）'
+                              : 'Repository Revision (optional commit SHA)'}
+                          </span>
+                          <input
+                            type="text"
+                            value={modelRevision}
+                            onChange={(e) => setModelRevision(e.target.value)}
+                            placeholder={
+                              preflight?.detected_revision
+                                ? preflight.detected_revision.slice(0, 12)
+                                : 'main'
+                            }
+                            className="h-9 w-full rounded-xl border border-hairline bg-surface px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                          />
+                        </label>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -2934,9 +3775,21 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-muted">
-                            <span className="truncate max-w-[320px]">{ep.model_name}</span>
+                            <span className="truncate max-w-[320px]">
+                              {ep.model_name}
+                              {ep.model_file ? ` / ${formatShortFileName(ep.model_file)}` : ''}
+                            </span>
                             <span>
-                              {ep.accelerator} · {ep.quantization}
+                              {ep.accelerator} ·{' '}
+                              {ep.engine === 'llamacpp'
+                                ? `llamacpp${
+                                    ep.engine_config &&
+                                    typeof (ep.engine_config as LlamaCppEngineConfig).kv_cache_type ===
+                                      'string'
+                                      ? ` · kv:${(ep.engine_config as LlamaCppEngineConfig).kv_cache_type}`
+                                      : ''
+                                  }`
+                                : ep.quantization}
                               {ep.max_model_len ? ` · ctx ${ep.max_model_len}` : ''}
                             </span>
                             <span>
@@ -3483,6 +4336,56 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     />
                   </label>
 
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-secondary">
+                        {locale === 'zh' ? '推理引擎' : 'Engine'}
+                      </span>
+                      <select
+                        disabled={editingEp.state !== 'sleeping'}
+                        value={editEngine}
+                        onChange={(e) => setEditEngine(e.target.value as EngineKind)}
+                        className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                      >
+                        <option value="auto">auto</option>
+                        <option value="llamacpp">llamacpp</option>
+                        <option value="vllm">vllm</option>
+                        <option value="strata">strata</option>
+                        <option value="magnitude">magnitude</option>
+                      </select>
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-secondary">
+                        {locale === 'zh' ? '固定 Revision' : 'Revision'}
+                      </span>
+                      <input
+                        type="text"
+                        disabled={editingEp.state !== 'sleeping'}
+                        value={editModelRevision}
+                        onChange={(e) => setEditModelRevision(e.target.value)}
+                        placeholder="main / commit sha"
+                        className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                      />
+                    </label>
+                  </div>
+
+                  {(editEngine === 'llamacpp' || editModelFile.toLowerCase().endsWith('.gguf')) && (
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-secondary">
+                        {locale === 'zh' ? 'GGUF 权重文件 (model_file)' : 'GGUF File (model_file)'}
+                      </span>
+                      <input
+                        type="text"
+                        disabled={editingEp.state !== 'sleeping'}
+                        value={editModelFile}
+                        onChange={(e) => setEditModelFile(e.target.value)}
+                        placeholder="e.g. Hy-MT3-7B-Q4_K_M.gguf"
+                        className="h-9 w-full rounded-xl border border-hairline bg-surface px-3 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                      />
+                    </label>
+                  )}
+
                   <div className="grid grid-cols-3 gap-2.5">
                     <label className="block space-y-1">
                       <span className="text-xs font-medium text-secondary">GPU</span>
@@ -3500,23 +4403,39 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       </select>
                     </label>
 
-                    <label className="block space-y-1">
-                      <span className="text-xs font-medium text-secondary">
-                        {locale === 'zh' ? '量化' : 'Quant'}
-                      </span>
-                      <select
-                        disabled={editingEp.state !== 'sleeping'}
-                        value={editQuantization}
-                        onChange={(e) => setEditQuantization(e.target.value)}
-                        className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
-                      >
-                        {['auto', 'fp16', 'bf16', 'awq', 'gptq', 'fp8'].map((q) => (
-                          <option key={q} value={q}>
-                            {q}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    {editEngine === 'llamacpp' || editModelFile.toLowerCase().endsWith('.gguf') ? (
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-secondary">KV Cache</span>
+                        <select
+                          disabled={editingEp.state !== 'sleeping'}
+                          value={editKvCacheType}
+                          onChange={(e) => setEditKvCacheType(e.target.value as KvCacheType)}
+                          className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                        >
+                          <option value="f16">f16</option>
+                          <option value="q8_0">q8_0</option>
+                          <option value="q4_0">q4_0</option>
+                        </select>
+                      </label>
+                    ) : (
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-secondary">
+                          {locale === 'zh' ? '量化' : 'Quant'}
+                        </span>
+                        <select
+                          disabled={editingEp.state !== 'sleeping'}
+                          value={editQuantization}
+                          onChange={(e) => setEditQuantization(e.target.value)}
+                          className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                        >
+                          {['auto', 'fp16', 'bf16', 'awq', 'gptq', 'fp8'].map((q) => (
+                            <option key={q} value={q}>
+                              {q}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
 
                     <label className="block space-y-1">
                       <span className="text-xs font-medium text-secondary">max_model_len</span>
@@ -3533,6 +4452,61 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       />
                     </label>
                   </div>
+
+                  {(editEngine === 'llamacpp' || editModelFile.toLowerCase().endsWith('.gguf')) && (
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-secondary">n_gpu_layers</span>
+                        <input
+                          type="number"
+                          min={-1}
+                          max={256}
+                          disabled={editingEp.state !== 'sleeping'}
+                          value={editNGpuLayers}
+                          onChange={(e) => setEditNGpuLayers(Number(e.target.value))}
+                          className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-secondary">parallel_slots</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={16}
+                          disabled={editingEp.state !== 'sleeping'}
+                          value={editParallelSlots}
+                          onChange={(e) => setEditParallelSlots(Number(e.target.value))}
+                          className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-end pb-2 gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          disabled={editingEp.state !== 'sleeping'}
+                          checked={editFlashAttn}
+                          onChange={(e) => setEditFlashAttn(e.target.checked)}
+                          className="h-4 w-4 rounded border-hairline accent-brand"
+                        />
+                        <span className="text-xs font-medium text-secondary">Flash Attn</span>
+                      </label>
+                    </div>
+                  )}
+
+                  {editingEp.state === 'sleeping' && (
+                    <label className="flex items-center gap-2 pt-1 text-xs text-secondary cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editAllowRiskyDeploy}
+                        onChange={(e) => setEditAllowRiskyDeploy(e.target.checked)}
+                        className="h-4 w-4 rounded border-hairline accent-brand"
+                      />
+                      <span>
+                        {locale === 'zh'
+                          ? '如变更后的配置存在非确定性风险，允许试部署 (allow_risky_deploy)'
+                          : 'Allow trial deployment if updated runtime config has non-deterministic risks'}
+                      </span>
+                    </label>
+                  )}
                 </div>
               </div>
 

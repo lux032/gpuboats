@@ -6,6 +6,7 @@ import asyncio
 import os
 import secrets
 from pathlib import Path
+from typing import Any
 
 from gpu_boats.providers.base import (
     ComputeProvider,
@@ -159,6 +160,32 @@ class MockProvider:
             return ExecResult(returncode=1, stdout="", stderr="mock_exec_error")
         self._write_log(job_id, "[mock] Execution succeeded")
         return ExecResult(returncode=0, stdout="ok\n", stderr="")
+
+    async def execute_script_stream(
+        self,
+        account_id: str,
+        session_name: str,
+        local_script: Path,
+        *,
+        job_id: str,
+        on_stdout_line: Any,
+        env_vars: dict[str, str] | None = None,
+        timeout_seconds: int = 300,
+        cancel_event: asyncio.Event | None = None,
+    ) -> ExecResult:
+        res = await self.execute_script(
+            account_id,
+            session_name,
+            local_script,
+            job_id=job_id,
+            env_vars=env_vars,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        if res.returncode == 0 and on_stdout_line is not None:
+            for line in res.stdout.splitlines(keepends=True):
+                await on_stdout_line(line)
+        return res
 
     async def download(
         self,

@@ -395,10 +395,13 @@ class WebhookTestResponse(BaseModel):
 # --- On-Demand & Always-On Model Endpoints ---
 
 EndpointCapability = Literal["embedding", "rerank", "llm"]
-EndpointEngine = Literal["auto", "vllm", "strata", "magnitude"]
+EndpointEngine = Literal["auto", "vllm", "llamacpp", "strata", "magnitude"]
 EndpointState = Literal["sleeping", "warming", "warm", "draining", "stopping", "error"]
 EndpointLifecycleMode = Literal["scale_to_zero", "always_on"]
 EndpointQuantization = Literal["auto", "fp16", "bf16", "awq", "gptq", "fp8"]
+KvCacheType = Literal["f16", "q8_0", "q4_0"]
+VerificationStatus = Literal["verified", "theoretical", "risky", "incompatible"]
+T4StrategyTier = Literal["speed", "balanced", "quality", "extreme"]
 EndpointPauseReason = Literal[
     "manual",
     "daily_budget",
@@ -409,6 +412,7 @@ EndpointPauseReason = Literal[
 ]
 
 _HF_MODEL_NAME_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}/[a-zA-Z0-9._-]{1,128}$"
+_SAFE_MODEL_FILE_SEG_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._@+-]{0,200}$"
 
 
 def _validate_hf_model_name(value: str) -> str:
@@ -425,6 +429,193 @@ def _validate_hf_model_name(value: str) -> str:
     return cleaned
 
 
+def _validate_optional_revision(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    import re
+
+    if ".." in cleaned or not re.match(r"^[a-zA-Z0-9._-]{1,128}$", cleaned):
+        raise ValueError("model_revision must be a safe branch/tag/commit ref")
+    return cleaned
+
+
+def _validate_optional_model_file(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 256 or cleaned.startswith(("/", "-", "~")) or "\\" in cleaned:
+        raise ValueError("model_file must be a safe relative repository path")
+    if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ValueError("model_file contains invalid control characters")
+    import re
+
+    parts = cleaned.split("/")
+    if any(
+        not p or p in {".", ".."} or not re.match(_SAFE_MODEL_FILE_SEG_PATTERN, p) for p in parts
+    ):
+        raise ValueError("model_file contains invalid path segments")
+    return cleaned
+
+
+class LlamaCppEngineConfig(BaseModel):
+    """Validated runtime parameters for the CUDA llama-server backend."""
+
+    n_gpu_layers: int = Field(default=-1, ge=-1, le=512)
+    parallel_slots: int = Field(default=2, ge=1, le=16)
+    batch_size: int = Field(default=512, ge=64, le=4096)
+    ubatch_size: int = Field(default=256, ge=32, le=2048)
+    kv_cache_type: KvCacheType = "f16"
+    flash_attn: bool = True
+
+    @field_validator("ubatch_size")
+    @classmethod
+    def _validate_ubatch(cls, v: int, info: Any) -> int:
+        batch = info.data.get("batch_size")
+        if isinstance(batch, int) and v > batch:
+            return batch
+        return v
+
+
+MAX_GGUF_SHARDS = 64
+LLAMACPP_INTEGRITY_KEYS: frozenset[str] = frozenset(
+    {
+        "shard_files",
+        "shard_sizes",
+        "shard_sha256s",
+        "expected_size_bytes",
+        "expected_sha256",
+    }
+)
+
+
+def strip_server_integrity_keys(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Remove server-owned GGUF integrity metadata before merging operator config."""
+    if not raw:
+        return {}
+    return {k: v for k, v in raw.items() if k not in LLAMACPP_INTEGRITY_KEYS}
+
+
+def normalize_engine_config(
+    raw: dict[str, Any] | None, *, engine: str | None = None
+) -> dict[str, Any]:
+    """Validate and normalize engine_config payload (strict bounds, no arbitrary bloat)."""
+    if not raw:
+        return {}
+    if len(raw) > 24:
+        raise ValueError("engine_config cannot exceed 24 fields")
+    if engine == "llamacpp" or (
+        engine in (None, "auto")
+        and any(
+            k in raw
+            for k in (
+                "n_gpu_layers",
+                "parallel_slots",
+                "batch_size",
+                "ubatch_size",
+                "kv_cache_type",
+                "flash_attn",
+            )
+        )
+    ):
+        allowed = {
+            k: v
+            for k, v in raw.items()
+            if k
+            in {
+                "n_gpu_layers",
+                "parallel_slots",
+                "batch_size",
+                "ubatch_size",
+                "kv_cache_type",
+                "flash_attn",
+                "shard_files",
+                "shard_sizes",
+                "shard_sha256s",
+                "expected_size_bytes",
+                "expected_sha256",
+            }
+        }
+        core = LlamaCppEngineConfig.model_validate(
+            {
+                k: v
+                for k, v in allowed.items()
+                if k
+                in {
+                    "n_gpu_layers",
+                    "parallel_slots",
+                    "batch_size",
+                    "ubatch_size",
+                    "kv_cache_type",
+                    "flash_attn",
+                }
+            }
+        ).model_dump()
+        if "shard_files" in allowed and isinstance(allowed["shard_files"], list):
+            if len(allowed["shard_files"]) > MAX_GGUF_SHARDS:
+                raise ValueError(
+                    f"GGUF shard_files count ({len(allowed['shard_files'])}) exceeds "
+                    f"maximum supported {MAX_GGUF_SHARDS}"
+                )
+            shards = [
+                _validate_optional_model_file(str(s))
+                for s in allowed["shard_files"]
+                if isinstance(s, str) and s.strip()
+            ]
+            clean_shards = [s for s in shards if s is not None]
+            if clean_shards:
+                core["shard_files"] = clean_shards
+        if "shard_sizes" in allowed and isinstance(allowed["shard_sizes"], dict):
+            clean_sizes: dict[str, int] = {}
+            for sk, sv in allowed["shard_sizes"].items():
+                if not isinstance(sk, str) or not isinstance(sv, int) or sv <= 0:
+                    continue
+                vk = _validate_optional_model_file(sk)
+                if vk is not None:
+                    clean_sizes[vk] = sv
+            if clean_sizes:
+                core["shard_sizes"] = clean_sizes
+        if "shard_sha256s" in allowed and isinstance(allowed["shard_sha256s"], dict):
+            clean_shas: dict[str, str] = {}
+            for sk, sv in allowed["shard_sha256s"].items():
+                if not isinstance(sk, str) or not isinstance(sv, str):
+                    continue
+                vk = _validate_optional_model_file(sk)
+                sha_v = sv.strip().lower()
+                if (
+                    vk is not None
+                    and len(sha_v) == 64
+                    and all(c in "0123456789abcdef" for c in sha_v)
+                ):
+                    clean_shas[vk] = sha_v
+            if clean_shas:
+                core["shard_sha256s"] = clean_shas
+        if (
+            "expected_size_bytes" in allowed
+            and isinstance(allowed["expected_size_bytes"], int)
+            and allowed["expected_size_bytes"] > 0
+        ):
+            core["expected_size_bytes"] = allowed["expected_size_bytes"]
+        if "expected_sha256" in allowed and isinstance(allowed["expected_sha256"], str):
+            sha = allowed["expected_sha256"].strip().lower()
+            if len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
+                core["expected_sha256"] = sha
+        return core
+    cleaned: dict[str, Any] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or len(k) > 64:
+            raise ValueError("Invalid engine_config key")
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            cleaned[k] = v
+        else:
+            raise ValueError(f"Unsupported value type for engine_config[{k!r}]")
+    return cleaned
+
+
 class ModelEndpointRecord(BaseModel):
     id: str
     name: str
@@ -433,6 +624,7 @@ class ModelEndpointRecord(BaseModel):
     account_id: str
     model_name: str
     model_revision: str | None = None
+    model_file: str | None = None
     quantization: str = "auto"
     accelerator: str = "T4"
     lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
@@ -442,6 +634,7 @@ class ModelEndpointRecord(BaseModel):
     max_session_seconds: int = 3600
     max_daily_cu: float = 5.0
     max_model_len: int | None = None
+    engine_config: dict[str, Any] = Field(default_factory=dict)
     daily_estimated_cu: float = 0.0
     daily_cu_date: str = ""
     state: EndpointState = "sleeping"
@@ -470,6 +663,7 @@ class CreateEndpointRequest(BaseModel):
     account_id: str = Field(min_length=2, max_length=64)
     model_name: str = Field(min_length=3, max_length=256)
     model_revision: str | None = Field(default=None, max_length=128)
+    model_file: str | None = Field(default=None, max_length=256)
     quantization: EndpointQuantization = "auto"
     accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
     lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
@@ -477,11 +671,32 @@ class CreateEndpointRequest(BaseModel):
     max_session_seconds: int = Field(default=3600, ge=300, le=7200)
     max_daily_cu: float = Field(default=5.0, gt=0, le=500.0)
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
+    engine_config: dict[str, Any] | None = None
+    allow_risky_deploy: bool = False
 
     @field_validator("model_name")
     @classmethod
     def _validate_model_name(cls, v: str) -> str:
         return _validate_hf_model_name(v)
+
+    @field_validator("model_revision")
+    @classmethod
+    def _validate_create_revision(cls, v: str | None) -> str | None:
+        return _validate_optional_revision(v)
+
+    @field_validator("model_file")
+    @classmethod
+    def _validate_create_model_file(cls, v: str | None) -> str | None:
+        return _validate_optional_model_file(v)
+
+    @field_validator("engine_config")
+    @classmethod
+    def _validate_create_engine_config(
+        cls, v: dict[str, Any] | None, info: Any
+    ) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        return normalize_engine_config(v, engine=info.data.get("engine"))
 
 
 class UpdateEndpointRequest(BaseModel):
@@ -493,10 +708,13 @@ class UpdateEndpointRequest(BaseModel):
     max_daily_cu: float | None = Field(default=None, gt=0, le=500.0)
     model_name: str | None = Field(default=None, min_length=3, max_length=256)
     model_revision: str | None = Field(default=None, max_length=128)
+    model_file: str | None = Field(default=None, max_length=256)
     quantization: EndpointQuantization | None = None
     accelerator: str | None = Field(default=None, pattern=_ACCELERATOR_PATTERN)
     engine: EndpointEngine | None = None
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
+    engine_config: dict[str, Any] | None = None
+    allow_risky_deploy: bool = False
 
     @field_validator("model_name")
     @classmethod
@@ -505,15 +723,36 @@ class UpdateEndpointRequest(BaseModel):
             return None
         return _validate_hf_model_name(v)
 
+    @field_validator("model_revision")
+    @classmethod
+    def _validate_update_revision(cls, v: str | None) -> str | None:
+        return _validate_optional_revision(v)
+
+    @field_validator("model_file")
+    @classmethod
+    def _validate_update_model_file(cls, v: str | None) -> str | None:
+        return _validate_optional_model_file(v)
+
+    @field_validator("engine_config")
+    @classmethod
+    def _validate_update_engine_config(
+        cls, v: dict[str, Any] | None, info: Any
+    ) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        return normalize_engine_config(v, engine=info.data.get("engine"))
+
 
 class EndpointPreflightRequest(BaseModel):
     model_name: str = Field(min_length=3, max_length=256)
     model_revision: str | None = Field(default=None, max_length=128)
+    model_file: str | None = Field(default=None, max_length=256)
     capability: EndpointCapability = "llm"
     accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
     quantization: EndpointQuantization = "auto"
     engine: EndpointEngine = "auto"
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
+    engine_config: dict[str, Any] | None = None
     fetch_hf: bool = True
 
     @field_validator("model_name")
@@ -524,16 +763,21 @@ class EndpointPreflightRequest(BaseModel):
     @field_validator("model_revision")
     @classmethod
     def _validate_preflight_revision(cls, v: str | None) -> str | None:
+        return _validate_optional_revision(v)
+
+    @field_validator("model_file")
+    @classmethod
+    def _validate_preflight_model_file(cls, v: str | None) -> str | None:
+        return _validate_optional_model_file(v)
+
+    @field_validator("engine_config")
+    @classmethod
+    def _validate_preflight_engine_config(
+        cls, v: dict[str, Any] | None, info: Any
+    ) -> dict[str, Any] | None:
         if v is None:
             return None
-        cleaned = v.strip()
-        if not cleaned:
-            return None
-        import re
-
-        if ".." in cleaned or not re.match(r"^[a-zA-Z0-9._-]{1,128}$", cleaned):
-            raise ValueError("model_revision must be a safe branch/tag/commit ref")
-        return cleaned
+        return normalize_engine_config(v, engine=info.data.get("engine"))
 
 
 class EndpointPreflightFinding(BaseModel):
@@ -542,27 +786,98 @@ class EndpointPreflightFinding(BaseModel):
     suggestion: str | None = None
 
 
+class VramBreakdown(BaseModel):
+    weights_total_gb: float
+    weights_gpu_gb: float
+    kv_cache_gb: float
+    cuda_runtime_gb: float
+    compute_buffer_gb: float
+    safety_margin_gb: float
+    total_vram_gb: float
+    usable_vram_gb: float
+    headroom_gb: float
+    offload_ratio: float = 1.0
+
+
+class GgufVariantInfo(BaseModel):
+    model_file: str
+    quant_type: str
+    total_size_bytes: int
+    size_gb: float
+    shard_count: int = 1
+    shard_files: list[str] = Field(default_factory=list)
+    shards_complete: bool = True
+    missing_shards: list[int] = Field(default_factory=list)
+    missing_shard_count: int = 0
+    sizes_complete: bool = True
+    shard_sizes: dict[str, int] = Field(default_factory=dict)
+    shard_sha256s: dict[str, str] = Field(default_factory=dict)
+    sha256: str | None = None
+    estimated_total_vram_gb: float | None = None
+    headroom_gb: float | None = None
+    recommended_max_model_len: int | None = None
+    verification_status: VerificationStatus = "theoretical"
+    compatible: bool = True
+    note: str | None = None
+
+
+class AuxiliaryFileInfo(BaseModel):
+    path: str
+    kind: Literal["mmproj", "imatrix", "adapter", "auxiliary"]
+    size_bytes: int
+
+
+class T4RecommendationProfile(BaseModel):
+    tier: T4StrategyTier
+    label: str
+    model_file: str
+    quant_type: str
+    max_model_len: int
+    engine_config: dict[str, Any] = Field(default_factory=dict)
+    estimated_total_vram_gb: float
+    headroom_gb: float
+    performance_note: str
+    requires_risky_override: bool = False
+
+
 class EndpointPreflightResponse(BaseModel):
     status: Literal["compatible", "warning", "incompatible"]
+    verification_status: VerificationStatus = "theoretical"
     model_name: str
     canonical_model_name: str | None = None
     capability: EndpointCapability
     accelerator: str
+    requested_engine: EndpointEngine = "auto"
+    resolved_engine: str = "vllm"
+    routing_reason: str | None = None
     requested_quantization: EndpointQuantization
     detected_quantization: str | None = None
     recommended_quantization: EndpointQuantization
+    detected_formats: list[str] = Field(default_factory=list)
+    selected_model_file: str | None = None
+    recommended_model_file: str | None = None
+    gguf_variants: list[GgufVariantInfo] = Field(default_factory=list)
+    auxiliary_files: list[AuxiliaryFileInfo] = Field(default_factory=list)
+    gguf_architecture: str | None = None
+    has_chat_template: bool | None = None
     params_b: float | None = None
     estimated_weights_gb: float | None = None
     estimated_total_vram_gb: float | None = None
     usable_vram_gb: float
+    vram_breakdown: VramBreakdown | None = None
     native_max_position_embeddings: int | None = None
     recommended_max_model_len: int | None = None
+    recommended_engine_config: dict[str, Any] | None = None
+    t4_recommendations: list[T4RecommendationProfile] = Field(default_factory=list)
     gated: bool = False
     requires_trust_remote_code: bool = False
     detected_revision: str | None = None
     hf_reachable: bool = True
+    can_trial_deploy: bool = False
     blockers: list[EndpointPreflightFinding] = Field(default_factory=list)
+    risks: list[EndpointPreflightFinding] = Field(default_factory=list)
     warnings: list[EndpointPreflightFinding] = Field(default_factory=list)
+    oom_suggestions: list[str] = Field(default_factory=list)
 
 
 class EndpointModelItem(BaseModel):

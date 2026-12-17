@@ -344,7 +344,16 @@ def create_endpoint(
     ),
     account: str = typer.Option(..., "--account", help="Compute account ID"),
     model_name: str = typer.Option(..., "--model", help="Hugging Face repo ID (org/model)"),
+    model_file: str | None = typer.Option(
+        None, "--model-file", help="Optional GGUF filename/path in repository"
+    ),
+    model_revision: str | None = typer.Option(
+        None, "--revision", help="Optional pinned HF branch/tag/commit SHA"
+    ),
     capability: str = typer.Option("llm", "--capability", help="embedding | rerank | llm"),
+    engine: str = typer.Option(
+        "auto", "--engine", help="auto | vllm | llamacpp | strata | magnitude"
+    ),
     accelerator: str = typer.Option("T4", "--accelerator", help="Accelerator (e.g. T4, L4)"),
     quantization: str = typer.Option("auto", "--quantization", help="auto|fp16|bf16|awq|gptq|fp8"),
     lifecycle_mode: str = typer.Option(
@@ -352,7 +361,21 @@ def create_endpoint(
     ),
     idle_ttl_seconds: int = typer.Option(300, "--idle-ttl", help="Idle sleep TTL in seconds"),
     max_daily_cu: float = typer.Option(5.0, "--max-daily-cu", help="Daily CU hard cap"),
-    max_model_len: int | None = typer.Option(None, "--max-model-len", help="Optional vLLM ctx cap"),
+    max_model_len: int | None = typer.Option(
+        None, "--max-model-len", help="Optional context length per slot"
+    ),
+    n_gpu_layers: int | None = typer.Option(
+        None, "--n-gpu-layers", help="llama.cpp GPU offload layers (-1 = all)"
+    ),
+    parallel_slots: int | None = typer.Option(
+        None, "--parallel-slots", help="llama.cpp concurrent slots"
+    ),
+    kv_cache_type: str | None = typer.Option(
+        None, "--kv-cache-type", help="llama.cpp KV cache precision: f16 | q8_0 | q4_0"
+    ),
+    allow_risky_deploy: bool = typer.Option(
+        False, "--allow-risky-deploy", help="Opt into trial deployment for non-deterministic risks"
+    ),
     base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
     api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
     as_json: Annotated[bool, typer.Option("--json")] = False,
@@ -363,6 +386,7 @@ def create_endpoint(
         "id": endpoint_id,
         "name": resolved_name[:80],
         "capability": capability,
+        "engine": engine,
         "account_id": account,
         "model_name": model_name,
         "accelerator": accelerator,
@@ -370,9 +394,23 @@ def create_endpoint(
         "lifecycle_mode": lifecycle_mode,
         "idle_ttl_seconds": idle_ttl_seconds,
         "max_daily_cu": max_daily_cu,
+        "allow_risky_deploy": allow_risky_deploy,
     }
+    if model_file is not None:
+        payload["model_file"] = model_file
+    if model_revision is not None:
+        payload["model_revision"] = model_revision
     if max_model_len is not None:
         payload["max_model_len"] = max_model_len
+    engine_cfg: dict[str, Any] = {}
+    if n_gpu_layers is not None:
+        engine_cfg["n_gpu_layers"] = n_gpu_layers
+    if parallel_slots is not None:
+        engine_cfg["parallel_slots"] = parallel_slots
+    if kv_cache_type is not None:
+        engine_cfg["kv_cache_type"] = kv_cache_type
+    if engine_cfg:
+        payload["engine_config"] = engine_cfg
     with _client(base_url, api_key, timeout=60.0) as c:
         _handle_response(c.post("/api/v1/endpoints", json=payload), as_json)
 
@@ -387,8 +425,12 @@ def update_endpoint(
     max_daily_cu: float | None = typer.Option(None, "--max-daily-cu"),
     max_model_len: int | None = typer.Option(None, "--max-model-len"),
     model_name: str | None = typer.Option(None, "--model"),
+    model_file: str | None = typer.Option(None, "--model-file"),
+    model_revision: str | None = typer.Option(None, "--revision"),
+    engine: str | None = typer.Option(None, "--engine"),
     quantization: str | None = typer.Option(None, "--quantization"),
     accelerator: str | None = typer.Option(None, "--accelerator"),
+    allow_risky_deploy: bool = typer.Option(False, "--allow-risky-deploy"),
     base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
     api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
     as_json: Annotated[bool, typer.Option("--json")] = False,
@@ -405,10 +447,18 @@ def update_endpoint(
         payload["max_model_len"] = max_model_len
     if model_name is not None:
         payload["model_name"] = model_name
+    if model_file is not None:
+        payload["model_file"] = model_file
+    if model_revision is not None:
+        payload["model_revision"] = model_revision
+    if engine is not None:
+        payload["engine"] = engine
     if quantization is not None:
         payload["quantization"] = quantization
     if accelerator is not None:
         payload["accelerator"] = accelerator
+    if allow_risky_deploy:
+        payload["allow_risky_deploy"] = True
     with _client(base_url, api_key, timeout=60.0) as c:
         seg = _safe_path_seg(endpoint_id, "endpoint_id")
         _handle_response(c.patch(f"/api/v1/endpoints/{seg}", json=payload), as_json)

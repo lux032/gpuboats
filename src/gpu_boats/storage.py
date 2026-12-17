@@ -222,10 +222,12 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm')),
-    engine TEXT NOT NULL DEFAULT 'auto' CHECK(engine IN ('auto','vllm','strata','magnitude')),
+    engine TEXT NOT NULL DEFAULT 'auto'
+        CHECK(engine IN ('auto','vllm','llamacpp','strata','magnitude')),
     account_id TEXT NOT NULL REFERENCES accounts(id),
     model_name TEXT NOT NULL,
     model_revision TEXT,
+    model_file TEXT,
     quantization TEXT NOT NULL DEFAULT 'auto',
     accelerator TEXT NOT NULL DEFAULT 'T4',
     idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
@@ -238,6 +240,7 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     keep_warm_active INTEGER NOT NULL DEFAULT 0,
     pause_reason TEXT,
     max_model_len INTEGER,
+    engine_config_json TEXT,
     daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
     daily_cu_date TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
@@ -407,7 +410,8 @@ _ENDPOINT_SELECT_COLS = (
     "provider_runtime_id, session_name, worker_port, warmed_at, "
     "last_invoked_at, last_health_at, health_failures, last_error, "
     "created_at, updated_at, provider_mode, lifecycle_mode, keep_warm_active, "
-    "pause_reason, max_model_len, last_keepalive_at, rewake_attempts, next_rewake_at"
+    "pause_reason, max_model_len, last_keepalive_at, rewake_attempts, next_rewake_at, "
+    "model_file, engine_config_json"
 )
 
 _SQL_LIST_ENDPOINTS = (
@@ -884,6 +888,111 @@ class Storage:
                     """
                 )
             finally:
+                await conn.execute("PRAGMA foreign_keys=ON;")
+        # Idempotent schema upgrade v4: support engine='llamacpp', model_file, engine_config_json
+        cur_ep_sql_v4 = await conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='model_endpoints'"
+        )
+        ep_sql_v4_row = await cur_ep_sql_v4.fetchone()
+        await cur_ep_sql_v4.close()
+        ep_sql_v4_str = str(ep_sql_v4_row[0]) if ep_sql_v4_row and ep_sql_v4_row[0] else ""
+        if (
+            "'llamacpp'" not in ep_sql_v4_str
+            or "model_file" not in ep_sql_v4_str
+            or "engine_config_json" not in ep_sql_v4_str
+        ):
+            cur_ep_cols_v4 = await conn.execute("PRAGMA table_info(model_endpoints)")
+            ep_cols_v4 = {str(r[1]) for r in await cur_ep_cols_v4.fetchall()}
+            await cur_ep_cols_v4.close()
+            if "model_file" not in ep_cols_v4:
+                await conn.execute("ALTER TABLE model_endpoints ADD COLUMN model_file TEXT")
+            if "engine_config_json" not in ep_cols_v4:
+                await conn.execute(
+                    "ALTER TABLE model_endpoints ADD COLUMN engine_config_json TEXT"
+                )
+            await conn.commit()
+            await conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                await conn.executescript(
+                    """
+                    BEGIN;
+                    CREATE TABLE model_endpoints_v4_migrated (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm')),
+                        engine TEXT NOT NULL DEFAULT 'auto'
+                            CHECK(engine IN ('auto','vllm','llamacpp','strata','magnitude')),
+                        account_id TEXT NOT NULL REFERENCES accounts(id),
+                        model_name TEXT NOT NULL,
+                        model_revision TEXT,
+                        model_file TEXT,
+                        quantization TEXT NOT NULL DEFAULT 'auto',
+                        accelerator TEXT NOT NULL DEFAULT 'T4',
+                        idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
+                            CHECK(idle_ttl_seconds BETWEEN 60 AND 7200),
+                        max_session_seconds INTEGER NOT NULL DEFAULT 3600
+                            CHECK(max_session_seconds BETWEEN 300 AND 7200),
+                        max_daily_cu REAL NOT NULL DEFAULT 5.0,
+                        lifecycle_mode TEXT NOT NULL DEFAULT 'scale_to_zero'
+                            CHECK(lifecycle_mode IN ('scale_to_zero','always_on')),
+                        keep_warm_active INTEGER NOT NULL DEFAULT 0,
+                        pause_reason TEXT,
+                        max_model_len INTEGER,
+                        engine_config_json TEXT,
+                        daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
+                        daily_cu_date TEXT NOT NULL DEFAULT '',
+                        state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
+                            'sleeping','warming','warm','draining','stopping','error'
+                        )),
+                        lease_epoch INTEGER NOT NULL DEFAULT 0,
+                        provider_runtime_id TEXT,
+                        session_name TEXT,
+                        provider_mode TEXT NOT NULL DEFAULT 'live',
+                        worker_port INTEGER NOT NULL DEFAULT 18491,
+                        warmed_at INTEGER,
+                        last_invoked_at INTEGER,
+                        last_health_at INTEGER,
+                        last_keepalive_at INTEGER,
+                        health_failures INTEGER NOT NULL DEFAULT 0,
+                        rewake_attempts INTEGER NOT NULL DEFAULT 0,
+                        next_rewake_at INTEGER,
+                        last_error TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        UNIQUE(account_id, name)
+                    );
+                    INSERT INTO model_endpoints_v4_migrated (
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        model_file, quantization, accelerator, idle_ttl_seconds,
+                        max_session_seconds, max_daily_cu, lifecycle_mode, keep_warm_active,
+                        pause_reason, max_model_len, engine_config_json, daily_estimated_cu,
+                        daily_cu_date, state, lease_epoch, provider_runtime_id, session_name,
+                        provider_mode, worker_port, warmed_at, last_invoked_at, last_health_at,
+                        last_keepalive_at, health_failures, rewake_attempts, next_rewake_at,
+                        last_error, created_at, updated_at
+                    )
+                    SELECT
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        model_file, quantization, accelerator, idle_ttl_seconds,
+                        max_session_seconds, max_daily_cu, lifecycle_mode, keep_warm_active,
+                        pause_reason, max_model_len, engine_config_json, daily_estimated_cu,
+                        daily_cu_date, state, lease_epoch, provider_runtime_id, session_name,
+                        provider_mode, worker_port, warmed_at, last_invoked_at, last_health_at,
+                        last_keepalive_at, health_failures, rewake_attempts, next_rewake_at,
+                        last_error, created_at, updated_at
+                    FROM model_endpoints;
+                    DROP TABLE model_endpoints;
+                    ALTER TABLE model_endpoints_v4_migrated RENAME TO model_endpoints;
+                    COMMIT;
+                    """
+                )
+            except BaseException:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
+                raise
+            finally:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
                 await conn.execute("PRAGMA foreign_keys=ON;")
         # Backfill job_staged_refs for pre-upgrade active jobs referencing staged_uploads (N-02)
         cur_bf = await conn.execute(
@@ -3422,6 +3531,7 @@ class Storage:
         account_id: str,
         model_name: str,
         model_revision: str | None,
+        model_file: str | None = None,
         quantization: str,
         accelerator: str,
         idle_ttl_seconds: int,
@@ -3430,21 +3540,27 @@ class Storage:
         lifecycle_mode: EndpointLifecycleMode = "scale_to_zero",
         keep_warm_active: bool = False,
         max_model_len: int | None = None,
+        engine_config: dict[str, Any] | None = None,
     ) -> ModelEndpointRecord:
         now = now_ms()
         today = time.strftime("%Y-%m-%d", time.gmtime())
+        cfg_json = (
+            json.dumps(engine_config, ensure_ascii=False, sort_keys=True)
+            if engine_config
+            else None
+        )
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO model_endpoints (
                     id, name, capability, engine, account_id, model_name, model_revision,
-                    quantization, accelerator, idle_ttl_seconds, max_session_seconds,
+                    model_file, quantization, accelerator, idle_ttl_seconds, max_session_seconds,
                     max_daily_cu, lifecycle_mode, keep_warm_active, max_model_len,
-                    daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                    engine_config_json, daily_estimated_cu, daily_cu_date, state, lease_epoch,
                     created_at, updated_at
                 )
                 VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 'sleeping', 0, ?, ?
                 )
                 """,
                 (
@@ -3455,6 +3571,7 @@ class Storage:
                     account_id,
                     model_name,
                     model_revision,
+                    model_file,
                     quantization,
                     accelerator,
                     idle_ttl_seconds,
@@ -3463,6 +3580,7 @@ class Storage:
                     lifecycle_mode,
                     1 if keep_warm_active else 0,
                     max_model_len,
+                    cfg_json,
                     today,
                     now,
                     now,
@@ -3511,14 +3629,23 @@ class Storage:
         model_name: str | None = None,
         model_revision: str | None = None,
         set_model_revision: bool = False,
+        model_file: str | None = None,
+        set_model_file: bool = False,
         quantization: str | None = None,
         accelerator: str | None = None,
         engine: EndpointEngine | None = None,
         max_model_len: int | None = None,
         set_max_model_len: bool = False,
+        engine_config: dict[str, Any] | None = None,
+        set_engine_config: bool = False,
         reset_rewake: bool = False,
     ) -> ModelEndpointRecord | None:
         now = now_ms()
+        cfg_json = (
+            json.dumps(engine_config, ensure_ascii=False, sort_keys=True)
+            if engine_config
+            else None
+        )
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
@@ -3541,12 +3668,20 @@ class Storage:
                         WHEN ? THEN ?
                         ELSE model_revision
                     END,
+                    model_file = CASE
+                        WHEN ? THEN ?
+                        ELSE model_file
+                    END,
                     quantization = COALESCE(?, quantization),
                     accelerator = COALESCE(?, accelerator),
                     engine = COALESCE(?, engine),
                     max_model_len = CASE
                         WHEN ? THEN ?
                         ELSE max_model_len
+                    END,
+                    engine_config_json = CASE
+                        WHEN ? THEN ?
+                        ELSE engine_config_json
                     END,
                     rewake_attempts = CASE WHEN ? THEN 0 ELSE rewake_attempts END,
                     next_rewake_at = CASE WHEN ? THEN NULL ELSE next_rewake_at END,
@@ -3566,11 +3701,15 @@ class Storage:
                     model_name,
                     1 if set_model_revision else 0,
                     model_revision,
+                    1 if set_model_file else 0,
+                    model_file,
                     quantization,
                     accelerator,
                     engine,
                     1 if set_max_model_len else 0,
                     max_model_len,
+                    1 if set_engine_config else 0,
+                    cfg_json,
                     1 if reset_rewake else 0,
                     1 if reset_rewake else 0,
                     now,
@@ -4739,6 +4878,15 @@ class Storage:
 
     @staticmethod
     def _row_to_endpoint(row: Any) -> ModelEndpointRecord:
+        raw_cfg = row[35] if len(row) > 35 and row[35] is not None else None
+        parsed_cfg: dict[str, Any] = {}
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            try:
+                loaded = json.loads(raw_cfg)
+                if isinstance(loaded, dict):
+                    parsed_cfg = loaded
+            except ValueError:
+                parsed_cfg = {}
         return ModelEndpointRecord(
             id=str(row[0]),
             name=str(row[1]),
@@ -4747,6 +4895,7 @@ class Storage:
             account_id=str(row[4]),
             model_name=str(row[5]),
             model_revision=str(row[6]) if row[6] is not None else None,
+            model_file=str(row[34]) if len(row) > 34 and row[34] is not None else None,
             quantization=str(row[7]),
             accelerator=str(row[8]),
             idle_ttl_seconds=int(row[9]),
@@ -4770,6 +4919,7 @@ class Storage:
                 else None
             ),
             max_model_len=int(row[30]) if len(row) > 30 and row[30] is not None else None,
+            engine_config=parsed_cfg,
             worker_port=int(row[18]),
             warmed_at=int(row[19]) if row[19] is not None else None,
             last_invoked_at=int(row[20]) if row[20] is not None else None,

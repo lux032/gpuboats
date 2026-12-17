@@ -13,15 +13,30 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from gpu_boats.gguf_probe import (
+    KNOWN_LLAMACPP_LLM_ARCHS,
+    NON_LLM_GGUF_ARCHS,
+    fetch_gguf_header_metadata,
+    group_gguf_repository_files,
+    quant_quality_rank,
+)
 from gpu_boats.models import (
+    MAX_GGUF_SHARDS,
     AcceleratorFit,
+    AuxiliaryFileInfo,
     EndpointPreflightFinding,
     EndpointPreflightRequest,
     EndpointPreflightResponse,
     EndpointQuantization,
     EstimateFitRequest,
     EstimateFitResponse,
+    GgufVariantInfo,
+    LlamaCppEngineConfig,
     ModelPresetInfo,
+    T4RecommendationProfile,
+    VerificationStatus,
+    VramBreakdown,
+    normalize_engine_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -170,6 +185,66 @@ _EMBEDDING_PIPELINE_TAGS: frozenset[str] = frozenset(
 _T4_INCOMPATIBLE_QUANT_METHODS: frozenset[str] = frozenset(
     {"fp8", "fbgemm_fp8", "mxfp4", "modelopt", "quark"}
 )
+
+_KV_CACHE_BYTES_PER_ELEM: dict[str, float] = {
+    "f16": 2.0,
+    "q8_0": 1.0625,
+    "q4_0": 0.5625,
+}
+
+# Only models/variants that passed live verification on real Colab T4 may appear here.
+# Unverified models/GGUF variants MUST NOT be added until live T4 acceptance passes.
+# Keyed by (model_name_lower, model_file_lower_or_None, resolved_engine, pinned_revision_or_None).
+LIVE_VERIFIED_T4_MODELS: frozenset[tuple[str, str | None, str, str | None]] = frozenset(
+    {
+        ("tencent/hy-mt3-1.8b", None, "vllm", None),
+        ("qwen/qwen2.5-7b-instruct-awq", None, "vllm", None),
+        ("qwen/qwen2.5-3b-instruct", None, "vllm", None),
+        ("qwen/qwen3-4b-instruct-2507", None, "vllm", None),
+        ("baai/bge-m3", None, "sentence_transformers", None),
+        ("qwen/qwen3-embedding-0.6b", None, "sentence_transformers", None),
+        ("baai/bge-reranker-v2-m3", None, "sentence_transformers", None),
+        # Live T4 verified 2026-12-17 on Tesla T4 16GB (CUDA 13.0 / llama.cpp b13409):
+        (
+            "tencent/hy-mt3-7b-gguf",
+            "hy-mt3-7b-q4_k_m.gguf",
+            "llamacpp",
+            "4447cb3fa166b0a9b7219fe942a7fa979ac46423",
+        ),
+        (
+            "tencent/hy-mt3-7b-gguf",
+            "hy-mt3-7b-q8_0.gguf",
+            "llamacpp",
+            "4447cb3fa166b0a9b7219fe942a7fa979ac46423",
+        ),
+    }
+)
+
+
+def is_live_verified_on_accelerator(
+    model_name: str,
+    *,
+    model_file: str | None = None,
+    accelerator: str = "T4",
+    resolved_engine: str | None = None,
+    revision: str | None = None,
+) -> bool:
+    """Return True strictly when (model, file, engine, revision) is in the live-verified set."""
+    if accelerator.strip().upper() != "T4":
+        return False
+    m_low = model_name.strip().lower()
+    f_low = model_file.strip().lower() if model_file and model_file.strip() else None
+    e_low = resolved_engine.strip().lower() if resolved_engine else None
+    r_low = revision.strip().lower() if revision and revision.strip() else None
+    for vm, vf, ve, vr in LIVE_VERIFIED_T4_MODELS:
+        if vm != m_low or vf != f_low:
+            continue
+        if e_low is not None and ve != e_low:
+            continue
+        if vr is not None and r_low != vr:
+            continue
+        return True
+    return False
 
 
 def get_cu_rate_per_hour(accelerator: str) -> float:
@@ -1168,6 +1243,13 @@ async def _bounded_get_json_with_status(
                     logger.warning("Blocked cross-origin HF redirect to %s", parsed.netloc)
                     return (status, None)
                 current = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                if (
+                    "?blobs=true" in path
+                    and "blobs=" not in current
+                    and current.startswith("/api/models/")
+                ):
+                    sep = "&" if "?" in current else "?"
+                    current = f"{current}{sep}blobs=true"
                 continue
             if status != 200:
                 return (status, None)
@@ -1217,9 +1299,9 @@ async def fetch_hf_model_metadata(
 
             async def _get_model_api() -> tuple[int, Any | None]:
                 api_path = (
-                    f"/api/models/{cleaned}/revision/{rev_clean}"
+                    f"/api/models/{cleaned}/revision/{rev_clean}?blobs=true"
                     if rev_clean
-                    else f"/api/models/{cleaned}"
+                    else f"/api/models/{cleaned}?blobs=true"
                 )
                 try:
                     return await _bounded_get_json_with_status(client, api_path)
@@ -1257,26 +1339,123 @@ async def fetch_hf_model_metadata(
                     info["pipeline_tag"] = data["pipeline_tag"]
                 if isinstance(data.get("tags"), list):
                     info["tags"] = [str(t) for t in data["tags"][:64] if isinstance(t, str)]
+                raw_gguf = data.get("gguf")
+                if isinstance(raw_gguf, dict):
+                    info["hf_gguf"] = raw_gguf
+                    gguf_total = raw_gguf.get("total")
+                    if (
+                        isinstance(gguf_total, (int, float))
+                        and not isinstance(gguf_total, bool)
+                        and math.isfinite(gguf_total)
+                        and 1e7 <= float(gguf_total) <= 2e12
+                    ):
+                        info["params_b"] = round(float(gguf_total) / 1e9, 3)
+                    gguf_arch = raw_gguf.get("architecture")
+                    if isinstance(gguf_arch, str) and gguf_arch.strip():
+                        info["gguf_architecture"] = gguf_arch.strip().lower()
+                    gguf_ctx = raw_gguf.get("context_length")
+                    if isinstance(gguf_ctx, int) and 128 <= gguf_ctx <= 4_194_304:
+                        info["max_position_embeddings"] = gguf_ctx
+                    if isinstance(raw_gguf.get("chat_template"), str) and raw_gguf["chat_template"]:
+                        info["has_chat_template"] = True
+
                 siblings = data.get("siblings")
+                raw_files: list[dict[str, Any]] = []
+                siblings_truncated = False
                 if isinstance(siblings, list):
-                    rfiles = [
-                        str(s.get("rfilename"))
-                        for s in siblings[:512]
-                        if isinstance(s, dict) and isinstance(s.get("rfilename"), str)
-                    ]
-                    info["has_gguf"] = any(f.lower().endswith(".gguf") for f in rfiles)
-                    info["has_model_index"] = any(
-                        f.lower() == "model_index.json" for f in rfiles
+                    siblings_truncated = len(siblings) > 2000
+                    raw_files = [s for s in siblings[:2000] if isinstance(s, dict)]
+                rfiles = [
+                    str(s.get("rfilename"))
+                    for s in raw_files
+                    if isinstance(s.get("rfilename"), str)
+                ]
+                has_gguf = any(f.lower().endswith(".gguf") for f in rfiles)
+
+                # Probe tree API when GGUF files lack size/LFS OID or repo listing is large
+                need_tree = siblings_truncated or len(raw_files) >= 512 or (
+                    has_gguf
+                    and any(
+                        str(s.get("rfilename", "")).lower().endswith(".gguf")
+                        and (
+                            (
+                                not isinstance(s.get("size"), int)
+                                and not (
+                                    isinstance(s.get("lfs"), dict)
+                                    and isinstance(s["lfs"].get("size"), int)
+                                )
+                            )
+                            or not (
+                                isinstance(s.get("lfs"), dict)
+                                and isinstance(s["lfs"].get("oid"), str)
+                            )
+                        )
+                        for s in raw_files
                     )
-                    info["has_modules_json"] = any(
-                        f.lower() == "modules.json" for f in rfiles
-                    )
-                    info["has_safetensors"] = any(
-                        f.lower().endswith(".safetensors") for f in rfiles
-                    )
-                    info["has_bin_weights"] = any(
-                        f.lower().endswith((".bin", ".pt", ".pth")) for f in rfiles
-                    )
+                )
+                if need_tree:
+                    tree_rev = str(data.get("sha") or rev_clean or "main")
+                    canon_or_clean = str(info.get("canonical_id") or cleaned)
+                    try:
+                        t_status, t_data = await _bounded_get_json_with_status(
+                            client,
+                            f"/api/models/{canon_or_clean}/tree/{tree_rev}?recursive=true",
+                        )
+                        if t_status == 200 and isinstance(t_data, list):
+                            if len(t_data) > 2000:
+                                info["files_truncated"] = True
+                            by_path: dict[str, dict[str, Any]] = {}
+                            for item in t_data[:2000]:
+                                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                                    by_path[item["path"]] = item
+                            seen_paths: set[str] = set()
+                            merged_files: list[dict[str, Any]] = []
+                            for s in raw_files:
+                                rf = str(s.get("rfilename") or "")
+                                if rf:
+                                    seen_paths.add(rf)
+                                if rf in by_path:
+                                    merged = dict(s)
+                                    t_item = by_path[rf]
+                                    if isinstance(t_item.get("size"), int):
+                                        merged["size"] = t_item["size"]
+                                    if isinstance(t_item.get("lfs"), dict):
+                                        merged["lfs"] = t_item["lfs"]
+                                    merged_files.append(merged)
+                                else:
+                                    merged_files.append(s)
+                            # Merge newly discovered paths absent from truncated siblings
+                            for tp, t_item in by_path.items():
+                                if tp not in seen_paths:
+                                    merged_files.append(
+                                        {
+                                            "rfilename": tp,
+                                            "size": t_item.get("size"),
+                                            "lfs": t_item.get("lfs"),
+                                        }
+                                    )
+                            raw_files = merged_files
+                    except Exception:
+                        logger.debug("HF Hub tree lookup skipped for %s", cleaned)
+
+                rfiles = [
+                    str(s.get("rfilename"))
+                    for s in raw_files
+                    if isinstance(s.get("rfilename"), str)
+                ]
+                has_gguf = any(f.lower().endswith(".gguf") for f in rfiles)
+                info["has_gguf"] = has_gguf
+                info["has_model_index"] = any(f.lower() == "model_index.json" for f in rfiles)
+                info["has_modules_json"] = any(f.lower() == "modules.json" for f in rfiles)
+                info["has_safetensors"] = any(f.lower().endswith(".safetensors") for f in rfiles)
+                info["has_bin_weights"] = any(
+                    f.lower().endswith((".bin", ".pt", ".pth")) for f in rfiles
+                )
+
+                if has_gguf:
+                    variants, aux = group_gguf_repository_files(raw_files)
+                    info["gguf_variants"] = variants
+                    info["auxiliary_files"] = aux
                 st = data.get("safetensors") or {}
                 if isinstance(st, dict):
                     total = st.get("total")
@@ -1395,10 +1574,459 @@ def _bucket_max_model_len(raw_tokens: int, *, native_max: int | None, cap: int) 
     limit = min(raw_tokens, cap)
     if native_max is not None:
         limit = min(limit, native_max)
-    for bucket in (32768, 16384, 8192, 4096, 2048):
+    for bucket in (32768, 16384, 8192, 4096, 2048, 1024):
         if limit >= bucket:
             return bucket
     return max(512, (limit // 512) * 512)
+
+
+def _approx_gguf_bytes_per_param(quant_type: str) -> float:
+    q = quant_type.upper()
+    if q.startswith(("IQ1", "TQ1")):
+        return 0.25
+    if q.startswith(("IQ2", "TQ2", "Q2")):
+        return 0.42
+    if q.startswith(("IQ3", "Q3")):
+        return 0.52
+    if q.startswith(("IQ4", "Q4", "MXFP4")):
+        return 0.65
+    if q.startswith("Q5"):
+        return 0.76
+    if q.startswith("Q6"):
+        return 0.85
+    if q.startswith("Q8"):
+        return 1.10
+    if q in ("F16", "FP16", "BF16"):
+        return 2.0
+    if q in ("F32", "FP32"):
+        return 4.0
+    return 0.70
+
+
+def _infer_default_layers(params_b: float | None) -> int:
+    if params_b is None:
+        return 32
+    if params_b <= 1.2:
+        return 24
+    if params_b <= 3.5:
+        return 28
+    if params_b <= 9.0:
+        return 32
+    if params_b <= 16.0:
+        return 40
+    if params_b <= 35.0:
+        return 60
+    return 80
+
+
+def compute_llamacpp_vram_breakdown(
+    *,
+    weights_total_gb: float,
+    usable_vram_gb: float,
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    value_head_dim: int | None = None,
+    hidden_size: int,
+    ctx_len: int,
+    engine_cfg: LlamaCppEngineConfig,
+    safety_margin_gb: float | None = None,
+) -> tuple[VramBreakdown, int]:
+    """Compute realistic llama.cpp CUDA VRAM ledger and max safe context per slot."""
+    total_layers = max(1, num_layers)
+    offload_layers = (
+        total_layers
+        if engine_cfg.n_gpu_layers < 0 or engine_cfg.n_gpu_layers >= total_layers
+        else max(0, engine_cfg.n_gpu_layers)
+    )
+    offload_ratio = round(offload_layers / total_layers, 3)
+    weights_gpu_gb = round(weights_total_gb * (offload_layers / total_layers), 2)
+
+    kv_bpe = _KV_CACHE_BYTES_PER_ELEM.get(engine_cfg.kv_cache_type, 2.0)
+    k_dim = max(32, head_dim)
+    v_dim = max(32, value_head_dim if value_head_dim is not None else head_dim)
+    kv_bytes_per_token = max(
+        1, int((k_dim + v_dim) * offload_layers * max(1, num_kv_heads) * kv_bpe)
+    )
+    total_kv_bytes = kv_bytes_per_token * max(512, ctx_len) * max(1, engine_cfg.parallel_slots)
+    kv_cache_gb = round(total_kv_bytes / (1024**3), 2)
+
+    cuda_runtime_gb = 0.55 if offload_layers > 0 else 0.15
+    compute_buffer_gb = round(
+        min(
+            1.40,
+            max(
+                0.35,
+                0.22
+                + (max(1024, hidden_size) / 4096.0) * 0.18
+                + (engine_cfg.batch_size / 512.0) * 0.14
+                + (min(ctx_len, 16384) / 8192.0) * 0.08,
+            ),
+        ),
+        2,
+    )
+    margin = (
+        safety_margin_gb
+        if safety_margin_gb is not None
+        else (0.50 if usable_vram_gb <= 16.0 else 0.75)
+    )
+    total_vram_gb = round(weights_gpu_gb + kv_cache_gb + cuda_runtime_gb + compute_buffer_gb, 2)
+    headroom_gb = round(usable_vram_gb - total_vram_gb, 2)
+
+    avail_kv_gb = (
+        usable_vram_gb - margin - weights_gpu_gb - cuda_runtime_gb - compute_buffer_gb
+    )
+    if offload_layers == 0:
+        max_fit_tokens = 8192
+    elif avail_kv_gb <= 0:
+        max_fit_tokens = 0
+    else:
+        denom = max(1, kv_bytes_per_token * max(1, engine_cfg.parallel_slots))
+        max_fit_tokens = int((avail_kv_gb * (1024**3)) / denom)
+
+    return (
+        VramBreakdown(
+            weights_total_gb=round(weights_total_gb, 2),
+            weights_gpu_gb=weights_gpu_gb,
+            kv_cache_gb=kv_cache_gb,
+            cuda_runtime_gb=cuda_runtime_gb,
+            compute_buffer_gb=compute_buffer_gb,
+            safety_margin_gb=round(margin, 2),
+            total_vram_gb=total_vram_gb,
+            usable_vram_gb=round(usable_vram_gb, 2),
+            headroom_gb=headroom_gb,
+            offload_ratio=offload_ratio,
+        ),
+        max_fit_tokens,
+    )
+
+
+def resolve_backend_routing(
+    *,
+    capability: str,
+    requested_engine: str,
+    model_name: str,
+    accelerator: str,
+    has_gguf: bool,
+    has_safetensors: bool,
+    has_bin_weights: bool,
+    model_file: str | None,
+    quant_method: str | None,
+    vllm_estimated_weights_gb: float | None,
+    usable_vram_gb: float,
+) -> tuple[str, str]:
+    """Deterministically select inference engine and return explainable routing rationale."""
+    acc = accelerator.strip().upper()
+    if capability in ("embedding", "rerank"):
+        return (
+            "sentence_transformers",
+            f"Capability '{capability}' uses the SentenceTransformers FP16 worker backend.",
+        )
+
+    if requested_engine != "auto":
+        if requested_engine == "llamacpp":
+            return (
+                "llamacpp",
+                "User explicitly selected CUDA llama.cpp (llama-server) backend for GGUF serving.",
+            )
+        if requested_engine == "vllm":
+            return (
+                "vllm",
+                "User explicitly selected vLLM backend for SafeTensors/AWQ/GPTQ serving.",
+            )
+        return (
+            requested_engine,
+            f"User explicitly selected tiered '{requested_engine}' inference engine.",
+        )
+
+    low = model_name.lower()
+    if "strata" in low or "qwen4-35b-a3b" in low:
+        return ("strata", "Detected tiered MoE Strata checkpoint; routed to Strata engine.")
+    if "magnitude" in low:
+        return ("magnitude", "Detected Magnitude tiered checkpoint; routed to Magnitude engine.")
+
+    has_st_or_bin = has_safetensors or has_bin_weights
+    if has_gguf and model_file and model_file.lower().endswith(".gguf"):
+        return (
+            "llamacpp",
+            f"Selected GGUF weight file '{model_file}'; automatically routed to CUDA llama.cpp.",
+        )
+    if has_gguf and not has_st_or_bin:
+        return (
+            "llamacpp",
+            "Repository provides GGUF quantized weights; automatically routed to CUDA llama.cpp.",
+        )
+    if has_gguf and has_st_or_bin:
+        t4_vllm_blocked = acc == "T4" and quant_method in _T4_INCOMPATIBLE_QUANT_METHODS
+        vllm_tight_oom = (
+            vllm_estimated_weights_gb is not None
+            and (vllm_estimated_weights_gb + 1.8) > usable_vram_gb * 0.88
+        )
+        if t4_vllm_blocked or vllm_tight_oom:
+            return (
+                "llamacpp",
+                f"Multi-format repo: SafeTensors exceeds/conflicts with {acc} limits; "
+                "recommended CUDA llama.cpp for GGUF (you may still switch to vLLM manually).",
+            )
+        return (
+            "vllm",
+            f"Multi-format repo: SafeTensors/AWQ/GPTQ fits {acc}; recommended vLLM "
+            "(you may manually switch to llama.cpp and select a GGUF file).",
+        )
+    if quant_method in ("awq", "gptq"):
+        return (
+            "vllm",
+            f"Detected pre-quantized {quant_method.upper()} SafeTensors weights; "
+            f"routed to vLLM on {acc}.",
+        )
+    if quant_method == "fp8":
+        return (
+            "vllm",
+            f"Detected FP8 weights; routed to vLLM (requires SM 8.9+ GPU such as L4/H100; "
+            f"target is {acc}).",
+        )
+    return (
+        "vllm",
+        f"Detected standard SafeTensors/PyTorch LLM weights; routed to vLLM on {acc}.",
+    )
+
+
+def _variant_weight_gb(variant: GgufVariantInfo, params_b: float | None) -> float:
+    if variant.total_size_bytes > 0:
+        return round(variant.total_size_bytes / (1024**3), 2)
+    if params_b is not None:
+        return round(params_b * _approx_gguf_bytes_per_param(variant.quant_type), 2)
+    return 4.5
+
+
+def _build_t4_recommendations(
+    *,
+    variants: list[GgufVariantInfo],
+    params_b: float | None,
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    value_head_dim: int | None = None,
+    hidden_size: int,
+    native_max_pos: int | None,
+) -> list[T4RecommendationProfile]:
+    """Dynamically compute Speed / Balanced / Quality / Extreme T4 16GB GGUF recommendations."""
+    t4_usable = _USABLE_VRAM_GB["T4"]
+    complete = [v for v in variants if v.shards_complete and v.shard_count <= MAX_GGUF_SHARDS]
+    if not complete:
+        return []
+
+    default_cfg = LlamaCppEngineConfig()
+    evaluated: list[tuple[GgufVariantInfo, VramBreakdown, int, int]] = []
+    for var in complete:
+        w_gb = _variant_weight_gb(var, params_b)
+        bd_4k, max_tok = compute_llamacpp_vram_breakdown(
+            weights_total_gb=w_gb,
+            usable_vram_gb=t4_usable,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            hidden_size=hidden_size,
+            ctx_len=4096,
+            engine_cfg=default_cfg,
+        )
+        safe_ctx = (
+            _bucket_max_model_len(max_tok, native_max=native_max_pos, cap=8192)
+            if max_tok >= 2048
+            else 0
+        )
+        evaluated.append((var, bd_4k, max_tok, safe_ctx))
+
+    fitting = [e for e in evaluated if e[3] >= 4096 and e[1].headroom_gb >= 0.5]
+    recs: list[T4RecommendationProfile] = []
+    used_files: set[str] = set()
+
+    # 1) Speed tier: smallest viable full-GPU quant
+    if fitting:
+        speed_cand = min(
+            fitting, key=lambda x: (_variant_weight_gb(x[0], params_b), x[0].model_file)
+        )
+        var, _bd, _mt, safe_ctx = speed_cand
+        ctx = min(safe_ctx, 4096)
+        bd_final, _ = compute_llamacpp_vram_breakdown(
+            weights_total_gb=_variant_weight_gb(var, params_b),
+            usable_vram_gb=t4_usable,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            hidden_size=hidden_size,
+            ctx_len=ctx,
+            engine_cfg=default_cfg,
+        )
+        recs.append(
+            T4RecommendationProfile(
+                tier="speed",
+                label="Speed",
+                model_file=var.model_file,
+                quant_type=var.quant_type,
+                max_model_len=ctx,
+                engine_config=default_cfg.model_dump(),
+                estimated_total_vram_gb=bd_final.total_vram_gb,
+                headroom_gb=bd_final.headroom_gb,
+                performance_note=(
+                    f"Lowest VRAM (~{bd_final.total_vram_gb:.1f} GiB), "
+                    "fastest download and decode speed on T4."
+                ),
+            )
+        )
+        used_files.add(var.model_file)
+
+    # 2) Balanced tier: prefer Q4_K_M / Q5_K_M / IQ4_XS with comfortable headroom
+    balanced_preferred = {"Q4_K_M", "Q5_K_M", "Q4_K_S", "IQ4_XS", "Q4_K", "Q5_K_S", "Q4_0"}
+    bal_pool = [e for e in fitting if e[0].quant_type.upper() in balanced_preferred] or fitting
+    if bal_pool:
+        bal_cand = sorted(
+            bal_pool,
+            key=lambda x: (
+                0 if x[0].quant_type.upper() == "Q4_K_M" else (
+                    1 if x[0].quant_type.upper() == "Q5_K_M" else 2
+                ),
+                -x[3],
+                abs(quant_quality_rank(x[0].quant_type) - 72),
+            ),
+        )[0]
+        var, _bd, _mt, safe_ctx = bal_cand
+        ctx = min(safe_ctx, 8192)
+        bd_final, _ = compute_llamacpp_vram_breakdown(
+            weights_total_gb=_variant_weight_gb(var, params_b),
+            usable_vram_gb=t4_usable,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            hidden_size=hidden_size,
+            ctx_len=ctx,
+            engine_cfg=default_cfg,
+        )
+        recs.append(
+            T4RecommendationProfile(
+                tier="balanced",
+                label="Balanced",
+                model_file=var.model_file,
+                quant_type=var.quant_type,
+                max_model_len=ctx,
+                engine_config=default_cfg.model_dump(),
+                estimated_total_vram_gb=bd_final.total_vram_gb,
+                headroom_gb=bd_final.headroom_gb,
+                performance_note=(
+                    f"Best speed/quality balance with {ctx} ctx and "
+                    f"{bd_final.headroom_gb:.1f} GiB VRAM headroom."
+                ),
+            )
+        )
+        used_files.add(var.model_file)
+
+    # 3) Quality tier: highest-quality quant fitting full GPU offload (>= 4096 ctx)
+    if fitting:
+        qual_cand = max(
+            fitting,
+            key=lambda x: (
+                quant_quality_rank(x[0].quant_type),
+                x[3],
+                _variant_weight_gb(x[0], params_b),
+            ),
+        )
+        var, _bd, _mt, safe_ctx = qual_cand
+        ctx = min(safe_ctx, 8192)
+        bd_final, _ = compute_llamacpp_vram_breakdown(
+            weights_total_gb=_variant_weight_gb(var, params_b),
+            usable_vram_gb=t4_usable,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            hidden_size=hidden_size,
+            ctx_len=ctx,
+            engine_cfg=default_cfg,
+        )
+        recs.append(
+            T4RecommendationProfile(
+                tier="quality",
+                label="Quality",
+                model_file=var.model_file,
+                quant_type=var.quant_type,
+                max_model_len=ctx,
+                engine_config=default_cfg.model_dump(),
+                estimated_total_vram_gb=bd_final.total_vram_gb,
+                headroom_gb=bd_final.headroom_gb,
+                performance_note=(
+                    f"Highest precision ({var.quant_type}) with full T4 GPU offload "
+                    f"and {ctx} ctx budget."
+                ),
+            )
+        )
+        used_files.add(var.model_file)
+
+    # 4) Extreme tier: larger quant requiring reduced ctx/slots/KV quant or partial CPU offload
+    overflow_cands = [e for e in evaluated if e[0].model_file not in used_files and e[3] < 4096]
+    if overflow_cands:
+        ext_var = min(overflow_cands, key=lambda x: _variant_weight_gb(x[0], params_b))[0]
+        w_gb = _variant_weight_gb(ext_var, params_b)
+        ext_ctx = 2048
+        ext_cfg = LlamaCppEngineConfig(
+            n_gpu_layers=-1,
+            parallel_slots=1,
+            batch_size=256,
+            ubatch_size=128,
+            kv_cache_type="q8_0",
+            flash_attn=True,
+        )
+        ext_bd, _ = compute_llamacpp_vram_breakdown(
+            weights_total_gb=w_gb,
+            usable_vram_gb=t4_usable,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            hidden_size=hidden_size,
+            ctx_len=ext_ctx,
+            engine_cfg=ext_cfg,
+        )
+        if ext_bd.headroom_gb < 0.5 and w_gb > 0:
+            target_w_gb = max(1.0, t4_usable - 2.2)
+            ratio = min(0.95, max(0.25, target_w_gb / w_gb))
+            partial_layers = max(1, int(num_layers * ratio))
+            ext_cfg = ext_cfg.model_copy(update={"n_gpu_layers": partial_layers})
+            ext_bd, _ = compute_llamacpp_vram_breakdown(
+                weights_total_gb=w_gb,
+                usable_vram_gb=t4_usable,
+                num_layers=num_layers,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                hidden_size=hidden_size,
+                ctx_len=ext_ctx,
+                engine_cfg=ext_cfg,
+            )
+            perf_note = (
+                f"Extreme trial: partial CPU offload ({partial_layers}/{num_layers} GPU layers), "
+                "1 slot, Q8_0 KV, 2048 ctx; decode speed will drop significantly."
+            )
+        else:
+            perf_note = (
+                "Extreme trial: reduced to 1 slot, Q8_0 KV cache, and 2048 ctx to fit T4 VRAM."
+            )
+        if ext_bd.headroom_gb >= 0.2:
+            recs.append(
+                T4RecommendationProfile(
+                    tier="extreme",
+                    label="Extreme",
+                    model_file=ext_var.model_file,
+                    quant_type=ext_var.quant_type,
+                    max_model_len=ext_ctx,
+                    engine_config=ext_cfg.model_dump(),
+                    estimated_total_vram_gb=ext_bd.total_vram_gb,
+                    headroom_gb=ext_bd.headroom_gb,
+                    performance_note=perf_note,
+                    requires_risky_override=True,
+                )
+            )
+    return recs
 
 
 async def preflight_endpoint_model(
@@ -1410,18 +2038,9 @@ async def preflight_endpoint_model(
     acc = req.accelerator.strip().upper()
     usable_vram_gb = _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
     blockers: list[EndpointPreflightFinding] = []
+    risks: list[EndpointPreflightFinding] = []
     warnings: list[EndpointPreflightFinding] = []
-
-    try:
-        validate_accelerator_quantization(acc, req.quantization)
-    except ValueError as exc:
-        blockers.append(
-            EndpointPreflightFinding(
-                code="UNSUPPORTED_QUANTIZATION",
-                message=str(exc),
-                suggestion="Choose 'auto' or 'fp16' on T4, or switch accelerator to L4+.",
-            )
-        )
+    oom_suggestions: list[str] = []
 
     hf_meta: dict[str, Any] | None = None
     hf_reachable = True
@@ -1436,7 +2055,6 @@ async def preflight_endpoint_model(
             config_ok = bool(hf_meta.get("config_ok"))
             api_status_pre = int(hf_meta.get("api_status") or 0)
             cfg_status_pre = int(hf_meta.get("config_status") or 0)
-            # Treat transient 429/5xx/0 on both endpoints as unreachable rather than verified
             if (
                 not api_ok
                 and not config_ok
@@ -1456,7 +2074,12 @@ async def preflight_endpoint_model(
                     suggestion="Verify the repository ID manually before warming a paid GPU.",
                 )
             )
-        elif api_ok and not config_ok and int(hf_meta.get("config_status") or 0) not in (404,):
+        elif (
+            api_ok
+            and not config_ok
+            and not bool(hf_meta.get("has_gguf"))
+            and int(hf_meta.get("config_status") or 0) not in (404,)
+        ):
             warnings.append(
                 EndpointPreflightFinding(
                     code="HF_CONFIG_UNAVAILABLE",
@@ -1480,7 +2103,22 @@ async def preflight_endpoint_model(
     num_layers = preset.num_layers if preset else 32
     num_kv_heads = preset.num_kv_heads if preset else 8
     head_dim = preset.head_dim if preset else 128
+    hidden_size = 4096
     native_max_pos: int | None = None
+    gguf_arch: str | None = None
+    has_chat_template: bool | None = None
+
+    has_gguf = False
+    has_safetensors = False
+    has_bin_weights = False
+    has_model_index = False
+    has_modules_json = False
+    pipeline_tag = ""
+    archs: list[str] = []
+    model_type = ""
+    gguf_variants: list[GgufVariantInfo] = []
+    auxiliary_files: list[AuxiliaryFileInfo] = []
+    detected_formats: list[str] = []
 
     if hf_meta is not None:
         api_status = int(hf_meta.get("api_status") or 0)
@@ -1509,20 +2147,7 @@ async def preflight_endpoint_model(
             canonical_name = str(hf_meta["canonical_id"])
         if isinstance(hf_meta.get("revision"), str):
             detected_revision = str(hf_meta["revision"])
-        if bool(hf_meta.get("auto_map")):
-            requires_trust_remote_code = True
-            blockers.append(
-                EndpointPreflightFinding(
-                    code="TRUST_REMOTE_CODE_REQUIRED",
-                    message=(
-                        f"Repository '{req.model_name}' defines custom Python code (auto_map) "
-                        "and requires trust_remote_code=True, which GPU.Boats disables for safety."
-                    ),
-                    suggestion="Choose a model natively supported by vLLM / Transformers.",
-                )
-            )
 
-        # Capability / format checks
         pipeline_tag = str(hf_meta.get("pipeline_tag") or "").lower()
         archs = [str(a) for a in (hf_meta.get("architectures") or [])]
         model_type = str(hf_meta.get("model_type") or "").lower()
@@ -1531,19 +2156,139 @@ async def preflight_endpoint_model(
         has_bin_weights = bool(hf_meta.get("has_bin_weights"))
         has_model_index = bool(hf_meta.get("has_model_index"))
         has_modules_json = bool(hf_meta.get("has_modules_json"))
+        if isinstance(hf_meta.get("gguf_variants"), list):
+            gguf_variants = list(hf_meta["gguf_variants"])
+        if isinstance(hf_meta.get("auxiliary_files"), list):
+            auxiliary_files = list(hf_meta["auxiliary_files"])
+        if isinstance(hf_meta.get("gguf_architecture"), str):
+            gguf_arch = str(hf_meta["gguf_architecture"])
+        if isinstance(hf_meta.get("has_chat_template"), bool):
+            has_chat_template = bool(hf_meta["has_chat_template"])
 
-        if has_gguf and not has_safetensors and not has_bin_weights:
+        qcfg = hf_meta.get("quantization_config")
+        if isinstance(qcfg, dict) and qcfg.get("quant_method"):
+            quant_method = str(qcfg["quant_method"]).lower()
+            detected_quant = quant_method
+        elif isinstance(hf_meta.get("dtype"), str):
+            raw_dt = str(hf_meta["dtype"]).lower()
+            if "bfloat16" in raw_dt or raw_dt == "bf16":
+                detected_quant = "bf16"
+            elif "float16" in raw_dt or raw_dt == "fp16":
+                detected_quant = "fp16"
+            elif "float32" in raw_dt or raw_dt == "fp32":
+                detected_quant = "fp32"
+            else:
+                detected_quant = raw_dt
+
+        if has_gguf:
+            detected_formats.append("gguf")
+        if has_safetensors:
+            detected_formats.append("safetensors")
+        if has_bin_weights:
+            detected_formats.append("pytorch_bin")
+        if quant_method in ("awq", "gptq", "fp8"):
+            detected_formats.append(quant_method)
+        if has_model_index:
+            detected_formats.append("diffusers")
+
+        if "params_b" in hf_meta:
+            params_b = float(hf_meta["params_b"])
+        if isinstance(hf_meta.get("safetensors_parameters"), dict):
+            st_params = dict(hf_meta["safetensors_parameters"])
+        if "num_hidden_layers" in hf_meta:
+            num_layers = int(hf_meta["num_hidden_layers"])
+        if "hidden_size" in hf_meta:
+            hidden_size = int(hf_meta["hidden_size"])
+        if "num_key_value_heads" in hf_meta:
+            num_kv_heads = int(hf_meta["num_key_value_heads"])
+        elif "num_attention_heads" in hf_meta:
+            num_kv_heads = int(hf_meta["num_attention_heads"])
+        if "head_dim" in hf_meta:
+            head_dim = int(hf_meta["head_dim"])
+        elif "hidden_size" in hf_meta and "num_attention_heads" in hf_meta:
+            head_dim = max(32, int(hf_meta["hidden_size"]) // int(hf_meta["num_attention_heads"]))
+        if "max_position_embeddings" in hf_meta:
+            native_max_pos = int(hf_meta["max_position_embeddings"])
+
+    if params_b is None:
+        params_b = (
+            preset.params_b if preset is not None else _estimate_params_from_name(req.model_name)
+        )
+
+    # Pre-estimate SafeTensors weight footprint to inform multi-format auto routing
+    st_weights_gb: float | None = None
+    if st_params:
+        st_weights_gb = _compute_safetensors_weight_gb(
+            st_params,
+            detected_quant_method=quant_method,
+            target_fp16=(acc == "T4" or req.quantization == "fp16"),
+        )
+    elif params_b is not None and (has_safetensors or has_bin_weights):
+        if quant_method in ("awq", "gptq"):
+            st_weights_gb = round(params_b * 0.68, 2)
+        elif quant_method == "fp8":
+            st_weights_gb = round(params_b * 1.05, 2)
+        else:
+            st_weights_gb = round(params_b * 2.0, 2)
+
+    resolved_engine, routing_reason = resolve_backend_routing(
+        capability=req.capability,
+        requested_engine=req.engine,
+        model_name=req.model_name,
+        accelerator=acc,
+        has_gguf=has_gguf,
+        has_safetensors=has_safetensors,
+        has_bin_weights=has_bin_weights,
+        model_file=req.model_file,
+        quant_method=quant_method,
+        vllm_estimated_weights_gb=st_weights_gb,
+        usable_vram_gb=usable_vram_gb,
+    )
+
+    # Explicit capability / engine / model_file incompatibility guardrails (online & offline)
+    if req.capability in ("embedding", "rerank") and req.engine != "auto":
+        blockers.append(
+            EndpointPreflightFinding(
+                code="CAPABILITY_MODEL_MISMATCH",
+                message=(
+                    f"Capability '{req.capability}' uses SentenceTransformers and cannot use "
+                    f"explicit engine '{req.engine}'."
+                ),
+                suggestion="Set engine='auto' for embedding and rerank endpoints.",
+            )
+        )
+    if (
+        resolved_engine != "llamacpp"
+        and req.model_file
+        and req.model_file.strip().lower().endswith(".gguf")
+    ):
+        blockers.append(
+            EndpointPreflightFinding(
+                code="CAPABILITY_MODEL_MISMATCH",
+                message=(
+                    f"Selected GGUF file '{req.model_file}' cannot be served by "
+                    f"'{resolved_engine}'."
+                ),
+                suggestion="Switch engine to 'auto' or 'llamacpp', or clear model_file.",
+            )
+        )
+
+    # Accelerator-quantization guardrail applies to non-GGUF backends
+    if resolved_engine != "llamacpp":
+        try:
+            validate_accelerator_quantization(acc, req.quantization)
+        except ValueError as exc:
             blockers.append(
                 EndpointPreflightFinding(
-                    code="CAPABILITY_MODEL_MISMATCH",
-                    message=(
-                        f"Repository '{req.model_name}' only contains GGUF weights and cannot "
-                        "be served by the vLLM / SentenceTransformers worker."
-                    ),
-                    suggestion="Select a SafeTensors / AWQ / GPTQ repository instead.",
+                    code="UNSUPPORTED_QUANTIZATION",
+                    message=str(exc),
+                    suggestion="Choose 'auto' or 'fp16' on T4, or switch accelerator to L4+.",
                 )
             )
-        elif has_model_index or pipeline_tag in _NON_LLM_PIPELINE_TAGS:
+
+    # Repository format & capability checks
+    if hf_meta is not None:
+        if has_model_index or pipeline_tag in _NON_LLM_PIPELINE_TAGS:
             blockers.append(
                 EndpointPreflightFinding(
                     code="CAPABILITY_MODEL_MISMATCH",
@@ -1555,6 +2300,46 @@ async def preflight_endpoint_model(
                 )
             )
         elif req.capability == "llm":
+            if (
+                resolved_engine == "vllm"
+                and has_gguf
+                and not has_safetensors
+                and not has_bin_weights
+            ):
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' only contains GGUF weights and cannot "
+                            "be served by vLLM."
+                        ),
+                        suggestion="Set engine='auto' or engine='llamacpp' to serve GGUF models.",
+                    )
+                )
+            elif resolved_engine == "llamacpp" and api_ok and not has_gguf:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' does not contain any GGUF weight files "
+                            "for llama.cpp."
+                        ),
+                        suggestion="Switch engine to 'auto' or 'vllm', or select a *-GGUF repo.",
+                    )
+                )
+            if resolved_engine != "llamacpp" and bool(hf_meta.get("auto_map")):
+                requires_trust_remote_code = True
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="TRUST_REMOTE_CODE_REQUIRED",
+                        message=(
+                            f"Repository '{req.model_name}' defines custom Python code "
+                            "(auto_map) and requires trust_remote_code=True, which GPU.Boats "
+                            "disables for safety."
+                        ),
+                        suggestion="Choose a natively supported model or a GGUF equivalent.",
+                    )
+                )
             non_chat_arch = any(
                 (
                     "SequenceClassification" in a
@@ -1592,16 +2377,45 @@ async def preflight_endpoint_model(
                     EndpointPreflightFinding(
                         code="CAPABILITY_MODEL_MISMATCH",
                         message=(
-                            f"Repository '{req.model_name}' (architectures={archs or 'unknown'}) "
+                            f"Repository '{req.model_name}' "
+                            f"(architectures={archs or 'unknown'}) "
                             "is not a generative chat/translation LLM."
                         ),
                         suggestion=(
-                            "Switch endpoint protocol to 'embedding'/'rerank' or pick a chat LLM."
+                            "Switch protocol to 'embedding'/'rerank' or pick a chat LLM."
                         ),
                     )
                 )
         elif req.capability == "rerank":
-            if archs and not any(
+            if has_gguf and not has_safetensors and not has_bin_weights:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' only contains GGUF weights and cannot "
+                            "be served by the SentenceTransformers reranker worker."
+                        ),
+                        suggestion=(
+                            "Select a SafeTensors CrossEncoder reranker "
+                            "(e.g. BAAI/bge-reranker-v2-m3)."
+                        ),
+                    )
+                )
+            elif bool(hf_meta.get("auto_map")):
+                requires_trust_remote_code = True
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="TRUST_REMOTE_CODE_REQUIRED",
+                        message=(
+                            f"Repository '{req.model_name}' defines custom Python code (auto_map) "
+                            "and requires trust_remote_code=True, which GPU.Boats disables."
+                        ),
+                        suggestion=(
+                            "Use a natively supported CrossEncoder like BAAI/bge-reranker-v2-m3."
+                        ),
+                    )
+                )
+            elif archs and not any(
                 "SequenceClassification" in a or "Rerank" in a for a in archs
             ):
                 blockers.append(
@@ -1625,295 +2439,918 @@ async def preflight_endpoint_model(
                         suggestion="Use 'BAAI/bge-reranker-v2-m3'.",
                     )
                 )
-        elif (
-            req.capability == "embedding"
-            and archs
-            and any(a.endswith("ForCausalLM") for a in archs)
-            and not has_modules_json
-            and pipeline_tag not in _EMBEDDING_PIPELINE_TAGS
-        ):
-            blockers.append(
-                EndpointPreflightFinding(
-                    code="CAPABILITY_MODEL_MISMATCH",
-                    message=(
-                        f"Repository '{req.model_name}' looks like a generative CausalLM, "
-                        "not an embedding model."
-                    ),
-                    suggestion="Switch protocol to 'llm' or use an embedding model like BGE-M3.",
-                )
-            )
-
-        # Quantization inspection
-        qcfg = hf_meta.get("quantization_config")
-        if isinstance(qcfg, dict) and qcfg.get("quant_method"):
-            quant_method = str(qcfg["quant_method"]).lower()
-            detected_quant = quant_method
-        elif isinstance(hf_meta.get("dtype"), str):
-            raw_dt = str(hf_meta["dtype"]).lower()
-            if "bfloat16" in raw_dt or raw_dt == "bf16":
-                detected_quant = "bf16"
-            elif "float16" in raw_dt or raw_dt == "fp16":
-                detected_quant = "fp16"
-            elif "float32" in raw_dt or raw_dt == "fp32":
-                detected_quant = "fp32"
-            else:
-                detected_quant = raw_dt
-
-        if config_ok and req.quantization == "awq" and quant_method != "awq":
-            blockers.append(
-                EndpointPreflightFinding(
-                    code="FAKE_QUANTIZATION",
-                    message=(
-                        f"Repository '{req.model_name}' is not pre-quantized for AWQ "
-                        f"(detected: {detected_quant or 'unquantized'}); "
-                        "passing quantization='awq' to vLLM will crash at startup."
-                    ),
-                    suggestion=(
-                        "Use a pre-quantized '*-AWQ' repository (e.g. "
-                        "'Qwen/Qwen2.5-7B-Instruct-AWQ') or select quantization='auto'/'fp16'."
-                    ),
-                )
-            )
-        elif config_ok and req.quantization == "gptq" and quant_method != "gptq":
-            blockers.append(
-                EndpointPreflightFinding(
-                    code="FAKE_QUANTIZATION",
-                    message=(
-                        f"Repository '{req.model_name}' is not pre-quantized for GPTQ "
-                        f"(detected: {detected_quant or 'unquantized'})."
-                    ),
-                    suggestion="Use a pre-quantized '*-GPTQ' repository or choose 'auto'/'fp16'.",
-                )
-            )
-
-        if acc == "T4" and quant_method in _T4_INCOMPATIBLE_QUANT_METHODS:
-            blockers.append(
-                EndpointPreflightFinding(
-                    code="UNSUPPORTED_QUANTIZATION",
-                    message=(
-                        f"Repository '{req.model_name}' uses '{quant_method}' weights, "
-                        "which are not supported on NVIDIA T4 (SM 7.5 Turing)."
-                    ),
-                    suggestion="Choose an FP16 or AWQ/GPTQ repository on T4, or switch to L4/G4.",
-                )
-            )
-
-        # Extract architecture dims for KV cache
-        if "params_b" in hf_meta:
-            params_b = float(hf_meta["params_b"])
-        if isinstance(hf_meta.get("safetensors_parameters"), dict):
-            st_params = dict(hf_meta["safetensors_parameters"])
-        if "num_hidden_layers" in hf_meta:
-            num_layers = int(hf_meta["num_hidden_layers"])
-        if "num_key_value_heads" in hf_meta:
-            num_kv_heads = int(hf_meta["num_key_value_heads"])
-        elif "num_attention_heads" in hf_meta:
-            num_kv_heads = int(hf_meta["num_attention_heads"])
-        if "head_dim" in hf_meta:
-            head_dim = int(hf_meta["head_dim"])
-        elif "hidden_size" in hf_meta and "num_attention_heads" in hf_meta:
-            head_dim = max(32, int(hf_meta["hidden_size"]) // int(hf_meta["num_attention_heads"]))
-        if "max_position_embeddings" in hf_meta:
-            native_max_pos = int(hf_meta["max_position_embeddings"])
-
-    if params_b is None:
-        if preset is not None:
-            params_b = preset.params_b
-        else:
-            params_b = _estimate_params_from_name(req.model_name)
-
-    # Recommended quantization
-    recommended_quant: EndpointQuantization = "auto"
-    if quant_method in ("awq", "gptq"):
-        recommended_quant = "auto"
-    elif acc == "T4":
-        recommended_quant = "fp16"
-    elif req.quantization != "auto":
-        recommended_quant = req.quantization
-
-    # Realistic VRAM calculation
-    estimated_weights_gb: float | None = None
-    estimated_total_vram_gb: float | None = None
-    recommended_max_model_len: int | None = None
-
-    if st_params:
-        estimated_weights_gb = _compute_safetensors_weight_gb(
-            st_params,
-            detected_quant_method=quant_method,
-            target_fp16=(acc == "T4" or req.quantization == "fp16"),
-        )
-    elif params_b is not None:
-        if quant_method in ("awq", "gptq") or (
-            not hf_reachable and req.quantization in ("awq", "gptq")
-        ):
-            # Include unquantized embed/lm_head overhead (~0.68 GB per B)
-            estimated_weights_gb = round(params_b * 0.68, 2)
-        elif quant_method == "fp8" or req.quantization == "fp8":
-            estimated_weights_gb = round(params_b * 1.05, 2)
-        else:
-            estimated_weights_gb = round(params_b * 2.0, 2)
-
-    if estimated_weights_gb is not None:
-        if req.capability == "llm" and req.engine in ("strata", "magnitude"):
-            tiered_map = dict(preset.tiered_vram_gb) if preset and preset.tiered_vram_gb else {}
-            tiered_key = (
-                "awq-4bit"
-                if req.quantization in ("awq", "gptq")
-                else ("fp8" if req.quantization == "fp8" else "fp16")
-            )
-            if tiered_map and tiered_key in tiered_map:
-                estimated_total_vram_gb = round(tiered_map[tiered_key], 2)
-                if estimated_total_vram_gb > usable_vram_gb:
-                    blockers.append(
-                        EndpointPreflightFinding(
-                            code="OOM",
-                            message=(
-                                f"Tiered engine '{req.engine}' requires ~{estimated_total_vram_gb} "
-                                f"GiB VRAM, exceeding {acc} ({usable_vram_gb:.1f} GiB)."
-                            ),
-                            suggestion="Upgrade accelerator or use a smaller tiered pack.",
-                        )
-                    )
-            else:
-                estimated_total_vram_gb = round(min(estimated_weights_gb, usable_vram_gb * 0.85), 2)
-                warnings.append(
+        elif req.capability == "embedding":
+            if has_gguf and not has_safetensors and not has_bin_weights:
+                blockers.append(
                     EndpointPreflightFinding(
-                        code="TIERED_ENGINE_OFFLOAD",
+                        code="CAPABILITY_MODEL_MISMATCH",
                         message=(
-                            f"Engine '{req.engine}' offloads cold weights to system RAM; "
-                            "full-residency vLLM VRAM checks are skipped."
+                            f"Repository '{req.model_name}' only contains GGUF weights and cannot "
+                            "be served by the SentenceTransformers embedding worker."
+                        ),
+                        suggestion="Select a SafeTensors embedding repo such as 'BAAI/bge-m3'.",
+                    )
+                )
+            elif bool(hf_meta.get("auto_map")):
+                requires_trust_remote_code = True
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="TRUST_REMOTE_CODE_REQUIRED",
+                        message=(
+                            f"Repository '{req.model_name}' defines custom Python code (auto_map) "
+                            "and requires trust_remote_code=True, which GPU.Boats disables."
+                        ),
+                        suggestion="Use a natively supported embedding model like BAAI/bge-m3.",
+                    )
+                )
+            elif (
+                archs
+                and any(a.endswith("ForCausalLM") for a in archs)
+                and not has_modules_json
+                and pipeline_tag not in _EMBEDDING_PIPELINE_TAGS
+            ):
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CAPABILITY_MODEL_MISMATCH",
+                        message=(
+                            f"Repository '{req.model_name}' looks like a generative CausalLM, "
+                            "not an embedding model."
+                        ),
+                        suggestion=(
+                            "Switch protocol to 'llm' or use an embedding model like BAAI/bge-m3."
                         ),
                     )
                 )
-        elif req.capability == "llm":
-            gpu_util = 0.88
-            effective_vram = usable_vram_gb * gpu_util
-            eager_overhead_gb = 1.5
-            remaining_kv_gb = effective_vram - estimated_weights_gb - eager_overhead_gb
-            kv_bytes_per_token = 2 * num_layers * num_kv_heads * head_dim * 2
-            # Budget KV cache for 2 concurrent sequences so translation traffic won't OOM
-            max_fit_tokens = (
-                int((remaining_kv_gb * (1024**3)) / max(1, kv_bytes_per_token * 2))
-                if remaining_kv_gb > 0
-                else 0
+
+        # vLLM quantization checks (not applicable when serving GGUF via llamacpp)
+        if resolved_engine != "llamacpp":
+            if config_ok and req.quantization == "awq" and quant_method != "awq":
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="FAKE_QUANTIZATION",
+                        message=(
+                            f"Repository '{req.model_name}' is not pre-quantized for AWQ "
+                            f"(detected: {detected_quant or 'unquantized'}); "
+                            "passing quantization='awq' to vLLM will crash at startup."
+                        ),
+                        suggestion=(
+                            "Use a pre-quantized '*-AWQ' repo, a GGUF repo with llama.cpp, "
+                            "or select quantization='auto'/'fp16'."
+                        ),
+                    )
+                )
+            elif config_ok and req.quantization == "gptq" and quant_method != "gptq":
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="FAKE_QUANTIZATION",
+                        message=(
+                            f"Repository '{req.model_name}' is not pre-quantized for GPTQ "
+                            f"(detected: {detected_quant or 'unquantized'})."
+                        ),
+                        suggestion="Use a pre-quantized '*-GPTQ' repo or choose 'auto'/'fp16'.",
+                    )
+                )
+
+            if acc == "T4" and quant_method in _T4_INCOMPATIBLE_QUANT_METHODS:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="UNSUPPORTED_QUANTIZATION",
+                        message=(
+                            f"Repository '{req.model_name}' uses '{quant_method}' weights, "
+                            "which are not supported on NVIDIA T4 (SM 7.5 Turing)."
+                        ),
+                        suggestion="Choose an FP16/AWQ/GPTQ repo, a GGUF repo, or switch to L4/G4.",
+                    )
+                )
+
+    # --- Backend-specific VRAM & Metadata Evaluation ---
+    recommended_quant: EndpointQuantization = "auto"
+    estimated_weights_gb: float | None = None
+    estimated_total_vram_gb: float | None = None
+    recommended_max_model_len: int | None = None
+    vram_breakdown: VramBreakdown | None = None
+    selected_model_file: str | None = req.model_file
+    recommended_model_file: str | None = None
+    recommended_engine_config: dict[str, Any] | None = None
+    t4_recommendations: list[T4RecommendationProfile] = []
+
+    if resolved_engine == "llamacpp" and req.capability == "llm":
+        recommended_quant = "auto"
+        llama_cfg_dict = normalize_engine_config(req.engine_config, engine="llamacpp")
+        llama_cfg = LlamaCppEngineConfig.model_validate(
+            {
+                k: v
+                for k, v in llama_cfg_dict.items()
+                if k
+                in {
+                    "n_gpu_layers",
+                    "parallel_slots",
+                    "batch_size",
+                    "ubatch_size",
+                    "kv_cache_type",
+                    "flash_attn",
+                }
+            }
+        )
+
+        # Match or auto-select GGUF variant
+        selected_variant: GgufVariantInfo | None = None
+        if gguf_variants:
+            if req.model_file:
+                req_f_low = req.model_file.strip().lower()
+                exact_matches = [
+                    v
+                    for v in gguf_variants
+                    if v.model_file.lower() == req_f_low
+                    or any(s.lower() == req_f_low for s in v.shard_files)
+                ]
+                if exact_matches:
+                    selected_variant = exact_matches[0]
+                else:
+                    base_matches = [
+                        v
+                        for v in gguf_variants
+                        if v.model_file.rsplit("/", 1)[-1].lower() == req_f_low
+                    ]
+                    if len(base_matches) == 1:
+                        selected_variant = base_matches[0]
+                    elif len(base_matches) > 1:
+                        blockers.append(
+                            EndpointPreflightFinding(
+                                code="MODEL_FILE_AMBIGUOUS",
+                                message=(
+                                    f"Basename '{req.model_file}' matches multiple GGUF files: "
+                                    f"{[v.model_file for v in base_matches[:5]]}."
+                                ),
+                                suggestion="Specify the full repository-relative GGUF path.",
+                            )
+                        )
+                if selected_variant is None and not any(
+                    b.code == "MODEL_FILE_AMBIGUOUS" for b in blockers
+                ):
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="MODEL_FILE_NOT_FOUND",
+                            message=(
+                                f"GGUF file '{req.model_file}' was not found among primary "
+                                f"weights in '{req.model_name}'."
+                            ),
+                            suggestion="Select one of the discovered primary GGUF variants.",
+                        )
+                    )
+            else:
+                # Choose best balanced complete variant for target GPU
+                complete_vars = [
+                    v
+                    for v in gguf_variants
+                    if v.shards_complete and v.shard_count <= MAX_GGUF_SHARDS
+                ]
+                pool = complete_vars or gguf_variants
+                preferred = [
+                    v
+                    for v in pool
+                    if v.quant_type.upper() in ("Q4_K_M", "Q5_K_M", "IQ4_XS", "Q4_K_S", "Q8_0")
+                    and _variant_weight_gb(v, params_b) <= usable_vram_gb * 0.72
+                ]
+                if preferred:
+                    selected_variant = sorted(
+                        preferred,
+                        key=lambda v: (
+                            0
+                            if v.quant_type.upper() == "Q4_K_M"
+                            else (1 if v.quant_type.upper() == "Q5_K_M" else 2),
+                            abs(quant_quality_rank(v.quant_type) - 72),
+                        ),
+                    )[0]
+                else:
+                    fitting_any = [
+                        v
+                        for v in pool
+                        if _variant_weight_gb(v, params_b) <= usable_vram_gb * 0.80
+                    ]
+                    selected_variant = fitting_any[-1] if fitting_any else pool[0]
+        elif api_ok and has_gguf:
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="NO_PRIMARY_GGUF_WEIGHTS",
+                    message=(
+                        f"Repository '{req.model_name}' contains only auxiliary GGUF files "
+                        "(e.g. mmproj/imatrix) and no primary model weights."
+                    ),
+                    suggestion="Select a GGUF repository containing primary model weights.",
+                )
             )
-            if native_max_pos is not None and native_max_pos < 2048:
+        elif not hf_reachable or not api_ok:
+            if not req.model_file or not req.model_file.strip().lower().endswith(".gguf"):
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="MODEL_FILE_REQUIRED",
+                        message=(
+                            "Offline/unreachable Hugging Face GGUF deployment requires an "
+                            "explicit '.gguf' model_file path."
+                        ),
+                        suggestion="Specify model_file='<path/to/model.gguf>' and retry.",
+                    )
+                )
+            else:
+                risks.append(
+                    EndpointPreflightFinding(
+                        code="OFFLINE_GGUF_UNVERIFIED",
+                        message=(
+                            "Hugging Face metadata was unreachable; GGUF file existence, "
+                            "size, SHA256, and VRAM fit could not be verified."
+                        ),
+                        suggestion=(
+                            "Verify model_file on Hugging Face or opt in via "
+                            "allow_risky_deploy=true."
+                        ),
+                    )
+                )
+
+        value_head_dim: int | None = None
+        if selected_variant is not None:
+            selected_model_file = selected_variant.model_file
+            recommended_model_file = selected_variant.model_file
+            detected_quant = f"gguf:{selected_variant.quant_type}"
+            if not selected_variant.shards_complete:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="INCOMPLETE_GGUF_SHARDS",
+                        message=(
+                            f"Sharded GGUF '{selected_variant.model_file}' is incomplete "
+                            f"(missing {selected_variant.missing_shard_count} shard(s); "
+                            f"sample: {selected_variant.missing_shards})."
+                        ),
+                        suggestion="Select another complete GGUF quantization variant.",
+                    )
+                )
+            if selected_variant.shard_count > MAX_GGUF_SHARDS:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="UNSUPPORTED_SHARD_COUNT",
+                        message=(
+                            f"GGUF '{selected_variant.model_file}' has "
+                            f"{selected_variant.shard_count} shards, exceeding the supported "
+                            f"limit of {MAX_GGUF_SHARDS}."
+                        ),
+                        suggestion="Choose a variant with at most 64 shards.",
+                    )
+                )
+
+            probe_rev = detected_revision or req.model_revision
+            probed_file: str | None = None
+
+            async def _probe_variant_header(var_file: str) -> dict[str, Any]:
+                if req.fetch_hf and hf_reachable and api_ok and not blockers:
+                    return await fetch_gguf_header_metadata(
+                        canonical_name or req.model_name,
+                        var_file,
+                        revision=probe_rev,
+                        transport=transport,
+                    )
+                return {}
+
+            header_meta = await _probe_variant_header(selected_variant.model_file)
+            probed_file = selected_variant.model_file
+
+            def _apply_header_meta(
+                hm: dict[str, Any],
+                cur_var: GgufVariantInfo,
+            ) -> tuple[bool, bool, bool, GgufVariantInfo]:
+                nonlocal gguf_arch, num_layers, hidden_size, num_kv_heads
+                nonlocal head_dim, value_head_dim, native_max_pos, has_chat_template
+                nonlocal detected_quant
+                got_layers = isinstance(hm.get("num_hidden_layers"), int)
+                got_kv = isinstance(hm.get("num_key_value_heads"), int) or isinstance(
+                    hm.get("num_attention_heads"), int
+                )
+                got_hd = isinstance(hm.get("head_dim"), int)
+                if isinstance(hm.get("architecture"), str):
+                    gguf_arch = str(hm["architecture"])
+                if got_layers:
+                    num_layers = int(hm["num_hidden_layers"])
+                else:
+                    num_layers = _infer_default_layers(params_b)
+                if isinstance(hm.get("hidden_size"), int):
+                    hidden_size = int(hm["hidden_size"])
+                if isinstance(hm.get("num_key_value_heads"), int):
+                    num_kv_heads = int(hm["num_key_value_heads"])
+                elif isinstance(hm.get("num_attention_heads"), int):
+                    num_kv_heads = int(hm["num_attention_heads"])
+                if got_hd:
+                    head_dim = int(hm["head_dim"])
+                if isinstance(hm.get("value_head_dim"), int):
+                    value_head_dim = int(hm["value_head_dim"])
+                if isinstance(hm.get("max_position_embeddings"), int):
+                    native_max_pos = int(hm["max_position_embeddings"])
+                if hm.get("has_chat_template") is True:
+                    has_chat_template = True
+                if (
+                    cur_var.quant_type == "UNKNOWN"
+                    and isinstance(hm.get("header_quant_type"), str)
+                ):
+                    cur_var = cur_var.model_copy(
+                        update={"quant_type": str(hm["header_quant_type"])}
+                    )
+                    detected_quant = f"gguf:{cur_var.quant_type}"
+                return got_layers, got_kv, got_hd, cur_var
+
+            got_layers, got_kv, got_hd, selected_variant = _apply_header_meta(
+                header_meta, selected_variant
+            )
+
+            # Evaluate T4 4-tier recommendations, then re-probe if auto-selection changed variant
+            t4_recommendations = _build_t4_recommendations(
+                variants=gguf_variants,
+                params_b=params_b,
+                num_layers=num_layers,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                hidden_size=hidden_size,
+                native_max_pos=native_max_pos,
+            )
+            if not req.model_file and acc == "T4" and t4_recommendations:
+                bal_rec = next(
+                    (r for r in t4_recommendations if r.tier == "balanced"),
+                    t4_recommendations[0],
+                )
+                recommended_model_file = bal_rec.model_file
+                matched_bal = next(
+                    (v for v in gguf_variants if v.model_file == bal_rec.model_file), None
+                )
+                if (
+                    matched_bal is not None
+                    and matched_bal.model_file != selected_variant.model_file
+                ):
+                    selected_variant = matched_bal
+                    selected_model_file = matched_bal.model_file
+                    detected_quant = f"gguf:{matched_bal.quant_type}"
+                    if probed_file != matched_bal.model_file:
+                        header_meta = await _probe_variant_header(matched_bal.model_file)
+                        got_layers, got_kv, got_hd, selected_variant = _apply_header_meta(
+                            header_meta, selected_variant
+                        )
+                        t4_recommendations = _build_t4_recommendations(
+                            variants=gguf_variants,
+                            params_b=params_b,
+                            num_layers=num_layers,
+                            num_kv_heads=num_kv_heads,
+                            head_dim=head_dim,
+                            value_head_dim=value_head_dim,
+                            hidden_size=hidden_size,
+                            native_max_pos=native_max_pos,
+                        )
+
+            # Require explicit trial confirmation whenever required GGUF metadata or size is missing
+            if (
+                not selected_variant.sizes_complete
+                or selected_variant.total_size_bytes <= 0
+                or not (got_layers and got_kv and got_hd)
+            ):
+                missing_parts: list[str] = []
+                if not selected_variant.sizes_complete or selected_variant.total_size_bytes <= 0:
+                    missing_parts.append("file size")
+                if not (got_layers and got_kv and got_hd):
+                    missing_parts.append("GGUF binary header KV dimensions")
+                risks.append(
+                    EndpointPreflightFinding(
+                        code="INCOMPLETE_GGUF_METADATA",
+                        message=(
+                            f"Missing {', '.join(missing_parts)} for "
+                            f"'{selected_variant.model_file}'; VRAM projection uses fallback "
+                            "estimates."
+                        ),
+                        suggestion=(
+                            "Retry pre-flight or opt in with allow_risky_deploy=true for trial "
+                            "deployment."
+                        ),
+                    )
+                )
+
+            # GGUF architecture check (after final variant selection & header probe)
+            if gguf_arch:
+                if gguf_arch in NON_LLM_GGUF_ARCHS:
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="CAPABILITY_MODEL_MISMATCH",
+                            message=(
+                                f"GGUF architecture '{gguf_arch}' is not a generative chat LLM."
+                            ),
+                            suggestion="Choose a generative LLM GGUF repository.",
+                        )
+                    )
+                elif gguf_arch not in KNOWN_LLAMACPP_LLM_ARCHS:
+                    risks.append(
+                        EndpointPreflightFinding(
+                            code="UNVERIFIED_GGUF_ARCH",
+                            message=(
+                                f"GGUF architecture '{gguf_arch}' is not in the known-verified "
+                                "llama.cpp list; runtime support depends on llama-server version."
+                            ),
+                            suggestion=(
+                                "Proceed with trial deploy if llama.cpp supports this arch."
+                            ),
+                        )
+                    )
+
+            enriched_variants: list[GgufVariantInfo] = []
+            for var in gguf_variants:
+                vw_gb = _variant_weight_gb(var, params_b)
+                v_bd, v_max_tok = compute_llamacpp_vram_breakdown(
+                    weights_total_gb=vw_gb,
+                    usable_vram_gb=usable_vram_gb,
+                    num_layers=num_layers,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    value_head_dim=value_head_dim,
+                    hidden_size=hidden_size,
+                    ctx_len=req.max_model_len or 4096,
+                    engine_cfg=llama_cfg,
+                )
+                v_ctx = (
+                    _bucket_max_model_len(
+                        v_max_tok,
+                        native_max=native_max_pos,
+                        cap=8192 if acc == "T4" else 32768,
+                    )
+                    if v_max_tok >= 2048
+                    else None
+                )
+                v_compat = (
+                    var.shards_complete
+                    and var.shard_count <= MAX_GGUF_SHARDS
+                    and v_bd.headroom_gb >= 0.0
+                    and v_ctx is not None
+                )
+                if not var.shards_complete:
+                    v_ver: VerificationStatus = "incompatible"
+                    v_note: str | None = f"Missing shards: {var.missing_shards}"
+                elif var.shard_count > MAX_GGUF_SHARDS:
+                    v_ver = "incompatible"
+                    v_note = f"Exceeds {MAX_GGUF_SHARDS}-shard limit ({var.shard_count} shards)"
+                elif not v_compat:
+                    v_ver = "incompatible"
+                    v_note = (
+                        f"Full GPU est. {v_bd.total_vram_gb:.1f} GiB exceeds {acc} "
+                        f"({usable_vram_gb:.1f} GiB); lower ctx/slots or use partial CPU offload."
+                    )
+                elif is_live_verified_on_accelerator(
+                    canonical_name or req.model_name,
+                    model_file=var.model_file,
+                    accelerator=acc,
+                    resolved_engine="llamacpp",
+                    revision=detected_revision or req.model_revision,
+                ):
+                    v_ver = "verified"
+                    v_note = "Verified live on real T4"
+                elif v_bd.headroom_gb < 0.8 or not var.sizes_complete:
+                    v_ver = "risky"
+                    v_note = f"Tight/approx VRAM headroom ({v_bd.headroom_gb:.1f} GiB)"
+                else:
+                    v_ver = "theoretical"
+                    v_note = f"Theoretical fit (~{v_bd.headroom_gb:.1f} GiB headroom)"
+                enriched_variants.append(
+                    var.model_copy(
+                        update={
+                            "estimated_total_vram_gb": v_bd.total_vram_gb,
+                            "headroom_gb": v_bd.headroom_gb,
+                            "recommended_max_model_len": v_ctx,
+                            "verification_status": v_ver,
+                            "compatible": v_compat,
+                            "note": v_note,
+                        }
+                    )
+                )
+            gguf_variants = enriched_variants
+
+            # Compute breakdown for the selected variant & requested config
+            sel_weights_gb = _variant_weight_gb(selected_variant, params_b)
+            estimated_weights_gb = sel_weights_gb
+            probe_ctx = req.max_model_len or 4096
+            vram_breakdown, max_fit_tokens = compute_llamacpp_vram_breakdown(
+                weights_total_gb=sel_weights_gb,
+                usable_vram_gb=usable_vram_gb,
+                num_layers=num_layers,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                hidden_size=hidden_size,
+                ctx_len=probe_ctx,
+                engine_cfg=llama_cfg,
+            )
+            ctx_cap = 8192 if acc == "T4" else 32768
+            if max_fit_tokens >= 1024:
+                recommended_max_model_len = _bucket_max_model_len(
+                    max_fit_tokens, native_max=native_max_pos, cap=ctx_cap
+                )
+            target_ctx = req.max_model_len or recommended_max_model_len or 4096
+            vram_breakdown, max_fit_tokens = compute_llamacpp_vram_breakdown(
+                weights_total_gb=sel_weights_gb,
+                usable_vram_gb=usable_vram_gb,
+                num_layers=num_layers,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                hidden_size=hidden_size,
+                ctx_len=target_ctx,
+                engine_cfg=llama_cfg,
+            )
+            estimated_total_vram_gb = vram_breakdown.total_vram_gb
+            recommended_engine_config = {
+                **llama_cfg.model_dump(),
+                **(
+                    {"shard_files": selected_variant.shard_files}
+                    if len(selected_variant.shard_files) <= MAX_GGUF_SHARDS
+                    else {}
+                ),
+                **(
+                    {"shard_sizes": selected_variant.shard_sizes}
+                    if selected_variant.shard_sizes
+                    else {}
+                ),
+                **(
+                    {"shard_sha256s": selected_variant.shard_sha256s}
+                    if selected_variant.shard_sha256s
+                    else {}
+                ),
+                **(
+                    {"expected_size_bytes": selected_variant.total_size_bytes}
+                    if selected_variant.sizes_complete and selected_variant.total_size_bytes > 0
+                    else {}
+                ),
+                **({"expected_sha256": selected_variant.sha256} if selected_variant.sha256 else {}),
+            }
+
+            if native_max_pos is not None and native_max_pos < 512:
                 blockers.append(
                     EndpointPreflightFinding(
                         code="CONTEXT_TOO_SMALL",
                         message=(
-                            f"Repository '{req.model_name}' native context length "
-                            f"({native_max_pos}) is below the 2048-token minimum for LLM serving."
+                            f"GGUF native context length ({native_max_pos}) is below minimum 512."
                         ),
-                        suggestion="Choose a model supporting at least 2048 tokens of context.",
+                        suggestion="Select a model with >= 2048 context length.",
                     )
                 )
-            elif remaining_kv_gb <= 0.3 or max_fit_tokens < 2048:
-                min_needed = round((estimated_weights_gb + eager_overhead_gb + 0.8) / gpu_util, 1)
-                estimated_total_vram_gb = min_needed
+            elif (
+                req.max_model_len is not None
+                and native_max_pos is not None
+                and req.max_model_len > native_max_pos
+            ):
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="CONTEXT_EXCEEDS_NATIVE",
+                        message=(
+                            f"Requested max_model_len={req.max_model_len} exceeds model's "
+                            f"native context_length ({native_max_pos})."
+                        ),
+                        suggestion=f"Lower max_model_len to at most {native_max_pos}.",
+                    )
+                )
+
+            if vram_breakdown.headroom_gb < 0.0:
+                smaller_fit = next(
+                    (
+                        v
+                        for v in gguf_variants
+                        if v.compatible and v.model_file != selected_variant.model_file
+                    ),
+                    None,
+                )
+                if smaller_fit is not None:
+                    oom_suggestions.append(
+                        f"Switch to smaller quant file: {smaller_fit.model_file} "
+                        f"({smaller_fit.quant_type}, {smaller_fit.size_gb:.2f} GiB)"
+                    )
+                if target_ctx > 2048:
+                    oom_suggestions.append(
+                        f"Lower context length to {max(2048, recommended_max_model_len or 2048)}"
+                    )
+                if llama_cfg.parallel_slots > 1:
+                    oom_suggestions.append("Reduce parallel_slots to 1")
+                if llama_cfg.kv_cache_type == "f16":
+                    oom_suggestions.append("Switch kv_cache_type to q8_0 or q4_0 to reduce KV VRAM")
+                if llama_cfg.n_gpu_layers < 0 or llama_cfg.n_gpu_layers >= num_layers:
+                    ratio_est = min(0.85, (usable_vram_gb - 2.2) / max(0.5, sel_weights_gb))
+                    partial = max(1, int(num_layers * ratio_est))
+                    oom_suggestions.append(
+                        f"Enable partial CPU offload (n_gpu_layers={partial}/{num_layers}; "
+                        "slower decode)"
+                    )
                 blockers.append(
                     EndpointPreflightFinding(
                         code="OOM",
                         message=(
-                            f"Estimated weights ({estimated_weights_gb:.1f} GiB) + vLLM overhead "
-                            f"exceed {acc} usable VRAM ({usable_vram_gb:.1f} GiB; "
-                            f"~{effective_vram:.1f} GiB at 0.88 utilization)."
+                            f"GGUF '{selected_variant.model_file}' ({sel_weights_gb:.2f} GiB) "
+                            f"estimated total VRAM ({vram_breakdown.total_vram_gb:.2f} GiB) "
+                            f"exceeds {acc} usable VRAM ({usable_vram_gb:.1f} GiB)."
                         ),
-                        suggestion=(
-                            "Use a <=4B FP16 model, a pre-quantized '*-AWQ'/'*-GPTQ' repo "
-                            "(e.g. 'Qwen/Qwen2.5-7B-Instruct-AWQ'), or upgrade accelerator to L4."
-                        ),
+                        suggestion="; ".join(oom_suggestions[:3]) or "Upgrade accelerator to L4+.",
                     )
                 )
             else:
-                ctx_cap = 8192 if acc == "T4" else 32768
-                recommended_max_model_len = _bucket_max_model_len(
-                    max_fit_tokens, native_max=native_max_pos, cap=ctx_cap
-                )
-                target_ctx = req.max_model_len or recommended_max_model_len
-                if (
-                    req.max_model_len is not None
-                    and native_max_pos is not None
-                    and req.max_model_len > native_max_pos
-                ):
-                    blockers.append(
+                if vram_breakdown.offload_ratio < 1.0:
+                    offload_pct = int(vram_breakdown.offload_ratio * 100)
+                    risks.append(
                         EndpointPreflightFinding(
-                            code="CONTEXT_EXCEEDS_NATIVE",
+                            code="PARTIAL_CPU_OFFLOAD",
                             message=(
-                                f"Requested max_model_len={req.max_model_len} exceeds model's "
-                                f"native max_position_embeddings ({native_max_pos})."
+                                f"Partial GPU offload active ({offload_pct}% layers on GPU); "
+                                "token generation speed will be noticeably slower."
                             ),
-                            suggestion=(
-                                f"Lower max_model_len to at most {recommended_max_model_len}."
-                            ),
+                            suggestion="Pick a smaller quant variant for 100% GPU offload.",
                         )
                     )
-                elif req.max_model_len is not None and req.max_model_len > max_fit_tokens:
-                    blockers.append(
+                if vram_breakdown.headroom_gb < 0.8:
+                    risks.append(
                         EndpointPreflightFinding(
-                            code="OOM",
+                            code="TIGHT_VRAM_MARGIN",
                             message=(
-                                f"Requested max_model_len={req.max_model_len} exceeds safe KV "
-                                f"budget on {acc} (max safe ~{max_fit_tokens} tokens)."
+                                f"Remaining VRAM headroom on {acc} is tight "
+                                f"({vram_breakdown.headroom_gb:.2f} GiB); peak bursts may OOM."
                             ),
-                            suggestion=f"Lower max_model_len to {recommended_max_model_len}.",
+                            suggestion="Lower max_model_len, reduce slots, or use q8_0 KV.",
                         )
                     )
-                elif native_max_pos is not None and native_max_pos > target_ctx:
+                if native_max_pos is not None and native_max_pos > target_ctx:
                     warnings.append(
                         EndpointPreflightFinding(
                             code="CONTEXT_CAPPED",
                             message=(
                                 f"Native context ({native_max_pos}) will be capped to "
-                                f"max_model_len={target_ctx} on {acc} to avoid KV-cache OOM."
+                                f"max_model_len={target_ctx} per slot on {acc} for safe KV budget."
                             ),
                         )
                     )
-                kv_gb_at_target = round(
-                    (kv_bytes_per_token * target_ctx * 2) / (1024**3), 2
-                )
-                estimated_total_vram_gb = round(
-                    estimated_weights_gb + eager_overhead_gb + kv_gb_at_target, 2
-                )
-        else:
-            overhead_gb = 1.8
-            estimated_total_vram_gb = round(estimated_weights_gb + overhead_gb, 2)
-            if estimated_total_vram_gb > usable_vram_gb:
-                blockers.append(
-                    EndpointPreflightFinding(
-                        code="OOM",
-                        message=(
-                            f"Estimated footprint ({estimated_total_vram_gb:.1f} GiB) exceeds "
-                            f"{acc} usable VRAM ({usable_vram_gb:.1f} GiB)."
-                        ),
-                        suggestion="Use a compact embedding/rerank model (e.g. BAAI/bge-m3).",
-                    )
-                )
+    else:
+        # Non-GGUF backends: vLLM, tiered engines (Strata/Magnitude), or SentenceTransformers
+        if quant_method in ("awq", "gptq"):
+            recommended_quant = "auto"
+        elif acc == "T4":
+            recommended_quant = "fp16"
+        elif req.quantization != "auto":
+            recommended_quant = req.quantization
 
-    status: Literal["compatible", "warning", "incompatible"] = (
-        "incompatible" if blockers else ("warning" if warnings else "compatible")
-    )
+        if st_params:
+            estimated_weights_gb = _compute_safetensors_weight_gb(
+                st_params,
+                detected_quant_method=quant_method,
+                target_fp16=(acc == "T4" or req.quantization == "fp16"),
+            )
+        elif params_b is not None:
+            if quant_method in ("awq", "gptq") or (
+                not hf_reachable and req.quantization in ("awq", "gptq")
+            ):
+                estimated_weights_gb = round(params_b * 0.68, 2)
+            elif quant_method == "fp8" or req.quantization == "fp8":
+                estimated_weights_gb = round(params_b * 1.05, 2)
+            else:
+                estimated_weights_gb = round(params_b * 2.0, 2)
+
+        if estimated_weights_gb is not None:
+            if req.capability == "llm" and resolved_engine in ("strata", "magnitude"):
+                tiered_map = (
+                    dict(preset.tiered_vram_gb) if preset and preset.tiered_vram_gb else {}
+                )
+                tiered_key = (
+                    "awq-4bit"
+                    if req.quantization in ("awq", "gptq")
+                    else ("fp8" if req.quantization == "fp8" else "fp16")
+                )
+                if tiered_map and tiered_key in tiered_map:
+                    estimated_total_vram_gb = round(tiered_map[tiered_key], 2)
+                    if estimated_total_vram_gb > usable_vram_gb:
+                        blockers.append(
+                            EndpointPreflightFinding(
+                                code="OOM",
+                                message=(
+                                    f"Tiered engine '{resolved_engine}' requires "
+                                    f"~{estimated_total_vram_gb} GiB VRAM, exceeding {acc} "
+                                    f"({usable_vram_gb:.1f} GiB)."
+                                ),
+                                suggestion="Upgrade accelerator or use a smaller tiered pack.",
+                            )
+                        )
+                else:
+                    estimated_total_vram_gb = round(
+                        min(estimated_weights_gb, usable_vram_gb * 0.85), 2
+                    )
+                    warnings.append(
+                        EndpointPreflightFinding(
+                            code="TIERED_ENGINE_OFFLOAD",
+                            message=(
+                                f"Engine '{resolved_engine}' offloads cold weights to system RAM; "
+                                "full-residency vLLM VRAM checks are skipped."
+                            ),
+                        )
+                    )
+            elif req.capability == "llm":
+                gpu_util = 0.88
+                effective_vram = usable_vram_gb * gpu_util
+                eager_overhead_gb = 1.5
+                remaining_kv_gb = effective_vram - estimated_weights_gb - eager_overhead_gb
+                kv_bytes_per_token = 2 * num_layers * num_kv_heads * head_dim * 2
+                max_fit_tokens = (
+                    int((remaining_kv_gb * (1024**3)) / max(1, kv_bytes_per_token * 2))
+                    if remaining_kv_gb > 0
+                    else 0
+                )
+                if native_max_pos is not None and native_max_pos < 2048:
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="CONTEXT_TOO_SMALL",
+                            message=(
+                                f"Repository '{req.model_name}' native context length "
+                                f"({native_max_pos}) is below the 2048-token minimum for LLM."
+                            ),
+                            suggestion="Choose a model supporting at least 2048 tokens of context.",
+                        )
+                    )
+                elif remaining_kv_gb <= 0.3 or max_fit_tokens < 2048:
+                    min_needed = round(
+                        (estimated_weights_gb + eager_overhead_gb + 0.8) / gpu_util, 1
+                    )
+                    estimated_total_vram_gb = min_needed
+                    oom_suggestions.extend(
+                        [
+                            "Use a <=4B FP16 model, a pre-quantized AWQ/GPTQ repo, "
+                            "or a GGUF repo (auto-routed to llama.cpp)",
+                            "Or upgrade accelerator to L4 (24GB) or higher",
+                        ]
+                    )
+                    vram_breakdown = VramBreakdown(
+                        weights_total_gb=estimated_weights_gb,
+                        weights_gpu_gb=estimated_weights_gb,
+                        kv_cache_gb=0.8,
+                        cuda_runtime_gb=1.0,
+                        compute_buffer_gb=0.5,
+                        safety_margin_gb=round(usable_vram_gb * (1.0 - gpu_util), 2),
+                        total_vram_gb=min_needed,
+                        usable_vram_gb=usable_vram_gb,
+                        headroom_gb=round(usable_vram_gb - min_needed, 2),
+                    )
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="OOM",
+                            message=(
+                                f"Estimated weights ({estimated_weights_gb:.1f} GiB) + vLLM "
+                                f"overhead exceed {acc} usable VRAM ({usable_vram_gb:.1f} GiB; "
+                                f"~{effective_vram:.1f} GiB at 0.88 utilization)."
+                            ),
+                            suggestion=(
+                                "Use a <=4B FP16 model, a pre-quantized '*-AWQ'/'*-GPTQ' repo, "
+                                "a '*-GGUF' repo with llama.cpp, or upgrade accelerator to L4."
+                            ),
+                        )
+                    )
+                else:
+                    ctx_cap = 8192 if acc == "T4" else 32768
+                    recommended_max_model_len = _bucket_max_model_len(
+                        max_fit_tokens, native_max=native_max_pos, cap=ctx_cap
+                    )
+                    target_ctx = req.max_model_len or recommended_max_model_len
+                    if (
+                        req.max_model_len is not None
+                        and native_max_pos is not None
+                        and req.max_model_len > native_max_pos
+                    ):
+                        blockers.append(
+                            EndpointPreflightFinding(
+                                code="CONTEXT_EXCEEDS_NATIVE",
+                                message=(
+                                    f"Requested max_model_len={req.max_model_len} exceeds model's "
+                                    f"native max_position_embeddings ({native_max_pos})."
+                                ),
+                                suggestion=(
+                                    f"Lower max_model_len to at most {recommended_max_model_len}."
+                                ),
+                            )
+                        )
+                    elif req.max_model_len is not None and req.max_model_len > max_fit_tokens:
+                        oom_suggestions.append(
+                            f"将 max_model_len 降至 {recommended_max_model_len}"
+                        )
+                        blockers.append(
+                            EndpointPreflightFinding(
+                                code="OOM",
+                                message=(
+                                    f"Requested max_model_len={req.max_model_len} exceeds safe KV "
+                                    f"budget on {acc} (max safe ~{max_fit_tokens} tokens)."
+                                ),
+                                suggestion=f"Lower max_model_len to {recommended_max_model_len}.",
+                            )
+                        )
+                    elif native_max_pos is not None and native_max_pos > target_ctx:
+                        warnings.append(
+                            EndpointPreflightFinding(
+                                code="CONTEXT_CAPPED",
+                                message=(
+                                    f"Native context ({native_max_pos}) will be capped to "
+                                    f"max_model_len={target_ctx} on {acc} to avoid KV-cache OOM."
+                                ),
+                            )
+                        )
+                    kv_gb_at_target = round(
+                        (kv_bytes_per_token * target_ctx * 2) / (1024**3), 2
+                    )
+                    estimated_total_vram_gb = round(
+                        estimated_weights_gb + eager_overhead_gb + kv_gb_at_target, 2
+                    )
+                    vram_breakdown = VramBreakdown(
+                        weights_total_gb=estimated_weights_gb,
+                        weights_gpu_gb=estimated_weights_gb,
+                        kv_cache_gb=kv_gb_at_target,
+                        cuda_runtime_gb=1.0,
+                        compute_buffer_gb=0.5,
+                        safety_margin_gb=round(usable_vram_gb * (1.0 - gpu_util), 2),
+                        total_vram_gb=estimated_total_vram_gb,
+                        usable_vram_gb=usable_vram_gb,
+                        headroom_gb=round(usable_vram_gb - estimated_total_vram_gb, 2),
+                    )
+            else:
+                overhead_gb = 1.8
+                estimated_total_vram_gb = round(estimated_weights_gb + overhead_gb, 2)
+                vram_breakdown = VramBreakdown(
+                    weights_total_gb=estimated_weights_gb,
+                    weights_gpu_gb=estimated_weights_gb,
+                    kv_cache_gb=0.0,
+                    cuda_runtime_gb=1.0,
+                    compute_buffer_gb=0.8,
+                    safety_margin_gb=0.5,
+                    total_vram_gb=estimated_total_vram_gb,
+                    usable_vram_gb=usable_vram_gb,
+                    headroom_gb=round(usable_vram_gb - estimated_total_vram_gb, 2),
+                )
+                if estimated_total_vram_gb > usable_vram_gb:
+                    blockers.append(
+                        EndpointPreflightFinding(
+                            code="OOM",
+                            message=(
+                                f"Estimated footprint ({estimated_total_vram_gb:.1f} GiB) exceeds "
+                                f"{acc} usable VRAM ({usable_vram_gb:.1f} GiB)."
+                            ),
+                            suggestion="Use a compact embedding/rerank model (e.g. BAAI/bge-m3).",
+                        )
+                    )
+
+    if blockers:
+        status: Literal["compatible", "warning", "incompatible"] = "incompatible"
+        verification_status: VerificationStatus = "incompatible"
+    elif risks:
+        status = "warning"
+        verification_status = "risky"
+    else:
+        status = "warning" if warnings else "compatible"
+        verification_status = (
+            "verified"
+            if is_live_verified_on_accelerator(
+                canonical_name or req.model_name,
+                model_file=selected_model_file,
+                accelerator=acc,
+                resolved_engine=resolved_engine,
+                revision=detected_revision or req.model_revision,
+            )
+            else "theoretical"
+        )
+
     return EndpointPreflightResponse(
         status=status,
+        verification_status=verification_status,
         model_name=req.model_name,
         canonical_model_name=canonical_name,
         capability=req.capability,
         accelerator=acc,
+        requested_engine=req.engine,
+        resolved_engine=resolved_engine,
+        routing_reason=routing_reason,
         requested_quantization=req.quantization,
         detected_quantization=detected_quant,
         recommended_quantization=recommended_quant,
+        detected_formats=detected_formats,
+        selected_model_file=selected_model_file,
+        recommended_model_file=recommended_model_file,
+        gguf_variants=gguf_variants,
+        auxiliary_files=auxiliary_files,
+        gguf_architecture=gguf_arch,
+        has_chat_template=has_chat_template,
         params_b=round(params_b, 3) if params_b is not None else None,
         estimated_weights_gb=estimated_weights_gb,
         estimated_total_vram_gb=estimated_total_vram_gb,
         usable_vram_gb=usable_vram_gb,
+        vram_breakdown=vram_breakdown,
         native_max_position_embeddings=native_max_pos,
         recommended_max_model_len=recommended_max_model_len,
+        recommended_engine_config=recommended_engine_config,
+        t4_recommendations=t4_recommendations,
         gated=gated,
         requires_trust_remote_code=requires_trust_remote_code,
         detected_revision=detected_revision,
         hf_reachable=hf_reachable,
+        can_trial_deploy=(not blockers and bool(risks)),
         blockers=blockers,
+        risks=risks,
         warnings=warnings,
+        oom_suggestions=oom_suggestions,
     )
 
 

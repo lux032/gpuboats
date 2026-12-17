@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import ipaddress
 import json
@@ -1520,51 +1521,60 @@ async def endpoint_models(
 async def endpoint_chat_completions(
     endpoint_id: str,
     req: EndpointChatRequest,
+    request: Request,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
 ) -> EndpointChatResponse | StreamingResponse:
-    res = await services.invoke_endpoint_chat(endpoint_id, req)
+    from starlette.background import BackgroundTask
+
+    cancel_event = asyncio.Event()
     if not req.stream:
-        return res
+        async def _watch_disconnect() -> None:
+            try:
+                while not cancel_event.is_set():
+                    msg = await request.receive()
+                    if msg.get("type") == "http.disconnect":
+                        cancel_event.set()
+                        return
+            except Exception:
+                return
 
-    choice0 = res.choices[0] if res.choices else None
-    content = choice0.message.content if choice0 is not None else ""
-    finish_reason = choice0.finish_reason if choice0 is not None else "stop"
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await services.invoke_endpoint_chat(
+                endpoint_id, req, cancel_event=cancel_event
+            )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+        finally:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
 
-    async def _sse_chunks() -> AsyncGenerator[str]:
-        chunk1 = {
-            "id": res.id,
-            "object": "chat.completion.chunk",
-            "created": res.created,
-            "model": res.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": content},
-                    "finish_reason": None,
-                }
-            ],
-        }
-        yield f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n"
-        chunk2 = {
-            "id": res.id,
-            "object": "chat.completion.chunk",
-            "created": res.created,
-            "model": res.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": finish_reason,
-                }
-            ],
-            "usage": res.usage,
-        }
-        yield f"data: {json.dumps(chunk2, ensure_ascii=False)}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(
-        _sse_chunks(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    stream_handle = await services.invoke_endpoint_chat_stream(
+        endpoint_id, req, cancel_event=cancel_event
     )
+
+    async def _release_stream() -> None:
+        cancel_event.set()
+        with contextlib.suppress(Exception):
+            await stream_handle.aclose()
+
+    async def _sse_relay() -> AsyncGenerator[str]:
+        try:
+            async for chunk in stream_handle:
+                yield chunk
+        finally:
+            await _release_stream()
+
+    try:
+        return StreamingResponse(
+            _sse_relay(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            background=BackgroundTask(_release_stream),
+        )
+    except BaseException:
+        await _release_stream()
+        raise

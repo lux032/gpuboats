@@ -258,6 +258,7 @@ class ControlPlaneServices:
         self._inflight_by_pair: dict[str, int] = {}
         self._inflight_global: int = 0
         self._in_flight_vault_refs: set[str] = set()
+        self._hf_transport: Any = None
 
     def _get_altcha_hmac_key(self) -> bytes:
         if self._altcha_key_cache is None:
@@ -448,22 +449,38 @@ class ControlPlaneServices:
             )
         try:
             get_cu_rate_per_hour(req.accelerator)
-            validate_accelerator_quantization(req.accelerator, req.quantization)
+            if req.engine != "llamacpp":
+                validate_accelerator_quantization(req.accelerator, req.quantization)
         except ValueError as exc:
             raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
 
+        from typing import cast
+
+        from gpu_boats.models import (
+            EndpointEngine,
+            normalize_engine_config,
+            strip_server_integrity_keys,
+        )
+
+        resolved_engine: EndpointEngine = req.engine
+        resolved_model_file = req.model_file
+        resolved_revision = req.model_revision
         resolved_max_model_len = req.max_model_len
+        resolved_engine_config = normalize_engine_config(req.engine_config, engine=req.engine)
+
         hf_transport = getattr(self, "_hf_transport", None)
         if self.settings.provider_mode != "mock" or hf_transport is not None:
             pf = await preflight_endpoint_model(
                 EndpointPreflightRequest(
                     model_name=req.model_name,
                     model_revision=req.model_revision,
+                    model_file=req.model_file,
                     capability=req.capability,
                     accelerator=req.accelerator,
                     quantization=req.quantization,
                     engine=req.engine,
                     max_model_len=req.max_model_len,
+                    engine_config=req.engine_config,
                     fetch_hf=True,
                 ),
                 transport=hf_transport,
@@ -472,6 +489,34 @@ class ControlPlaneServices:
                 first = pf.blockers[0]
                 detail = "; ".join(b.message for b in pf.blockers)
                 raise ServiceError(first.code, detail, status_code=422)
+            if pf.risks and not req.allow_risky_deploy:
+                detail = "; ".join(r.message for r in pf.risks)
+                raise ServiceError(
+                    "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                    f"{detail} (Pass allow_risky_deploy=true to opt into trial deployment.)",
+                    status_code=422,
+                )
+            if req.engine == "auto" and pf.resolved_engine in (
+                "vllm",
+                "llamacpp",
+                "strata",
+                "magnitude",
+            ):
+                resolved_engine = cast(EndpointEngine, pf.resolved_engine)
+            if resolved_engine == "llamacpp":
+                if pf.selected_model_file or pf.recommended_model_file:
+                    resolved_model_file = pf.selected_model_file or pf.recommended_model_file
+                if pf.detected_revision:
+                    resolved_revision = pf.detected_revision
+                if pf.recommended_engine_config:
+                    op_cfg = strip_server_integrity_keys(req.engine_config)
+                    merged_cfg = {**op_cfg, **pf.recommended_engine_config}
+                    resolved_engine_config = normalize_engine_config(
+                        merged_cfg, engine="llamacpp"
+                    )
+            else:
+                resolved_model_file = None
+                resolved_engine_config = strip_server_integrity_keys(req.engine_config)
             if resolved_max_model_len is None and pf.recommended_max_model_len is not None:
                 resolved_max_model_len = pf.recommended_max_model_len
 
@@ -482,10 +527,11 @@ class ControlPlaneServices:
             endpoint_id=req.id,
             name=req.name,
             capability=req.capability,
-            engine=req.engine,
+            engine=resolved_engine,
             account_id=req.account_id,
             model_name=req.model_name,
-            model_revision=req.model_revision,
+            model_revision=resolved_revision,
+            model_file=resolved_model_file,
             quantization=req.quantization,
             accelerator=req.accelerator,
             idle_ttl_seconds=req.idle_ttl_seconds,
@@ -493,6 +539,7 @@ class ControlPlaneServices:
             max_daily_cu=req.max_daily_cu,
             lifecycle_mode=req.lifecycle_mode,
             max_model_len=resolved_max_model_len,
+            engine_config=resolved_engine_config or None,
         )
 
     @staticmethod
@@ -512,27 +559,67 @@ class ControlPlaneServices:
         runtime_bound_fields = {
             "model_name",
             "model_revision",
+            "model_file",
             "quantization",
             "accelerator",
             "engine",
             "max_model_len",
+            "engine_config",
         }
         runtime_changed = bool(req.model_fields_set & runtime_bound_fields)
         hf_transport = getattr(self, "_hf_transport", None)
 
-        async def _validate_under_lock(ep: ModelEndpointRecord) -> tuple[int | None, bool]:
+        async def _validate_under_lock(ep: ModelEndpointRecord) -> dict[str, Any]:
+            from typing import cast
+
+            from gpu_boats.models import (
+                EndpointEngine,
+                EndpointQuantization,
+                normalize_engine_config,
+                strip_server_integrity_keys,
+            )
+
             target_acc = req.accelerator or ep.accelerator
             target_quant = req.quantization or ep.quantization
-            target_model = req.model_name or ep.model_name
-            target_rev = (
-                req.model_revision
-                if "model_revision" in req.model_fields_set
-                else ep.model_revision
+            model_changed = (
+                "model_name" in req.model_fields_set
+                and req.model_name is not None
+                and req.model_name != ep.model_name
             )
-            target_engine = req.engine or ep.engine
+            target_model = req.model_name or ep.model_name
+            target_engine: EndpointEngine = req.engine or ep.engine
+            switching_away_from_llama = (
+                ep.engine == "llamacpp" and target_engine != "llamacpp"
+            )
+            if "model_revision" in req.model_fields_set:
+                target_rev = req.model_revision
+            elif model_changed or switching_away_from_llama:
+                target_rev = None
+            else:
+                target_rev = ep.model_revision
+            if "model_file" in req.model_fields_set:
+                target_file = req.model_file
+            elif model_changed or switching_away_from_llama:
+                target_file = None
+            else:
+                target_file = ep.model_file
             target_max_len = (
                 req.max_model_len if "max_model_len" in req.model_fields_set else ep.max_model_len
             )
+            if "engine_config" in req.model_fields_set:
+                target_cfg = (
+                    strip_server_integrity_keys(req.engine_config)
+                    if req.engine_config is not None
+                    else None
+                )
+            elif switching_away_from_llama or model_changed:
+                target_cfg = None
+            else:
+                target_cfg = (
+                    strip_server_integrity_keys(ep.engine_config)
+                    if ep.engine_config
+                    else None
+                )
 
             acc = await self.storage.get_account(ep.account_id)
             if acc is None:
@@ -549,46 +636,94 @@ class ControlPlaneServices:
                 )
             try:
                 get_cu_rate_per_hour(target_acc)
-                validate_accelerator_quantization(target_acc, target_quant)
+                if target_engine != "llamacpp":
+                    validate_accelerator_quantization(target_acc, target_quant)
             except ValueError as exc:
                 raise ServiceError("UNSUPPORTED_QUANTIZATION", str(exc), status_code=422) from exc
 
-            validated_max_len: int | None = None
-            set_validated_max_len = False
+            overrides: dict[str, Any] = {}
+            if switching_away_from_llama or model_changed:
+                if "model_file" not in req.model_fields_set and ep.model_file is not None:
+                    overrides["model_file"] = None
+                    overrides["set_model_file"] = True
+                if "model_revision" not in req.model_fields_set and ep.model_revision is not None:
+                    overrides["model_revision"] = None
+                    overrides["set_model_revision"] = True
+                if "engine_config" not in req.model_fields_set and ep.engine_config:
+                    overrides["engine_config"] = {}
+                    overrides["set_engine_config"] = True
             if runtime_changed and (
                 self.settings.provider_mode != "mock" or hf_transport is not None
             ):
-                from typing import cast
-
-                from gpu_boats.models import EndpointQuantization
-
-                pf = await preflight_endpoint_model(
-                    EndpointPreflightRequest(
+                try:
+                    pf_req = EndpointPreflightRequest(
                         model_name=target_model,
                         model_revision=target_rev,
+                        model_file=target_file,
                         capability=ep.capability,
                         accelerator=target_acc,
                         quantization=cast(EndpointQuantization, target_quant),
                         engine=target_engine,
                         max_model_len=target_max_len,
+                        engine_config=target_cfg,
                         fetch_hf=True,
-                    ),
-                    transport=hf_transport,
-                )
+                    )
+                except ValueError as exc:
+                    raise ServiceError("INVALID_REQUEST", str(exc), status_code=422) from exc
+                pf = await preflight_endpoint_model(pf_req, transport=hf_transport)
                 if pf.blockers:
                     first = pf.blockers[0]
                     detail = "; ".join(b.message for b in pf.blockers)
                     raise ServiceError(first.code, detail, status_code=422)
+                if pf.risks and not req.allow_risky_deploy:
+                    detail = "; ".join(r.message for r in pf.risks)
+                    raise ServiceError(
+                        "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                        f"{detail} (Pass allow_risky_deploy=true to opt into trial deployment.)",
+                        status_code=422,
+                    )
+                if target_engine == "auto" and pf.resolved_engine in (
+                    "vllm",
+                    "llamacpp",
+                    "strata",
+                    "magnitude",
+                ):
+                    overrides["engine"] = cast(EndpointEngine, pf.resolved_engine)
+                    target_engine = cast(EndpointEngine, pf.resolved_engine)
+                if target_engine == "llamacpp":
+                    canon_file = pf.selected_model_file or pf.recommended_model_file
+                    if canon_file:
+                        overrides["model_file"] = canon_file
+                        overrides["set_model_file"] = True
+                    if pf.detected_revision:
+                        overrides["model_revision"] = pf.detected_revision
+                        overrides["set_model_revision"] = True
+                    if pf.recommended_engine_config:
+                        op_cfg = strip_server_integrity_keys(target_cfg)
+                        merged = {**op_cfg, **pf.recommended_engine_config}
+                        overrides["engine_config"] = normalize_engine_config(
+                            merged, engine="llamacpp"
+                        )
+                        overrides["set_engine_config"] = True
+                else:
+                    if ep.model_file is not None or target_file is not None:
+                        overrides["model_file"] = None
+                        overrides["set_model_file"] = True
+                    if switching_away_from_llama or (
+                        "engine_config" in req.model_fields_set and target_cfg is None
+                    ):
+                        overrides["engine_config"] = {}
+                        overrides["set_engine_config"] = True
                 # Preserve explicit operator max_model_len across unrelated PATCHes;
                 # auto-populate recommendation only when no explicit cap is set or cleared to None.
                 if "max_model_len" in req.model_fields_set:
                     if req.max_model_len is None and pf.recommended_max_model_len is not None:
-                        validated_max_len = pf.recommended_max_model_len
-                        set_validated_max_len = True
+                        overrides["max_model_len"] = pf.recommended_max_model_len
+                        overrides["set_max_model_len"] = True
                 elif ep.max_model_len is None and pf.recommended_max_model_len is not None:
-                    validated_max_len = pf.recommended_max_model_len
-                    set_validated_max_len = True
-            return validated_max_len, set_validated_max_len
+                    overrides["max_model_len"] = pf.recommended_max_model_len
+                    overrides["set_max_model_len"] = True
+            return overrides
 
         try:
             return await self._require_endpoints().update_endpoint(
@@ -681,14 +816,38 @@ class ControlPlaneServices:
             raise self._service_error_from_endpoint(exc) from exc
 
     async def invoke_endpoint_chat(
-        self, endpoint_id: str, req: EndpointChatRequest
+        self,
+        endpoint_id: str,
+        req: EndpointChatRequest,
+        *,
+        cancel_event: asyncio.Event | None = None,
     ) -> EndpointChatResponse:
         ep = await self.storage.get_endpoint(endpoint_id)
         if ep is None:
             raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
         await self._assert_endpoint_allowed(ep)
         try:
-            return await self._require_endpoints().invoke_chat(endpoint_id, req)
+            return await self._require_endpoints().invoke_chat(
+                endpoint_id, req, cancel_event=cancel_event
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def invoke_endpoint_chat_stream(
+        self,
+        endpoint_id: str,
+        req: EndpointChatRequest,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> Any:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        try:
+            return await self._require_endpoints().open_chat_stream(
+                endpoint_id, req, cancel_event=cancel_event
+            )
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc
 

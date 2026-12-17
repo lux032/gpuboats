@@ -400,7 +400,7 @@ async def test_task_2_1_and_2_2_preflight_and_creation_guardrails(tmp_path: Path
     assert pf_auto.status == "incompatible"
     assert any(b.code == "TRUST_REMOTE_CODE_REQUIRED" for b in pf_auto.blockers)
 
-    # 4) GGUF-only repo -> blocked by CAPABILITY_MODEL_MISMATCH
+    # 4) GGUF-only repo -> auto-routes to llamacpp; explicit engine="vllm" is blocked
     pf_gguf = await preflight_endpoint_model(
         EndpointPreflightRequest(
             model_name="bartowski/Qwen2.5-7B-GGUF",
@@ -409,8 +409,20 @@ async def test_task_2_1_and_2_2_preflight_and_creation_guardrails(tmp_path: Path
         ),
         transport=transport,
     )
-    assert pf_gguf.status == "incompatible"
-    assert any(b.code == "CAPABILITY_MODEL_MISMATCH" for b in pf_gguf.blockers)
+    assert pf_gguf.resolved_engine == "llamacpp"
+    assert not pf_gguf.blockers
+
+    pf_gguf_vllm = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="bartowski/Qwen2.5-7B-GGUF",
+            capability="llm",
+            accelerator="T4",
+            engine="vllm",
+        ),
+        transport=transport,
+    )
+    assert pf_gguf_vllm.status == "incompatible"
+    assert any(b.code == "CAPABILITY_MODEL_MISMATCH" for b in pf_gguf_vllm.blockers)
 
     # 5) REST API /api/v1/endpoints/preflight & create_endpoint guardrails
     admin_key = "gb_admin_preflight_test_001"
@@ -1082,12 +1094,14 @@ async def test_task_4_1_and_4_2_worker_script_and_openai_translation_client_comp
             for line in sse_text.splitlines()
             if line.startswith("data: ") and line != "data: [DONE]"
         ]
-        assert len(data_lines) == 2
-        first_chunk = _json.loads(data_lines[0])
-        assert first_chunk["choices"][0]["delta"]["role"] == "assistant"
-        assert "Hello world" in first_chunk["choices"][0]["delta"]["content"]
-        second_chunk = _json.loads(data_lines[1])
-        assert second_chunk["choices"][0]["finish_reason"] == "stop"
+        assert len(data_lines) >= 2
+        parsed_chunks = [_json.loads(line) for line in data_lines]
+        assert parsed_chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+        combined_text = "".join(
+            c["choices"][0]["delta"].get("content", "") for c in parsed_chunks
+        )
+        assert "Hello world" in combined_text
+        assert parsed_chunks[-1]["choices"][0]["finish_reason"] == "stop"
 
 
 def test_real_vllm_serve_chat_response_schema_compat() -> None:
@@ -1306,10 +1320,21 @@ async def test_codex_p1_p2_lifecycle_cors_webhook_and_preflight_regressions(
     assert pf_503.hf_reachable is False
     assert any(w.code == "HF_UNREACHABLE" for w in pf_503.warnings)
 
-    # 3d. GGUF-only with config.json still blocked
+    # 3d. GGUF-only with config.json routes to llamacpp under auto, blocked under vllm
+    pf_gguf_auto = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="org/gguf-with-cfg", capability="llm", accelerator="T4", engine="auto"
+        ),
+        transport=tr,
+    )
+    assert pf_gguf_auto.resolved_engine == "llamacpp"
     pf_gguf = await preflight_endpoint_model(
         EndpointPreflightRequest(
-            model_name="org/gguf-with-cfg", capability="llm", accelerator="T4", quantization="fp16"
+            model_name="org/gguf-with-cfg",
+            capability="llm",
+            accelerator="T4",
+            quantization="fp16",
+            engine="vllm",
         ),
         transport=tr,
     )

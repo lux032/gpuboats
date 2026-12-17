@@ -175,6 +175,7 @@ async def test_p1_2_and_p1_7_colab_precreate_validation_and_6char_secret(
         cmd_timeout: float = 120.0,
         cancel_event: asyncio.Event | None = None,
         extra_secrets: list[str] | None = None,
+        **_kwargs: Any,
     ) -> ExecResult:
         cli_calls.append(
             {"account_id": account_id, "args": args, "extra_secrets": list(extra_secrets or [])}
