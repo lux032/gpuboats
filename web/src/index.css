@@ -326,6 +326,97 @@ body {
   animation: status-halo 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
+/* ============================================================
+   Media Studio · Darkroom / Light-Table (Opus 5.5) Utilities
+   ============================================================ */
+@keyframes studio-thermal-scan {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes studio-thermal-breathe {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.32;
+  }
+}
+
+@keyframes studio-dev-liquid {
+  0% {
+    background-position: 0 120%;
+  }
+  100% {
+    background-position: 0 -120%;
+  }
+}
+
+.studio-thermal-scan::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent 0%, var(--accent-brand) 50%, transparent 100%);
+  animation: studio-thermal-scan 1.5s linear infinite;
+}
+
+.studio-thermal-breathe {
+  animation: studio-thermal-breathe 3.2s ease-in-out infinite;
+}
+
+.studio-thermal-breathe-fast {
+  animation: studio-thermal-breathe 0.9s ease-in-out infinite;
+}
+
+.studio-dev-liquid::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.09) 50%,
+    transparent 100%
+  );
+  background-size: 100% 220%;
+  animation: studio-dev-liquid 2.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.studio-sheet {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-content: flex-start;
+}
+
+.studio-sheet::after {
+  content: "";
+  flex: 999999 1 0;
+}
+
+.studio-print {
+  flex: var(--ar, 1) 1 calc(var(--ar, 1) * var(--row, 232px));
+  aspect-ratio: var(--ar, 1);
+  max-width: calc(var(--ar, 1) * var(--row, 232px) * 1.9);
+  min-width: 0;
+}
+
+.studio-glass {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(22px) saturate(1.5);
+  -webkit-backdrop-filter: blur(22px) saturate(1.5);
+}
+
+.dark .studio-glass {
+  background: rgba(20, 24, 36, 0.86);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-panel,
   .animate-stage-enter,
@@ -336,7 +427,11 @@ body {
   .animate-zen-ripple,
   .animate-zen-ripple-delayed,
   .animate-zen-ripple-late,
-  .animate-status-halo {
+  .animate-status-halo,
+  .studio-thermal-scan::before,
+  .studio-thermal-breathe,
+  .studio-thermal-breathe-fast,
+  .studio-dev-liquid::before {
     animation: none !important;
   }
   * {

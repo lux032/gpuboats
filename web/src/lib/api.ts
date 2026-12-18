@@ -222,6 +222,134 @@ export interface HuntingConfig {
   max_duration_seconds: number;
 }
 
+export type MediaFamily = 'anima' | 'sdxl' | 'qwen_image' | 'minimax_h3_image';
+export type MediaKind = 'image' | 'video';
+export type MediaTaskStatus =
+  | 'queued'
+  | 'downloading'
+  | 'running'
+  | 'uploading'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export type StudioScheduleTimezone = 'Asia/Singapore' | 'Asia/Tokyo';
+export type StudioScheduleRepeat = 'daily' | 'weekdays' | 'once';
+export type StudioScheduleBehavior = 'hunt' | 'once';
+
+export interface StudioScheduleConfig {
+  enabled: boolean;
+  timezone: StudioScheduleTimezone;
+  repeat: StudioScheduleRepeat;
+  time_hhmm: string;
+  once_date?: string | null;
+  behavior: StudioScheduleBehavior;
+  last_triggered_key?: string | null;
+}
+
+export interface UpsertMediaStudioRuntimeRequest {
+  account_id?: string | null;
+  name?: string | null;
+  accelerator_fallback: AcceleratorTierSpec[];
+  hunting_config: HuntingConfig;
+  max_daily_cu: number;
+  idle_ttl_seconds: number;
+  max_session_seconds?: number;
+  schedule_config?: StudioScheduleConfig | null;
+  prewarm_model_id?: string | null;
+  prewarm_load_vram?: boolean;
+}
+
+export interface PrewarmProgressSnapshot {
+  status: 'idle' | 'downloading' | 'loading' | 'ready' | 'yielded' | 'error';
+  model_id: string | null;
+  detail: string;
+  current_file: string | null;
+  file_index: number;
+  file_total: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number | null;
+  speed_mb_s: number | null;
+  eta_seconds: number | null;
+  updated_at: number | null;
+}
+
+export interface MediaStudioRuntimeLogsResponse {
+  configured: boolean;
+  runtime_id: string | null;
+  state: ModelEndpointRecord['state'];
+  active_accelerator: string | null;
+  active_high_mem: boolean;
+  deploy_stage: string;
+  deploy_stage_detail: string;
+  prewarm_status: PrewarmProgressSnapshot | null;
+  free_disk_gb: number | null;
+  downloaded_assets: string[];
+  control_plane_logs: string[];
+  remote_worker_logs: string[];
+  updated_at: number | null;
+}
+
+export interface TelegramNotificationConfig {
+  enabled: boolean;
+  chat_id: string;
+  bot_token_configured: boolean;
+  bot_token_hint: string | null;
+  notify_on_warm: boolean;
+  notify_on_prewarm_ready: boolean;
+  notify_on_error: boolean;
+  notify_on_sleep: boolean;
+}
+
+export interface UpdateTelegramNotificationRequest {
+  enabled: boolean;
+  chat_id: string;
+  bot_token?: string | null;
+  notify_on_warm: boolean;
+  notify_on_prewarm_ready: boolean;
+  notify_on_error: boolean;
+  notify_on_sleep: boolean;
+}
+
+export interface TelegramTestResponse {
+  ok: boolean;
+  detail: string;
+}
+
+export interface MediaStudioRuntimeResponse {
+  configured: boolean;
+  runtime_id: string | null;
+  name: string;
+  account_id: string | null;
+  state: ModelEndpointRecord['state'];
+  accelerator: string;
+  active_accelerator: string | null;
+  active_high_mem: boolean;
+  accelerator_fallback: AcceleratorTierSpec[];
+  hunting_config: HuntingConfig;
+  hunting_started_at: number | null;
+  hunting_attempts: number;
+  next_hunt_at: number | null;
+  hunting_status_detail: string | null;
+  pause_reason: EndpointPauseReason | null;
+  last_error: string | null;
+  daily_estimated_cu: number;
+  max_daily_cu: number;
+  idle_ttl_seconds: number;
+  max_session_seconds: number;
+  warmed_at: number | null;
+  last_invoked_at: number | null;
+  schedule_config: StudioScheduleConfig | null;
+  next_schedule_run_at: number | null;
+  next_schedule_label: string | null;
+  prewarm_model_id?: string | null;
+  prewarm_load_vram?: boolean;
+  deploy_stage?: string | null;
+  deploy_stage_detail?: string | null;
+  prewarm_status?: PrewarmProgressSnapshot | null;
+}
+
 export interface ImagePresetAssetInfo {
   repo_id: string;
   repo_file: string;
@@ -234,9 +362,12 @@ export interface ImagePresetAssetInfo {
 export interface ImagePresetInfo {
   id: string;
   display_name: string;
-  family: 'anima' | 'sdxl' | 'qwen_image';
+  source?: 'builtin' | 'custom';
+  media_kind?: MediaKind;
+  family: MediaFamily;
   primary_repo_id: string;
   supported_modes: ImageGenMode[];
+  max_reference_images?: number;
   default_width: number;
   default_height: number;
   default_steps: number;
@@ -248,8 +379,105 @@ export interface ImagePresetInfo {
   weights_gib: number;
   min_gpu_tier: string;
   t4_risky: boolean;
+  blocked_accelerators?: string[];
+  accelerator_fit?: 'recommended' | 'compatible' | 'risky' | 'incompatible';
+  accelerator_fit_note?: string;
   description: string;
   assets: ImagePresetAssetInfo[];
+}
+
+export interface CustomMediaModelRecord {
+  id: string;
+  display_name: string;
+  media_kind: MediaKind;
+  family: MediaFamily;
+  primary_repo_id: string;
+  primary_repo_file: string;
+  primary_subdir: string;
+  primary_filename: string;
+  size_gib: number;
+  supported_modes: ImageGenMode[];
+  defaults: Record<string, unknown>;
+  min_gpu_tier: string;
+  description: string;
+  owner_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CreateCustomMediaModelRequest {
+  id: string;
+  display_name: string;
+  media_kind?: 'image';
+  family: MediaFamily;
+  primary_repo_id: string;
+  primary_repo_file: string;
+  size_gib?: number;
+  supported_modes?: ImageGenMode[];
+  default_width?: number;
+  default_height?: number;
+  default_steps?: number;
+  default_cfg?: number;
+  default_sampler?: string;
+  default_scheduler?: string;
+  default_negative_prompt?: string;
+  min_gpu_tier?: string;
+  description?: string;
+}
+
+export interface CustomMediaLoraRecord {
+  id: string;
+  display_name: string;
+  family: MediaFamily;
+  repo_id: string;
+  repo_file: string;
+  filename: string;
+  size_gib: number;
+  default_strength: number;
+  compatibility_note: string;
+  owner_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CreateCustomMediaLoraRequest {
+  id: string;
+  display_name: string;
+  family: MediaFamily;
+  repo_id: string;
+  repo_file: string;
+  size_gib?: number;
+  default_strength?: number;
+  compatibility_note?: string;
+}
+
+export interface MediaLoraAttachment {
+  lora_id: string;
+  strength: number;
+}
+
+export interface MediaGenerationTaskRecord {
+  id: string;
+  endpoint_id: string;
+  owner_id: string | null;
+  media_kind: MediaKind;
+  preset_id: string;
+  mode: ImageGenMode;
+  status: MediaTaskStatus;
+  progress_stage: string;
+  progress_step: number;
+  progress_total: number;
+  progress_detail: string;
+  prompt: string;
+  loras: Array<{ lora_id: string; display_name?: string; strength: number }>;
+  active_accelerator: string | null;
+  generation_id: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: number;
+  started_at: number | null;
+  updated_at: number;
+  finished_at: number | null;
 }
 
 export interface ImageGenerationAssetRecord {
@@ -279,6 +507,8 @@ export interface ImageGenerationRecord {
   batch_size: number;
   active_accelerator: string | null;
   reference_sha256: string | null;
+  reference_sha256s?: string[];
+  loras?: Array<{ lora_id: string; display_name?: string; strength: number }>;
   images: ImageGenerationAssetRecord[];
   timings_ms: Record<string, number>;
   created_at: number;
@@ -423,6 +653,8 @@ export interface ModelEndpointRecord {
   accelerator: string;
   accelerator_fallback?: AcceleratorTierSpec[];
   hunting_config?: HuntingConfig;
+  schedule_config?: StudioScheduleConfig | null;
+  studio_managed?: boolean;
   active_accelerator?: string | null;
   active_high_mem?: boolean;
   hunting_started_at?: number | null;
@@ -1312,10 +1544,207 @@ export class ApiClient {
     );
   }
 
-  // --- Image Studio & OpenAI-Compatible Image APIs ---
+  // --- Image / Media Studio & OpenAI-Compatible Image APIs ---
 
-  listImagePresets(): Promise<ImagePresetInfo[]> {
-    return this.request('/api/v1/image-presets');
+  listImagePresets(accelerator?: string): Promise<ImagePresetInfo[]> {
+    const qs = accelerator ? `?accelerator=${encodeURIComponent(accelerator)}` : '';
+    return this.request(`/api/v1/image-presets${qs}`);
+  }
+
+  listMediaStudioModels(accelerator?: string): Promise<ImagePresetInfo[]> {
+    const qs = accelerator ? `?accelerator=${encodeURIComponent(accelerator)}` : '';
+    return this.request(`/api/v1/media-studio/models${qs}`);
+  }
+
+  createCustomMediaModel(body: CreateCustomMediaModelRequest): Promise<CustomMediaModelRecord> {
+    return this.request('/api/v1/media-studio/models', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async deleteCustomMediaModel(modelId: string): Promise<void> {
+    await this.rawFetch(`/api/v1/media-studio/models/${encodeURIComponent(modelId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  listCustomMediaLoras(family?: MediaFamily): Promise<CustomMediaLoraRecord[]> {
+    const qs = family ? `?family=${encodeURIComponent(family)}` : '';
+    return this.request(`/api/v1/media-studio/loras${qs}`);
+  }
+
+  createCustomMediaLora(body: CreateCustomMediaLoraRequest): Promise<CustomMediaLoraRecord> {
+    return this.request('/api/v1/media-studio/loras', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async deleteCustomMediaLora(loraId: string): Promise<void> {
+    await this.rawFetch(`/api/v1/media-studio/loras/${encodeURIComponent(loraId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getMediaStudioRuntime(): Promise<MediaStudioRuntimeResponse> {
+    return this.request('/api/v1/media-studio/runtime');
+  }
+
+  getMediaStudioRuntimeLogs(opts?: {
+    tail?: number;
+    refreshRemote?: boolean;
+  }): Promise<MediaStudioRuntimeLogsResponse> {
+    const q = new URLSearchParams();
+    if (opts?.tail) q.set('tail', String(opts.tail));
+    if (opts?.refreshRemote) q.set('refresh_remote', 'true');
+    const qs = q.toString();
+    return this.request(
+      `/api/v1/media-studio/runtime/logs${qs ? `?${qs}` : ''}`,
+      undefined,
+      { timeoutMs: opts?.refreshRemote ? 35_000 : 15_000 }
+    );
+  }
+
+  getTelegramNotificationConfig(): Promise<TelegramNotificationConfig> {
+    return this.request('/api/v1/notifications/telegram');
+  }
+
+  updateTelegramNotificationConfig(
+    body: UpdateTelegramNotificationRequest
+  ): Promise<TelegramNotificationConfig> {
+    return this.request('/api/v1/notifications/telegram', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  testTelegramNotification(): Promise<TelegramTestResponse> {
+    return this.request(
+      '/api/v1/notifications/telegram/test',
+      { method: 'POST' },
+      { timeoutMs: 20_000 }
+    );
+  }
+
+  upsertMediaStudioRuntime(
+    body: UpsertMediaStudioRuntimeRequest
+  ): Promise<MediaStudioRuntimeResponse> {
+    return this.request('/api/v1/media-studio/runtime', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  wakeMediaStudioRuntime(): Promise<MediaStudioRuntimeResponse> {
+    return this.request(
+      '/api/v1/media-studio/runtime/wake',
+      { method: 'POST' },
+      { timeoutMs: 240_000 }
+    );
+  }
+
+  sleepMediaStudioRuntime(): Promise<MediaStudioRuntimeResponse> {
+    return this.request(
+      '/api/v1/media-studio/runtime/sleep',
+      { method: 'POST' },
+      { timeoutMs: 120_000 }
+    );
+  }
+
+  submitMediaStudioRuntimeTaskJson(body: {
+    model?: string;
+    prompt: string;
+    negative_prompt?: string;
+    n?: number;
+    size?: string;
+    width?: number;
+    height?: number;
+    steps?: number;
+    cfg?: number;
+    seed?: number;
+    loras?: MediaLoraAttachment[];
+    expand_prompt?: boolean;
+  }): Promise<MediaGenerationTaskRecord> {
+    return this.request('/api/v1/media-studio/tasks', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async submitMediaStudioRuntimeTaskForm(form: FormData): Promise<MediaGenerationTaskRecord> {
+    const resp = await this.rawFetch(
+      '/api/v1/media-studio/tasks',
+      {
+        method: 'POST',
+        body: form,
+      },
+      { isMultipart: true, timeoutMs: 120_000 }
+    );
+    return (await resp.json()) as MediaGenerationTaskRecord;
+  }
+
+  submitMediaStudioTaskJson(
+    endpointId: string,
+    body: {
+      model?: string;
+      prompt: string;
+      negative_prompt?: string;
+      n?: number;
+      size?: string;
+      width?: number;
+      height?: number;
+      steps?: number;
+      cfg?: number;
+      seed?: number;
+      loras?: MediaLoraAttachment[];
+      expand_prompt?: boolean;
+    }
+  ): Promise<MediaGenerationTaskRecord> {
+    return this.request(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/studio/tasks`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async submitMediaStudioTaskForm(
+    endpointId: string,
+    form: FormData
+  ): Promise<MediaGenerationTaskRecord> {
+    const resp = await this.rawFetch(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/studio/tasks`,
+      {
+        method: 'POST',
+        body: form,
+      },
+      { isMultipart: true, timeoutMs: 120_000 }
+    );
+    return (await resp.json()) as MediaGenerationTaskRecord;
+  }
+
+  listMediaStudioTasks(params?: {
+    endpoint_id?: string;
+    active_only?: boolean;
+    limit?: number;
+    offset?: number;
+  }): Promise<MediaGenerationTaskRecord[]> {
+    const qs = new URLSearchParams();
+    if (params?.endpoint_id) qs.set('endpoint_id', params.endpoint_id);
+    if (params?.active_only) qs.set('active_only', 'true');
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/v1/media-studio/tasks${suffix}`);
+  }
+
+  getMediaStudioTask(taskId: string): Promise<MediaGenerationTaskRecord> {
+    return this.request(`/api/v1/media-studio/tasks/${encodeURIComponent(taskId)}`);
+  }
+
+  cancelMediaStudioTask(taskId: string): Promise<MediaGenerationTaskRecord> {
+    return this.request(`/api/v1/media-studio/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: 'POST',
+    });
   }
 
   invokeEndpointImageGeneration(
@@ -1331,6 +1760,7 @@ export class ApiClient {
       steps?: number;
       cfg?: number;
       seed?: number;
+      loras?: MediaLoraAttachment[];
       response_format?: 'url' | 'b64_json';
       wait?: boolean;
     }

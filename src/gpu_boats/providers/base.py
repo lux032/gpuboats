@@ -71,11 +71,19 @@ class CreateRolledBackError(RuntimeError):
 
 class ProviderCapacityError(RuntimeError):
     """Raised ONLY when the provider explicitly denied allocation due to transient GPU
-    capacity/availability and confirmed that no remote runtime was created."""
+    capacity/availability or per-accelerator entitlement rejection and confirmed that no
+    remote runtime was created."""
 
-    def __init__(self, message: str, *, confirmed_no_runtime: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        confirmed_no_runtime: bool = True,
+        entitlement_rejected: bool = False,
+    ) -> None:
         super().__init__(message)
         self.confirmed_no_runtime = confirmed_no_runtime
+        self.entitlement_rejected = entitlement_rejected
 
 
 class ComputeProvider(Protocol):

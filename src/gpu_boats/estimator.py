@@ -20,7 +20,11 @@ from gpu_boats.gguf_probe import (
     group_gguf_repository_files,
     quant_quality_rank,
 )
-from gpu_boats.image_presets import get_image_preset
+from gpu_boats.image_presets import (
+    evaluate_preset_accelerator_fit,
+    get_image_preset,
+    resolve_preset_assets,
+)
 from gpu_boats.models import (
     MAX_GGUF_SHARDS,
     AcceleratorFit,
@@ -2062,23 +2066,74 @@ async def _preflight_image_endpoint(
             )
         )
 
+    if req.model_name.strip().lower() == "studio/comfyui":
+        status_s: Literal["compatible", "warning", "incompatible"] = (
+            "incompatible" if blockers else "compatible"
+        )
+        return EndpointPreflightResponse(
+            status=status_s,
+            verification_status="incompatible" if blockers else "theoretical",
+            model_name=req.model_name,
+            canonical_model_name="studio/comfyui",
+            capability="image",
+            accelerator=acc,
+            requested_engine=req.engine,
+            resolved_engine="comfyui",
+            routing_reason=(
+                "Model-agnostic ComfyUI Media Studio runtime (weights hot-loaded per task)."
+            ),
+            requested_quantization=req.quantization,
+            detected_quantization="auto",
+            recommended_quantization="auto",
+            detected_formats=["safetensors", "comfyui:dynamic"],
+            estimated_weights_gb=0.0,
+            estimated_total_vram_gb=2.0,
+            usable_vram_gb=usable_vram_gb,
+            hf_reachable=True,
+            can_trial_deploy=False,
+            blockers=blockers,
+            risks=risks,
+            warnings=warnings,
+            oom_suggestions=oom_suggestions,
+        )
+
     img_preset = get_image_preset(req.model_name)
     if img_preset is not None:
+        resolved_assets = resolve_preset_assets(img_preset, acc)
+        weights_total_gb = round(sum(a.size_gib for a in resolved_assets), 2)
+        fit, fit_note = evaluate_preset_accelerator_fit(img_preset, acc)
         cuda_runtime_gb = 1.4
         compute_buffer_gb = 1.8 if acc == "T4" else 2.4
         safety_margin_gb = 0.8
-        offload_ratio = 0.65 if (acc == "T4" and img_preset.t4_risky) else 1.0
-        weights_gpu_gb = round(img_preset.weights_gib * offload_ratio, 2)
-        total_vram_gb = round(
-            weights_gpu_gb + cuda_runtime_gb + compute_buffer_gb + safety_margin_gb, 2
-        )
-        headroom_gb = round(usable_vram_gb - total_vram_gb, 2)
-        if acc == "T4" and img_preset.t4_risky:
+        overhead_gb = cuda_runtime_gb + compute_buffer_gb + safety_margin_gb
+
+        if fit == "incompatible":
+            offload_ratio = 1.0
+            weights_gpu_gb = weights_total_gb
+            total_vram_gb = round(weights_gpu_gb + overhead_gb, 2)
+            headroom_gb = round(usable_vram_gb - total_vram_gb, 2)
+            blockers.append(
+                EndpointPreflightFinding(
+                    code="OOM",
+                    message=(
+                        f"'{img_preset.display_name}' ({weights_total_gb:.1f} GiB) is not "
+                        f"compatible with {acc} ({usable_vram_gb:.1f} GiB). {fit_note}"
+                    ),
+                    suggestion=(
+                        "Use G4 (96 GiB NVFP4), H100 (80 GiB), A100 (High-RAM), or L4 (High-RAM)."
+                    ),
+                )
+            )
+        elif acc == "T4" and img_preset.t4_risky:
+            offload_ratio = 0.65
+            weights_gpu_gb = round(weights_total_gb * offload_ratio, 2)
+            total_vram_gb = round(weights_gpu_gb + overhead_gb, 2)
+            headroom_gb = round(usable_vram_gb - total_vram_gb, 2)
             risks.append(
                 EndpointPreflightFinding(
                     code="IMAGE_T4_LOWVRAM_RISK",
                     message=(
-                        f"'{img_preset.display_name}' ({img_preset.weights_gib:.1f} GiB) "
+                        f"'{img_preset.display_name}' ({weights_total_gb:.1f} GiB) "
                         "requires ComfyUI --lowvram CPU offloading on T4 (15.0 GiB) and may be "
                         "slow or tight on VRAM."
                     ),
@@ -2086,15 +2141,31 @@ async def _preflight_image_endpoint(
                 )
             )
             oom_suggestions.append("Configure fallback ladder L4 -> A100 (high_mem) -> T4.")
-        elif headroom_gb < 0.0:
-            blockers.append(
+        elif weights_total_gb + overhead_gb <= usable_vram_gb:
+            # Fits co-resident in VRAM without offloading (e.g. G4 96GB NVFP4, H100 80GB, L4 Anima)
+            offload_ratio = 1.0
+            weights_gpu_gb = weights_total_gb
+            total_vram_gb = round(weights_gpu_gb + overhead_gb, 2)
+            headroom_gb = round(usable_vram_gb - total_vram_gb, 2)
+        else:
+            # ComfyUI executes stages sequentially (TE -> DiT -> VAE) and streams layers via
+            # Dynamic VRAM + High-RAM offload, so peak VRAM is bounded by active stage rather than
+            # the static sum of all assets.
+            stage_peak_gb = max((a.size_gib for a in resolved_assets), default=weights_total_gb)
+            effective_stage_gb = min(stage_peak_gb, max(1.0, usable_vram_gb - overhead_gb - 0.5))
+            offload_ratio = round(effective_stage_gb / max(weights_total_gb, 0.1), 2)
+            weights_gpu_gb = round(effective_stage_gb, 2)
+            total_vram_gb = round(weights_gpu_gb + overhead_gb, 2)
+            headroom_gb = round(usable_vram_gb - total_vram_gb, 2)
+            warnings.append(
                 EndpointPreflightFinding(
-                    code="OOM",
+                    code="COMFYUI_DYNAMIC_VRAM_OFFLOAD",
                     message=(
-                        f"Estimated VRAM ({total_vram_gb:.2f} GiB) exceeds {acc} budget "
-                        f"({usable_vram_gb:.1f} GiB)."
+                        f"'{img_preset.display_name}' ({weights_total_gb:.1f} GiB total) runs on "
+                        f"{acc} ({usable_vram_gb:.1f} GiB) via ComfyUI Dynamic VRAM + High-RAM "
+                        f"sequential offload. {fit_note}"
                     ),
-                    suggestion="Use L4 (24 GiB) or A100 (40/80 GiB).",
+                    suggestion="Enable --high-mem (High-RAM) on this tier for smooth offloading.",
                 )
             )
 
@@ -2103,6 +2174,12 @@ async def _preflight_image_endpoint(
         )
         v_status: VerificationStatus = (
             "incompatible" if blockers else ("risky" if risks else "theoretical")
+        )
+        last_fname = resolved_assets[-1].filename if resolved_assets else ""
+        detected_q = (
+            "nvfp4"
+            if "nvfp4" in last_fname
+            else ("int8" if "int8" in last_fname else ("fp8" if "fp8" in last_fname else "fp16"))
         )
         return EndpointPreflightResponse(
             status=status,
@@ -2118,14 +2195,14 @@ async def _preflight_image_endpoint(
                 f"({', '.join(img_preset.supported_modes)})."
             ),
             requested_quantization=req.quantization,
-            detected_quantization="fp8" if "fp8" in img_preset.assets[-1].filename else "fp16",
+            detected_quantization=detected_q,
             recommended_quantization="auto",
             detected_formats=["safetensors", f"comfyui:{img_preset.family}"],
-            estimated_weights_gb=img_preset.weights_gib,
+            estimated_weights_gb=weights_total_gb,
             estimated_total_vram_gb=total_vram_gb,
             usable_vram_gb=usable_vram_gb,
             vram_breakdown=VramBreakdown(
-                weights_total_gb=img_preset.weights_gib,
+                weights_total_gb=weights_total_gb,
                 weights_gpu_gb=weights_gpu_gb,
                 kv_cache_gb=0.0,
                 cuda_runtime_gb=cuda_runtime_gb,

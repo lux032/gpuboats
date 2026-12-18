@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from gpu_boats.config import Settings
-from gpu_boats.endpoints import EndpointError, EndpointManager
+from gpu_boats.endpoints import EndpointError, EndpointManager, compute_next_schedule_run
 from gpu_boats.estimator import (
     estimate_model_fit,
     get_cu_rate_per_hour,
@@ -28,11 +29,13 @@ from gpu_boats.estimator import (
 )
 from gpu_boats.image_presets import (
     ImageMode,
+    get_image_preset,
     list_image_presets,
     serialize_image_preset,
 )
 from gpu_boats.models import (
     ROLE_SCOPES,
+    STUDIO_RUNTIME_MODEL_SENTINEL,
     AccountRecord,
     AccountStatus,
     AdminResetPasswordRequest,
@@ -50,10 +53,14 @@ from gpu_boats.models import (
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
+    CreateCustomMediaLoraRequest,
+    CreateCustomMediaModelRequest,
     CreateEndpointRequest,
     CreateUserRequest,
     CreateWebhookRequest,
     CreateWebhookResponse,
+    CustomMediaLoraRecord,
+    CustomMediaModelRecord,
     EndpointChatRequest,
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
@@ -72,21 +79,32 @@ from gpu_boats.models import (
     ImageGenMode,
     JobRecord,
     JobStatus,
+    MediaFamily,
+    MediaGenerationTaskRecord,
+    MediaLoraAttachment,
+    MediaStudioRuntimeLogsResponse,
+    MediaStudioRuntimeResponse,
     ModelEndpointRecord,
     ModelPresetInfo,
+    PrewarmProgressSnapshot,
     RunTemplateRequest,
     RuntimeRecord,
     RuntimeState,
     SubmitJobRequest,
+    TelegramNotificationConfig,
+    TelegramTestResponse,
     TemplateInfo,
     UpdateEndpointRequest,
+    UpdateTelegramNotificationRequest,
     UpdateUserRequest,
+    UpsertMediaStudioRuntimeRequest,
     UsageSnapshot,
     UserRecord,
     WebhookDeliveryRecord,
     WebhookRecord,
     WebhookTestResponse,
 )
+from gpu_boats.notifications import TelegramNotifier
 from gpu_boats.object_store import ArtifactObjectStore, LocalArtifactStore
 from gpu_boats.providers import (
     ComputeProvider,
@@ -234,6 +252,7 @@ class ControlPlaneServices:
         vault: CredentialVault | None = None,
         webhooks: WebhookDispatcher | None = None,
         endpoints: EndpointManager | None = None,
+        telegram: TelegramNotifier | None = None,
     ) -> None:
         self.settings = settings
         self.storage = storage
@@ -252,6 +271,7 @@ class ControlPlaneServices:
         self.vault = vault
         self.webhooks = webhooks
         self.endpoints = endpoints
+        self.telegram = telegram or TelegramNotifier(settings, storage, vault)
         self._password_pool = PasswordWorkerPool(max_workers=2, max_queued=4)
         self._altcha_key_cache: bytes | None = None
         self._setup_token: str | None = None
@@ -548,7 +568,16 @@ class ControlPlaneServices:
         resolved_engine_config = normalize_engine_config(req.engine_config, engine=req.engine)
 
         hf_transport = getattr(self, "_hf_transport", None)
-        if self.settings.provider_mode != "mock" or hf_transport is not None:
+        tier_hm_map = {
+            t.accelerator.upper(): t.high_mem for t in (req.accelerator_fallback or [])
+        }
+        is_studio_sentinel = (
+            req.capability == "image"
+            and req.model_name.strip().lower() == STUDIO_RUNTIME_MODEL_SENTINEL
+        )
+        if not is_studio_sentinel and (
+            self.settings.provider_mode != "mock" or hf_transport is not None
+        ):
             pf = await preflight_endpoint_model(
                 EndpointPreflightRequest(
                     model_name=req.model_name,
@@ -556,6 +585,7 @@ class ControlPlaneServices:
                     model_file=req.model_file,
                     capability=req.capability,
                     accelerator=req.accelerator,
+                    high_mem=tier_hm_map.get(req.accelerator.upper(), False),
                     quantization=req.quantization,
                     engine=req.engine,
                     max_model_len=req.max_model_len,
@@ -594,6 +624,7 @@ class ControlPlaneServices:
                         model_file=req.model_file,
                         capability=req.capability,
                         accelerator=fb_acc,
+                        high_mem=tier_hm_map.get(fb_acc, False),
                         quantization=req.quantization,
                         engine=resolved_engine,
                         max_model_len=req.max_model_len,
@@ -649,6 +680,8 @@ class ControlPlaneServices:
             accelerator=req.accelerator,
             accelerator_fallback=req.accelerator_fallback,
             hunting_config=req.hunting_config,
+            schedule_config=req.schedule_config,
+            studio_managed=req.studio_managed,
             idle_ttl_seconds=req.idle_ttl_seconds,
             max_session_seconds=req.max_session_seconds,
             max_daily_cu=req.max_daily_cu,
@@ -771,8 +804,15 @@ class ControlPlaneServices:
                 if "engine_config" not in req.model_fields_set and ep.engine_config:
                     overrides["engine_config"] = {}
                     overrides["set_engine_config"] = True
-            if runtime_changed and (
-                self.settings.provider_mode != "mock" or hf_transport is not None
+            is_update_studio_sentinel = (
+                ep.capability == "image"
+                and target_model.strip().lower() == STUDIO_RUNTIME_MODEL_SENTINEL
+            )
+            fb_hm_map = {t.accelerator.upper(): t.high_mem for t in effective_fallback}
+            if (
+                runtime_changed
+                and not is_update_studio_sentinel
+                and (self.settings.provider_mode != "mock" or hf_transport is not None)
             ):
                 try:
                     pf_req = EndpointPreflightRequest(
@@ -781,6 +821,7 @@ class ControlPlaneServices:
                         model_file=target_file,
                         capability=ep.capability,
                         accelerator=target_acc,
+                        high_mem=fb_hm_map.get(target_acc.upper(), False),
                         quantization=cast(EndpointQuantization, target_quant),
                         engine=target_engine,
                         max_model_len=target_max_len,
@@ -820,6 +861,7 @@ class ControlPlaneServices:
                             model_file=target_file,
                             capability=ep.capability,
                             accelerator=fb_acc,
+                            high_mem=fb_hm_map.get(fb_acc, False),
                             quantization=cast(EndpointQuantization, target_quant),
                             engine=target_engine,
                             max_model_len=target_max_len,
@@ -937,6 +979,17 @@ class ControlPlaneServices:
         ep = await self.storage.get_endpoint(endpoint_id)
         if ep is None:
             raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        if ep.capability == "image":
+            acc_hint = ep.active_accelerator or ep.accelerator
+            catalog = await self.list_media_models(accelerator=acc_hint)
+            created_s = max(0, ep.created_at // 1000)
+            return EndpointModelsResponse(
+                data=[
+                    EndpointModelItem(id=str(item["id"]), created=created_s)
+                    for item in catalog
+                    if item.get("accelerator_fit") != "incompatible"
+                ]
+            )
         return EndpointModelsResponse(
             data=[
                 EndpointModelItem(
@@ -944,6 +997,327 @@ class ControlPlaneServices:
                     created=max(0, ep.created_at // 1000),
                 )
             ]
+        )
+
+    # --- Decoupled Media Studio Compute Engine Runtime ---
+
+    async def _resolve_studio_runtime_endpoint(self) -> ModelEndpointRecord | None:
+        all_eps = await self.storage.list_endpoints()
+        managed = [e for e in all_eps if e.capability == "image" and e.studio_managed]
+        if managed:
+            return managed[0]
+        image_eps = [e for e in all_eps if e.capability == "image"]
+        if image_eps:
+            return image_eps[0]
+        return None
+
+    def _endpoint_to_studio_runtime(
+        self, ep: ModelEndpointRecord | None
+    ) -> MediaStudioRuntimeResponse:
+        if ep is None:
+            return MediaStudioRuntimeResponse(configured=False)
+        next_ts, next_label = compute_next_schedule_run(ep.schedule_config)
+        eng_cfg = ep.engine_config or {}
+        raw_pw = eng_cfg.get("prewarm_model_id")
+        pw_model_id = (
+            str(raw_pw).strip().lower()
+            if isinstance(raw_pw, str) and raw_pw.strip()
+            else None
+        )
+        pw_load_vram = bool(eng_cfg.get("prewarm_load_vram", False)) and pw_model_id is not None
+        deploy_stage: str | None = None
+        deploy_stage_detail: str | None = None
+        prewarm_status: PrewarmProgressSnapshot | None = None
+        if self.endpoints is not None:
+            deploy_stage, deploy_stage_detail, prewarm_status = (
+                self.endpoints.get_endpoint_live_status(ep)
+            )
+        return MediaStudioRuntimeResponse(
+            configured=True,
+            runtime_id=ep.id,
+            name=ep.name,
+            account_id=ep.account_id,
+            state=ep.state,
+            accelerator=ep.accelerator,
+            active_accelerator=ep.active_accelerator,
+            active_high_mem=ep.active_high_mem,
+            accelerator_fallback=list(ep.accelerator_fallback),
+            hunting_config=ep.hunting_config,
+            hunting_started_at=ep.hunting_started_at,
+            hunting_attempts=ep.hunting_attempts,
+            next_hunt_at=ep.next_hunt_at,
+            hunting_status_detail=ep.hunting_status_detail,
+            pause_reason=ep.pause_reason,
+            last_error=ep.last_error,
+            daily_estimated_cu=ep.daily_estimated_cu,
+            max_daily_cu=ep.max_daily_cu,
+            idle_ttl_seconds=ep.idle_ttl_seconds,
+            max_session_seconds=ep.max_session_seconds,
+            warmed_at=ep.warmed_at,
+            last_invoked_at=ep.last_invoked_at,
+            schedule_config=ep.schedule_config,
+            next_schedule_run_at=next_ts,
+            next_schedule_label=next_label,
+            prewarm_model_id=pw_model_id,
+            prewarm_load_vram=pw_load_vram,
+            deploy_stage=deploy_stage,
+            deploy_stage_detail=deploy_stage_detail,
+            prewarm_status=prewarm_status,
+        )
+
+    async def get_media_studio_runtime(self) -> MediaStudioRuntimeResponse:
+        ep = await self._resolve_studio_runtime_endpoint()
+        return self._endpoint_to_studio_runtime(ep)
+
+    async def get_media_studio_runtime_logs(
+        self, *, tail: int = 120, refresh_remote: bool = False
+    ) -> MediaStudioRuntimeLogsResponse:
+        ep = await self._resolve_studio_runtime_endpoint()
+        if self.endpoints is None or ep is None:
+            return MediaStudioRuntimeLogsResponse(configured=False)
+        return await self.endpoints.get_endpoint_runtime_logs(
+            ep, tail=tail, refresh_remote=refresh_remote
+        )
+
+    async def get_telegram_notification_config(self) -> TelegramNotificationConfig:
+        return await self.telegram.get_config()
+
+    async def update_telegram_notification_config(
+        self, req: UpdateTelegramNotificationRequest
+    ) -> TelegramNotificationConfig:
+        if req.bot_token and self.vault is None:
+            raise ServiceError(
+                "VAULT_UNAVAILABLE",
+                "Credential vault is unavailable; cannot encrypt Telegram bot token",
+                status_code=503,
+            )
+        return await self.telegram.update_config(req)
+
+    async def test_telegram_notification(self) -> TelegramTestResponse:
+        return await self.telegram.send_test()
+
+    async def upsert_media_studio_runtime(
+        self, req: UpsertMediaStudioRuntimeRequest
+    ) -> MediaStudioRuntimeResponse:
+        ep = await self._resolve_studio_runtime_endpoint()
+        primary_acc = req.accelerator_fallback[0].accelerator.upper()
+        target_account_id = req.account_id or (ep.account_id if ep is not None else None)
+        if not target_account_id:
+            accounts = await self.storage.list_accounts()
+            for candidate in accounts:
+                if candidate.status != AccountStatus.ACTIVE:
+                    continue
+                if not self.providers.has(candidate.provider):
+                    continue
+                caps = self.providers.get(candidate.provider).capabilities()
+                gpu_accs = [a for a in caps.accelerators if a.upper() != "CPU"]
+                if (
+                    caps.supports_endpoints
+                    and caps.supports_persistent_background_process
+                    and gpu_accs
+                ):
+                    target_account_id = candidate.id
+                    break
+        if not target_account_id:
+            raise ServiceError(
+                "NO_GPU_ACCOUNT",
+                "No active GPU endpoint-capable account available; connect an account first",
+                status_code=400,
+            )
+
+        acc = await self.storage.get_account(target_account_id)
+        if acc is None:
+            raise ServiceError(
+                "NOT_FOUND", f"Account '{target_account_id}' not found", status_code=404
+            )
+        prov = self._resolve_provider(acc.provider)
+        caps = prov.capabilities()
+        if not (caps.supports_endpoints and caps.supports_persistent_background_process):
+            raise ServiceError(
+                "PROVIDER_ENDPOINTS_UNSUPPORTED",
+                f"Provider '{acc.provider}' does not support persistent GPU runtimes",
+                status_code=400,
+            )
+        self._validate_endpoint_tiers(
+            provider_name=acc.provider,
+            caps=caps,
+            capability="image",
+            target_engine="comfyui",
+            target_acc=primary_acc,
+            target_quant="auto",
+            fallback_tiers=req.accelerator_fallback,
+        )
+
+        # Validate optional auto-prewarm model ID against built-in presets or custom catalog
+        resolved_prewarm_id: str | None = None
+        if req.prewarm_model_id:
+            mgr = self._require_endpoints()
+            if await mgr.resolve_media_preset(req.prewarm_model_id) is None:
+                raise ServiceError(
+                    "INVALID_PREWARM_MODEL",
+                    f"Prewarm model '{req.prewarm_model_id}' not found in catalog",
+                    status_code=422,
+                )
+            resolved_prewarm_id = req.prewarm_model_id
+
+        # Ensure max_session_seconds is at least idle_ttl_seconds when idle_ttl_seconds > 0
+        eff_max_session = max(req.max_session_seconds, req.idle_ttl_seconds)
+        if ep is None:
+            runtime_id = "media-studio-runtime"
+            if await self.storage.get_endpoint(runtime_id) is not None:
+                runtime_id = f"media-studio-{secrets.token_hex(3)}"
+            init_engine_cfg: dict[str, Any] = {}
+            if resolved_prewarm_id:
+                init_engine_cfg["prewarm_model_id"] = resolved_prewarm_id
+                init_engine_cfg["prewarm_load_vram"] = bool(req.prewarm_load_vram)
+            created = await self.storage.create_endpoint(
+                endpoint_id=runtime_id,
+                name=(req.name or "创意工坊算力引擎").strip(),
+                capability="image",
+                engine="comfyui",
+                account_id=target_account_id,
+                model_name=STUDIO_RUNTIME_MODEL_SENTINEL,
+                model_revision=None,
+                model_file=None,
+                quantization="auto",
+                accelerator=primary_acc,
+                accelerator_fallback=req.accelerator_fallback,
+                hunting_config=req.hunting_config,
+                schedule_config=req.schedule_config,
+                studio_managed=True,
+                engine_config=init_engine_cfg or None,
+                idle_ttl_seconds=req.idle_ttl_seconds,
+                max_session_seconds=eff_max_session,
+                max_daily_cu=req.max_daily_cu,
+                lifecycle_mode="scale_to_zero",
+            )
+            return self._endpoint_to_studio_runtime(created)
+
+        mgr = self._require_endpoints()
+        async with mgr._lock_for(ep.id):
+            fresh = await self.storage.get_endpoint(ep.id)
+            if fresh is None:
+                raise ServiceError("NOT_FOUND", "Studio runtime no longer exists", status_code=404)
+            is_sleeping = fresh.state == "sleeping"
+            changing_hw = (
+                target_account_id != fresh.account_id
+                or primary_acc != fresh.accelerator.upper()
+                or [t.model_dump() for t in req.accelerator_fallback]
+                != [t.model_dump() for t in fresh.accelerator_fallback]
+                or req.hunting_config.model_dump() != fresh.hunting_config.model_dump()
+            )
+            if changing_hw and not is_sleeping:
+                raise ServiceError(
+                    "ENDPOINT_NOT_SLEEPING",
+                    "Sleep or cancel hunting before changing account, GPU ladder, or hunting rules",
+                    status_code=409,
+                )
+            # Preserve existing last_triggered_key if time/tz/repeat unchanged
+            eff_sched = req.schedule_config
+            if (
+                eff_sched is not None
+                and fresh.schedule_config is not None
+                and eff_sched.last_triggered_key is None
+                and eff_sched.timezone == fresh.schedule_config.timezone
+                and eff_sched.time_hhmm == fresh.schedule_config.time_hhmm
+                and eff_sched.repeat == fresh.schedule_config.repeat
+                and eff_sched.once_date == fresh.schedule_config.once_date
+            ):
+                eff_sched = eff_sched.model_copy(
+                    update={"last_triggered_key": fresh.schedule_config.last_triggered_key}
+                )
+            next_engine_cfg = dict(fresh.engine_config or {})
+            if resolved_prewarm_id:
+                next_engine_cfg["prewarm_model_id"] = resolved_prewarm_id
+                next_engine_cfg["prewarm_load_vram"] = bool(req.prewarm_load_vram)
+            else:
+                next_engine_cfg.pop("prewarm_model_id", None)
+                next_engine_cfg.pop("prewarm_load_vram", None)
+            updated = await self.storage.update_endpoint_config(
+                fresh.id,
+                name=req.name.strip() if req.name else None,
+                account_id=target_account_id if is_sleeping else None,
+                accelerator=primary_acc if is_sleeping else None,
+                accelerator_fallback=req.accelerator_fallback if is_sleeping else None,
+                set_accelerator_fallback=is_sleeping,
+                hunting_config=req.hunting_config if is_sleeping else None,
+                set_hunting_config=is_sleeping,
+                schedule_config=eff_sched,
+                set_schedule_config=True,
+                studio_managed=True,
+                model_name=STUDIO_RUNTIME_MODEL_SENTINEL if is_sleeping else None,
+                engine_config=next_engine_cfg or None,
+                set_engine_config=True,
+                max_daily_cu=req.max_daily_cu,
+                idle_ttl_seconds=req.idle_ttl_seconds,
+                max_session_seconds=eff_max_session,
+            )
+            assert updated is not None
+            return self._endpoint_to_studio_runtime(updated)
+
+    async def wake_media_studio_runtime(self) -> MediaStudioRuntimeResponse:
+        ep = await self._resolve_studio_runtime_endpoint()
+        if ep is None:
+            raise ServiceError(
+                "STUDIO_RUNTIME_NOT_CONFIGURED",
+                "Configure the Media Studio compute engine before waking a GPU",
+                status_code=400,
+            )
+        woken = await self.wake_endpoint(ep.id)
+        return self._endpoint_to_studio_runtime(woken)
+
+    async def sleep_media_studio_runtime(self) -> MediaStudioRuntimeResponse:
+        ep = await self._resolve_studio_runtime_endpoint()
+        if ep is None:
+            return MediaStudioRuntimeResponse(configured=False)
+        slept = await self.sleep_endpoint(ep.id)
+        return self._endpoint_to_studio_runtime(slept)
+
+    async def submit_media_studio_runtime_task(
+        self,
+        *,
+        mode: ImageMode,
+        model: str | None,
+        prompt: str,
+        negative_prompt: str | None = None,
+        n: int = 1,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
+        denoise: float = 0.65,
+        loras: list[MediaLoraAttachment] | None = None,
+        expand_prompt: bool = False,
+        reference_images: list[bytes] | None = None,
+        principal: AuthPrincipal | None = None,
+    ) -> MediaGenerationTaskRecord:
+        ep = await self._resolve_studio_runtime_endpoint()
+        if ep is None:
+            raise ServiceError(
+                "STUDIO_RUNTIME_NOT_CONFIGURED",
+                "Configure the Media Studio compute engine before generating",
+                status_code=400,
+            )
+        return await self.submit_media_studio_task(
+            ep.id,
+            mode=mode,
+            model=model,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            n=n,
+            size=size,
+            width=width,
+            height=height,
+            steps=steps,
+            cfg=cfg,
+            seed=seed,
+            denoise=denoise,
+            loras=loras,
+            expand_prompt=expand_prompt,
+            reference_images=reference_images,
+            principal=principal,
         )
 
     async def invoke_endpoint_embeddings(
@@ -1009,6 +1383,252 @@ class ControlPlaneServices:
     def list_curated_image_presets(self) -> list[dict[str, Any]]:
         return [serialize_image_preset(p) for p in list_image_presets()]
 
+    async def list_media_models(
+        self, *, accelerator: str | None = None
+    ) -> list[dict[str, Any]]:
+        return await self._require_endpoints().list_media_models(accelerator=accelerator)
+
+    async def create_custom_media_model(
+        self,
+        req: CreateCustomMediaModelRequest,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> CustomMediaModelRecord:
+        if get_image_preset(req.id) is not None:
+            raise ServiceError(
+                "ALREADY_EXISTS",
+                f"Model ID '{req.id}' conflicts with a built-in preset",
+                status_code=409,
+            )
+        if await self.storage.get_custom_media_model(req.id) is not None:
+            raise ServiceError(
+                "ALREADY_EXISTS",
+                f"Custom model '{req.id}' already exists",
+                status_code=409,
+            )
+        defaults: dict[str, Any] = {}
+        if req.default_width is not None:
+            defaults["width"] = req.default_width
+        if req.default_height is not None:
+            defaults["height"] = req.default_height
+        if req.default_steps is not None:
+            defaults["steps"] = req.default_steps
+        if req.default_cfg is not None:
+            defaults["cfg"] = req.default_cfg
+        if req.default_sampler is not None:
+            defaults["sampler"] = req.default_sampler
+        if req.default_scheduler is not None:
+            defaults["scheduler"] = req.default_scheduler
+        if req.default_negative_prompt is not None:
+            defaults["negative_prompt"] = req.default_negative_prompt
+        subdir = "checkpoints" if req.family == "sdxl" else "diffusion_models"
+        filename = req.primary_repo_file.rsplit("/", 1)[-1]
+        default_modes: list[ImageGenMode]
+        if req.supported_modes:
+            default_modes = list(req.supported_modes)
+        elif req.family == "minimax_h3_image":
+            default_modes = ["txt2img", "edit"]
+        elif req.family == "qwen_image":
+            default_modes = ["txt2img", "img2img", "edit"]
+        else:
+            default_modes = ["txt2img", "img2img"]
+        default_tier = req.min_gpu_tier or (
+            "L4" if req.family in ("minimax_h3_image", "qwen_image") else "T4"
+        )
+        ts = now_ms()
+        record = CustomMediaModelRecord(
+            id=req.id,
+            display_name=req.display_name,
+            media_kind=req.media_kind,
+            family=req.family,
+            primary_repo_id=req.primary_repo_id,
+            primary_repo_file=req.primary_repo_file,
+            primary_subdir=subdir,
+            primary_filename=filename,
+            size_gib=req.size_gib,
+            supported_modes=default_modes,
+            defaults=defaults,
+            min_gpu_tier=default_tier,
+            description=req.description,
+            owner_id=self._principal_owner_id(principal),
+            created_at=ts,
+            updated_at=ts,
+        )
+        try:
+            return await self.storage.create_custom_media_model(record)
+        except sqlite3.IntegrityError as exc:
+            raise ServiceError(
+                "ALREADY_EXISTS",
+                f"Custom model '{req.id}' already exists",
+                status_code=409,
+            ) from exc
+
+    async def delete_custom_media_model(self, model_id: str) -> None:
+        if get_image_preset(model_id) is not None:
+            raise ServiceError(
+                "CANNOT_DELETE_BUILTIN_MODEL",
+                f"Built-in preset '{model_id}' cannot be deleted",
+                status_code=400,
+            )
+        deleted = await self.storage.delete_custom_media_model(model_id.strip().lower())
+        if not deleted:
+            raise ServiceError(
+                "NOT_FOUND",
+                f"Custom media model '{model_id}' not found",
+                status_code=404,
+            )
+
+    async def list_custom_media_loras(
+        self, *, family: MediaFamily | None = None
+    ) -> list[CustomMediaLoraRecord]:
+        return await self.storage.list_custom_media_loras(family=family)
+
+    async def create_custom_media_lora(
+        self,
+        req: CreateCustomMediaLoraRequest,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> CustomMediaLoraRecord:
+        if await self.storage.get_custom_media_lora(req.id) is not None:
+            raise ServiceError(
+                "ALREADY_EXISTS",
+                f"Custom LoRA '{req.id}' already exists",
+                status_code=409,
+            )
+        filename = req.repo_file.rsplit("/", 1)[-1]
+        ts = now_ms()
+        record = CustomMediaLoraRecord(
+            id=req.id,
+            display_name=req.display_name,
+            family=req.family,
+            repo_id=req.repo_id,
+            repo_file=req.repo_file,
+            filename=filename,
+            size_gib=req.size_gib,
+            default_strength=req.default_strength,
+            compatibility_note=req.compatibility_note,
+            owner_id=self._principal_owner_id(principal),
+            created_at=ts,
+            updated_at=ts,
+        )
+        try:
+            return await self.storage.create_custom_media_lora(record)
+        except sqlite3.IntegrityError as exc:
+            raise ServiceError(
+                "ALREADY_EXISTS",
+                f"Custom LoRA '{req.id}' already exists",
+                status_code=409,
+            ) from exc
+
+    async def delete_custom_media_lora(self, lora_id: str) -> None:
+        deleted = await self.storage.delete_custom_media_lora(lora_id.strip().lower())
+        if not deleted:
+            raise ServiceError(
+                "NOT_FOUND",
+                f"Custom LoRA '{lora_id}' not found",
+                status_code=404,
+            )
+
+    async def submit_media_studio_task(
+        self,
+        endpoint_id: str,
+        *,
+        mode: ImageMode,
+        model: str | None,
+        prompt: str,
+        negative_prompt: str | None = None,
+        n: int = 1,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
+        denoise: float = 0.65,
+        loras: list[MediaLoraAttachment] | None = None,
+        expand_prompt: bool = False,
+        reference_images: list[bytes] | None = None,
+        principal: AuthPrincipal | None = None,
+    ) -> MediaGenerationTaskRecord:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        owner_id = self._principal_owner_id(principal)
+        try:
+            return await self._require_endpoints().submit_media_task(
+                endpoint_id,
+                mode=mode,
+                model_or_preset=model,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                n=n,
+                size=size,
+                width=width,
+                height=height,
+                steps=steps,
+                cfg=cfg,
+                seed=seed,
+                denoise=denoise,
+                loras=loras,
+                expand_prompt=expand_prompt,
+                reference_images=reference_images,
+                owner_id=owner_id,
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def list_media_studio_tasks(
+        self,
+        *,
+        endpoint_id: str | None = None,
+        active_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+        principal: AuthPrincipal | None = None,
+    ) -> list[MediaGenerationTaskRecord]:
+        owner_filter: str | None = None
+        if principal is not None and not principal.is_admin:
+            owner_filter = self._principal_owner_id(principal)
+            if owner_filter is None:
+                return []
+        return await self._require_endpoints().list_media_tasks(
+            endpoint_id=endpoint_id,
+            owner_id=owner_filter,
+            active_only=active_only,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def get_media_studio_task(
+        self,
+        task_id: str,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> MediaGenerationTaskRecord:
+        task = await self._require_endpoints().get_media_task(task_id)
+        if task is None:
+            raise ServiceError("NOT_FOUND", f"Media task '{task_id}' not found", status_code=404)
+        if principal is not None and not principal.is_admin:
+            caller_owner = self._principal_owner_id(principal)
+            if task.owner_id is None or caller_owner is None or task.owner_id != caller_owner:
+                raise ServiceError(
+                    "FORBIDDEN", "Not allowed to access this media task", status_code=403
+                )
+        return task
+
+    async def cancel_media_studio_task(
+        self,
+        task_id: str,
+        *,
+        principal: AuthPrincipal | None = None,
+    ) -> MediaGenerationTaskRecord:
+        await self.get_media_studio_task(task_id, principal=principal)
+        try:
+            return await self._require_endpoints().cancel_media_task(task_id)
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
     async def invoke_endpoint_image_generation(
         self,
         endpoint_id: str,
@@ -1032,7 +1652,8 @@ class ControlPlaneServices:
         self,
         endpoint_id: str,
         *,
-        reference_bytes: bytes,
+        reference_bytes: bytes | None = None,
+        reference_images: list[bytes] | None = None,
         prompt: str,
         mode: ImageMode = "img2img",
         model: str | None = None,
@@ -1045,6 +1666,7 @@ class ControlPlaneServices:
         cfg: float | None = None,
         seed: int | None = None,
         denoise: float = 0.65,
+        loras: list[MediaLoraAttachment] | None = None,
         response_format: str = "url",
         wait: bool = True,
         principal: AuthPrincipal | None = None,
@@ -1058,6 +1680,7 @@ class ControlPlaneServices:
             return await self._require_endpoints().invoke_image_edit(
                 endpoint_id,
                 reference_bytes=reference_bytes,
+                reference_images=reference_images,
                 prompt=prompt,
                 mode=mode,
                 model=model,
@@ -1070,6 +1693,7 @@ class ControlPlaneServices:
                 cfg=cfg,
                 seed=seed,
                 denoise=denoise,
+                loras=loras,
                 response_format=response_format,
                 wait=wait,
                 owner_id=owner_id,

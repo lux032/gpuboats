@@ -23,6 +23,8 @@ from gpu_boats.models import (
     ArtifactRecord,
     CheckpointRecord,
     CleanupState,
+    CustomMediaLoraRecord,
+    CustomMediaModelRecord,
     EndpointCapability,
     EndpointEngine,
     EndpointLifecycleMode,
@@ -34,9 +36,14 @@ from gpu_boats.models import (
     ImageGenMode,
     JobRecord,
     JobStatus,
+    MediaFamily,
+    MediaGenerationTaskRecord,
+    MediaKind,
+    MediaTaskStatus,
     ModelEndpointRecord,
     RuntimeRecord,
     RuntimeState,
+    StudioScheduleConfig,
     UsageSnapshot,
     UserRecord,
     UserRole,
@@ -237,6 +244,8 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     accelerator TEXT NOT NULL DEFAULT 'T4',
     accelerator_fallback_json TEXT,
     hunting_config_json TEXT,
+    schedule_config_json TEXT,
+    studio_managed INTEGER NOT NULL DEFAULT 0,
     active_accelerator TEXT,
     active_high_mem INTEGER NOT NULL DEFAULT 0,
     hunting_started_at INTEGER,
@@ -244,9 +253,9 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     next_hunt_at INTEGER,
     hunting_status_detail TEXT,
     idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
-        CHECK(idle_ttl_seconds BETWEEN 60 AND 7200),
+        CHECK(idle_ttl_seconds = 0 OR idle_ttl_seconds BETWEEN 60 AND 43200),
     max_session_seconds INTEGER NOT NULL DEFAULT 3600
-        CHECK(max_session_seconds BETWEEN 300 AND 7200),
+        CHECK(max_session_seconds BETWEEN 300 AND 43200),
     max_daily_cu REAL NOT NULL DEFAULT 5.0,
     lifecycle_mode TEXT NOT NULL DEFAULT 'scale_to_zero'
         CHECK(lifecycle_mode IN ('scale_to_zero','always_on')),
@@ -293,6 +302,8 @@ CREATE TABLE IF NOT EXISTS image_generations (
     batch_size INTEGER NOT NULL DEFAULT 1,
     active_accelerator TEXT,
     reference_sha256 TEXT,
+    reference_sha256s_json TEXT NOT NULL DEFAULT '[]',
+    loras_json TEXT NOT NULL DEFAULT '[]',
     images_json TEXT NOT NULL,
     timings_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL,
@@ -310,6 +321,81 @@ CREATE INDEX IF NOT EXISTS idx_image_generations_owner_created
 
 CREATE INDEX IF NOT EXISTS idx_image_generations_owner_ep_created
     ON image_generations(owner_id, endpoint_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS media_custom_models (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    media_kind TEXT NOT NULL DEFAULT 'image' CHECK(media_kind IN ('image','video')),
+    family TEXT NOT NULL CHECK(family IN ('anima','sdxl','qwen_image','minimax_h3_image')),
+    primary_repo_id TEXT NOT NULL,
+    primary_repo_file TEXT NOT NULL,
+    primary_subdir TEXT NOT NULL,
+    primary_filename TEXT NOT NULL,
+    size_gib REAL NOT NULL DEFAULT 6.5,
+    supported_modes_json TEXT NOT NULL DEFAULT '["txt2img","img2img"]',
+    defaults_json TEXT NOT NULL DEFAULT '{}',
+    min_gpu_tier TEXT NOT NULL DEFAULT 'T4',
+    description TEXT NOT NULL DEFAULT '',
+    owner_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_custom_loras (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    family TEXT NOT NULL CHECK(family IN ('anima','sdxl','qwen_image','minimax_h3_image')),
+    repo_id TEXT NOT NULL,
+    repo_file TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    size_gib REAL NOT NULL DEFAULT 0.25,
+    default_strength REAL NOT NULL DEFAULT 0.8,
+    compatibility_note TEXT NOT NULL DEFAULT '',
+    owner_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_generation_tasks (
+    id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL,
+    owner_id TEXT,
+    media_kind TEXT NOT NULL DEFAULT 'image' CHECK(media_kind IN ('image','video')),
+    preset_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('txt2img','img2img','edit')),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN (
+        'queued','downloading','running','uploading','succeeded','failed','cancelled'
+    )),
+    progress_stage TEXT NOT NULL DEFAULT 'queued',
+    progress_step INTEGER NOT NULL DEFAULT 0,
+    progress_total INTEGER NOT NULL DEFAULT 0,
+    progress_detail TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    loras_json TEXT NOT NULL DEFAULT '[]',
+    active_accelerator TEXT,
+    generation_id TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_gen_tasks_created
+    ON media_generation_tasks(created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_media_gen_tasks_ep_created
+    ON media_generation_tasks(endpoint_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_media_gen_tasks_owner_created
+    ON media_generation_tasks(owner_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_media_gen_tasks_owner_ep_created
+    ON media_generation_tasks(owner_id, endpoint_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_media_gen_tasks_status
+    ON media_generation_tasks(status, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS account_cu_ledger (
     id TEXT PRIMARY KEY,
@@ -460,7 +546,14 @@ _ENDPOINT_SELECT_COLS = (
     "pause_reason, max_model_len, last_keepalive_at, rewake_attempts, next_rewake_at, "
     "model_file, engine_config_json, "
     "accelerator_fallback_json, hunting_config_json, active_accelerator, active_high_mem, "
-    "hunting_started_at, hunting_attempts, next_hunt_at, hunting_status_detail"
+    "hunting_started_at, hunting_attempts, next_hunt_at, hunting_status_detail, "
+    "schedule_config_json, studio_managed"
+)
+
+_SQL_LIST_SCHEDULED_ENDPOINTS = (
+    "SELECT "  # noqa: S608
+    + _ENDPOINT_SELECT_COLS
+    + " FROM model_endpoints WHERE schedule_config_json IS NOT NULL ORDER BY created_at ASC"
 )
 
 _SQL_LIST_HUNTING_ENDPOINTS = (
@@ -508,8 +601,10 @@ _SQL_FIND_STALE_ENDPOINTS = (
     "    NOT (lifecycle_mode = 'always_on' AND keep_warm_active = 1) "
     "    AND ("
     "      (warmed_at IS NOT NULL AND warmed_at + max_session_seconds * 1000 < ?) "
-    "      OR (last_invoked_at IS NOT NULL AND last_invoked_at + idle_ttl_seconds * 1000 < ?) "
-    "      OR (warmed_at IS NULL AND updated_at + idle_ttl_seconds * 1000 < ?)"
+    "      OR (idle_ttl_seconds > 0 AND last_invoked_at IS NOT NULL "
+    "          AND last_invoked_at + idle_ttl_seconds * 1000 < ?) "
+    "      OR (idle_ttl_seconds > 0 AND warmed_at IS NULL "
+    "          AND updated_at + idle_ttl_seconds * 1000 < ?)"
     "    )"
     "  )"
     ")"
@@ -840,7 +935,10 @@ class Storage:
         if (
             "lifecycle_mode" not in ep_sql_v3_str
             or "last_keepalive_at" not in ep_sql_v3_str
-            or "BETWEEN 60 AND 7200" not in ep_sql_v3_str
+            or (
+                "BETWEEN 60 AND 7200" not in ep_sql_v3_str
+                and "BETWEEN 60 AND 43200" not in ep_sql_v3_str
+            )
         ):
             cur_ep_cols_v3 = await conn.execute("PRAGMA table_info(model_endpoints)")
             ep_cols_v3 = {str(r[1]) for r in await cur_ep_cols_v3.fetchall()}
@@ -1049,20 +1147,6 @@ class Storage:
                 if conn.in_transaction:
                     await conn.execute("ROLLBACK;")
                 await conn.execute("PRAGMA foreign_keys=ON;")
-        # Idempotent image_generations v5b migration: deleted_at tombstone + owner-indexed queries
-        cur_ig = await conn.execute("PRAGMA table_info(image_generations)")
-        ig_cols = {str(row[1]) for row in await cur_ig.fetchall()}
-        await cur_ig.close()
-        if "deleted_at" not in ig_cols:
-            await conn.execute("ALTER TABLE image_generations ADD COLUMN deleted_at INTEGER")
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_created "
-            "ON image_generations(owner_id, created_at DESC, id DESC)"
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_ep_created "
-            "ON image_generations(owner_id, endpoint_id, created_at DESC, id DESC)"
-        )
         # Idempotent schema upgrade v5: support capability='image', engine='comfyui',
         # state='hunting', fallback/hunting columns, and image_generations table
         cur_ep_sql_v5 = await conn.execute(
@@ -1213,12 +1297,145 @@ class Storage:
                 if conn.in_transaction:
                     await conn.execute("ROLLBACK;")
                 await conn.execute("PRAGMA foreign_keys=ON;")
-        # Idempotent image_generations v5b migration: deleted_at tombstone + owner-indexed queries
+        # Idempotent v7 model_endpoints migration: schedule_config_json, studio_managed,
+        # and extended idle_ttl_seconds (0 or 60..43200) / max_session_seconds (300..43200).
+        cur_ep_v7 = await conn.execute("PRAGMA table_info(model_endpoints)")
+        ep_cols_v7 = {str(row[1]) for row in await cur_ep_v7.fetchall()}
+        await cur_ep_v7.close()
+        if "schedule_config_json" not in ep_cols_v7:
+            await conn.execute(
+                "ALTER TABLE model_endpoints ADD COLUMN schedule_config_json TEXT"
+            )
+        if "studio_managed" not in ep_cols_v7:
+            await conn.execute(
+                "ALTER TABLE model_endpoints ADD COLUMN studio_managed INTEGER NOT NULL DEFAULT 0"
+            )
+        cur_ddl_v7 = await conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='model_endpoints'"
+        )
+        ddl_row_v7 = await cur_ddl_v7.fetchone()
+        await cur_ddl_v7.close()
+        me_ddl_v7 = str(ddl_row_v7[0]) if ddl_row_v7 and ddl_row_v7[0] else ""
+        if me_ddl_v7 and "43200" not in me_ddl_v7:
+            await conn.commit()
+            await conn.execute("PRAGMA foreign_keys=OFF;")
+            try:
+                await conn.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE model_endpoints_v7_migrated (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        capability TEXT NOT NULL
+                            CHECK(capability IN ('embedding','rerank','llm','image')),
+                        engine TEXT NOT NULL DEFAULT 'auto'
+                            CHECK(engine IN (
+                                'auto','vllm','llamacpp','strata','magnitude','comfyui'
+                            )),
+                        account_id TEXT NOT NULL REFERENCES accounts(id),
+                        model_name TEXT NOT NULL,
+                        model_revision TEXT,
+                        model_file TEXT,
+                        quantization TEXT NOT NULL DEFAULT 'auto',
+                        accelerator TEXT NOT NULL DEFAULT 'T4',
+                        accelerator_fallback_json TEXT,
+                        hunting_config_json TEXT,
+                        schedule_config_json TEXT,
+                        studio_managed INTEGER NOT NULL DEFAULT 0,
+                        active_accelerator TEXT,
+                        active_high_mem INTEGER NOT NULL DEFAULT 0,
+                        hunting_started_at INTEGER,
+                        hunting_attempts INTEGER NOT NULL DEFAULT 0,
+                        next_hunt_at INTEGER,
+                        hunting_status_detail TEXT,
+                        idle_ttl_seconds INTEGER NOT NULL DEFAULT 300
+                            CHECK(idle_ttl_seconds = 0 OR idle_ttl_seconds BETWEEN 60 AND 43200),
+                        max_session_seconds INTEGER NOT NULL DEFAULT 3600
+                            CHECK(max_session_seconds BETWEEN 300 AND 43200),
+                        max_daily_cu REAL NOT NULL DEFAULT 5.0,
+                        lifecycle_mode TEXT NOT NULL DEFAULT 'scale_to_zero'
+                            CHECK(lifecycle_mode IN ('scale_to_zero','always_on')),
+                        keep_warm_active INTEGER NOT NULL DEFAULT 0,
+                        pause_reason TEXT,
+                        max_model_len INTEGER,
+                        engine_config_json TEXT,
+                        daily_estimated_cu REAL NOT NULL DEFAULT 0.0,
+                        daily_cu_date TEXT NOT NULL DEFAULT '',
+                        state TEXT NOT NULL DEFAULT 'sleeping' CHECK(state IN (
+                            'sleeping','hunting','warming','warm','draining','stopping','error'
+                        )),
+                        lease_epoch INTEGER NOT NULL DEFAULT 0,
+                        provider_runtime_id TEXT,
+                        session_name TEXT,
+                        provider_mode TEXT NOT NULL DEFAULT 'live',
+                        worker_port INTEGER NOT NULL DEFAULT 18491,
+                        warmed_at INTEGER,
+                        last_invoked_at INTEGER,
+                        last_health_at INTEGER,
+                        last_keepalive_at INTEGER,
+                        health_failures INTEGER NOT NULL DEFAULT 0,
+                        rewake_attempts INTEGER NOT NULL DEFAULT 0,
+                        next_rewake_at INTEGER,
+                        last_error TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    INSERT INTO model_endpoints_v7_migrated (
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        model_file, quantization, accelerator, accelerator_fallback_json,
+                        hunting_config_json, schedule_config_json, studio_managed,
+                        active_accelerator, active_high_mem, hunting_started_at,
+                        hunting_attempts, next_hunt_at, hunting_status_detail,
+                        idle_ttl_seconds, max_session_seconds, max_daily_cu, lifecycle_mode,
+                        keep_warm_active, pause_reason, max_model_len, engine_config_json,
+                        daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                        provider_runtime_id, session_name, provider_mode, worker_port,
+                        warmed_at, last_invoked_at, last_health_at, last_keepalive_at,
+                        health_failures, rewake_attempts, next_rewake_at, last_error,
+                        created_at, updated_at
+                    )
+                    SELECT
+                        id, name, capability, engine, account_id, model_name, model_revision,
+                        model_file, quantization, accelerator, accelerator_fallback_json,
+                        hunting_config_json, schedule_config_json, studio_managed,
+                        active_accelerator, active_high_mem, hunting_started_at,
+                        hunting_attempts, next_hunt_at, hunting_status_detail,
+                        idle_ttl_seconds, max_session_seconds, max_daily_cu, lifecycle_mode,
+                        keep_warm_active, pause_reason, max_model_len, engine_config_json,
+                        daily_estimated_cu, daily_cu_date, state, lease_epoch,
+                        provider_runtime_id, session_name, provider_mode, worker_port,
+                        warmed_at, last_invoked_at, last_health_at, last_keepalive_at,
+                        health_failures, rewake_attempts, next_rewake_at, last_error,
+                        created_at, updated_at
+                    FROM model_endpoints;
+                    DROP TABLE model_endpoints;
+                    ALTER TABLE model_endpoints_v7_migrated RENAME TO model_endpoints;
+                    COMMIT;
+                    """
+                )
+            except BaseException:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
+                raise
+            finally:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
+                await conn.execute("PRAGMA foreign_keys=ON;")
+        # Idempotent image_generations v5b/v6 migration: deleted_at + loras + multi-ref metadata
         cur_ig = await conn.execute("PRAGMA table_info(image_generations)")
         ig_cols = {str(row[1]) for row in await cur_ig.fetchall()}
         await cur_ig.close()
         if "deleted_at" not in ig_cols:
             await conn.execute("ALTER TABLE image_generations ADD COLUMN deleted_at INTEGER")
+        if "loras_json" not in ig_cols:
+            await conn.execute(
+                "ALTER TABLE image_generations ADD COLUMN loras_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "reference_sha256s_json" not in ig_cols:
+            await conn.execute(
+                "ALTER TABLE image_generations "
+                "ADD COLUMN reference_sha256s_json TEXT NOT NULL DEFAULT '[]'"
+            )
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_created "
             "ON image_generations(owner_id, created_at DESC, id DESC)"
@@ -1354,6 +1571,27 @@ class Storage:
             )
             await conn.commit()
             return inst_id
+
+    async def get_meta(self, key: str) -> str | None:
+        """Read an entry from control_plane_meta."""
+        rconn = self._require_read_conn()
+        cur = await rconn.execute(
+            "SELECT value FROM control_plane_meta WHERE key = ?",
+            (key,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return str(row[0]) if row is not None else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        """Upsert an entry in control_plane_meta."""
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                "INSERT OR REPLACE INTO control_plane_meta (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+            await cur.close()
+            await conn.commit()
 
     async def close(self) -> None:
         if self._read_conn is not None and self._read_conn is not self._conn:
@@ -3769,6 +4007,8 @@ class Storage:
         accelerator: str,
         accelerator_fallback: list[AcceleratorTierSpec] | None = None,
         hunting_config: HuntingConfig | None = None,
+        schedule_config: StudioScheduleConfig | None = None,
+        studio_managed: bool = False,
         idle_ttl_seconds: int,
         max_session_seconds: int,
         max_daily_cu: float,
@@ -3794,19 +4034,25 @@ class Storage:
             if hunting_config is not None
             else None
         )
+        sched_json = (
+            json.dumps(schedule_config.model_dump(), ensure_ascii=False)
+            if schedule_config is not None
+            else None
+        )
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO model_endpoints (
                     id, name, capability, engine, account_id, model_name, model_revision,
                     model_file, quantization, accelerator, accelerator_fallback_json,
-                    hunting_config_json, idle_ttl_seconds, max_session_seconds,
+                    hunting_config_json, schedule_config_json, studio_managed,
+                    idle_ttl_seconds, max_session_seconds,
                     max_daily_cu, lifecycle_mode, keep_warm_active, max_model_len,
                     engine_config_json, daily_estimated_cu, daily_cu_date, state, lease_epoch,
                     created_at, updated_at
                 )
                 VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?,
                     'sleeping', 0, ?, ?
                 )
                 """,
@@ -3823,6 +4069,8 @@ class Storage:
                     accelerator,
                     fallback_json,
                     hunt_json,
+                    sched_json,
+                    1 if studio_managed else 0,
                     idle_ttl_seconds,
                     max_session_seconds,
                     max_daily_cu,
@@ -3841,6 +4089,13 @@ class Storage:
         if rec is None:
             raise RuntimeError("Failed to read back created model endpoint")
         return rec
+
+    async def list_scheduled_endpoints(self) -> list[ModelEndpointRecord]:
+        conn = self._require_read_conn()
+        cur = await conn.execute(_SQL_LIST_SCHEDULED_ENDPOINTS)
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
 
     async def list_hunting_endpoints(self) -> list[ModelEndpointRecord]:
         conn = self._require_read_conn()
@@ -3875,6 +4130,7 @@ class Storage:
         endpoint_id: str,
         *,
         name: str | None = None,
+        account_id: str | None = None,
         lifecycle_mode: EndpointLifecycleMode | None = None,
         keep_warm_active: bool | None = None,
         pause_reason: EndpointPauseReason | None = None,
@@ -3893,6 +4149,9 @@ class Storage:
         set_accelerator_fallback: bool = False,
         hunting_config: HuntingConfig | None = None,
         set_hunting_config: bool = False,
+        schedule_config: StudioScheduleConfig | None = None,
+        set_schedule_config: bool = False,
+        studio_managed: bool | None = None,
         engine: EndpointEngine | None = None,
         max_model_len: int | None = None,
         set_max_model_len: bool = False,
@@ -3916,11 +4175,17 @@ class Storage:
             if hunting_config is not None
             else None
         )
+        sched_json = (
+            json.dumps(schedule_config.model_dump(), ensure_ascii=False)
+            if schedule_config is not None
+            else None
+        )
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
                 UPDATE model_endpoints
                 SET name = COALESCE(?, name),
+                    account_id = COALESCE(?, account_id),
                     lifecycle_mode = COALESCE(?, lifecycle_mode),
                     keep_warm_active = CASE
                         WHEN ? IS NULL THEN keep_warm_active
@@ -3952,6 +4217,14 @@ class Storage:
                         WHEN ? THEN ?
                         ELSE hunting_config_json
                     END,
+                    schedule_config_json = CASE
+                        WHEN ? THEN ?
+                        ELSE schedule_config_json
+                    END,
+                    studio_managed = CASE
+                        WHEN ? IS NULL THEN studio_managed
+                        ELSE ?
+                    END,
                     engine = COALESCE(?, engine),
                     max_model_len = CASE
                         WHEN ? THEN ?
@@ -3968,6 +4241,7 @@ class Storage:
                 """,
                 (
                     name,
+                    account_id,
                     lifecycle_mode,
                     None if keep_warm_active is None else (1 if keep_warm_active else 0),
                     None if keep_warm_active is None else (1 if keep_warm_active else 0),
@@ -3987,6 +4261,10 @@ class Storage:
                     fallback_json,
                     1 if set_hunting_config else 0,
                     hunt_json,
+                    1 if set_schedule_config else 0,
+                    sched_json,
+                    None if studio_managed is None else (1 if studio_managed else 0),
+                    None if studio_managed is None else (1 if studio_managed else 0),
                     engine,
                     1 if set_max_model_len else 0,
                     max_model_len,
@@ -5392,6 +5670,16 @@ class Storage:
                     parsed_hunt = HuntingConfig.model_validate(loaded_h)
             except (ValueError, TypeError):
                 parsed_hunt = HuntingConfig()
+        raw_sched = row[44] if len(row) > 44 and row[44] is not None else None
+        parsed_sched: StudioScheduleConfig | None = None
+        if isinstance(raw_sched, str) and raw_sched.strip():
+            try:
+                loaded_s = json.loads(raw_sched)
+                if isinstance(loaded_s, dict):
+                    parsed_sched = StudioScheduleConfig.model_validate(loaded_s)
+            except (ValueError, TypeError):
+                parsed_sched = None
+        studio_managed_val = bool(row[45]) if len(row) > 45 and row[45] is not None else False
         return ModelEndpointRecord(
             id=str(row[0]),
             name=str(row[1]),
@@ -5405,6 +5693,8 @@ class Storage:
             accelerator=str(row[8]),
             accelerator_fallback=parsed_fb,
             hunting_config=parsed_hunt,
+            schedule_config=parsed_sched,
+            studio_managed=studio_managed_val,
             active_accelerator=(
                 str(row[38]) if len(row) > 38 and row[38] is not None else None
             ),
@@ -5470,6 +5760,19 @@ class Storage:
             )
         except (ValueError, TypeError):
             timings = {}
+        try:
+            raw_loras = json.loads(str(row[18])) if len(row) > 18 and row[18] else []
+            loras = raw_loras if isinstance(raw_loras, list) else []
+        except (ValueError, TypeError):
+            loras = []
+        try:
+            raw_refs = json.loads(str(row[19])) if len(row) > 19 and row[19] else []
+            ref_shas = [str(x) for x in raw_refs] if isinstance(raw_refs, list) else []
+        except (ValueError, TypeError):
+            ref_shas = []
+        primary_ref = str(row[14]) if row[14] is not None else None
+        if not ref_shas and primary_ref:
+            ref_shas = [primary_ref]
         return ImageGenerationRecord(
             id=str(row[0]),
             endpoint_id=str(row[1]),
@@ -5485,7 +5788,9 @@ class Storage:
             denoise=float(row[11]),
             batch_size=int(row[12]),
             active_accelerator=str(row[13]) if row[13] is not None else None,
-            reference_sha256=str(row[14]) if row[14] is not None else None,
+            reference_sha256=primary_ref,
+            reference_sha256s=ref_shas,
+            loras=loras,
             images=images,
             timings_ms=timings,
             created_at=int(row[17]),
@@ -5496,15 +5801,21 @@ class Storage:
     ) -> ImageGenerationRecord:
         imgs_json = json.dumps([img.model_dump() for img in record.images], ensure_ascii=False)
         timings_json = json.dumps(record.timings_ms, ensure_ascii=False)
+        loras_json = json.dumps(record.loras, ensure_ascii=False)
+        ref_shas = list(record.reference_sha256s)
+        if not ref_shas and record.reference_sha256:
+            ref_shas = [record.reference_sha256]
+        refs_json = json.dumps(ref_shas, ensure_ascii=False)
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
                 INSERT INTO image_generations (
                     id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
                     width, height, steps, cfg, denoise, batch_size, active_accelerator,
-                    reference_sha256, images_json, timings_json, created_at
+                    reference_sha256, images_json, timings_json, created_at,
+                    loras_json, reference_sha256s_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -5525,6 +5836,8 @@ class Storage:
                     imgs_json,
                     timings_json,
                     record.created_at,
+                    loras_json,
+                    refs_json,
                 ),
             )
             await cur.close()
@@ -5537,7 +5850,8 @@ class Storage:
             """
             SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
                    width, height, steps, cfg, denoise, batch_size, active_accelerator,
-                   reference_sha256, images_json, timings_json, created_at
+                   reference_sha256, images_json, timings_json, created_at,
+                   loras_json, reference_sha256s_json
             FROM image_generations
             WHERE id = ? AND deleted_at IS NULL
             """,
@@ -5567,7 +5881,8 @@ class Storage:
                 """
                 SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
                        width, height, steps, cfg, denoise, batch_size, active_accelerator,
-                       reference_sha256, images_json, timings_json, created_at
+                       reference_sha256, images_json, timings_json, created_at,
+                       loras_json, reference_sha256s_json
                 FROM image_generations
                 WHERE owner_id = ? AND endpoint_id = ? AND deleted_at IS NULL
                   AND (? IS NULL OR preset_id = ?)
@@ -5591,7 +5906,8 @@ class Storage:
                 """
                 SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
                        width, height, steps, cfg, denoise, batch_size, active_accelerator,
-                       reference_sha256, images_json, timings_json, created_at
+                       reference_sha256, images_json, timings_json, created_at,
+                       loras_json, reference_sha256s_json
                 FROM image_generations
                 WHERE owner_id = ? AND deleted_at IS NULL
                   AND (? IS NULL OR preset_id = ?)
@@ -5606,7 +5922,8 @@ class Storage:
                 """
                 SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
                        width, height, steps, cfg, denoise, batch_size, active_accelerator,
-                       reference_sha256, images_json, timings_json, created_at
+                       reference_sha256, images_json, timings_json, created_at,
+                       loras_json, reference_sha256s_json
                 FROM image_generations
                 WHERE endpoint_id = ? AND deleted_at IS NULL
                   AND (? IS NULL OR preset_id = ?)
@@ -5621,7 +5938,8 @@ class Storage:
                 """
                 SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
                        width, height, steps, cfg, denoise, batch_size, active_accelerator,
-                       reference_sha256, images_json, timings_json, created_at
+                       reference_sha256, images_json, timings_json, created_at,
+                       loras_json, reference_sha256s_json
                 FROM image_generations
                 WHERE deleted_at IS NULL
                   AND (? IS NULL OR preset_id = ?)
@@ -5670,7 +5988,8 @@ class Storage:
             """
             SELECT id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
                    width, height, steps, cfg, denoise, batch_size, active_accelerator,
-                   reference_sha256, images_json, timings_json, created_at
+                   reference_sha256, images_json, timings_json, created_at,
+                   loras_json, reference_sha256s_json
             FROM image_generations
             WHERE deleted_at IS NOT NULL
             ORDER BY deleted_at ASC, id ASC
@@ -5688,6 +6007,689 @@ class Storage:
             return None
         await self.hard_delete_image_generation(generation_id)
         return existing
+
+    # --- Custom Media Models, LoRAs & Async Generation Tasks ---
+
+    @staticmethod
+    def _row_to_custom_media_model(row: Any) -> CustomMediaModelRecord:
+        supported_modes: list[ImageGenMode]
+        try:
+            modes = json.loads(str(row[9]))
+            supported_modes = (
+                [cast(ImageGenMode, str(m)) for m in modes]
+                if isinstance(modes, list)
+                else ["txt2img", "img2img"]
+            )
+        except (ValueError, TypeError):
+            supported_modes = ["txt2img", "img2img"]
+        try:
+            raw_defaults = json.loads(str(row[10]))
+            defaults = raw_defaults if isinstance(raw_defaults, dict) else {}
+        except (ValueError, TypeError):
+            defaults = {}
+        return CustomMediaModelRecord(
+            id=str(row[0]),
+            display_name=str(row[1]),
+            media_kind=cast(MediaKind, str(row[2])),
+            family=cast(MediaFamily, str(row[3])),
+            primary_repo_id=str(row[4]),
+            primary_repo_file=str(row[5]),
+            primary_subdir=str(row[6]),
+            primary_filename=str(row[7]),
+            size_gib=float(row[8]),
+            supported_modes=supported_modes,
+            defaults=defaults,
+            min_gpu_tier=str(row[11]),
+            description=str(row[12]),
+            owner_id=str(row[13]) if row[13] is not None else None,
+            created_at=int(row[14]),
+            updated_at=int(row[15]),
+        )
+
+    async def create_custom_media_model(
+        self, record: CustomMediaModelRecord
+    ) -> CustomMediaModelRecord:
+        modes_json = json.dumps(record.supported_modes, ensure_ascii=False)
+        defaults_json = json.dumps(record.defaults, ensure_ascii=False)
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO media_custom_models (
+                    id, display_name, media_kind, family, primary_repo_id, primary_repo_file,
+                    primary_subdir, primary_filename, size_gib, supported_modes_json,
+                    defaults_json, min_gpu_tier, description, owner_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.display_name,
+                    record.media_kind,
+                    record.family,
+                    record.primary_repo_id,
+                    record.primary_repo_file,
+                    record.primary_subdir,
+                    record.primary_filename,
+                    record.size_gib,
+                    modes_json,
+                    defaults_json,
+                    record.min_gpu_tier,
+                    record.description,
+                    record.owner_id,
+                    record.created_at,
+                    record.updated_at,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return record
+
+    async def get_custom_media_model(self, model_id: str) -> CustomMediaModelRecord | None:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, display_name, media_kind, family, primary_repo_id, primary_repo_file,
+                   primary_subdir, primary_filename, size_gib, supported_modes_json,
+                   defaults_json, min_gpu_tier, description, owner_id, created_at, updated_at
+            FROM media_custom_models
+            WHERE id = ?
+            """,
+            (model_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_custom_media_model(row) if row is not None else None
+
+    async def list_custom_media_models(self) -> list[CustomMediaModelRecord]:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, display_name, media_kind, family, primary_repo_id, primary_repo_file,
+                   primary_subdir, primary_filename, size_gib, supported_modes_json,
+                   defaults_json, min_gpu_tier, description, owner_id, created_at, updated_at
+            FROM media_custom_models
+            ORDER BY created_at ASC, id ASC
+            """
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_custom_media_model(r) for r in rows]
+
+    async def delete_custom_media_model(self, model_id: str) -> bool:
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                "DELETE FROM media_custom_models WHERE id = ?",
+                (model_id,),
+            )
+            deleted = (cur.rowcount or 0) > 0
+            await cur.close()
+            await conn.commit()
+        return deleted
+
+    @staticmethod
+    def _row_to_custom_media_lora(row: Any) -> CustomMediaLoraRecord:
+        return CustomMediaLoraRecord(
+            id=str(row[0]),
+            display_name=str(row[1]),
+            family=cast(MediaFamily, str(row[2])),
+            repo_id=str(row[3]),
+            repo_file=str(row[4]),
+            filename=str(row[5]),
+            size_gib=float(row[6]),
+            default_strength=float(row[7]),
+            compatibility_note=str(row[8]),
+            owner_id=str(row[9]) if row[9] is not None else None,
+            created_at=int(row[10]),
+            updated_at=int(row[11]),
+        )
+
+    async def create_custom_media_lora(
+        self, record: CustomMediaLoraRecord
+    ) -> CustomMediaLoraRecord:
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO media_custom_loras (
+                    id, display_name, family, repo_id, repo_file, filename,
+                    size_gib, default_strength, compatibility_note, owner_id,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.display_name,
+                    record.family,
+                    record.repo_id,
+                    record.repo_file,
+                    record.filename,
+                    record.size_gib,
+                    record.default_strength,
+                    record.compatibility_note,
+                    record.owner_id,
+                    record.created_at,
+                    record.updated_at,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return record
+
+    async def get_custom_media_lora(self, lora_id: str) -> CustomMediaLoraRecord | None:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, display_name, family, repo_id, repo_file, filename,
+                   size_gib, default_strength, compatibility_note, owner_id,
+                   created_at, updated_at
+            FROM media_custom_loras
+            WHERE id = ?
+            """,
+            (lora_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_custom_media_lora(row) if row is not None else None
+
+    async def list_custom_media_loras(
+        self, *, family: MediaFamily | None = None
+    ) -> list[CustomMediaLoraRecord]:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, display_name, family, repo_id, repo_file, filename,
+                   size_gib, default_strength, compatibility_note, owner_id,
+                   created_at, updated_at
+            FROM media_custom_loras
+            WHERE (? IS NULL OR family = ?)
+            ORDER BY created_at ASC, id ASC
+            """,
+            (family, family),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_custom_media_lora(r) for r in rows]
+
+    async def delete_custom_media_lora(self, lora_id: str) -> bool:
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                "DELETE FROM media_custom_loras WHERE id = ?",
+                (lora_id,),
+            )
+            deleted = (cur.rowcount or 0) > 0
+            await cur.close()
+            await conn.commit()
+        return deleted
+
+    @staticmethod
+    def _row_to_media_generation_task(row: Any) -> MediaGenerationTaskRecord:
+        try:
+            raw_loras = json.loads(str(row[12])) if row[12] else []
+            loras = raw_loras if isinstance(raw_loras, list) else []
+        except (ValueError, TypeError):
+            loras = []
+        return MediaGenerationTaskRecord(
+            id=str(row[0]),
+            endpoint_id=str(row[1]),
+            owner_id=str(row[2]) if row[2] is not None else None,
+            media_kind=cast(MediaKind, str(row[3])),
+            preset_id=str(row[4]),
+            mode=cast(ImageGenMode, str(row[5])),
+            status=cast(MediaTaskStatus, str(row[6])),
+            progress_stage=str(row[7]),
+            progress_step=int(row[8]),
+            progress_total=int(row[9]),
+            progress_detail=str(row[10]),
+            prompt=str(row[11]),
+            loras=loras,
+            active_accelerator=str(row[13]) if row[13] is not None else None,
+            generation_id=str(row[14]) if row[14] is not None else None,
+            error_code=str(row[15]) if row[15] is not None else None,
+            error_message=str(row[16]) if row[16] is not None else None,
+            created_at=int(row[17]),
+            started_at=int(row[18]) if row[18] is not None else None,
+            updated_at=int(row[19]),
+            finished_at=int(row[20]) if row[20] is not None else None,
+        )
+
+    async def create_media_generation_task(
+        self, record: MediaGenerationTaskRecord
+    ) -> MediaGenerationTaskRecord:
+        loras_json = json.dumps(record.loras, ensure_ascii=False)
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO media_generation_tasks (
+                    id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                    progress_stage, progress_step, progress_total, progress_detail,
+                    prompt, loras_json, active_accelerator, generation_id,
+                    error_code, error_message, created_at, started_at, updated_at, finished_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.endpoint_id,
+                    record.owner_id,
+                    record.media_kind,
+                    record.preset_id,
+                    record.mode,
+                    record.status,
+                    record.progress_stage,
+                    record.progress_step,
+                    record.progress_total,
+                    record.progress_detail,
+                    record.prompt,
+                    loras_json,
+                    record.active_accelerator,
+                    record.generation_id,
+                    record.error_code,
+                    record.error_message,
+                    record.created_at,
+                    record.started_at,
+                    record.updated_at,
+                    record.finished_at,
+                ),
+            )
+            await cur.close()
+            await conn.commit()
+        return record
+
+    async def get_media_generation_task(self, task_id: str) -> MediaGenerationTaskRecord | None:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                   progress_stage, progress_step, progress_total, progress_detail,
+                   prompt, loras_json, active_accelerator, generation_id,
+                   error_code, error_message, created_at, started_at, updated_at, finished_at
+            FROM media_generation_tasks
+            WHERE id = ?
+            """,
+            (task_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return self._row_to_media_generation_task(row) if row is not None else None
+
+    async def list_media_generation_tasks(
+        self,
+        *,
+        endpoint_id: str | None = None,
+        owner_id: str | None = None,
+        active_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[MediaGenerationTaskRecord]:
+        conn = self._require_read_conn()
+        bounded_limit = max(1, min(limit, 200))
+        bounded_offset = max(0, offset)
+        if active_only:
+            if owner_id is not None and endpoint_id is not None:
+                cur = await conn.execute(
+                    """
+                    SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                           progress_stage, progress_step, progress_total, progress_detail,
+                           prompt, loras_json, active_accelerator, generation_id,
+                           error_code, error_message, created_at, started_at, updated_at,
+                           finished_at
+                    FROM media_generation_tasks
+                    WHERE status IN ('queued','downloading','running','uploading')
+                      AND owner_id = ? AND endpoint_id = ?
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (owner_id, endpoint_id, bounded_limit, bounded_offset),
+                )
+            elif owner_id is not None:
+                cur = await conn.execute(
+                    """
+                    SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                           progress_stage, progress_step, progress_total, progress_detail,
+                           prompt, loras_json, active_accelerator, generation_id,
+                           error_code, error_message, created_at, started_at, updated_at,
+                           finished_at
+                    FROM media_generation_tasks
+                    WHERE status IN ('queued','downloading','running','uploading')
+                      AND owner_id = ?
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (owner_id, bounded_limit, bounded_offset),
+                )
+            elif endpoint_id is not None:
+                cur = await conn.execute(
+                    """
+                    SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                           progress_stage, progress_step, progress_total, progress_detail,
+                           prompt, loras_json, active_accelerator, generation_id,
+                           error_code, error_message, created_at, started_at, updated_at,
+                           finished_at
+                    FROM media_generation_tasks
+                    WHERE status IN ('queued','downloading','running','uploading')
+                      AND endpoint_id = ?
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (endpoint_id, bounded_limit, bounded_offset),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                           progress_stage, progress_step, progress_total, progress_detail,
+                           prompt, loras_json, active_accelerator, generation_id,
+                           error_code, error_message, created_at, started_at, updated_at,
+                           finished_at
+                    FROM media_generation_tasks
+                    WHERE status IN ('queued','downloading','running','uploading')
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (bounded_limit, bounded_offset),
+                )
+        elif owner_id is not None and endpoint_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                       progress_stage, progress_step, progress_total, progress_detail,
+                       prompt, loras_json, active_accelerator, generation_id,
+                       error_code, error_message, created_at, started_at, updated_at, finished_at
+                FROM media_generation_tasks
+                WHERE owner_id = ? AND endpoint_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (owner_id, endpoint_id, bounded_limit, bounded_offset),
+            )
+        elif owner_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                       progress_stage, progress_step, progress_total, progress_detail,
+                       prompt, loras_json, active_accelerator, generation_id,
+                       error_code, error_message, created_at, started_at, updated_at, finished_at
+                FROM media_generation_tasks
+                WHERE owner_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (owner_id, bounded_limit, bounded_offset),
+            )
+        elif endpoint_id is not None:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                       progress_stage, progress_step, progress_total, progress_detail,
+                       prompt, loras_json, active_accelerator, generation_id,
+                       error_code, error_message, created_at, started_at, updated_at, finished_at
+                FROM media_generation_tasks
+                WHERE endpoint_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (endpoint_id, bounded_limit, bounded_offset),
+            )
+        else:
+            cur = await conn.execute(
+                """
+                SELECT id, endpoint_id, owner_id, media_kind, preset_id, mode, status,
+                       progress_stage, progress_step, progress_total, progress_detail,
+                       prompt, loras_json, active_accelerator, generation_id,
+                       error_code, error_message, created_at, started_at, updated_at, finished_at
+                FROM media_generation_tasks
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (bounded_limit, bounded_offset),
+            )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [self._row_to_media_generation_task(r) for r in rows]
+
+    async def count_active_media_tasks_for_endpoint(self, endpoint_id: str) -> int:
+        conn = self._require_read_conn()
+        cur = await conn.execute(
+            """
+            SELECT COUNT(1)
+            FROM media_generation_tasks
+            WHERE endpoint_id = ?
+              AND status IN ('queued','downloading','running','uploading')
+            """,
+            (endpoint_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return int(row[0]) if row is not None else 0
+
+    async def update_media_generation_task(
+        self,
+        task_id: str,
+        *,
+        status: MediaTaskStatus | None = None,
+        progress_stage: str | None = None,
+        progress_step: int | None = None,
+        progress_total: int | None = None,
+        progress_detail: str | None = None,
+        active_accelerator: str | None = None,
+        generation_id: str | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        started_at: int | None = None,
+        finished_at: int | None = None,
+        only_if_non_terminal: bool = False,
+        only_if_status: MediaTaskStatus | None = None,
+        now_ts: int | None = None,
+    ) -> MediaGenerationTaskRecord | None:
+        ts = now_ts if now_ts is not None else now_ms()
+        async with self._write_tx() as conn:
+            if only_if_status is not None:
+                cur = await conn.execute(
+                    """
+                    UPDATE media_generation_tasks
+                    SET status = COALESCE(?, status),
+                        progress_stage = COALESCE(?, progress_stage),
+                        progress_step = COALESCE(?, progress_step),
+                        progress_total = COALESCE(?, progress_total),
+                        progress_detail = COALESCE(?, progress_detail),
+                        active_accelerator = COALESCE(?, active_accelerator),
+                        generation_id = COALESCE(?, generation_id),
+                        error_code = COALESCE(?, error_code),
+                        error_message = COALESCE(?, error_message),
+                        started_at = COALESCE(?, started_at),
+                        finished_at = COALESCE(?, finished_at),
+                        updated_at = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        status,
+                        progress_stage,
+                        progress_step,
+                        progress_total,
+                        progress_detail,
+                        active_accelerator,
+                        generation_id,
+                        error_code,
+                        error_message,
+                        started_at,
+                        finished_at,
+                        ts,
+                        task_id,
+                        only_if_status,
+                    ),
+                )
+            elif only_if_non_terminal:
+                cur = await conn.execute(
+                    """
+                    UPDATE media_generation_tasks
+                    SET status = COALESCE(?, status),
+                        progress_stage = COALESCE(?, progress_stage),
+                        progress_step = COALESCE(?, progress_step),
+                        progress_total = COALESCE(?, progress_total),
+                        progress_detail = COALESCE(?, progress_detail),
+                        active_accelerator = COALESCE(?, active_accelerator),
+                        generation_id = COALESCE(?, generation_id),
+                        error_code = COALESCE(?, error_code),
+                        error_message = COALESCE(?, error_message),
+                        started_at = COALESCE(?, started_at),
+                        finished_at = COALESCE(?, finished_at),
+                        updated_at = ?
+                    WHERE id = ?
+                      AND status NOT IN ('succeeded', 'failed', 'cancelled')
+                    """,
+                    (
+                        status,
+                        progress_stage,
+                        progress_step,
+                        progress_total,
+                        progress_detail,
+                        active_accelerator,
+                        generation_id,
+                        error_code,
+                        error_message,
+                        started_at,
+                        finished_at,
+                        ts,
+                        task_id,
+                    ),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    UPDATE media_generation_tasks
+                    SET status = COALESCE(?, status),
+                        progress_stage = COALESCE(?, progress_stage),
+                        progress_step = COALESCE(?, progress_step),
+                        progress_total = COALESCE(?, progress_total),
+                        progress_detail = COALESCE(?, progress_detail),
+                        active_accelerator = COALESCE(?, active_accelerator),
+                        generation_id = COALESCE(?, generation_id),
+                        error_code = COALESCE(?, error_code),
+                        error_message = COALESCE(?, error_message),
+                        started_at = COALESCE(?, started_at),
+                        finished_at = COALESCE(?, finished_at),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        status,
+                        progress_stage,
+                        progress_step,
+                        progress_total,
+                        progress_detail,
+                        active_accelerator,
+                        generation_id,
+                        error_code,
+                        error_message,
+                        started_at,
+                        finished_at,
+                        ts,
+                        task_id,
+                    ),
+                )
+            changed = (cur.rowcount or 0) > 0
+            await cur.close()
+            await conn.commit()
+        if (only_if_non_terminal or only_if_status is not None) and not changed:
+            return None
+        return await self.get_media_generation_task(task_id)
+
+    async def complete_image_generation_with_task(
+        self,
+        record: ImageGenerationRecord,
+        *,
+        task_id: str,
+        total_steps: int,
+        done_ts: int,
+    ) -> bool:
+        """Atomically insert image_generations and mark media_generation_tasks succeeded."""
+        imgs_json = json.dumps([img.model_dump() for img in record.images], ensure_ascii=False)
+        timings_json = json.dumps(record.timings_ms, ensure_ascii=False)
+        loras_json = json.dumps(record.loras, ensure_ascii=False)
+        ref_shas = list(record.reference_sha256s)
+        if not ref_shas and record.reference_sha256:
+            ref_shas = [record.reference_sha256]
+        refs_json = json.dumps(ref_shas, ensure_ascii=False)
+        async with self._write_tx() as conn:
+            cur_t = await conn.execute(
+                """
+                UPDATE media_generation_tasks
+                SET status = 'succeeded',
+                    progress_stage = 'succeeded',
+                    progress_step = ?,
+                    progress_total = ?,
+                    progress_detail = 'Completed',
+                    generation_id = ?,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND status NOT IN ('succeeded', 'failed', 'cancelled')
+                """,
+                (total_steps, total_steps, record.id, done_ts, done_ts, task_id),
+            )
+            claimed = (cur_t.rowcount or 0) > 0
+            await cur_t.close()
+            if not claimed:
+                await conn.rollback()
+                return False
+            cur_g = await conn.execute(
+                """
+                INSERT INTO image_generations (
+                    id, endpoint_id, owner_id, preset_id, mode, prompt, negative_prompt,
+                    width, height, steps, cfg, denoise, batch_size, active_accelerator,
+                    reference_sha256, images_json, timings_json, created_at,
+                    loras_json, reference_sha256s_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.endpoint_id,
+                    record.owner_id,
+                    record.preset_id,
+                    record.mode,
+                    record.prompt,
+                    record.negative_prompt,
+                    record.width,
+                    record.height,
+                    record.steps,
+                    record.cfg,
+                    record.denoise,
+                    record.batch_size,
+                    record.active_accelerator,
+                    record.reference_sha256,
+                    imgs_json,
+                    timings_json,
+                    record.created_at,
+                    loras_json,
+                    refs_json,
+                ),
+            )
+            await cur_g.close()
+            await conn.commit()
+        return True
+
+    async def reconcile_orphaned_media_tasks(self, *, now_ts: int | None = None) -> int:
+        """Mark in-flight async media tasks failed after a control-plane restart."""
+        ts = now_ts if now_ts is not None else now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE media_generation_tasks
+                SET status = 'failed',
+                    progress_stage = 'failed',
+                    error_code = 'CONTROL_PLANE_RESTARTED',
+                    error_message = 'Control plane restarted while task was in progress.',
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE status IN ('queued', 'downloading', 'running', 'uploading')
+                """,
+                (ts, ts),
+            )
+            count = cur.rowcount or 0
+            await cur.close()
+            await conn.commit()
+        return count
 
     # --- Row Mappers ---
 

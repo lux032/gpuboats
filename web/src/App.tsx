@@ -1396,12 +1396,14 @@ export const App: React.FC = () => {
 
         {/* Main Workspace Canvas — Calm Centered Reading Width */}
         <main
-          className={`flex-1 w-full mx-auto px-4 sm:px-8 space-y-5 ${
-            nav === 'quickstart'
-              ? 'max-w-[1080px] pt-1 pb-6'
-              : nav === 'endpoints' || nav === 'accounts' || nav === 'integrations' || nav === 'security'
-                ? 'max-w-[1040px] pt-2 pb-10'
-                : 'max-w-[1200px] pt-6 pb-14'
+          className={`flex-1 w-full mx-auto space-y-5 ${
+            nav === 'studio'
+              ? 'max-w-[1680px] px-3 sm:px-6 pt-2 pb-44'
+              : nav === 'quickstart'
+                ? 'max-w-[1080px] px-4 sm:px-8 pt-1 pb-6'
+                : nav === 'endpoints' || nav === 'accounts' || nav === 'integrations' || nav === 'security'
+                  ? 'max-w-[1040px] px-4 sm:px-8 pt-2 pb-10'
+                  : 'max-w-[1200px] px-4 sm:px-8 pt-6 pb-14'
           }`}
         >
           {/* Toast Notification (aria-live polite) */}
@@ -1530,7 +1532,7 @@ export const App: React.FC = () => {
                   hasAdminScope={canManageEndpoints}
                   accounts={accounts}
                   providers={providers}
-                  endpoints={endpoints}
+                  endpoints={endpoints.filter((e) => !e.studio_managed)}
                   prefill={endpointPrefill}
                   onConsumePrefill={() => setEndpointPrefill(null)}
                   isLoading={endpointsQ.isLoading}

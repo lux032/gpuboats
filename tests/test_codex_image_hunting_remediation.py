@@ -130,7 +130,9 @@ def test_comfyui_worker_and_workflows_v049_hardening() -> None:
     assert "_validate_comfyui_nodes" in script
     assert "/v1/image/cleanup" in script
     assert "ImageScale" in script
-    assert "clip_type = 'qwen_image' if is_qwen else 'cosmos'" in script
+    assert "clip_type = 'minimax'" in script
+    assert "clip_type = 'qwen_image'" in script
+    assert "clip_type = 'cosmos'" in script
 
 
 @pytest.mark.asyncio

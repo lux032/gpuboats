@@ -9,11 +9,110 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 ImageMode = Literal["txt2img", "img2img", "edit"]
-ImageFamily = Literal["anima", "sdxl", "qwen_image"]
+MediaKind = Literal["image", "video"]
+ImageFamily = Literal["anima", "sdxl", "qwen_image", "minimax_h3_image"]
+PresetSource = Literal["builtin", "custom"]
+AcceleratorFitStatus = Literal["recommended", "compatible", "risky", "incompatible"]
+
+COMFYUI_VERIFIED_REF = "v0.49.0"
+MINIMAX_H3_CLIP_TYPE = "minimax"
+MINIMAX_H3_CANVAS_MULTIPLE = 32
+MAX_REFERENCE_IMAGES = 4
+MAX_LORAS_PER_REQUEST = 4
+MIN_LORA_STRENGTH = -2.0
+MAX_LORA_STRENGTH = 2.0
+
+SUPPORTED_MEDIA_FAMILIES: frozenset[str] = frozenset(
+    {"anima", "sdxl", "qwen_image", "minimax_h3_image"}
+)
+ALLOWED_COMFY_ASSET_SUBDIRS: frozenset[str] = frozenset(
+    {"checkpoints", "diffusion_models", "text_encoders", "vae", "loras"}
+)
+BLACKWELL_ACCELERATORS: frozenset[str] = frozenset({"G4", "PRO6000", "RTXPRO6000"})
+
+# Verified against Comfy-Org/ComfyUI@v0.49.0 (nodes.py + comfy_extras/nodes_minimax_h3.py)
+COMFYUI_BASE_REQUIRED_NODES: frozenset[str] = frozenset(
+    {
+        "CheckpointLoaderSimple",
+        "UNETLoader",
+        "CLIPLoader",
+        "VAELoader",
+        "LoraLoader",
+        "LoraLoaderModelOnly",
+        "CLIPTextEncode",
+        "TextEncodeQwenImageEdit",
+        "EmptyLatentImage",
+        "EmptySD3LatentImage",
+        "LoadImage",
+        "ImageScale",
+        "VAEEncode",
+        "RepeatLatentBatch",
+        "KSampler",
+        "VAEDecode",
+        "SaveImage",
+    }
+)
+COMFYUI_FAMILY_REQUIRED_NODES: dict[str, frozenset[str]] = {
+    "sdxl": frozenset(
+        {
+            "CheckpointLoaderSimple",
+            "LoraLoader",
+            "CLIPTextEncode",
+            "EmptyLatentImage",
+            "KSampler",
+            "VAEDecode",
+            "SaveImage",
+        }
+    ),
+    "anima": frozenset(
+        {
+            "UNETLoader",
+            "CLIPLoader",
+            "VAELoader",
+            "LoraLoaderModelOnly",
+            "CLIPTextEncode",
+            "EmptySD3LatentImage",
+            "KSampler",
+            "VAEDecode",
+            "SaveImage",
+        }
+    ),
+    "qwen_image": frozenset(
+        {
+            "UNETLoader",
+            "CLIPLoader",
+            "VAELoader",
+            "LoraLoaderModelOnly",
+            "CLIPTextEncode",
+            "TextEncodeQwenImageEdit",
+            "EmptySD3LatentImage",
+            "KSampler",
+            "VAEDecode",
+            "SaveImage",
+        }
+    ),
+    "minimax_h3_image": frozenset(
+        {
+            "UNETLoader",
+            "CLIPLoader",
+            "VAELoader",
+            "LoraLoaderModelOnly",
+            "MiniMaxH3ImageConditioning",
+            "ConditioningZeroOut",
+            "LoadImage",
+            "RepeatLatentBatch",
+            "KSampler",
+            "VAEDecode",
+            "SaveImage",
+        }
+    ),
+}
 
 MAX_UPLOAD_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_UPLOAD_IMAGE_DIM = 4096
 MAX_UPLOAD_IMAGE_PIXELS = 4096 * 4096
+MAX_OUTPUT_IMAGE_DIM = 6272
+MAX_OUTPUT_IMAGE_PIXELS = 20_000_000
 
 
 def synthesize_deterministic_png(
@@ -320,7 +419,7 @@ class ImageWeightAsset:
 
 @dataclass(frozen=True, slots=True)
 class ImagePresetSpec:
-    """Curated image generation preset definition shared by preflight, worker, and UI."""
+    """Curated or custom media generation preset shared by preflight, worker, and UI."""
 
     id: str
     display_name: str
@@ -340,6 +439,11 @@ class ImagePresetSpec:
     t4_risky: bool
     description: str
     assets: tuple[ImageWeightAsset, ...]
+    media_kind: MediaKind = "image"
+    source: PresetSource = "builtin"
+    max_reference_images: int = 1
+    blocked_accelerators: tuple[str, ...] = ()
+    blackwell_assets: tuple[ImageWeightAsset, ...] = ()
 
 
 _ANIMA_SHARED_ASSETS: tuple[ImageWeightAsset, ...] = (
@@ -357,6 +461,75 @@ _ANIMA_SHARED_ASSETS: tuple[ImageWeightAsset, ...] = (
         subdir="vae",
         filename="qwen_image_vae.safetensors",
         size_gib=0.25,
+        shared=True,
+    ),
+)
+
+_QWEN_IMAGE_SHARED_ASSETS: tuple[ImageWeightAsset, ...] = (
+    ImageWeightAsset(
+        repo_id="Qwen/Qwen-Image-2.1",
+        repo_file="split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        subdir="text_encoders",
+        filename="qwen_2.5_vl_7b_fp8_scaled.safetensors",
+        size_gib=7.60,
+        shared=True,
+    ),
+    ImageWeightAsset(
+        repo_id="Qwen/Qwen-Image-2.1",
+        repo_file="split_files/vae/qwen_image_vae.safetensors",
+        subdir="vae",
+        filename="qwen_image_vae.safetensors",
+        size_gib=0.25,
+        shared=True,
+    ),
+)
+
+# Shared Qwen3-VL-32B text encoder aligns filenames with Comfy-Org/MiniMax-H3 (Phase 2 video)
+# so image + video hot-swap on one warm GPU reuses the 15-25 GiB text encoder without re-download.
+MINIMAX_H3_PROMPT_EXPANDER_ASSET = ImageWeightAsset(
+    repo_id="Comfy-Org/Qwen3.5",
+    repo_file="text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+    subdir="text_encoders",
+    filename="qwen3.5_9b_w4a8_gptq.safetensors",
+    size_gib=6.84,
+    shared=True,
+)
+
+
+_MINIMAX_H3_IMAGE_SHARED_DEFAULT: tuple[ImageWeightAsset, ...] = (
+    ImageWeightAsset(
+        repo_id="Comfy-Org/MiniMax-H3-Image",
+        repo_file="text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        subdir="text_encoders",
+        filename="qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        size_gib=25.28,
+        shared=True,
+    ),
+    ImageWeightAsset(
+        repo_id="Comfy-Org/MiniMax-H3-Image",
+        repo_file="vae/minimax_h3_image_vae_fp16.safetensors",
+        subdir="vae",
+        filename="minimax_h3_image_vae_fp16.safetensors",
+        size_gib=1.09,
+        shared=True,
+    ),
+)
+
+_MINIMAX_H3_IMAGE_SHARED_BLACKWELL: tuple[ImageWeightAsset, ...] = (
+    ImageWeightAsset(
+        repo_id="Comfy-Org/MiniMax-H3-Image",
+        repo_file="text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        subdir="text_encoders",
+        filename="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        size_gib=14.61,
+        shared=True,
+    ),
+    ImageWeightAsset(
+        repo_id="Comfy-Org/MiniMax-H3-Image",
+        repo_file="vae/minimax_h3_image_vae_fp16.safetensors",
+        subdir="vae",
+        filename="minimax_h3_image_vae_fp16.safetensors",
+        size_gib=1.09,
         shared=True,
     ),
 )
@@ -477,22 +650,7 @@ CURATED_IMAGE_PRESETS: tuple[ImagePresetSpec, ...] = (
             "Unified bilingual T2I and instruction-based image editing DiT (L4/A100 recommended)."
         ),
         assets=(
-            ImageWeightAsset(
-                repo_id="Qwen/Qwen-Image-2.1",
-                repo_file="split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
-                subdir="text_encoders",
-                filename="qwen_2.5_vl_7b_fp8_scaled.safetensors",
-                size_gib=7.60,
-                shared=True,
-            ),
-            ImageWeightAsset(
-                repo_id="Qwen/Qwen-Image-2.1",
-                repo_file="split_files/vae/qwen_image_vae.safetensors",
-                subdir="vae",
-                filename="qwen_image_vae.safetensors",
-                size_gib=0.25,
-                shared=True,
-            ),
+            *_QWEN_IMAGE_SHARED_ASSETS,
             ImageWeightAsset(
                 repo_id="Qwen/Qwen-Image-2.1",
                 repo_file="split_files/diffusion_models/qwen_image_2.1_fp8.safetensors",
@@ -503,12 +661,280 @@ CURATED_IMAGE_PRESETS: tuple[ImagePresetSpec, ...] = (
             ),
         ),
     ),
+    ImagePresetSpec(
+        id="minimax-h3-image",
+        display_name="MiniMax H3-Image",
+        family="minimax_h3_image",
+        primary_repo_id="Comfy-Org/MiniMax-H3-Image",
+        supported_modes=("txt2img", "edit"),
+        default_width=3104,
+        default_height=3104,
+        default_steps=6,
+        default_cfg=1.0,
+        default_sampler="euler",
+        default_scheduler="simple",
+        default_negative_prompt="",
+        recommended_sizes=(
+            "3104x3104",
+            "4096x4096",
+            "2048x2048",
+            "3840x2176",
+            "5472x3072",
+            "2176x3840",
+            "3456x2592",
+            "2592x3456",
+            "2688x1536",
+        ),
+        weights_gib=45.91,
+        min_gpu_tier="L4",
+        t4_risky=True,
+        description=(
+            "33B single-stream DiT (6-step distilled T2I & 1-4 ref edit; "
+            "Blackwell G4 NVFP4 27.4 GiB / A100-H100-L4 INT8 45.9 GiB)."
+        ),
+        max_reference_images=MAX_REFERENCE_IMAGES,
+        blocked_accelerators=("T4", "CPU", "MPS"),
+        assets=(
+            *_MINIMAX_H3_IMAGE_SHARED_DEFAULT,
+            ImageWeightAsset(
+                repo_id="Comfy-Org/MiniMax-H3-Image",
+                repo_file="diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+                subdir="diffusion_models",
+                filename="minimax_h3_image_pruned_int8_convrot.safetensors",
+                size_gib=19.54,
+                shared=False,
+            ),
+        ),
+        blackwell_assets=(
+            *_MINIMAX_H3_IMAGE_SHARED_BLACKWELL,
+            ImageWeightAsset(
+                repo_id="Comfy-Org/MiniMax-H3-Image",
+                repo_file="diffusion_models/minimax_h3_image_pruned_nvfp4.safetensors",
+                subdir="diffusion_models",
+                filename="minimax_h3_image_pruned_nvfp4.safetensors",
+                size_gib=11.68,
+                shared=False,
+            ),
+        ),
+    ),
 )
 
 _PRESET_BY_ID: dict[str, ImagePresetSpec] = {p.id: p for p in CURATED_IMAGE_PRESETS}
 _PRESET_BY_REPO: dict[str, ImagePresetSpec] = {}
 for _p in CURATED_IMAGE_PRESETS:
     _PRESET_BY_REPO.setdefault(_p.primary_repo_id.lower(), _p)
+_PRESET_BY_REPO.setdefault("minimaxai/minimax-h3-image", _PRESET_BY_ID["minimax-h3-image"])
+
+
+def is_blackwell_accelerator(accelerator: str | None) -> bool:
+    """Return True when the accelerator supports native Blackwell NVFP4 kernels."""
+    if not accelerator:
+        return False
+    return accelerator.strip().upper() in BLACKWELL_ACCELERATORS
+
+
+def family_shared_assets(
+    family: ImageFamily, *, accelerator: str | None = None
+) -> tuple[ImageWeightAsset, ...]:
+    """Return shared text_encoders/vae assets inherited by custom models of a family."""
+    if family == "anima":
+        return _ANIMA_SHARED_ASSETS
+    if family == "qwen_image":
+        return _QWEN_IMAGE_SHARED_ASSETS
+    if family == "minimax_h3_image":
+        if is_blackwell_accelerator(accelerator):
+            return _MINIMAX_H3_IMAGE_SHARED_BLACKWELL
+        return _MINIMAX_H3_IMAGE_SHARED_DEFAULT
+    return ()
+
+
+def resolve_preset_assets(
+    preset: ImagePresetSpec, accelerator: str | None = None
+) -> tuple[ImageWeightAsset, ...]:
+    """Resolve hardware-adaptive weight assets for the active accelerator."""
+    if preset.blackwell_assets and is_blackwell_accelerator(accelerator):
+        return preset.blackwell_assets
+    return preset.assets
+
+
+def evaluate_preset_accelerator_fit(
+    preset: ImagePresetSpec, accelerator: str | None
+) -> tuple[AcceleratorFitStatus, str]:
+    """Evaluate compatibility of a preset with a concrete accelerator tier."""
+    if not accelerator:
+        return "compatible", f"Requires {preset.min_gpu_tier}+ GPU."
+    acc = accelerator.strip().upper()
+    if acc in {b.upper() for b in preset.blocked_accelerators}:
+        return (
+            "incompatible",
+            f"{preset.display_name} cannot run on {acc}; use G4, H100, A100, or L4 (High-RAM).",
+        )
+    if acc == "T4" and preset.t4_risky:
+        return (
+            "risky",
+            f"{preset.display_name} exceeds comfortable T4 VRAM headroom; L4/A100/G4 recommended.",
+        )
+    if preset.family == "minimax_h3_image":
+        resolved = resolve_preset_assets(preset, acc)
+        total_gib = round(sum(a.size_gib for a in resolved), 1)
+        if preset.source == "custom":
+            if is_blackwell_accelerator(acc):
+                return (
+                    "recommended",
+                    f"Custom H3 weights + NVFP4 shared encoder on {acc} (~{total_gib} GiB).",
+                )
+            if acc in ("H100", "H200", "A100"):
+                return (
+                    "recommended",
+                    f"Custom H3 weights + INT8 shared encoder on {acc} "
+                    f"(~{total_gib} GiB; High-RAM recommended).",
+                )
+            return (
+                "risky",
+                f"Custom H3 weights on {acc} (~{total_gib} GiB; requires High-RAM offload).",
+            )
+        if is_blackwell_accelerator(acc):
+            return (
+                "recommended",
+                f"Native Blackwell NVFP4 on {acc} (~{total_gib} GiB weights, zero offload).",
+            )
+        if acc in ("H100", "H200", "A100"):
+            return (
+                "recommended",
+                f"Uses pruned INT8 ConvRot on {acc} (~{total_gib} GiB; "
+                "High-RAM recommended on 40G A100).",
+            )
+        return (
+            "risky",
+            f"Uses pruned INT8 ConvRot on {acc} (~{total_gib} GiB; "
+            "requires High-RAM dynamic offload).",
+        )
+    if acc in ("G4", "H100", "H200", "A100", "L4"):
+        return "recommended", f"Runs smoothly on {acc}."
+    return "compatible", f"Compatible with {acc}."
+
+
+def build_custom_model_preset(
+    *,
+    model_id: str,
+    display_name: str,
+    family: ImageFamily,
+    repo_id: str,
+    repo_file: str,
+    filename: str,
+    subdir: str | None = None,
+    size_gib: float = 6.5,
+    supported_modes: tuple[ImageMode, ...] | None = None,
+    default_width: int | None = None,
+    default_height: int | None = None,
+    default_steps: int | None = None,
+    default_cfg: float | None = None,
+    default_sampler: str | None = None,
+    default_scheduler: str | None = None,
+    default_negative_prompt: str | None = None,
+    min_gpu_tier: str | None = None,
+    description: str = "",
+) -> ImagePresetSpec:
+    """Build a runtime ImagePresetSpec for a user-registered Hugging Face model."""
+    resolved_subdir = subdir or ("checkpoints" if family == "sdxl" else "diffusion_models")
+    primary_asset = ImageWeightAsset(
+        repo_id=repo_id,
+        repo_file=repo_file,
+        subdir=resolved_subdir,
+        filename=filename,
+        size_gib=float(size_gib),
+        shared=False,
+    )
+    default_shared = family_shared_assets(family, accelerator=None)
+    blackwell_shared = family_shared_assets(family, accelerator="G4")
+    default_assets = (*default_shared, primary_asset)
+    bw_assets = (
+        (*blackwell_shared, primary_asset) if blackwell_shared != default_shared else ()
+    )
+    total_gib = round(sum(a.size_gib for a in default_assets), 2)
+
+    if family == "minimax_h3_image":
+        modes: tuple[ImageMode, ...] = supported_modes or ("txt2img", "edit")
+        w, h, s, c = default_width or 1536, default_height or 1536, default_steps or 6, (
+            1.0 if default_cfg is None else default_cfg
+        )
+        sampler, sched = default_sampler or "euler", default_scheduler or "simple"
+        neg = "" if default_negative_prompt is None else default_negative_prompt
+        tier = min_gpu_tier or "L4"
+        t4_risky = True
+        blocked: tuple[str, ...] = ("T4", "CPU", "MPS")
+        max_refs = MAX_REFERENCE_IMAGES
+        rec_sizes = ("1536x1536", "2048x2048", "1792x1344", "1344x1792")
+    elif family == "qwen_image":
+        modes = supported_modes or ("txt2img", "img2img", "edit")
+        w, h, s, c = default_width or 1024, default_height or 1024, default_steps or 20, (
+            4.0 if default_cfg is None else default_cfg
+        )
+        sampler, sched = default_sampler or "euler", default_scheduler or "simple"
+        neg = "" if default_negative_prompt is None else default_negative_prompt
+        tier = min_gpu_tier or "L4"
+        t4_risky = True
+        blocked = ("CPU", "MPS")
+        max_refs = 1
+        rec_sizes = ("1024x1024", "896x1152", "1152x896")
+    elif family == "anima":
+        modes = supported_modes or ("txt2img", "img2img")
+        w, h, s, c = default_width or 896, default_height or 1152, default_steps or 28, (
+            4.5 if default_cfg is None else default_cfg
+        )
+        sampler, sched = default_sampler or "er_sde", default_scheduler or "simple"
+        neg = (
+            _DEFAULT_ANIME_NEGATIVE
+            if default_negative_prompt is None
+            else default_negative_prompt
+        )
+        tier = min_gpu_tier or "T4"
+        t4_risky = False
+        blocked = ("CPU", "MPS")
+        max_refs = 1
+        rec_sizes = ("896x1152", "1024x1024", "1152x896", "832x1216")
+    else:  # sdxl
+        modes = supported_modes or ("txt2img", "img2img")
+        w, h, s, c = default_width or 896, default_height or 1152, default_steps or 25, (
+            6.0 if default_cfg is None else default_cfg
+        )
+        sampler, sched = default_sampler or "euler_ancestral", default_scheduler or "normal"
+        neg = (
+            _DEFAULT_ANIME_NEGATIVE
+            if default_negative_prompt is None
+            else default_negative_prompt
+        )
+        tier = min_gpu_tier or "T4"
+        t4_risky = False
+        blocked = ("CPU", "MPS")
+        max_refs = 1
+        rec_sizes = ("896x1152", "1024x1024", "1152x896", "832x1216")
+
+    return ImagePresetSpec(
+        id=model_id,
+        display_name=display_name,
+        family=family,
+        primary_repo_id=repo_id,
+        supported_modes=modes,
+        default_width=w,
+        default_height=h,
+        default_steps=s,
+        default_cfg=c,
+        default_sampler=sampler,
+        default_scheduler=sched,
+        default_negative_prompt=neg,
+        recommended_sizes=rec_sizes,
+        weights_gib=total_gib,
+        min_gpu_tier=tier,
+        t4_risky=t4_risky,
+        description=description or f"Custom {family} model ({repo_id}).",
+        assets=default_assets,
+        media_kind="image",
+        source="custom",
+        max_reference_images=max_refs,
+        blocked_accelerators=blocked,
+        blackwell_assets=bw_assets,
+    )
 
 
 def list_image_presets() -> tuple[ImagePresetSpec, ...]:
@@ -524,14 +950,21 @@ def get_image_preset(preset_id: str) -> ImagePresetSpec | None:
     return _PRESET_BY_REPO.get(key)
 
 
-def serialize_image_preset(preset: ImagePresetSpec) -> dict[str, Any]:
+def serialize_image_preset(
+    preset: ImagePresetSpec, *, accelerator: str | None = None
+) -> dict[str, Any]:
     """Serialize a preset into JSON-safe dict for API and remote worker config."""
-    return {
+    resolved_assets = resolve_preset_assets(preset, accelerator)
+    resolved_gib = round(sum(a.size_gib for a in resolved_assets), 2)
+    payload: dict[str, Any] = {
         "id": preset.id,
         "display_name": preset.display_name,
+        "source": preset.source,
+        "media_kind": preset.media_kind,
         "family": preset.family,
         "primary_repo_id": preset.primary_repo_id,
         "supported_modes": list(preset.supported_modes),
+        "max_reference_images": preset.max_reference_images,
         "default_width": preset.default_width,
         "default_height": preset.default_height,
         "default_steps": preset.default_steps,
@@ -540,9 +973,10 @@ def serialize_image_preset(preset: ImagePresetSpec) -> dict[str, Any]:
         "default_scheduler": preset.default_scheduler,
         "default_negative_prompt": preset.default_negative_prompt,
         "recommended_sizes": list(preset.recommended_sizes),
-        "weights_gib": preset.weights_gib,
+        "weights_gib": resolved_gib if resolved_assets else preset.weights_gib,
         "min_gpu_tier": preset.min_gpu_tier,
         "t4_risky": preset.t4_risky,
+        "blocked_accelerators": list(preset.blocked_accelerators),
         "description": preset.description,
         "assets": [
             {
@@ -553,23 +987,34 @@ def serialize_image_preset(preset: ImagePresetSpec) -> dict[str, Any]:
                 "size_gib": a.size_gib,
                 "shared": a.shared,
             }
-            for a in preset.assets
+            for a in resolved_assets
         ],
     }
+    if accelerator:
+        fit_status, fit_note = evaluate_preset_accelerator_fit(preset, accelerator)
+        payload["accelerator_fit"] = fit_status
+        payload["accelerator_fit_note"] = fit_note
+    return payload
 
 
-def _primary_asset(preset: ImagePresetSpec) -> ImageWeightAsset:
-    for asset in preset.assets:
+def _primary_asset(assets: tuple[ImageWeightAsset, ...]) -> ImageWeightAsset:
+    for asset in assets:
         if not asset.shared:
             return asset
-    return preset.assets[-1]
+    return assets[-1]
 
 
-def _asset_by_subdir(preset: ImagePresetSpec, subdir: str) -> ImageWeightAsset:
-    for asset in preset.assets:
+def _asset_by_subdir(
+    preset_id: str, assets: tuple[ImageWeightAsset, ...], subdir: str
+) -> ImageWeightAsset:
+    for asset in assets:
         if asset.subdir == subdir:
             return asset
-    raise ValueError(f"Preset {preset.id!r} missing asset in subdir {subdir!r}")
+    raise ValueError(f"Preset {preset_id!r} missing asset in subdir {subdir!r}")
+
+
+def _align_multiple(val: int, multiple: int) -> int:
+    return max(multiple, ((int(val) + multiple // 2) // multiple) * multiple)
 
 
 def build_comfyui_api_workflow(
@@ -586,44 +1031,92 @@ def build_comfyui_api_workflow(
     batch_size: int = 1,
     denoise: float = 1.0,
     input_image_name: str | None = None,
+    input_image_names: list[str] | tuple[str, ...] | None = None,
+    loras: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     filename_prefix: str = "gpuboats",
+    preset: ImagePresetSpec | None = None,
+    accelerator: str | None = None,
 ) -> dict[str, Any]:
     """Render a deterministic, curated ComfyUI `/prompt` API graph for a preset and mode."""
-    preset = get_image_preset(preset_id)
-    if preset is None:
+    spec = preset if preset is not None else get_image_preset(preset_id)
+    if spec is None:
         raise ValueError(f"Unknown image preset: {preset_id!r}")
-    if mode not in preset.supported_modes:
+    if mode not in spec.supported_modes:
         raise ValueError(
-            f"Preset {preset.id!r} does not support mode {mode!r} "
-            f"(supported: {', '.join(preset.supported_modes)})"
+            f"Preset {spec.id!r} does not support mode {mode!r} "
+            f"(supported: {', '.join(spec.supported_modes)})"
         )
-    if mode in ("img2img", "edit") and not input_image_name:
-        raise ValueError(f"Mode {mode!r} requires input_image_name")
+    ref_names: list[str] = []
+    if input_image_names:
+        ref_names = [n for n in input_image_names if n]
+    elif input_image_name:
+        ref_names = [input_image_name]
 
-    w = width if width is not None else preset.default_width
-    h = height if height is not None else preset.default_height
-    s = steps if steps is not None else preset.default_steps
-    c = cfg if cfg is not None else preset.default_cfg
-    neg = preset.default_negative_prompt if negative_prompt is None else negative_prompt
+    if mode in ("img2img", "edit") and not ref_names:
+        raise ValueError(f"Mode {mode!r} requires input_image_name")
+    if len(ref_names) > spec.max_reference_images:
+        raise ValueError(
+            f"Preset {spec.id!r} supports at most {spec.max_reference_images} reference image(s), "
+            f"got {len(ref_names)}"
+        )
+
+    lora_items: list[tuple[str, float]] = []
+    if loras:
+        if len(loras) > MAX_LORAS_PER_REQUEST:
+            raise ValueError(f"At most {MAX_LORAS_PER_REQUEST} LoRAs are supported per request")
+        for item in loras:
+            fname = str(item.get("filename") or "").strip()
+            if not fname:
+                raise ValueError("LoRA entry missing filename")
+            strength = float(item.get("strength", 1.0))
+            if not (MIN_LORA_STRENGTH <= strength <= MAX_LORA_STRENGTH):
+                raise ValueError(
+                    f"LoRA strength must be between {MIN_LORA_STRENGTH} and {MAX_LORA_STRENGTH}"
+                )
+            lora_items.append((fname, strength))
+
+    resolved_assets = resolve_preset_assets(spec, accelerator)
+    w = width if width is not None else spec.default_width
+    h = height if height is not None else spec.default_height
+    s = steps if steps is not None else spec.default_steps
+    c = cfg if cfg is not None else spec.default_cfg
+    neg = spec.default_negative_prompt if negative_prompt is None else negative_prompt
     effective_denoise = 1.0 if mode == "txt2img" else max(0.1, min(1.0, float(denoise)))
     if mode == "edit" and denoise == 1.0:
         effective_denoise = 1.0
 
-    if preset.family == "sdxl":
-        ckpt = _primary_asset(preset).filename
+    if spec.family == "sdxl":
+        ckpt = _primary_asset(resolved_assets).filename
         graph: dict[str, Any] = {
             "1": {
                 "class_type": "CheckpointLoaderSimple",
                 "inputs": {"ckpt_name": ckpt},
             },
-            "2": {
-                "class_type": "CLIPTextEncode",
-                "inputs": {"text": prompt, "clip": ["1", 1]},
-            },
-            "3": {
-                "class_type": "CLIPTextEncode",
-                "inputs": {"text": neg, "clip": ["1", 1]},
-            },
+        }
+        model_ref: list[Any] = ["1", 0]
+        clip_ref: list[Any] = ["1", 1]
+        for idx, (lora_file, strength) in enumerate(lora_items):
+            lid = f"L{idx}"
+            graph[lid] = {
+                "class_type": "LoraLoader",
+                "inputs": {
+                    "model": model_ref,
+                    "clip": clip_ref,
+                    "lora_name": lora_file,
+                    "strength_model": strength,
+                    "strength_clip": strength,
+                },
+            }
+            model_ref = [lid, 0]
+            clip_ref = [lid, 1]
+
+        graph["2"] = {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": prompt, "clip": clip_ref},
+        }
+        graph["3"] = {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": neg, "clip": clip_ref},
         }
         if mode == "txt2img":
             graph["4"] = {
@@ -634,7 +1127,7 @@ def build_comfyui_api_workflow(
         else:
             graph["10"] = {
                 "class_type": "LoadImage",
-                "inputs": {"image": input_image_name},
+                "inputs": {"image": ref_names[0]},
             }
             graph["12"] = {
                 "class_type": "ImageScale",
@@ -659,15 +1152,15 @@ def build_comfyui_api_workflow(
         graph["5"] = {
             "class_type": "KSampler",
             "inputs": {
-                "model": ["1", 0],
+                "model": model_ref,
                 "positive": ["2", 0],
                 "negative": ["3", 0],
                 "latent_image": latent_ref,
                 "seed": int(seed),
                 "steps": int(s),
                 "cfg": float(c),
-                "sampler_name": preset.default_sampler,
-                "scheduler": preset.default_scheduler,
+                "sampler_name": spec.default_sampler,
+                "scheduler": spec.default_scheduler,
                 "denoise": effective_denoise,
             },
         }
@@ -681,14 +1174,16 @@ def build_comfyui_api_workflow(
         }
         return graph
 
-    # Split-component DiT families: anima & qwen_image
-    # Verified against Comfy-Org/ComfyUI v0.49.0:
-    # - Anima uses Cosmos-Predict2 backbone + Qwen3-0.6B TE (CLIPLoader type='cosmos') & 16ch Wan21
-    # - Qwen-Image uses CLIPLoader type='qwen_image' + TextEncodeQwenImageEdit for instruction edit
-    unet_file = _primary_asset(preset).filename
-    clip_file = _asset_by_subdir(preset, "text_encoders").filename
-    vae_file = _asset_by_subdir(preset, "vae").filename
-    clip_type = "qwen_image" if preset.family == "qwen_image" else "cosmos"
+    # Split-component DiT families: anima, qwen_image, minimax_h3_image
+    unet_file = _primary_asset(resolved_assets).filename
+    clip_file = _asset_by_subdir(spec.id, resolved_assets, "text_encoders").filename
+    vae_file = _asset_by_subdir(spec.id, resolved_assets, "vae").filename
+    if spec.family == "minimax_h3_image":
+        clip_type = MINIMAX_H3_CLIP_TYPE
+    elif spec.family == "qwen_image":
+        clip_type = "qwen_image"
+    else:
+        clip_type = "cosmos"
 
     graph = {
         "1": {
@@ -704,11 +1199,60 @@ def build_comfyui_api_workflow(
             "inputs": {"vae_name": vae_file},
         },
     }
+    model_ref = ["1", 0]
+    for idx, (lora_file, strength) in enumerate(lora_items):
+        lid = f"L{idx}"
+        graph[lid] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": model_ref,
+                "lora_name": lora_file,
+                "strength_model": strength,
+            },
+        }
+        model_ref = [lid, 0]
 
-    if mode == "edit" and preset.family == "qwen_image":
+    if spec.family == "minimax_h3_image":
+        # Verified against Comfy-Org/ComfyUI@v0.49.0 comfy_extras/nodes_minimax_h3.py
+        aligned_w = _align_multiple(w, MINIMAX_H3_CANVAS_MULTIPLE)
+        aligned_h = _align_multiple(h, MINIMAX_H3_CANVAS_MULTIPLE)
+        cond_inputs: dict[str, Any] = {
+            "clip": ["2", 0],
+            "vae": ["3", 0],
+            "prompt": prompt,
+            "width": aligned_w,
+            "height": aligned_h,
+        }
+        if mode == "edit":
+            for idx, rname in enumerate(ref_names, start=1):
+                rid = f"R{idx}"
+                graph[rid] = {
+                    "class_type": "LoadImage",
+                    "inputs": {"image": rname},
+                }
+                cond_inputs[f"images.image_{idx}"] = [rid, 0]
+        graph["4"] = {
+            "class_type": "MiniMaxH3ImageConditioning",
+            "inputs": cond_inputs,
+        }
+        graph["5"] = {
+            "class_type": "ConditioningZeroOut",
+            "inputs": {"conditioning": ["4", 0]},
+        }
+        pos_ref: list[Any] = ["4", 0]
+        neg_ref: list[Any] = ["5", 0]
+        if batch_size > 1:
+            graph["6"] = {
+                "class_type": "RepeatLatentBatch",
+                "inputs": {"samples": ["4", 1], "amount": int(batch_size)},
+            }
+            latent_ref = ["6", 0]
+        else:
+            latent_ref = ["4", 1]
+    elif mode == "edit" and spec.family == "qwen_image":
         graph["10"] = {
             "class_type": "LoadImage",
-            "inputs": {"image": input_image_name},
+            "inputs": {"image": ref_names[0]},
         }
         graph["12"] = {
             "class_type": "ImageScale",
@@ -737,8 +1281,8 @@ def build_comfyui_api_workflow(
             "class_type": "EmptySD3LatentImage",
             "inputs": {"width": w, "height": h, "batch_size": batch_size},
         }
-        pos_ref: list[Any] = ["4", 0]
-        neg_ref: list[Any] = ["5", 0]
+        pos_ref = ["4", 0]
+        neg_ref = ["5", 0]
         latent_ref = ["6", 0]
     else:
         graph["4"] = {
@@ -760,7 +1304,7 @@ def build_comfyui_api_workflow(
         else:
             graph["10"] = {
                 "class_type": "LoadImage",
-                "inputs": {"image": input_image_name},
+                "inputs": {"image": ref_names[0]},
             }
             graph["12"] = {
                 "class_type": "ImageScale",
@@ -785,15 +1329,15 @@ def build_comfyui_api_workflow(
     graph["7"] = {
         "class_type": "KSampler",
         "inputs": {
-            "model": ["1", 0],
+            "model": model_ref,
             "positive": pos_ref,
             "negative": neg_ref,
             "latent_image": latent_ref,
             "seed": int(seed),
             "steps": int(s),
             "cfg": float(c),
-            "sampler_name": preset.default_sampler,
-            "scheduler": preset.default_scheduler,
+            "sampler_name": spec.default_sampler,
+            "scheduler": spec.default_scheduler,
             "denoise": effective_denoise,
         },
     }

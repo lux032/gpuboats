@@ -42,6 +42,19 @@ _SAFE_REMOTE_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,255}$")
 _COLAB_ALLOWED_ACCELERATORS = frozenset(
     {"CPU", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"}
 )
+# Colab GPUs that only exist in a single unified high-memory machine shape:
+# google-colab-cli 0.8.1 only strips `shape=hm` for {L4, V5E1, V6E1}, so passing
+# `--high-mem` with G4 or H100 sends `shape=hm` and triggers HTTP 400 rejection.
+_COLAB_SINGLE_SHAPE_GPUS = frozenset({"L4", "G4", "H100"})
+# Upstream google-colab-cli 0.8.1 (execution.py:293-305) raises before its
+# `finally: runtime.stop()` block when the initial Jupyter WebSocket drops,
+# leaking non-daemon jupyter_kernel_client threads so Python hangs at exit.
+_COLAB_FATAL_STDERR_HANG_PATTERNS = (
+    "RuntimeError: Connection was lost.",
+    "Kernel dead before the code finished.",
+    "Kernel restarting before the code finished.",
+)
+
 _BLOCKED_EXEC_ENV_KEYS = frozenset(
     {
         "GPUBOATS_WORKDIR",
@@ -128,6 +141,16 @@ class ColabProviderError(RuntimeError):
     """Raised on non-zero or unparseable google-colab-cli invocations."""
 
 
+def _is_transient_colab_ws_error(res: ExecResult) -> bool:
+    """True when google-colab-cli hit a transient WebSocket drop (often SIGTERM=-15)."""
+    if res.cancelled or res.returncode == 0:
+        return False
+    stderr = res.stderr or ""
+    return res.returncode == -15 or any(
+        pat in stderr for pat in _COLAB_FATAL_STDERR_HANG_PATTERNS
+    )
+
+
 class ColabProvider:
     """Adapter for official google-colab-cli 0.8.1 with isolated encrypted credentials."""
 
@@ -188,6 +211,7 @@ class ColabProvider:
                 env=env,
                 on_stdout_line=on_stdout_line,
                 log_stdout_to_disk=log_stdout_to_disk,
+                fatal_stderr_patterns=_COLAB_FATAL_STDERR_HANG_PATTERNS,
             )
 
     async def whoami(self, account_id: str) -> WhoamiInfo:
@@ -232,7 +256,7 @@ class ColabProvider:
         args = ["new", "--session", session_name]
         if acc in ("T4", "L4", "G4", "A100", "H100"):
             args.extend(["--gpu", acc])
-            if high_mem:
+            if high_mem and acc not in _COLAB_SINGLE_SHAPE_GPUS:
                 args.append("--high-mem")
         elif acc in ("V5E1", "V6E1"):
             if high_mem:
@@ -259,14 +283,11 @@ class ColabProvider:
             raise PreCreateValidationError(
                 f"Colab CLI or vault unavailable before runtime creation: {exc}"
             ) from exc
-        if res.cancelled:
-            raise ColabProviderError("create_runtime cancelled")
-        if res.timed_out:
-            raise ColabProviderError(f"colab new timed out: {res.stderr}")
-        if res.returncode != 0:
-            err_detail = f"{res.stderr}\n{res.stdout}".strip()
+
+        def _classify_rejection(result: ExecResult) -> tuple[bool, bool, str]:
+            err_detail = f"{result.stderr}\n{result.stdout}".strip()
             low = err_detail.lower()
-            is_auth_or_quota = any(
+            auth_or_quota = any(
                 tok in low
                 for tok in (
                     "401",
@@ -282,6 +303,52 @@ class ColabProvider:
                     "0.00 compute units",
                 )
             )
+            acc_rejected = not auth_or_quota and any(
+                tok in low
+                for tok in (
+                    "backend rejected accelerator",
+                    "not have quota or entitlement for this accelerator",
+                    "no quota or entitlement for this accelerator",
+                    "accelerator not supported",
+                    "unsupported accelerator",
+                    "try a different one",
+                )
+            )
+            return auth_or_quota, acc_rejected, low
+
+        if (
+            res.returncode != 0
+            and not res.cancelled
+            and not res.timed_out
+            and "--high-mem" in args
+        ):
+            _, first_acc_rejected, _ = _classify_rejection(res)
+            if first_acc_rejected and not (cancel_event is not None and cancel_event.is_set()):
+                # Colab /tun/m/assign returns HTTP 400 when `shape=hm` is invalid for a tier;
+                # google-colab-cli 0.8.1 surfaces every HTTP 400 as "Backend rejected accelerator".
+                # Retry once without `--high-mem` before concluding the accelerator is unentitled.
+                fallback_args = [a for a in args if a != "--high-mem"]
+                res = await self._run_cli(
+                    account_id,
+                    fallback_args,
+                    job_id=job_id,
+                    cmd_timeout=180.0,
+                    cancel_event=cancel_event,
+                    extra_env=extra_env,
+                )
+
+        if res.cancelled:
+            raise ColabProviderError("create_runtime cancelled")
+        if res.timed_out:
+            raise ColabProviderError(f"colab new timed out: {res.stderr}")
+        if res.returncode != 0:
+            is_auth_or_quota, is_accelerator_rejected, low = _classify_rejection(res)
+            if is_accelerator_rejected:
+                raise ProviderCapacityError(
+                    f"colab new accelerator rejected ({res.returncode}): {res.stderr}",
+                    confirmed_no_runtime=True,
+                    entitlement_rejected=True,
+                )
             is_capacity_denial = not is_auth_or_quota and any(
                 tok in low
                 for tok in (
@@ -330,13 +397,19 @@ class ColabProvider:
         job_id: str,
     ) -> ExecResult:
         safe_remote = _validate_colab_remote_path(remote_path)
-        return await self._run_cli(
-            account_id,
-            ["upload", "--session", session_name, str(local_path), safe_remote],
-            job_id=job_id,
-            cmd_timeout=120.0,
-            concurrent_env=True,
-        )
+        res = ExecResult(returncode=1, stdout="", stderr="upload not attempted")
+        for attempt in range(1, 4):
+            res = await self._run_cli(
+                account_id,
+                ["upload", "--session", session_name, str(local_path), safe_remote],
+                job_id=job_id,
+                cmd_timeout=120.0,
+                concurrent_env=True,
+            )
+            if res.returncode == 0 or not _is_transient_colab_ws_error(res) or attempt == 3:
+                return res
+            await asyncio.sleep(2.0 * attempt)
+        return res
 
     async def execute_script(
         self,
@@ -463,24 +536,33 @@ class ColabProvider:
                     stderr=f"ARTIFACT_TOO_LARGE: invalid negative max_bytes={max_bytes}",
                 )
             probe_path: Path | None = None
+            sz_res = ExecResult(returncode=1, stdout="", stderr="stat probe not attempted")
             try:
                 probe_path = await asyncio.to_thread(
                     _write_colab_stat_probe, self.vault.run_root, safe_remote
                 )
-                sz_res = await self._run_cli(
-                    account_id,
-                    [
-                        "exec",
-                        "--session",
-                        session_name,
-                        "--file",
-                        str(probe_path),
-                        "--timeout",
-                        "30.0",
-                    ],
-                    job_id=job_id,
-                    cmd_timeout=45.0,
-                )
+                for attempt in range(1, 4):
+                    sz_res = await self._run_cli(
+                        account_id,
+                        [
+                            "exec",
+                            "--session",
+                            session_name,
+                            "--file",
+                            str(probe_path),
+                            "--timeout",
+                            "30.0",
+                        ],
+                        job_id=job_id,
+                        cmd_timeout=45.0,
+                    )
+                    if (
+                        sz_res.returncode == 0
+                        or not _is_transient_colab_ws_error(sz_res)
+                        or attempt == 3
+                    ):
+                        break
+                    await asyncio.sleep(2.0 * attempt)
             finally:
                 if probe_path is not None:
                     await asyncio.to_thread(_wipe_colab_wrapper, probe_path)
@@ -514,13 +596,20 @@ class ColabProvider:
                 )
 
         local_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        res = await self._run_cli(
-            account_id,
-            ["download", "--session", session_name, safe_remote, str(local_path)],
-            job_id=job_id,
-            cmd_timeout=120.0,
-            concurrent_env=True,
-        )
+        res = ExecResult(returncode=1, stdout="", stderr="download not attempted")
+        for attempt in range(1, 4):
+            if attempt > 1:
+                await asyncio.to_thread(local_path.unlink, missing_ok=True)
+            res = await self._run_cli(
+                account_id,
+                ["download", "--session", session_name, safe_remote, str(local_path)],
+                job_id=job_id,
+                cmd_timeout=120.0,
+                concurrent_env=True,
+            )
+            if res.returncode == 0 or not _is_transient_colab_ws_error(res) or attempt == 3:
+                break
+            await asyncio.sleep(2.0 * attempt)
         oversized = await asyncio.to_thread(enforce_local_file_max_bytes, local_path, max_bytes)
         if oversized is not None:
             return ExecResult(

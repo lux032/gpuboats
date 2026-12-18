@@ -34,8 +34,16 @@ def test_hunting_config_anti_abuse_bounds() -> None:
     with pytest.raises(ValidationError):
         HuntingConfig(enabled=True, inter_tier_cooldown_seconds=2)
 
-    with pytest.raises(ValidationError, match="between 60 and 3600"):
-        HuntingConfig(enabled=True, round_backoff_seconds=[30, 120])
+    cfg_fast = HuntingConfig(
+        enabled=True,
+        inter_tier_cooldown_seconds=5,
+        round_backoff_seconds=[15, 20, 30],
+        max_duration_seconds=3600,
+    )
+    assert cfg_fast.round_backoff_seconds == [15, 20, 30]
+
+    with pytest.raises(ValidationError, match="between 15 and 3600"):
+        HuntingConfig(enabled=True, round_backoff_seconds=[10, 120])
 
     with pytest.raises(ValidationError):
         HuntingConfig(enabled=True, max_duration_seconds=20000)

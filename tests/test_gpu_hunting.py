@@ -11,12 +11,16 @@ from gpu_boats.config import Settings
 from gpu_boats.endpoints import EndpointError, EndpointManager
 from gpu_boats.models import (
     AcceleratorTierSpec,
+    AccountStatus,
     EndpointChatRequest,
     HuntingConfig,
     UpdateEndpointRequest,
 )
+from gpu_boats.providers.base import ExecResult, ProviderCapacityError
+from gpu_boats.providers.colab import ColabProvider
 from gpu_boats.providers.mock import MockProvider
 from gpu_boats.providers.registry import ProviderRegistry
+from gpu_boats.security import CredentialVault
 from gpu_boats.storage import Storage
 
 
@@ -360,6 +364,229 @@ async def test_kill_switch_stops_active_hunting_via_reap(tmp_path: Path) -> None
         assert final is not None
         assert final.state == "sleeping"
         assert final.pause_reason == "kill_switch"
+    finally:
+        await mgr.wait_hunting_tasks()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_colab_backend_rejected_accelerator_raises_entitlement_capacity_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = CredentialVault(tmp_path / "vault", tmp_path / "vault.key", tmp_path / "run")
+    provider = ColabProvider(vault, tmp_path / "logs", colab_bin="colab")
+
+    async def fake_run_cli(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(
+            returncode=1,
+            stdout="",
+            stderr=(
+                "[colab] Backend rejected accelerator 'G4'. You may not have quota or "
+                "entitlement for this accelerator on your account. Try a different one "
+                "(e.g. --gpu T4) or omit --gpu/--tpu for a CPU runtime."
+            ),
+        )
+
+    monkeypatch.setattr(provider, "_run_cli", fake_run_cli)
+    with pytest.raises(ProviderCapacityError) as exc_info:
+        await provider.create_runtime(
+            "acc-1",
+            "ep-test-sess",
+            "G4",
+            job_id="ep-test",
+            high_mem=True,
+            fast_fail=True,
+        )
+    assert exc_info.value.confirmed_no_runtime is True
+    assert exc_info.value.entitlement_rejected is True
+
+
+@pytest.mark.asyncio
+async def test_entitlement_rejected_tier_falls_through_without_freezing_account(
+    tmp_path: Path,
+) -> None:
+    store, mock, mgr, _ = await _make_env(tmp_path)
+    orig_create = mock.create_runtime
+
+    async def rejecting_create(
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str,
+        cancel_event: asyncio.Event | None = None,
+        high_mem: bool = False,
+        fast_fail: bool = False,
+    ) -> str:
+        if accelerator.upper() == "G4":
+            raise ProviderCapacityError(
+                "colab new accelerator rejected (1): Backend rejected accelerator 'G4'",
+                confirmed_no_runtime=True,
+                entitlement_rejected=True,
+            )
+        return await orig_create(
+            account_id,
+            session_name,
+            accelerator,
+            job_id=job_id,
+            cancel_event=cancel_event,
+            high_mem=high_mem,
+            fast_fail=fast_fail,
+        )
+
+    mock.create_runtime = rejecting_create  # type: ignore[method-assign]
+    try:
+        ep = await store.create_endpoint(
+            endpoint_id="ep-g4-fallback",
+            name="Studio G4 Fallback",
+            capability="image",
+            engine="comfyui",
+            account_id="acc-1",
+            model_name="studio/comfyui",
+            model_revision=None,
+            quantization="auto",
+            accelerator="G4",
+            accelerator_fallback=[
+                AcceleratorTierSpec(accelerator="G4", high_mem=True),
+                AcceleratorTierSpec(accelerator="H100", high_mem=True),
+                AcceleratorTierSpec(accelerator="A100", high_mem=True),
+                AcceleratorTierSpec(accelerator="L4", high_mem=True),
+            ],
+            hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=3),
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=100.0,
+        )
+        woken = await mgr.wake(ep.id)
+        assert woken.state == "warm"
+        assert woken.active_accelerator == "H100"
+        assert woken.active_high_mem is True
+        acc = await store.get_account("acc-1")
+        assert acc is not None
+        assert acc.status == AccountStatus.ACTIVE
+    finally:
+        await mgr.wait_hunting_tasks()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_all_tiers_entitlement_rejected_settles_to_sleeping_without_freeze_or_hunt(
+    tmp_path: Path,
+) -> None:
+    store, mock, mgr, _ = await _make_env(tmp_path)
+
+    async def always_reject(
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str,
+        cancel_event: asyncio.Event | None = None,
+        high_mem: bool = False,
+        fast_fail: bool = False,
+    ) -> str:
+        raise ProviderCapacityError(
+            f"colab new accelerator rejected (1): Backend rejected accelerator '{accelerator}'",
+            confirmed_no_runtime=True,
+            entitlement_rejected=True,
+        )
+
+    mock.create_runtime = always_reject  # type: ignore[method-assign]
+    try:
+        ep = await store.create_endpoint(
+            endpoint_id="ep-all-rejected",
+            name="All Unentitled",
+            capability="image",
+            engine="comfyui",
+            account_id="acc-1",
+            model_name="studio/comfyui",
+            model_revision=None,
+            quantization="auto",
+            accelerator="G4",
+            accelerator_fallback=[AcceleratorTierSpec(accelerator="G4", high_mem=True)],
+            hunting_config=HuntingConfig(enabled=True),
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=100.0,
+        )
+        with pytest.raises(EndpointError) as exc_info:
+            await mgr.wake(ep.id)
+        assert exc_info.value.error_code == "ENDPOINT_WAKE_FAILED"
+        refreshed = await store.get_endpoint(ep.id)
+        assert refreshed is not None
+        assert refreshed.state == "sleeping"
+        assert refreshed.provider_runtime_id is None
+        assert refreshed.session_name is None
+        assert refreshed.daily_estimated_cu == 0.0
+        acc = await store.get_account("acc-1")
+        assert acc is not None
+        assert acc.status == AccountStatus.ACTIVE
+    finally:
+        await mgr.wait_hunting_tasks()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_mixed_entitlement_rejection_and_capacity_miss_still_hunts(tmp_path: Path) -> None:
+    store, mock, mgr, _ = await _make_env(tmp_path, hunting_sleep_scale=0.05)
+
+    async def mixed_create(
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str,
+        cancel_event: asyncio.Event | None = None,
+        high_mem: bool = False,
+        fast_fail: bool = False,
+    ) -> str:
+        if accelerator.upper() == "G4":
+            raise ProviderCapacityError(
+                "colab new accelerator rejected (1): Backend rejected accelerator 'G4'",
+                confirmed_no_runtime=True,
+                entitlement_rejected=True,
+            )
+        raise ProviderCapacityError(
+            f"colab new capacity denied (1): Cannot assign {accelerator}",
+            confirmed_no_runtime=True,
+            entitlement_rejected=False,
+        )
+
+    mock.create_runtime = mixed_create  # type: ignore[method-assign]
+    try:
+        ep = await store.create_endpoint(
+            endpoint_id="ep-mixed-hunt",
+            name="Mixed Hunt",
+            capability="image",
+            engine="comfyui",
+            account_id="acc-1",
+            model_name="studio/comfyui",
+            model_revision=None,
+            quantization="auto",
+            accelerator="G4",
+            accelerator_fallback=[
+                AcceleratorTierSpec(accelerator="G4", high_mem=True),
+                AcceleratorTierSpec(accelerator="A100", high_mem=True),
+            ],
+            hunting_config=HuntingConfig(
+                enabled=True,
+                inter_tier_cooldown_seconds=3,
+                round_backoff_seconds=[60],
+                max_duration_seconds=1800,
+            ),
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=100.0,
+        )
+        hunted = await mgr.wake(ep.id)
+        assert hunted.state == "hunting"
+        assert hunted.daily_estimated_cu == 0.0
+        assert hunted.hunting_status_detail is not None
+        assert "account lacks G4" in hunted.hunting_status_detail
+        acc = await store.get_account("acc-1")
+        assert acc is not None
+        assert acc.status == AccountStatus.ACTIVE
+        await mgr.sleep(ep.id)
     finally:
         await mgr.wait_hunting_tasks()
         await store.close()

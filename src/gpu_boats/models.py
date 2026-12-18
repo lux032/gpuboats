@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class JobStatus(StrEnum):
@@ -417,7 +418,7 @@ EndpointPauseReason = Literal[
 
 _HF_MODEL_NAME_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}/[a-zA-Z0-9._-]{1,128}$"
 _CURATED_IMAGE_PRESET_IDS: frozenset[str] = frozenset(
-    {"wai-anima", "anima-turbo", "wai-illustrious", "qwen-image-2.1"}
+    {"wai-anima", "anima-turbo", "wai-illustrious", "qwen-image-2.1", "minimax-h3-image"}
 )
 _SAFE_MODEL_FILE_SEG_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._@+-]{0,200}$"
 
@@ -474,8 +475,8 @@ class HuntingConfig(BaseModel):
         if not (1 <= len(v) <= 8):
             raise ValueError("round_backoff_seconds must contain between 1 and 8 entries")
         for step in v:
-            if not (60 <= step <= 3600):
-                raise ValueError("each round_backoff_seconds entry must be between 60 and 3600")
+            if not (15 <= step <= 3600):
+                raise ValueError("each round_backoff_seconds entry must be between 15 and 3600")
         return v
 
 
@@ -495,8 +496,8 @@ class UpdateHuntingConfigRequest(BaseModel):
         if not (1 <= len(v) <= 8):
             raise ValueError("round_backoff_seconds must contain between 1 and 8 entries")
         for step in v:
-            if not (60 <= step <= 3600):
-                raise ValueError("each round_backoff_seconds entry must be between 60 and 3600")
+            if not (15 <= step <= 3600):
+                raise ValueError("each round_backoff_seconds entry must be between 15 and 3600")
         return v
 
     def merge_into(self, current: HuntingConfig) -> HuntingConfig:
@@ -695,6 +696,40 @@ def normalize_engine_config(
     return cleaned
 
 
+STUDIO_RUNTIME_MODEL_SENTINEL = "studio/comfyui"
+StudioScheduleTimezone = Literal["Asia/Singapore", "Asia/Tokyo"]
+StudioScheduleRepeat = Literal["daily", "weekdays", "once"]
+StudioScheduleBehavior = Literal["hunt", "once"]
+
+
+def _validate_idle_ttl_seconds(v: int) -> int:
+    if v == 0:
+        return 0
+    if not (60 <= v <= 43_200):
+        raise ValueError(
+            "idle_ttl_seconds must be 0 (manual/guardrail only) or between 60 and 43200"
+        )
+    return v
+
+
+class StudioScheduleConfig(BaseModel):
+    """Scheduled service wake/hunting configuration with explicit Asia-Pacific timezone."""
+
+    enabled: bool = False
+    timezone: StudioScheduleTimezone = "Asia/Singapore"
+    repeat: StudioScheduleRepeat = "daily"
+    time_hhmm: str = Field(default="07:30", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    once_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    behavior: StudioScheduleBehavior = "hunt"
+    last_triggered_key: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_once_date(self) -> StudioScheduleConfig:
+        if self.enabled and self.repeat == "once" and not self.once_date:
+            raise ValueError("once_date (YYYY-MM-DD) is required when repeat='once' and enabled")
+        return self
+
+
 class ModelEndpointRecord(BaseModel):
     id: str
     name: str
@@ -708,6 +743,8 @@ class ModelEndpointRecord(BaseModel):
     accelerator: str = "T4"
     accelerator_fallback: list[AcceleratorTierSpec] = Field(default_factory=list)
     hunting_config: HuntingConfig = Field(default_factory=HuntingConfig)
+    schedule_config: StudioScheduleConfig | None = None
+    studio_managed: bool = False
     active_accelerator: str | None = None
     active_high_mem: bool = False
     hunting_started_at: int | None = None
@@ -755,17 +792,30 @@ class CreateEndpointRequest(BaseModel):
     accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
     accelerator_fallback: list[AcceleratorTierSpec] | None = Field(default=None, max_length=8)
     hunting_config: HuntingConfig | None = None
+    schedule_config: StudioScheduleConfig | None = None
+    studio_managed: bool = False
     lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
-    idle_ttl_seconds: int = Field(default=300, ge=60, le=7200)
-    max_session_seconds: int = Field(default=3600, ge=300, le=7200)
+    idle_ttl_seconds: int = Field(default=300, ge=0, le=43_200)
+    max_session_seconds: int = Field(default=3600, ge=300, le=43_200)
     max_daily_cu: float = Field(default=5.0, gt=0, le=500.0)
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
     engine_config: dict[str, Any] | None = None
     allow_risky_deploy: bool = False
 
+    @field_validator("idle_ttl_seconds")
+    @classmethod
+    def _validate_create_idle_ttl(cls, v: int) -> int:
+        return _validate_idle_ttl_seconds(v)
+
     @field_validator("model_name")
     @classmethod
-    def _validate_model_name(cls, v: str) -> str:
+    def _validate_model_name(cls, v: str, info: Any) -> str:
+        cleaned = v.strip()
+        if info.data.get("capability") == "image":
+            if cleaned.lower() == STUDIO_RUNTIME_MODEL_SENTINEL:
+                return STUDIO_RUNTIME_MODEL_SENTINEL
+            if re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", cleaned.lower()):
+                return cleaned.lower()
         return _validate_hf_model_name(v)
 
     @field_validator("model_revision")
@@ -792,8 +842,8 @@ class UpdateEndpointRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     lifecycle_mode: EndpointLifecycleMode | None = None
     keep_warm_active: bool | None = None
-    idle_ttl_seconds: int | None = Field(default=None, ge=60, le=7200)
-    max_session_seconds: int | None = Field(default=None, ge=300, le=7200)
+    idle_ttl_seconds: int | None = Field(default=None, ge=0, le=43_200)
+    max_session_seconds: int | None = Field(default=None, ge=300, le=43_200)
     max_daily_cu: float | None = Field(default=None, gt=0, le=500.0)
     model_name: str | None = Field(default=None, min_length=3, max_length=256)
     model_revision: str | None = Field(default=None, max_length=128)
@@ -802,16 +852,29 @@ class UpdateEndpointRequest(BaseModel):
     accelerator: str | None = Field(default=None, pattern=_ACCELERATOR_PATTERN)
     accelerator_fallback: list[AcceleratorTierSpec] | None = Field(default=None, max_length=8)
     hunting_config: UpdateHuntingConfigRequest | None = None
+    schedule_config: StudioScheduleConfig | None = None
     engine: EndpointEngine | None = None
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
     engine_config: dict[str, Any] | None = None
     allow_risky_deploy: bool = False
+
+    @field_validator("idle_ttl_seconds")
+    @classmethod
+    def _validate_update_idle_ttl(cls, v: int | None) -> int | None:
+        if v is None:
+            return None
+        return _validate_idle_ttl_seconds(v)
 
     @field_validator("model_name")
     @classmethod
     def _validate_optional_model_name(cls, v: str | None) -> str | None:
         if v is None:
             return None
+        cleaned = v.strip().lower()
+        if cleaned == STUDIO_RUNTIME_MODEL_SENTINEL:
+            return STUDIO_RUNTIME_MODEL_SENTINEL
+        if re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", cleaned):
+            return cleaned
         return _validate_hf_model_name(v)
 
     @field_validator("model_revision")
@@ -840,6 +903,7 @@ class EndpointPreflightRequest(BaseModel):
     model_file: str | None = Field(default=None, max_length=256)
     capability: EndpointCapability = "llm"
     accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
+    high_mem: bool = False
     quantization: EndpointQuantization = "auto"
     engine: EndpointEngine = "auto"
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
@@ -848,7 +912,13 @@ class EndpointPreflightRequest(BaseModel):
 
     @field_validator("model_name")
     @classmethod
-    def _validate_preflight_model_name(cls, v: str) -> str:
+    def _validate_preflight_model_name(cls, v: str, info: Any) -> str:
+        cleaned = v.strip()
+        if info.data.get("capability") == "image":
+            if cleaned.lower() == STUDIO_RUNTIME_MODEL_SENTINEL:
+                return STUDIO_RUNTIME_MODEL_SENTINEL
+            if re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", cleaned.lower()):
+                return cleaned.lower()
         return _validate_hf_model_name(v)
 
     @field_validator("model_revision")
@@ -869,6 +939,158 @@ class EndpointPreflightRequest(BaseModel):
         if v is None:
             return None
         return normalize_engine_config(v, engine=info.data.get("engine"))
+
+
+class UpsertMediaStudioRuntimeRequest(BaseModel):
+    """Decoupled Media Studio compute engine configuration (model-agnostic)."""
+
+    account_id: str | None = Field(default=None, min_length=2, max_length=64)
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    accelerator_fallback: list[AcceleratorTierSpec] = Field(min_length=1, max_length=8)
+    hunting_config: HuntingConfig = Field(default_factory=HuntingConfig)
+    max_daily_cu: float = Field(default=35.0, gt=0, le=500.0)
+    idle_ttl_seconds: int = Field(default=7200, ge=0, le=43_200)
+    max_session_seconds: int = Field(default=43_200, ge=300, le=43_200)
+    schedule_config: StudioScheduleConfig | None = None
+    prewarm_model_id: str | None = Field(default=None, max_length=128)
+    prewarm_load_vram: bool = False
+
+    @field_validator("prewarm_model_id")
+    @classmethod
+    def _validate_prewarm_model_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if not cleaned:
+            return None
+        if not re.match(r"^[a-z0-9][a-z0-9._-]{0,127}$", cleaned):
+            raise ValueError("Invalid prewarm_model_id")
+        return cleaned
+
+    @field_validator("idle_ttl_seconds")
+    @classmethod
+    def _validate_studio_idle_ttl(cls, v: int) -> int:
+        return _validate_idle_ttl_seconds(v)
+
+
+class PrewarmProgressSnapshot(BaseModel):
+    """Structured real-time progress for ComfyUI background model prewarm."""
+
+    status: Literal["idle", "downloading", "loading", "ready", "yielded", "error"] = "idle"
+    model_id: str | None = None
+    detail: str = ""
+    current_file: str | None = None
+    file_index: int = 0
+    file_total: int = 0
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    percent: int | None = None
+    speed_mb_s: float | None = None
+    eta_seconds: int | None = None
+    updated_at: int | None = None
+
+
+class MediaStudioRuntimeLogsResponse(BaseModel):
+    """Live sanitized deployment, hunting, and remote ComfyUI model-loading logs."""
+
+    configured: bool = False
+    runtime_id: str | None = None
+    state: EndpointState = "sleeping"
+    active_accelerator: str | None = None
+    active_high_mem: bool = False
+    deploy_stage: str = "sleeping"
+    deploy_stage_detail: str = ""
+    prewarm_status: PrewarmProgressSnapshot | None = None
+    free_disk_gb: float | None = None
+    downloaded_assets: list[str] = Field(default_factory=list)
+    control_plane_logs: list[str] = Field(default_factory=list)
+    remote_worker_logs: list[str] = Field(default_factory=list)
+    updated_at: int | None = None
+
+
+class TelegramNotificationConfig(BaseModel):
+    """Global Telegram notification settings (bot token stored encrypted in Vault)."""
+
+    enabled: bool = False
+    chat_id: str = ""
+    bot_token_configured: bool = False
+    bot_token_hint: str | None = None
+    notify_on_warm: bool = True
+    notify_on_prewarm_ready: bool = True
+    notify_on_error: bool = True
+    notify_on_sleep: bool = False
+
+
+class UpdateTelegramNotificationRequest(BaseModel):
+    """Update global Telegram notification config. Omit bot_token to preserve existing."""
+
+    enabled: bool = False
+    chat_id: str = Field(default="", max_length=64)
+    bot_token: str | None = Field(default=None, max_length=256)
+    notify_on_warm: bool = True
+    notify_on_prewarm_ready: bool = True
+    notify_on_error: bool = True
+    notify_on_sleep: bool = False
+
+    @field_validator("chat_id")
+    @classmethod
+    def _validate_chat_id(cls, v: str) -> str:
+        cleaned = v.strip()
+        if cleaned and not re.match(r"^-?[0-9]{1,32}$|^@[A-Za-z0-9_]{3,64}$", cleaned):
+            raise ValueError("Invalid Telegram chat_id (use numeric ID or @channel)")
+        return cleaned
+
+    @field_validator("bot_token")
+    @classmethod
+    def _validate_bot_token(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return ""
+        if ":" not in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("Invalid Telegram bot token format")
+        return cleaned
+
+
+class TelegramTestResponse(BaseModel):
+    ok: bool
+    detail: str
+
+
+class MediaStudioRuntimeResponse(BaseModel):
+    """Decoupled studio compute engine status & configuration view."""
+
+    configured: bool = False
+    runtime_id: str | None = None
+    name: str = "创意工坊算力引擎"
+    account_id: str | None = None
+    state: EndpointState = "sleeping"
+    accelerator: str = "G4"
+    active_accelerator: str | None = None
+    active_high_mem: bool = False
+    accelerator_fallback: list[AcceleratorTierSpec] = Field(default_factory=list)
+    hunting_config: HuntingConfig = Field(default_factory=HuntingConfig)
+    hunting_started_at: int | None = None
+    hunting_attempts: int = 0
+    next_hunt_at: int | None = None
+    hunting_status_detail: str | None = None
+    pause_reason: EndpointPauseReason | None = None
+    last_error: str | None = None
+    daily_estimated_cu: float = 0.0
+    max_daily_cu: float = 35.0
+    idle_ttl_seconds: int = 7200
+    max_session_seconds: int = 43_200
+    warmed_at: int | None = None
+    last_invoked_at: int | None = None
+    schedule_config: StudioScheduleConfig | None = None
+    next_schedule_run_at: int | None = None
+    next_schedule_label: str | None = None
+    prewarm_model_id: str | None = None
+    prewarm_load_vram: bool = False
+    deploy_stage: str | None = None
+    deploy_stage_detail: str | None = None
+    prewarm_status: PrewarmProgressSnapshot | None = None
 
 
 class EndpointPreflightFinding(BaseModel):
@@ -1279,9 +1501,192 @@ class AdminResetPasswordRequest(BaseModel):
     new_password: str = Field(min_length=10, max_length=128)
 
 
-# --- Image Studio & OpenAI-Compatible Image API Schemas ---
+# --- Image / Media Studio & OpenAI-Compatible Image API Schemas ---
 
 MAX_SAFE_SEED = (2**53) - 1  # IEEE-754 JS Number.MAX_SAFE_INTEGER for lossless browser round-trips
+MediaKind = Literal["image", "video"]
+MediaFamily = Literal["anima", "sdxl", "qwen_image", "minimax_h3_image"]
+MediaTaskStatus = Literal[
+    "queued",
+    "downloading",
+    "running",
+    "uploading",
+    "succeeded",
+    "failed",
+    "cancelled",
+]
+
+_SAFE_MEDIA_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_SAFE_HF_REPO_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}/[a-zA-Z0-9._-]{1,128}$")
+_SAFE_SAFETENSORS_SEG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _validate_hf_repo_id(raw: str) -> str:
+    cleaned = raw.strip()
+    if not _SAFE_HF_REPO_ID_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid Hugging Face repo_id: {raw!r}")
+    return cleaned
+
+
+def _validate_safetensors_repo_file(raw: str) -> str:
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("/")
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or ".." in cleaned
+    ):
+        raise ValueError(f"Invalid safetensors file path: {raw!r}")
+    parts = cleaned.split("/")
+    if any(not p or p in {".", ".."} or not _SAFE_SAFETENSORS_SEG_RE.match(p) for p in parts):
+        raise ValueError(f"Unsafe path segment in repo_file: {raw!r}")
+    if not parts[-1].lower().endswith(".safetensors"):
+        raise ValueError("Custom model/LoRA weight files must end with .safetensors")
+    return "/".join(parts)
+
+
+_FAMILY_ALLOWED_MODES: dict[str, frozenset[str]] = {
+    "sdxl": frozenset({"txt2img", "img2img"}),
+    "anima": frozenset({"txt2img", "img2img"}),
+    "qwen_image": frozenset({"txt2img", "img2img", "edit"}),
+    "minimax_h3_image": frozenset({"txt2img", "edit"}),
+}
+
+
+class MediaLoraAttachment(BaseModel):
+    lora_id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+    strength: float = Field(default=1.0, ge=-2.0, le=2.0)
+
+
+class CreateCustomMediaModelRequest(BaseModel):
+    id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+    display_name: str = Field(min_length=1, max_length=128)
+    media_kind: Literal["image"] = "image"
+    family: MediaFamily
+    primary_repo_id: str = Field(min_length=3, max_length=225)
+    primary_repo_file: str = Field(min_length=13, max_length=256)
+    size_gib: float = Field(default=6.5, gt=0.05, le=120.0)
+    supported_modes: list[ImageGenMode] | None = None
+    default_width: int | None = Field(default=None, ge=256, le=4096)
+    default_height: int | None = Field(default=None, ge=256, le=4096)
+    default_steps: int | None = Field(default=None, ge=1, le=80)
+    default_cfg: float | None = Field(default=None, ge=0.0, le=20.0)
+    default_sampler: str | None = Field(default=None, min_length=1, max_length=64)
+    default_scheduler: str | None = Field(default=None, min_length=1, max_length=64)
+    default_negative_prompt: str | None = Field(default=None, max_length=4096)
+    min_gpu_tier: str | None = Field(default=None, pattern=_ACCELERATOR_PATTERN)
+    description: str = Field(default="", max_length=512)
+
+    @field_validator("primary_repo_id")
+    @classmethod
+    def _check_repo_id(cls, v: str) -> str:
+        return _validate_hf_repo_id(v)
+
+    @field_validator("primary_repo_file")
+    @classmethod
+    def _check_repo_file(cls, v: str) -> str:
+        return _validate_safetensors_repo_file(v)
+
+    @field_validator("supported_modes")
+    @classmethod
+    def _check_supported_modes(
+        cls, v: list[ImageGenMode] | None, info: Any
+    ) -> list[ImageGenMode] | None:
+        if v is None:
+            return None
+        deduped = list(dict.fromkeys(v))
+        if not deduped:
+            raise ValueError("supported_modes cannot be empty when provided")
+        family = info.data.get("family")
+        allowed = _FAMILY_ALLOWED_MODES.get(str(family))
+        if allowed is not None:
+            invalid = [m for m in deduped if m not in allowed]
+            if invalid:
+                raise ValueError(
+                    f"Modes {invalid} are not supported by family '{family}' "
+                    f"(allowed: {sorted(allowed)})"
+                )
+        return deduped
+
+
+class CustomMediaModelRecord(BaseModel):
+    id: str
+    display_name: str
+    media_kind: MediaKind = "image"
+    family: MediaFamily
+    primary_repo_id: str
+    primary_repo_file: str
+    primary_subdir: str
+    primary_filename: str
+    size_gib: float
+    supported_modes: list[ImageGenMode] = Field(default_factory=list)
+    defaults: dict[str, Any] = Field(default_factory=dict)
+    min_gpu_tier: str = "T4"
+    description: str = ""
+    owner_id: str | None = None
+    created_at: int
+    updated_at: int
+
+
+class CreateCustomMediaLoraRequest(BaseModel):
+    id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+    display_name: str = Field(min_length=1, max_length=128)
+    family: MediaFamily
+    repo_id: str = Field(min_length=3, max_length=225)
+    repo_file: str = Field(min_length=13, max_length=256)
+    size_gib: float = Field(default=0.25, gt=0.001, le=20.0)
+    default_strength: float = Field(default=0.8, ge=-2.0, le=2.0)
+    compatibility_note: str = Field(default="", max_length=256)
+
+    @field_validator("repo_id")
+    @classmethod
+    def _check_lora_repo_id(cls, v: str) -> str:
+        return _validate_hf_repo_id(v)
+
+    @field_validator("repo_file")
+    @classmethod
+    def _check_lora_repo_file(cls, v: str) -> str:
+        return _validate_safetensors_repo_file(v)
+
+
+class CustomMediaLoraRecord(BaseModel):
+    id: str
+    display_name: str
+    family: MediaFamily
+    repo_id: str
+    repo_file: str
+    filename: str
+    size_gib: float = 0.25
+    default_strength: float = 0.8
+    compatibility_note: str = ""
+    owner_id: str | None = None
+    created_at: int
+    updated_at: int
+
+
+class MediaGenerationTaskRecord(BaseModel):
+    id: str
+    endpoint_id: str
+    owner_id: str | None = None
+    media_kind: MediaKind = "image"
+    preset_id: str
+    mode: ImageGenMode
+    status: MediaTaskStatus = "queued"
+    progress_stage: str = "queued"
+    progress_step: int = 0
+    progress_total: int = 0
+    progress_detail: str = ""
+    prompt: str = ""
+    loras: list[dict[str, Any]] = Field(default_factory=list)
+    active_accelerator: str | None = None
+    generation_id: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: int
+    started_at: int | None = None
+    updated_at: int
+    finished_at: int | None = None
 
 
 class EndpointImageGenerationRequest(BaseModel):
@@ -1290,11 +1695,13 @@ class EndpointImageGenerationRequest(BaseModel):
     negative_prompt: str | None = Field(default=None, max_length=4096)
     n: int = Field(default=1, ge=1, le=4)
     size: str | None = Field(default=None, pattern=r"^[0-9]{3,4}x[0-9]{3,4}$")
-    width: int | None = Field(default=None, ge=256, le=2048)
-    height: int | None = Field(default=None, ge=256, le=2048)
+    width: int | None = Field(default=None, ge=256, le=6272)
+    height: int | None = Field(default=None, ge=256, le=6272)
     steps: int | None = Field(default=None, ge=1, le=80)
     cfg: float | None = Field(default=None, ge=0.0, le=20.0)
     seed: int | None = Field(default=None, ge=0, le=MAX_SAFE_SEED)
+    loras: list[MediaLoraAttachment] = Field(default_factory=list, max_length=4)
+    expand_prompt: bool = False
     response_format: Literal["url", "b64_json"] = "url"
     wait: bool = True
 
@@ -1306,8 +1713,10 @@ class EndpointImageGenerationRequest(BaseModel):
             w, h = int(raw_w), int(raw_h)
         else:
             w, h = default_w, default_h
-        if not (256 <= w <= 2048 and 256 <= h <= 2048):
-            raise ValueError("Image width and height must be between 256 and 2048")
+        if not (256 <= w <= 6272 and 256 <= h <= 6272):
+            raise ValueError("Image width and height must be between 256 and 6272")
+        if w * h > 20_000_000:
+            raise ValueError("Image pixel area must not exceed 20 megapixels")
         # ComfyUI latent dimensions must be multiples of 8
         return (w // 8) * 8, (h // 8) * 8
 
@@ -1356,6 +1765,8 @@ class ImageGenerationRecord(BaseModel):
     batch_size: int = 1
     active_accelerator: str | None = None
     reference_sha256: str | None = None
+    reference_sha256s: list[str] = Field(default_factory=list)
+    loras: list[dict[str, Any]] = Field(default_factory=list)
     images: list[ImageGenerationAssetRecord] = Field(default_factory=list)
     timings_ms: dict[str, int] = Field(default_factory=dict)
     created_at: int

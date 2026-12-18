@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from gpu_boats.api import request_validation_error_handler, router, service_error_handler
 from gpu_boats.config import Settings
 from gpu_boats.endpoints import EndpointManager
+from gpu_boats.notifications import TelegramNotifier
 from gpu_boats.object_store import build_artifact_store
 from gpu_boats.providers import (
     AutoDLProvider,
@@ -59,7 +60,7 @@ class _BodySizeLimitMiddleware:
         *,
         max_json_bytes: int,
         max_upload_bytes: int,
-        max_image_edit_bytes: int = 16 * 1024 * 1024 + 256 * 1024,
+        max_image_edit_bytes: int = 4 * 16 * 1024 * 1024 + 512 * 1024,
     ) -> None:
         self.app = app
         self.max_json_bytes = max_json_bytes
@@ -74,7 +75,19 @@ class _BodySizeLimitMiddleware:
         if not path.startswith("/api/v1/"):
             await self.app(scope, receive, send)
             return
-        is_image_edit = path.startswith("/api/v1/endpoints/") and path.endswith("/images/edits")
+        content_type = ""
+        for raw_name, raw_val in scope.get("headers") or ():
+            if raw_name.lower() == b"content-type":
+                content_type = raw_val.decode("latin1").strip().lower()
+                break
+        is_multipart = content_type.startswith("multipart/form-data")
+        is_image_edit = (
+            path.startswith("/api/v1/endpoints/")
+            and (
+                path.endswith("/images/edits")
+                or (path.endswith("/studio/tasks") and is_multipart)
+            )
+        ) or (path == "/api/v1/media-studio/tasks" and is_multipart)
         is_upload = (
             path == "/api/v1/uploads"
             or path.endswith("/artifacts")
@@ -387,6 +400,7 @@ def create_app(
         scheduler: Scheduler | None = None
         endpoints: EndpointManager | None = None
         webhooks: WebhookDispatcher | None = None
+        telegram: TelegramNotifier | None = None
         scheduler_started = False
         try:
             vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
@@ -487,16 +501,22 @@ def create_app(
             # Encrypt any legacy plaintext job env_vars from pre-P2-14 databases into Vault
             await storage.migrate_legacy_plaintext_job_envs(vault)
             webhooks = WebhookDispatcher(cfg, storage, vault)
+            telegram = TelegramNotifier(cfg, storage, vault)
+
+            def _on_ep_state_change(ep: Any) -> None:
+                webhooks.dispatch_endpoint_event(ep, "endpoint.state_changed")
+                telegram.handle_endpoint_state_change(ep)
+
             endpoints = EndpointManager(
                 cfg,
                 storage,
                 registry,
                 vault=vault,
                 artifact_store=artifact_store,
-                on_state_change=lambda ep: webhooks.dispatch_endpoint_event(
-                    ep, "endpoint.state_changed"
-                ),
+                on_state_change=_on_ep_state_change,
+                on_prewarm_ready=telegram.handle_prewarm_ready,
             )
+            await endpoints.reconcile_startup_media_tasks()
             scheduler = Scheduler(
                 cfg,
                 storage,
@@ -516,6 +536,7 @@ def create_app(
                 vault=vault,
                 webhooks=webhooks,
                 endpoints=endpoints,
+                telegram=telegram,
             )
             scheduler.set_in_flight_vault_refs_provider(lambda: set(services._in_flight_vault_refs))
             await services.ensure_auth_bootstrap()
@@ -537,6 +558,8 @@ def create_app(
                 await endpoints.shutdown()
             if webhooks is not None:
                 await webhooks.shutdown()
+            if telegram is not None:
+                await telegram.shutdown()
             if services is not None:
                 services.shutdown_auth_resources()
             await storage.close()

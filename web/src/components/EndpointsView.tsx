@@ -48,6 +48,7 @@ import {
   formatVerificationStatus,
   type Locale,
 } from '../lib/i18n';
+import { HuntingLadderEditor } from './HuntingLadderEditor';
 import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
 import { formatEst15MinCu, type EndpointPrefill } from './QuickStartView';
 import {
@@ -1170,8 +1171,10 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
             };
           }
         }
-        if (editAccelerator !== editingEp.accelerator) {
-          payload.accelerator = editAccelerator;
+        const effectivePrimaryAcc =
+          editFallbackTiers.length > 0 ? editFallbackTiers[0].accelerator : editAccelerator;
+        if (effectivePrimaryAcc !== editingEp.accelerator) {
+          payload.accelerator = effectivePrimaryAcc;
         }
         payload.accelerator_fallback = editFallbackTiers;
         payload.hunting_config = {
@@ -3017,122 +3020,41 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                     </div>
 
                     {/* Single-Account GPU Preemption Fallback Ladder & Hunting Config */}
-                    <div className="rounded-xl border border-hairline bg-surface/80 p-3 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-ink">
-                          {locale === 'zh'
-                            ? '多档显卡回退抢占 & 后台蹲卡（单账号）'
-                            : 'Multi-Tier GPU Fallback & Background Hunting'}
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAccelerator('L4');
-                              setFallbackTiers([
-                                { accelerator: 'L4', high_mem: false },
-                                { accelerator: 'A100', high_mem: true },
-                                { accelerator: 'T4', high_mem: false },
-                              ]);
-                              setHuntEnabled(true);
-                            }}
-                            className="rounded-lg border border-brand-border bg-brand-soft/60 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand-soft cursor-pointer"
-                          >
-                            {locale === 'zh'
-                              ? '一键套用 L4 → A100(HM) → T4'
-                              : 'Apply L4 → A100(HM) → T4'}
-                          </button>
-                          <label className="inline-flex items-center gap-1.5 text-xs text-secondary cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={huntEnabled}
-                              onChange={(e) => setHuntEnabled(e.target.checked)}
-                              className="rounded border-hairline accent-brand"
-                            />
-                            {locale === 'zh' ? '缺卡自动后台蹲卡' : 'Enable Hunting'}
-                          </label>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {fallbackTiers.map((tier, idx) => (
-                          <span
-                            key={`${tier.accelerator}-${idx}`}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas px-2 py-1 font-mono text-xs text-ink"
-                          >
-                            <span>
-                              #{idx + 1} {tier.accelerator}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setFallbackTiers((prev) =>
-                                  prev.map((item, i) =>
-                                    i === idx ? { ...item, high_mem: !item.high_mem } : item
-                                  )
-                                )
-                              }
-                              className={`rounded px-1 text-[10px] cursor-pointer ${
-                                tier.high_mem
-                                  ? 'bg-brand text-white'
-                                  : 'bg-subtle text-muted hover:text-ink'
-                              }`}
-                            >
-                              HM
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setFallbackTiers((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                              className="text-muted hover:text-danger cursor-pointer"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        ))}
-                        {(['L4', 'A100', 'T4', 'G4'] as const).map((gpu) => (
-                          <button
-                            key={gpu}
-                            type="button"
-                            onClick={() =>
-                              setFallbackTiers((prev) =>
-                                prev.length >= 6
-                                  ? prev
-                                  : [...prev, { accelerator: gpu, high_mem: gpu === 'A100' }]
-                              )
-                            }
-                            className="rounded-lg border border-dashed border-hairline px-2 py-1 font-mono text-[11px] text-muted hover:border-brand hover:text-brand cursor-pointer"
-                          >
-                            + {gpu}
-                          </button>
-                        ))}
-                      </div>
-                      {huntEnabled && (
-                        <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
-                          <label className="inline-flex items-center gap-1.5">
-                            <span>
-                              {locale === 'zh' ? '最长蹲卡（秒）' : 'Max Hunt (s)'}
-                            </span>
-                            <input
-                              type="number"
-                              min={60}
-                              max={14400}
-                              step={60}
-                              value={huntMaxSeconds}
-                              onChange={(e) =>
-                                setHuntMaxSeconds(Math.max(60, Number(e.target.value) || 1800))
-                              }
-                              className="h-7 w-24 rounded-lg border border-hairline bg-canvas px-2 font-mono text-xs text-ink"
-                            />
-                          </label>
-                          <span>
-                            {locale === 'zh'
-                              ? '防风控间隔：切档 5s · 轮次退避 60s/120s/180s · 蹲卡期间 0 CU'
-                              : 'Anti-abuse: 5s tier cooldown · 60/120/180s backoff · 0 CU while hunting'}
-                          </span>
-                        </div>
-                      )}
-                    </div>
+                    <HuntingLadderEditor
+                      locale={locale}
+                      availableAccelerators={(() => {
+                        const acc = accounts.find((a) => a.id === accountId);
+                        return (
+                          providers
+                            .find((p) => p.name === acc?.provider)
+                            ?.accelerators?.filter((a) => a.toUpperCase() !== 'CPU') ?? [
+                            'G4',
+                            'H100',
+                            'A100',
+                            'L4',
+                            'T4',
+                          ]
+                        );
+                      })()}
+                      supportsHighMem={(() => {
+                        const acc = accounts.find((a) => a.id === accountId);
+                        return Boolean(
+                          providers.find((p) => p.name === acc?.provider)?.supports_high_mem ||
+                            acc?.provider === 'colab'
+                        );
+                      })()}
+                      tiers={fallbackTiers}
+                      onChangeTiers={(next) => {
+                        setFallbackTiers(next);
+                        if (next.length > 0) {
+                          setAccelerator(next[0].accelerator);
+                        }
+                      }}
+                      huntEnabled={huntEnabled}
+                      onChangeHuntEnabled={setHuntEnabled}
+                      huntMaxSeconds={huntMaxSeconds}
+                      onChangeHuntMaxSeconds={setHuntMaxSeconds}
+                    />
 
                     {/* Engine-specific llama.cpp GGUF parameters (never leaks vLLM quant here) */}
                     {isLlamaCpp ? (
@@ -4531,6 +4453,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                         className="h-9 w-full rounded-xl border border-hairline bg-surface px-2.5 font-mono text-xs text-ink disabled:opacity-55 focus:border-brand focus:outline-none"
                       >
                         <option value="auto">auto</option>
+                        <option value="comfyui">comfyui</option>
                         <option value="llamacpp">llamacpp</option>
                         <option value="vllm">vllm</option>
                         <option value="strata">strata</option>
@@ -4637,60 +4560,46 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                   </div>
 
                   {/* Edit modal fallback ladder & hunting config */}
-                  <div className="rounded-xl border border-hairline bg-canvas p-2.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-secondary">
-                        {locale === 'zh' ? '显卡回退链 & 蹲卡' : 'Fallback Ladder & Hunting'}
-                      </span>
-                      <label className="inline-flex items-center gap-1.5 text-xs text-secondary">
-                        <input
-                          type="checkbox"
-                          disabled={editingEp.state !== 'sleeping'}
-                          checked={editHuntEnabled}
-                          onChange={(e) => setEditHuntEnabled(e.target.checked)}
-                          className="rounded border-hairline accent-brand"
-                        />
-                        {locale === 'zh' ? '启用蹲卡' : 'Hunt GPU'}
-                      </label>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {editFallbackTiers.map((tier, idx) => (
-                        <span
-                          key={`${tier.accelerator}-${idx}`}
-                          className="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface px-1.5 py-0.5 font-mono text-[11px]"
-                        >
-                          {tier.accelerator}
-                          {tier.high_mem ? '(HM)' : ''}
-                          {editingEp.state === 'sleeping' && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setEditFallbackTiers((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                              className="text-muted hover:text-danger cursor-pointer"
-                            >
-                              ×
-                            </button>
-                          )}
-                        </span>
-                      ))}
-                      {editingEp.state === 'sleeping' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEditFallbackTiers([
-                              { accelerator: 'L4', high_mem: false },
-                              { accelerator: 'A100', high_mem: true },
-                              { accelerator: 'T4', high_mem: false },
-                            ])
-                          }
-                          className="rounded-md border border-dashed border-brand-border px-1.5 py-0.5 text-[11px] text-brand cursor-pointer"
-                        >
-                          L4→A100(HM)→T4
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  <HuntingLadderEditor
+                    locale={locale}
+                    availableAccelerators={(() => {
+                      const epAcc = accounts.find((a) => a.id === editingEp.account_id);
+                      return (
+                        providers
+                          .find((p) => p.name === epAcc?.provider)
+                          ?.accelerators?.filter((a) => a.toUpperCase() !== 'CPU') ?? [
+                          'G4',
+                          'H100',
+                          'A100',
+                          'L4',
+                          'T4',
+                        ]
+                      );
+                    })()}
+                    supportsHighMem={(() => {
+                      const epAcc = accounts.find((a) => a.id === editingEp.account_id);
+                      const pInfo = providers.find((p) => p.name === epAcc?.provider);
+                      return Boolean(pInfo?.supports_high_mem || epAcc?.provider === 'colab');
+                    })()}
+                    tiers={editFallbackTiers}
+                    onChangeTiers={(next) => {
+                      setEditFallbackTiers(next);
+                      if (next.length > 0) {
+                        setEditAccelerator(next[0].accelerator);
+                      }
+                    }}
+                    huntEnabled={editHuntEnabled}
+                    onChangeHuntEnabled={setEditHuntEnabled}
+                    huntMaxSeconds={editHuntMaxSeconds}
+                    onChangeHuntMaxSeconds={setEditHuntMaxSeconds}
+                    disabled={editingEp.state !== 'sleeping'}
+                    activeAccelerator={editingEp.active_accelerator}
+                    readOnlyNotice={
+                      locale === 'zh'
+                        ? '端点运行中/蹲卡中，请先休眠后再调整抢卡顺序与卡型档位。'
+                        : 'Sleep or cancel hunting before editing GPU ladder order.'
+                    }
+                  />
 
                   {(editEngine === 'llamacpp' || editModelFile.toLowerCase().endsWith('.gguf')) && (
                     <div className="grid grid-cols-3 gap-2.5">

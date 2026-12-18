@@ -181,6 +181,8 @@ async def run_sanitized_subprocess(
     capture_raw_stdout: bool = False,
     on_stdout_line: Callable[[str], Awaitable[None]] | None = None,
     log_stdout_to_disk: bool = True,
+    fatal_stderr_patterns: tuple[str, ...] = (),
+    fatal_stderr_grace_seconds: float = 2.0,
 ) -> ExecResult:
     """Execute argv without a shell, streaming sanitized logs with concurrent stdin & PG kill."""
     log_fp: IO[str] | None = None
@@ -197,6 +199,7 @@ async def run_sanitized_subprocess(
     io_tasks: asyncio.Future[list[Any]] | None = None
     wait_task: asyncio.Task[int] | None = None
     cancel_task: asyncio.Task[bool] | None = None
+    fatal_abort_task: asyncio.Task[None] | None = None
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
     raw_stdout_chunks: list[bytes] = []
@@ -215,8 +218,20 @@ async def run_sanitized_subprocess(
         "err": LogSanitizer(combined_secrets),
     }
 
+    async def _abort_hung_after_fatal_stderr() -> None:
+        await asyncio.sleep(max(0.05, fatal_stderr_grace_seconds))
+        if proc is not None and proc.returncode is None:
+            await _terminate_group()
+
     def _emit_clean(clean: str, bucket: list[str], prefix: str, key: str) -> None:
-        nonlocal log_written, log_truncated
+        nonlocal log_written, log_truncated, fatal_abort_task
+        if (
+            key == "err"
+            and fatal_stderr_patterns
+            and fatal_abort_task is None
+            and any(pat in clean for pat in fatal_stderr_patterns)
+        ):
+            fatal_abort_task = asyncio.create_task(_abort_hung_after_fatal_stderr())
         if capture_sizes[key] < _MAX_CAPTURE_CHARS:
             rem = _MAX_CAPTURE_CHARS - capture_sizes[key]
             piece = clean[:rem]
@@ -396,7 +411,7 @@ async def run_sanitized_subprocess(
     except BaseException:
         await _terminate_group()
         # Cancel & await wait_task and cancel_task cleanly so zero background tasks leak (P2-08)
-        for bg_t in (cancel_task, wait_task):
+        for bg_t in (fatal_abort_task, cancel_task, wait_task):
             if bg_t is not None and not bg_t.done():
                 bg_t.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -407,6 +422,10 @@ async def run_sanitized_subprocess(
                 await io_tasks
         raise
     finally:
+        if fatal_abort_task is not None and not fatal_abort_task.done():
+            fatal_abort_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await fatal_abort_task
         if log_fp is not None:
             log_fp.close()
 

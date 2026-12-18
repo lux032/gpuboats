@@ -7,6 +7,7 @@ import contextlib
 import hmac
 import ipaddress
 import json
+import math
 from collections.abc import AsyncGenerator
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
@@ -35,10 +36,14 @@ from gpu_boats.models import (
     CreateAccountRequest,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
+    CreateCustomMediaLoraRequest,
+    CreateCustomMediaModelRequest,
     CreateEndpointRequest,
     CreateUserRequest,
     CreateWebhookRequest,
     CreateWebhookResponse,
+    CustomMediaLoraRecord,
+    CustomMediaModelRecord,
     EndpointChatRequest,
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
@@ -57,14 +62,23 @@ from gpu_boats.models import (
     ImageGenMode,
     JobCancelResponse,
     JobRecord,
+    MediaFamily,
+    MediaGenerationTaskRecord,
+    MediaLoraAttachment,
+    MediaStudioRuntimeLogsResponse,
+    MediaStudioRuntimeResponse,
     ModelEndpointRecord,
     ModelPresetInfo,
     RunTemplateRequest,
     RuntimeRecord,
     SubmitJobRequest,
+    TelegramNotificationConfig,
+    TelegramTestResponse,
     TemplateInfo,
     UpdateEndpointRequest,
+    UpdateTelegramNotificationRequest,
     UpdateUserRequest,
+    UpsertMediaStudioRuntimeRequest,
     UsageSnapshot,
     UserRecord,
     WebhookDeliveryRecord,
@@ -641,9 +655,13 @@ async def request_validation_error_handler(
     """Return sanitized 422 JSON that never echoes sensitive input values (passwords/keys)."""
     assert isinstance(exc, RequestValidationError)
     safe_details = []
+    has_lora_error = False
     for err in exc.errors():
         err_type = str(err.get("type", "invalid"))
-        loc = _sanitize_error_loc(err.get("loc", ()))
+        raw_loc = err.get("loc", ())
+        if isinstance(raw_loc, (tuple, list)) and "loras" in raw_loc:
+            has_lora_error = True
+        loc = _sanitize_error_loc(raw_loc)
         # Never reflect custom validator messages verbatim in case a future validator interpolates
         # untrusted or secret input; expose only field location and error type (P2-05).
         safe_msg = (
@@ -655,7 +673,7 @@ async def request_validation_error_handler(
     return JSONResponse(
         status_code=422,
         content={
-            "error_code": "INVALID_REQUEST",
+            "error_code": "INVALID_LORA_CONFIG" if has_lora_error else "INVALID_REQUEST",
             "message": _format_safe_validation_error(exc),
             "retryable": False,
             "detail": safe_details,
@@ -1585,17 +1603,407 @@ async def endpoint_chat_completions(
         raise
 
 
-# --- Image Studio & OpenAI-Compatible Image Routes ---
+# --- Image / Media Studio & OpenAI-Compatible Image Routes ---
 
 _MAX_IMAGE_EDIT_UPLOAD_BYTES = 16 * 1024 * 1024
+_MAX_IMAGE_EDIT_FILES = 4
+
+
+async def _read_bounded_upload_file(up: Any) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = await up.read(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > _MAX_IMAGE_EDIT_UPLOAD_BYTES:
+            raise ServiceError(
+                "IMAGE_TOO_LARGE",
+                f"Uploaded image exceeds maximum size ({_MAX_IMAGE_EDIT_UPLOAD_BYTES} bytes)",
+                status_code=413,
+            )
+    return bytes(buf)
+
+
+def _parse_loras_form_field(raw: str | None) -> list[MediaLoraAttachment]:
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ServiceError(
+            "INVALID_LORA_CONFIG", f"Invalid loras JSON: {exc}", status_code=422
+        ) from exc
+    if not isinstance(parsed, list):
+        raise ServiceError("INVALID_LORA_CONFIG", "loras must be a JSON list", status_code=422)
+    if len(parsed) > 4:
+        raise ServiceError(
+            "INVALID_LORA_CONFIG", "At most 4 LoRAs are allowed per request", status_code=422
+        )
+    out: list[MediaLoraAttachment] = []
+    for item in parsed:
+        try:
+            out.append(MediaLoraAttachment.model_validate(item))
+        except ValidationError as exc:
+            raise ServiceError("INVALID_LORA_CONFIG", str(exc), status_code=422) from exc
+    return out
 
 
 @router.get("/api/v1/image-presets")
 async def list_image_presets_route(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+    accelerator: Annotated[str | None, Query()] = None,
 ) -> list[dict[str, Any]]:
-    return services.list_curated_image_presets()
+    return await services.list_media_models(accelerator=accelerator)
+
+
+@router.get("/api/v1/media-studio/models")
+async def list_media_studio_models_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+    accelerator: Annotated[str | None, Query()] = None,
+) -> list[dict[str, Any]]:
+    return await services.list_media_models(accelerator=accelerator)
+
+
+@router.post(
+    "/api/v1/media-studio/models",
+    response_model=CustomMediaModelRecord,
+    status_code=201,
+)
+async def create_custom_media_model_route(
+    req: CreateCustomMediaModelRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> CustomMediaModelRecord:
+    return await services.create_custom_media_model(req, principal=auth)
+
+
+@router.delete("/api/v1/media-studio/models/{model_id}", status_code=204)
+async def delete_custom_media_model_route(
+    model_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> None:
+    await services.delete_custom_media_model(model_id)
+
+
+@router.get("/api/v1/media-studio/loras", response_model=list[CustomMediaLoraRecord])
+async def list_custom_media_loras_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+    family: Annotated[MediaFamily | None, Query()] = None,
+) -> list[CustomMediaLoraRecord]:
+    return await services.list_custom_media_loras(family=family)
+
+
+@router.post(
+    "/api/v1/media-studio/loras",
+    response_model=CustomMediaLoraRecord,
+    status_code=201,
+)
+async def create_custom_media_lora_route(
+    req: CreateCustomMediaLoraRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> CustomMediaLoraRecord:
+    return await services.create_custom_media_lora(req, principal=auth)
+
+
+@router.delete("/api/v1/media-studio/loras/{lora_id}", status_code=204)
+async def delete_custom_media_lora_route(
+    lora_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> None:
+    await services.delete_custom_media_lora(lora_id)
+
+
+@router.get("/api/v1/media-studio/runtime", response_model=MediaStudioRuntimeResponse)
+async def get_media_studio_runtime_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+) -> MediaStudioRuntimeResponse:
+    return await services.get_media_studio_runtime()
+
+
+@router.get(
+    "/api/v1/media-studio/runtime/logs", response_model=MediaStudioRuntimeLogsResponse
+)
+async def get_media_studio_runtime_logs_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+    tail: int = Query(default=120, ge=10, le=300),
+    refresh_remote: bool = Query(default=False),
+) -> MediaStudioRuntimeLogsResponse:
+    return await services.get_media_studio_runtime_logs(
+        tail=tail, refresh_remote=refresh_remote
+    )
+
+
+@router.get(
+    "/api/v1/notifications/telegram", response_model=TelegramNotificationConfig
+)
+async def get_telegram_notification_config_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("webhooks:manage")],
+) -> TelegramNotificationConfig:
+    return await services.get_telegram_notification_config()
+
+
+@router.put(
+    "/api/v1/notifications/telegram", response_model=TelegramNotificationConfig
+)
+async def update_telegram_notification_config_route(
+    req: UpdateTelegramNotificationRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("webhooks:manage")],
+) -> TelegramNotificationConfig:
+    return await services.update_telegram_notification_config(req)
+
+
+@router.post(
+    "/api/v1/notifications/telegram/test", response_model=TelegramTestResponse
+)
+async def test_telegram_notification_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("webhooks:manage")],
+) -> TelegramTestResponse:
+    return await services.test_telegram_notification()
+
+
+@router.put("/api/v1/media-studio/runtime", response_model=MediaStudioRuntimeResponse)
+async def upsert_media_studio_runtime_route(
+    req: UpsertMediaStudioRuntimeRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> MediaStudioRuntimeResponse:
+    return await services.upsert_media_studio_runtime(req)
+
+
+@router.post("/api/v1/media-studio/runtime/wake", response_model=MediaStudioRuntimeResponse)
+async def wake_media_studio_runtime_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
+) -> MediaStudioRuntimeResponse:
+    return await services.wake_media_studio_runtime()
+
+
+@router.post("/api/v1/media-studio/runtime/sleep", response_model=MediaStudioRuntimeResponse)
+async def sleep_media_studio_runtime_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> MediaStudioRuntimeResponse:
+    return await services.sleep_media_studio_runtime()
+
+
+async def _parse_media_task_request(
+    request: Request,
+) -> dict[str, Any]:
+    ctype = (request.headers.get("content-type") or "").lower()
+    if ctype.startswith("multipart/form-data"):
+        form = await request.form()
+        try:
+            raw_prompt = str(form.get("prompt") or "")
+            raw_mode = str(form.get("mode") or "").strip().lower()
+            model = str(form.get("model") or "").strip() or None
+            raw_neg = form.get("negative_prompt")
+            negative_prompt = str(raw_neg) if raw_neg is not None else None
+            try:
+                n = int(str(form.get("n") or "1"))
+                size = str(form.get("size") or "").strip() or None
+                width = (
+                    int(str(form.get("width"))) if form.get("width") not in (None, "") else None
+                )
+                height = (
+                    int(str(form.get("height"))) if form.get("height") not in (None, "") else None
+                )
+                steps = (
+                    int(str(form.get("steps"))) if form.get("steps") not in (None, "") else None
+                )
+                cfg = float(str(form.get("cfg"))) if form.get("cfg") not in (None, "") else None
+                seed = int(str(form.get("seed"))) if form.get("seed") not in (None, "") else None
+                denoise = float(str(form.get("denoise") or "0.65"))
+            except ValueError as exc:
+                raise ServiceError(
+                    "INVALID_REQUEST", f"Invalid form field: {exc}", status_code=422
+                ) from exc
+            if not math.isfinite(denoise) or not (0.1 <= denoise <= 1.0):
+                raise ServiceError(
+                    "INVALID_REQUEST", "denoise must be between 0.1 and 1.0", status_code=422
+                )
+            if cfg is not None and not math.isfinite(cfg):
+                raise ServiceError(
+                    "INVALID_REQUEST", "cfg must be a finite number", status_code=422
+                )
+            loras = _parse_loras_form_field(
+                str(form.get("loras")) if form.get("loras") is not None else None
+            )
+            raw_expand = str(form.get("expand_prompt") or "").strip().lower()
+            expand_prompt = raw_expand in ("1", "true", "yes", "on")
+            try:
+                validated = EndpointImageGenerationRequest(
+                    model=model,
+                    prompt=raw_prompt,
+                    negative_prompt=negative_prompt,
+                    n=n,
+                    size=size,
+                    width=width,
+                    height=height,
+                    steps=steps,
+                    cfg=cfg,
+                    seed=seed,
+                    loras=loras,
+                    expand_prompt=expand_prompt,
+                )
+            except ValidationError as exc:
+                raise ServiceError("INVALID_REQUEST", str(exc), status_code=422) from exc
+            uploads: list[Any] = []
+            for field_name in ("images", "image"):
+                for entry in form.getlist(field_name):
+                    if not isinstance(entry, str) and hasattr(entry, "read"):
+                        uploads.append(entry)
+            if len(uploads) > _MAX_IMAGE_EDIT_FILES:
+                raise ServiceError(
+                    "TOO_MANY_REFERENCE_IMAGES",
+                    f"At most {_MAX_IMAGE_EDIT_FILES} reference images are allowed per request",
+                    status_code=422,
+                )
+            ref_bytes_list = [await _read_bounded_upload_file(up) for up in uploads]
+            if not raw_mode:
+                mode: ImageGenMode = "img2img" if ref_bytes_list else "txt2img"
+            elif raw_mode in ("txt2img", "img2img", "edit"):
+                mode = raw_mode  # type: ignore[assignment]
+            else:
+                raise ServiceError(
+                    "UNSUPPORTED_IMAGE_MODE", f"Unsupported mode '{raw_mode}'", status_code=422
+                )
+            if mode == "txt2img" and ref_bytes_list:
+                raise ServiceError(
+                    "INVALID_REQUEST",
+                    "Reference images cannot be attached when mode is 'txt2img'",
+                    status_code=422,
+                )
+        finally:
+            await form.close()
+        return {
+            "mode": mode,
+            "model": validated.model,
+            "prompt": validated.prompt,
+            "negative_prompt": validated.negative_prompt,
+            "n": validated.n,
+            "size": validated.size,
+            "width": validated.width,
+            "height": validated.height,
+            "steps": validated.steps,
+            "cfg": validated.cfg,
+            "seed": validated.seed,
+            "denoise": denoise,
+            "loras": validated.loras,
+            "expand_prompt": validated.expand_prompt,
+            "reference_images": ref_bytes_list or None,
+        }
+
+    try:
+        raw_body = await request.json()
+        req = EndpointImageGenerationRequest.model_validate(raw_body)
+    except ValidationError as exc:
+        has_lora_err = any("loras" in err.get("loc", ()) for err in exc.errors())
+        raise ServiceError(
+            "INVALID_LORA_CONFIG" if has_lora_err else "INVALID_REQUEST",
+            str(exc),
+            status_code=422,
+        ) from exc
+    except Exception as exc:
+        raise ServiceError("INVALID_REQUEST", f"Invalid JSON body: {exc}", status_code=400) from exc
+    if req.cfg is not None and not math.isfinite(req.cfg):
+        raise ServiceError("INVALID_REQUEST", "cfg must be a finite number", status_code=422)
+    return {
+        "mode": "txt2img",
+        "model": req.model,
+        "prompt": req.prompt,
+        "negative_prompt": req.negative_prompt,
+        "n": req.n,
+        "size": req.size,
+        "width": req.width,
+        "height": req.height,
+        "steps": req.steps,
+        "cfg": req.cfg,
+        "seed": req.seed,
+        "denoise": 1.0,
+        "loras": req.loras,
+        "expand_prompt": req.expand_prompt,
+        "reference_images": None,
+    }
+
+
+@router.post(
+    "/api/v1/media-studio/tasks",
+    response_model=MediaGenerationTaskRecord,
+    status_code=202,
+)
+async def submit_media_studio_runtime_task_route(
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke", allow_multipart=True)],
+) -> MediaGenerationTaskRecord:
+    parsed = await _parse_media_task_request(request)
+    return await services.submit_media_studio_runtime_task(**parsed, principal=auth)
+
+
+@router.post(
+    "/api/v1/endpoints/{endpoint_id}/studio/tasks",
+    response_model=MediaGenerationTaskRecord,
+    status_code=202,
+)
+async def submit_media_studio_task_route(
+    endpoint_id: str,
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke", allow_multipart=True)],
+) -> MediaGenerationTaskRecord:
+    parsed = await _parse_media_task_request(request)
+    return await services.submit_media_studio_task(endpoint_id, **parsed, principal=auth)
+
+
+@router.get("/api/v1/media-studio/tasks", response_model=list[MediaGenerationTaskRecord])
+async def list_media_studio_tasks_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+    endpoint_id: Annotated[str | None, Query()] = None,
+    active_only: Annotated[bool, Query()] = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[MediaGenerationTaskRecord]:
+    return await services.list_media_studio_tasks(
+        endpoint_id=endpoint_id,
+        active_only=active_only,
+        limit=limit,
+        offset=offset,
+        principal=auth,
+    )
+
+
+@router.get("/api/v1/media-studio/tasks/{task_id}", response_model=MediaGenerationTaskRecord)
+async def get_media_studio_task_route(
+    task_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+) -> MediaGenerationTaskRecord:
+    return await services.get_media_studio_task(task_id, principal=auth)
+
+
+@router.post(
+    "/api/v1/media-studio/tasks/{task_id}/cancel",
+    response_model=MediaGenerationTaskRecord,
+)
+async def cancel_media_studio_task_route(
+    task_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
+) -> MediaGenerationTaskRecord:
+    return await services.cancel_media_studio_task(task_id, principal=auth)
 
 
 @router.post(
@@ -1621,34 +2029,41 @@ async def endpoint_image_edits(
     endpoint_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke", allow_multipart=True)],
-    image: Annotated[UploadFile, File(...)],
     prompt: Annotated[str, Form(min_length=1, max_length=8192)],
+    image: Annotated[list[UploadFile] | None, File()] = None,
+    images: Annotated[list[UploadFile] | None, File()] = None,
     model: Annotated[str | None, Form(max_length=128)] = None,
     mode: Annotated[ImageGenMode, Form()] = "img2img",
     negative_prompt: Annotated[str | None, Form(max_length=4096)] = None,
     n: Annotated[int, Form(ge=1, le=4)] = 1,
     size: Annotated[str | None, Form(pattern=r"^[0-9]{3,4}x[0-9]{3,4}$")] = None,
-    width: Annotated[int | None, Form(ge=256, le=2048)] = None,
-    height: Annotated[int | None, Form(ge=256, le=2048)] = None,
+    width: Annotated[int | None, Form(ge=256, le=4096)] = None,
+    height: Annotated[int | None, Form(ge=256, le=4096)] = None,
     steps: Annotated[int | None, Form(ge=1, le=80)] = None,
     cfg: Annotated[float | None, Form(ge=0.0, le=20.0)] = None,
     seed: Annotated[int | None, Form(ge=0, le=MAX_SAFE_SEED)] = None,
     denoise: Annotated[float, Form(ge=0.1, le=1.0)] = 0.65,
+    loras: Annotated[str | None, Form(max_length=4096)] = None,
     response_format: Annotated[Literal["url", "b64_json"], Form()] = "url",
     wait: Annotated[bool, Form()] = True,
 ) -> EndpointImageGenerationResponse:
-    buf = bytearray()
-    while True:
-        chunk = await image.read(65536)
-        if not chunk:
-            break
-        buf.extend(chunk)
-        if len(buf) > _MAX_IMAGE_EDIT_UPLOAD_BYTES:
-            raise ServiceError(
-                "IMAGE_TOO_LARGE",
-                f"Uploaded image exceeds maximum size ({_MAX_IMAGE_EDIT_UPLOAD_BYTES} bytes)",
-                status_code=413,
-            )
+    uploads: list[UploadFile] = []
+    if images:
+        uploads.extend(images)
+    if image:
+        uploads.extend(image)
+    if not uploads:
+        raise ServiceError(
+            "INVALID_IMAGE_UPLOAD", "At least one image file is required", status_code=400
+        )
+    if len(uploads) > _MAX_IMAGE_EDIT_FILES:
+        raise ServiceError(
+            "TOO_MANY_REFERENCE_IMAGES",
+            f"At most {_MAX_IMAGE_EDIT_FILES} reference images are allowed per request",
+            status_code=422,
+        )
+    ref_list = [await _read_bounded_upload_file(up) for up in uploads]
+    parsed_loras = _parse_loras_form_field(loras)
     if mode not in ("img2img", "edit"):
         raise ServiceError(
             "UNSUPPORTED_IMAGE_MODE",
@@ -1657,7 +2072,7 @@ async def endpoint_image_edits(
         )
     return await services.invoke_endpoint_image_edit(
         endpoint_id,
-        reference_bytes=bytes(buf),
+        reference_images=ref_list,
         prompt=prompt,
         mode=mode,
         model=model,
@@ -1670,6 +2085,7 @@ async def endpoint_image_edits(
         cfg=cfg,
         seed=seed,
         denoise=denoise,
+        loras=parsed_loras,
         response_format=response_format,
         wait=wait,
         principal=auth,

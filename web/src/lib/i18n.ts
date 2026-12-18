@@ -148,7 +148,7 @@ export const copy = {
     },
     nav: {
       quickstart: '快速开始',
-      studio: '极简画室',
+      studio: '创意工坊',
       overview: '算力总览',
       endpoints: '模型端点',
       jobs: '计算任务',
@@ -159,7 +159,7 @@ export const copy = {
     },
     titles: {
       quickstart: '快速开始',
-      studio: '极简画室',
+      studio: '创意工坊',
       overview: '算力总览',
       endpoints: '模型端点',
       jobs: '计算任务',
@@ -170,7 +170,7 @@ export const copy = {
     },
     subtitles: {
       quickstart: '选择模型或计算场景，完成显存与 CU 预检并安全启动 GPU 任务',
-      studio: '单账号多档抢卡保活 + 无头开源生图画室（WAI-ANIMA / Illustrious / Qwen-Image 2.1）',
+      studio: '暗房看片台 · 独立算力引擎与定时抢卡（MiniMax H3-Image / 多图修图 / 自定义模型 & LoRA）',
       overview: '实时监控多算力源余额、实例生命周期与近期任务流',
       endpoints: 'Colab 按需休眠 / 常驻推理端点（OpenAI / Cohere 兼容），支持自定义 HF 模型与 T4 实时预检',
       jobs: '查看全部任务执行状态、脱敏日志、Checkpoint 与产物校验',
@@ -232,7 +232,7 @@ export const copy = {
     },
     nav: {
       quickstart: 'Quick Start',
-      studio: 'Image Studio',
+      studio: 'Media Studio',
       overview: 'Overview',
       endpoints: 'Endpoints',
       jobs: 'Jobs',
@@ -243,7 +243,7 @@ export const copy = {
     },
     titles: {
       quickstart: 'Quick Start',
-      studio: 'Image Studio',
+      studio: 'Media Studio',
       overview: 'Compute Overview',
       endpoints: 'On-Demand Endpoints',
       jobs: 'Compute Jobs',
@@ -254,7 +254,7 @@ export const copy = {
     },
     subtitles: {
       quickstart: 'Pick a model or recipe, run VRAM & CU preflight, and launch with auto-release',
-      studio: 'Multi-tier GPU hunting + headless open-source image studio (WAI-ANIMA / Illustrious / Qwen-Image 2.1)',
+      studio: 'Darkroom light table with decoupled GPU engine & scheduled hunting (MiniMax H3-Image / custom models & LoRAs)',
       overview: 'Monitor available CU, active runtimes, and recent compute ledger',
       endpoints: 'Scale-to-Zero OpenAI/Cohere-compatible model endpoints with idle auto-sleep',
       jobs: 'Inspect job lifecycle, sanitized logs, checkpoints, and verified artifacts',

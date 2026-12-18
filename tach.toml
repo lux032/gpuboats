@@ -35,6 +35,10 @@ path = "gpu_boats.webhooks"
 depends_on = ["gpu_boats.config", "gpu_boats.models", "gpu_boats.security", "gpu_boats.storage"]
 
 [[modules]]
+path = "gpu_boats.notifications"
+depends_on = ["gpu_boats.config", "gpu_boats.models", "gpu_boats.security", "gpu_boats.storage"]
+
+[[modules]]
 path = "gpu_boats.scheduler"
 depends_on = ["gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.estimator", "gpu_boats.models", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.security", "gpu_boats.storage", "gpu_boats.webhooks"]
 
@@ -56,7 +60,7 @@ depends_on = ["gpu_boats.estimator", "gpu_boats.models"]
 
 [[modules]]
 path = "gpu_boats.services"
-depends_on = ["gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.estimator", "gpu_boats.image_presets", "gpu_boats.models", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.scheduler", "gpu_boats.security", "gpu_boats.storage", "gpu_boats.templates", "gpu_boats.webhooks"]
+depends_on = ["gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.estimator", "gpu_boats.image_presets", "gpu_boats.models", "gpu_boats.notifications", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.scheduler", "gpu_boats.security", "gpu_boats.storage", "gpu_boats.templates", "gpu_boats.webhooks"]
 
 [[modules]]
 path = "gpu_boats.api"
@@ -64,7 +68,7 @@ depends_on = ["gpu_boats.models", "gpu_boats.services"]
 
 [[modules]]
 path = "gpu_boats.app"
-depends_on = ["gpu_boats.api", "gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.scheduler", "gpu_boats.security", "gpu_boats.services", "gpu_boats.storage", "gpu_boats.templates", "gpu_boats.webhooks"]
+depends_on = ["gpu_boats.api", "gpu_boats.config", "gpu_boats.endpoints", "gpu_boats.notifications", "gpu_boats.object_store", "gpu_boats.providers", "gpu_boats.scheduler", "gpu_boats.security", "gpu_boats.services", "gpu_boats.storage", "gpu_boats.templates", "gpu_boats.webhooks"]
 
 [[modules]]
 path = "gpu_boats.recovery"

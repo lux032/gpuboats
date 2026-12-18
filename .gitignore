@@ -10,6 +10,7 @@ __pycache__/
 # Frontend & Docs Site
 web/node_modules/
 web/dist/
+web/tsconfig.tsbuildinfo
 site/node_modules/
 site/dist/
 site/.astro/
