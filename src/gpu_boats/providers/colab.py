@@ -39,6 +39,11 @@ from gpu_boats.security import CredentialVault, LogSanitizer
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SAFE_SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _SAFE_REMOTE_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,255}$")
+_HTTP_AUTH_STATUS_RE = re.compile(
+    r"(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[\s:=]+|\berror\s+)(?:401|403)\b"
+    r"|(?<![0-9a-fA-F_-])(?:401|403)(?![0-9a-fA-F_-])",
+    re.IGNORECASE,
+)
 _COLAB_ALLOWED_ACCELERATORS = frozenset(
     {"CPU", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"}
 )
@@ -287,11 +292,9 @@ class ColabProvider:
         def _classify_rejection(result: ExecResult) -> tuple[bool, bool, str]:
             err_detail = f"{result.stderr}\n{result.stdout}".strip()
             low = err_detail.lower()
-            auth_or_quota = any(
+            auth_or_quota = bool(_HTTP_AUTH_STATUS_RE.search(err_detail)) or any(
                 tok in low
                 for tok in (
-                    "401",
-                    "403",
                     "unauthorized",
                     "forbidden",
                     "invalid_grant",

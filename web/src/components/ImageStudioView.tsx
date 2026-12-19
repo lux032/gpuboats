@@ -729,7 +729,9 @@ export function ImageStudioView({
   ) => {
     try {
       const blob = await client.fetchImageStudioAssetBlob(asset.url);
-      const file = new File([blob], `${gen.id}_${asset.index}.png`, { type: 'image/png' });
+      const mime = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/png';
+      const ext = mime === 'image/webp' ? 'webp' : mime === 'image/jpeg' ? 'jpg' : 'png';
+      const file = new File([blob], `${gen.id}_${asset.index}.${ext}`, { type: mime });
       let slotNum = 1;
       setRefFiles((prev) => {
         if (maxRefImages <= 1) {
@@ -1045,7 +1047,8 @@ export function ImageStudioView({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${gen.preset_id}_${gen.id}_${asset.seed}.png`;
+      const ext = blob.type === 'image/webp' ? 'webp' : blob.type === 'image/jpeg' ? 'jpg' : 'png';
+      a.download = `${gen.preset_id}_${gen.id}_${asset.seed}.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {

@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -163,17 +164,23 @@ def _effective_fallback_ladder(ep: ModelEndpointRecord) -> list[AcceleratorTierS
     return [AcceleratorTierSpec(accelerator=ep.accelerator.upper(), high_mem=False)]
 
 
+_HTTP_AUTH_STATUS_RE = re.compile(
+    r"(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[\s:=]+|\berror\s+)(?:401|403)\b"
+    r"|(?<![0-9a-fA-F_-])(?:401|403)(?![0-9a-fA-F_-])",
+    re.IGNORECASE,
+)
+
+
 def _is_non_transient_hunt_error(exc: BaseException) -> tuple[bool, EndpointPauseReason | None]:
     if isinstance(exc, PreCreateValidationError):
         if "cancel" in str(exc).lower():
             return False, None
         return True, None
-    low = str(exc).lower()
-    if any(
+    raw = str(exc)
+    low = raw.lower()
+    if bool(_HTTP_AUTH_STATUS_RE.search(raw)) or any(
         tok in low
         for tok in (
-            "401",
-            "403",
             "unauthorized",
             "forbidden",
             "invalid_grant",
@@ -204,12 +211,11 @@ def _is_transient_capacity_miss(exc: BaseException) -> bool:
         return exc.confirmed_no_runtime and not exc.entitlement_rejected
     if isinstance(exc, PreCreateValidationError):
         return False
-    low = str(exc).lower()
-    is_auth_or_quota = any(
+    raw = str(exc)
+    low = raw.lower()
+    is_auth_or_quota = bool(_HTTP_AUTH_STATUS_RE.search(raw)) or any(
         tok in low
         for tok in (
-            "401",
-            "403",
             "unauthorized",
             "forbidden",
             "invalid_grant",
@@ -340,8 +346,8 @@ def _build_comfyui_worker_script(
     return "\n".join(
         [
             '"""GPU.Boats loopback-only headless ComfyUI media worker (127.0.0.1 only)."""',
-            "import atexit, errno, hashlib, hmac, json, os, re, shutil, signal, subprocess, sys, "
-            "threading, time, urllib.error, urllib.request, uuid",
+            "import atexit, errno, hashlib, hmac, importlib.util, json, os, re, shutil, signal, "
+            "subprocess, sys, threading, time, urllib.error, urllib.request, uuid",
             "from collections import deque",
             "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
             "from pathlib import Path",
@@ -395,6 +401,7 @@ def _build_comfyui_worker_script(
             ")",
             "COMFY_DIR = BASE_DIR / '.gpuboats_comfyui'",
             "COMFY_MARKER = COMFY_DIR / '.gpuboats_managed_ref'",
+            "COMFY_DEPS_MARKER = COMFY_DIR / '.gpuboats_deps_ref'",
             "HF_CACHE_DIR = BASE_DIR / '.gpuboats_hf_cache'",
             "IN_DIR = BASE_DIR / 'gpuboats_in'",
             "OUT_DIR = BASE_DIR / 'gpuboats_out'",
@@ -486,11 +493,12 @@ def _build_comfyui_worker_script(
             "signal.signal(signal.SIGTERM, _handle_shutdown_signal)",
             "signal.signal(signal.SIGINT, _handle_shutdown_signal)",
             "",
-            "def _run_cmd(argv, cwd=None, timeout=300, capture=False):",
+            "def _run_cmd(argv, cwd=None, timeout=300, capture=False, env=None):",
             "    global _active_subproc",
             "    proc = subprocess.Popen(",
             "        argv,",
             "        cwd=cwd,",
+            "        env=env,",
             "        start_new_session=True,",
             "        stdout=subprocess.PIPE if capture else None,",
             "        stderr=subprocess.PIPE if capture else None,",
@@ -561,6 +569,113 @@ def _build_comfyui_worker_script(
             "        if needed_type not in clip_types:",
             "            raise RuntimeError(f'CLIPLoader missing type: {needed_type}')",
             "",
+            "_HEADLESS_SKIP_PKGS = {",
+            "    'comfyui-workflow-templates',",
+            "    'comfyui-embedded-docs',",
+            "    'pyopengl',",
+            "    'comfy-angle',",
+            "}",
+            "_PREINSTALLED_CUDA_PKGS = {'torch', 'torchvision', 'torchaudio'}",
+            "_REQ_NAME_RE = re.compile(r'^\\s*([A-Za-z0-9][A-Za-z0-9._-]*)')",
+            "",
+            "def _is_pkg_installed(mod_name):",
+            "    try:",
+            "        return importlib.util.find_spec(mod_name) is not None",
+            "    except Exception:",
+            "        return False",
+            "",
+            "def _build_filtered_requirements(req_file):",
+            "    kept = []",
+            "    skipped = []",
+            "    for raw in req_file.read_text(encoding='utf-8').splitlines():",
+            "        line = raw.strip()",
+            "        if not line or line.startswith('#'):",
+            "            continue",
+            "        m = _REQ_NAME_RE.match(line)",
+            "        if m:",
+            "            norm = re.sub(r'[-_.]+', '-', m.group(1)).lower()",
+            "            if norm in _HEADLESS_SKIP_PKGS:",
+            "                skipped.append(norm)",
+            "                continue",
+            "            if norm in _PREINSTALLED_CUDA_PKGS and _is_pkg_installed(norm):",
+            "                skipped.append(f'{norm}(preinstalled)')",
+            "                continue",
+            "        kept.append(line)",
+            "    out_path = req_file.parent / '.gpuboats_requirements.txt'",
+            "    out_path.write_text('\\n'.join(kept) + '\\n', encoding='utf-8')",
+            "    if skipped:",
+            "        _wlog(f'Filtered ComfyUI requirements (skipped: {\", \".join(skipped)})')",
+            "    return out_path",
+            "",
+            "def _resolve_uv_cmd():",
+            "    found = shutil.which('uv')",
+            "    if found:",
+            "        return [found]",
+            "    sibling = Path(sys.executable).parent / 'uv'",
+            "    if sibling.exists() and os.access(sibling, os.X_OK):",
+            "        return [str(sibling)]",
+            "    if _is_pkg_installed('uv'):",
+            "        return [sys.executable, '-m', 'uv']",
+            "    try:",
+            "        _wlog('Bootstrapping uv for fast parallel dependency install...')",
+            "        _run_cmd(",
+            "            [sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-q', 'uv'],",
+            "            timeout=90,",
+            "        )",
+            "    except Exception as exc:",
+            "        _wlog(f'uv bootstrap skipped ({exc}); will use pip directly')",
+            "        return None",
+            "    found = shutil.which('uv')",
+            "    if found:",
+            "        return [found]",
+            "    if sibling.exists() and os.access(sibling, os.X_OK):",
+            "        return [str(sibling)]",
+            "    if _is_pkg_installed('uv'):",
+            "        return [sys.executable, '-m', 'uv']",
+            "    return None",
+            "",
+            "def _install_comfyui_deps(req_file):",
+            "    if (",
+            "        COMFY_DEPS_MARKER.exists()",
+            "        and COMFY_DEPS_MARKER.read_text(encoding='utf-8').strip() == COMFY_REF",
+            "        and _is_pkg_installed('huggingface_hub')",
+            "    ):",
+            "        _wlog('ComfyUI dependencies already installed; skipping.')",
+            "        return",
+            "    t0 = time.monotonic()",
+            "    pkg_args = ['huggingface_hub', 'hf_transfer', 'hf-xet']",
+            "    if req_file.exists():",
+            "        filtered_req = _build_filtered_requirements(req_file)",
+            "        pkg_args.extend(['-r', str(filtered_req)])",
+            "    uv_cmd = _resolve_uv_cmd()",
+            "    used_uv = False",
+            "    if uv_cmd:",
+            "        _wlog('Installing ComfyUI & HF dependencies via uv...')",
+            "        uv_env = dict(os.environ)",
+            "        uv_env['UV_LINK_MODE'] = 'copy'",
+            "        try:",
+            "            _run_cmd(",
+            "                [*uv_cmd, 'pip', 'install', '--system', '--break-system-packages',",
+            "                 '--no-cache', '--color', 'never', '--python', sys.executable,",
+            "                 *pkg_args],",
+            "                timeout=300,",
+            "                env=uv_env,",
+            "            )",
+            "            used_uv = True",
+            "        except Exception as exc:",
+            "            _wlog(f'uv pip install failed ({exc}); falling back to pip...')",
+            "    if not used_uv:",
+            "        _wlog('Installing ComfyUI & HF dependencies via pip...')",
+            "        _run_cmd(",
+            "            [sys.executable, '-m', 'pip', 'install', '--no-cache-dir',",
+            "             '--prefer-binary', '--upgrade-strategy', 'only-if-needed',",
+            "             '--progress-bar', 'off', *pkg_args],",
+            "            timeout=600,",
+            "        )",
+            "    COMFY_DEPS_MARKER.parent.mkdir(parents=True, exist_ok=True)",
+            "    COMFY_DEPS_MARKER.write_text(COMFY_REF, encoding='utf-8')",
+            "    _wlog(f'ComfyUI dependencies ready in {time.monotonic() - t0:.1f}s')",
+            "",
             "def _ensure_comfyui():",
             "    global _comfy_proc, _phase",
             "    _phase = 'installing_comfyui'",
@@ -575,19 +690,7 @@ def _build_comfyui_worker_script(
             "            timeout=240,",
             "        )",
             "        COMFY_MARKER.write_text(COMFY_REF, encoding='utf-8')",
-            "    _wlog('Installing huggingface_hub, hf_transfer, hf-xet...')",
-            "    _run_cmd(",
-            "        [sys.executable, '-m', 'pip', 'install', '-q',",
-            "         'huggingface_hub', 'hf_transfer', 'hf-xet'],",
-            "        timeout=180,",
-            "    )",
-            "    req_file = COMFY_DIR / 'requirements.txt'",
-            "    if req_file.exists():",
-            "        _wlog('Installing ComfyUI Python dependencies...')",
-            "        _run_cmd(",
-            "            [sys.executable, '-m', 'pip', 'install', '-q', '-r', str(req_file)],",
-            "            timeout=420,",
-            "        )",
+            "    _install_comfyui_deps(COMFY_DIR / 'requirements.txt')",
             "    _phase = 'starting_comfyui'",
             "    _wlog(",
             "        f'Starting headless ComfyUI on 127.0.0.1:{COMFY_PORT} '",
@@ -1406,6 +1509,22 @@ def _build_comfyui_worker_script(
             "    preset_id = str(body.get('preset_id') or '').strip().lower()",
             "    return PRESETS.get(preset_id)",
             "",
+            "def _export_output_image(src_path, gen_id, idx):",
+            "    dst_webp = OUT_DIR / f'{gen_id}_{idx}.webp'",
+            "    try:",
+            "        from PIL import Image",
+            "        with Image.open(src_path) as im:",
+            "            if im.mode not in ('RGB', 'RGBA'):",
+            "                im = im.convert('RGB')",
+            "            im.save(dst_webp, format='WEBP', quality=95, method=4)",
+            "        if dst_webp.exists() and dst_webp.stat().st_size > 0:",
+            "            return dst_webp",
+            "    except Exception as exc:",
+            "        _wlog(f'WebP export fallback to PNG ({exc})')",
+            "    dst_png = OUT_DIR / f'{gen_id}_{idx}.png'",
+            "    shutil.copy2(src_path, dst_png)",
+            "    return dst_png",
+            "",
             "def _execute_generation(body, job=None):",
             "    global _phase",
             "    preset = _resolve_request_preset(body)",
@@ -1520,8 +1639,7 @@ def _build_comfyui_worker_script(
             "                    img_idx=idx + 1, batch=batch,",
             "                )",
             "                comfy_out_files.extend(out_files)",
-            "                dst = OUT_DIR / f'{gen_id}_{idx}.png'",
-            "                shutil.copy2(out_files[0], dst)",
+            "                dst = _export_output_image(out_files[0], gen_id, idx)",
             "                final_paths.append(str(dst))",
             "                seeds.append(cur_seed)",
             "            samp_ms = int((time.monotonic() - t_samp) * 1000)",
@@ -1654,6 +1772,8 @@ def _build_comfyui_worker_script(
             "        if self.path == '/v1/image/cleanup':",
             "            gid = str(body.get('generation_id') or '').strip()",
             "            if gid and all(c.isalnum() or c in '-_' for c in gid):",
+            "                for p in OUT_DIR.glob(f'{gid}_*.webp'):",
+            "                    _safe_unlink(p)",
             "                for p in OUT_DIR.glob(f'{gid}_*.png'):",
             "                    _safe_unlink(p)",
             "                for p in IN_DIR.glob(f'{gid}*'):",
@@ -7447,7 +7567,12 @@ class EndpointManager:
             for idx, (cur_seed, raw_png, actual_w, actual_h) in enumerate(png_payloads):
                 if cancel_ev is not None and cancel_ev.is_set():
                     raise _MediaTaskCancelled()
-                obj_key = f"image-studio/{ep.id}/{gen_id}/{idx}.png"
+                ext = (
+                    "webp"
+                    if len(raw_png) >= 12 and raw_png[:4] == b"RIFF" and raw_png[8:12] == b"WEBP"
+                    else "png"
+                )
+                obj_key = f"image-studio/{ep.id}/{gen_id}/{idx}.{ext}"
                 sha = await asyncio.to_thread(lambda b: hashlib.sha256(b).hexdigest(), raw_png)
                 await self.artifact_store.put_bytes(obj_key, raw_png)
                 uploaded_keys.append(obj_key)
@@ -7556,14 +7681,20 @@ class EndpointManager:
         png_payloads: list[tuple[int, bytes, int, int]] = []
         with tempfile.TemporaryDirectory(prefix="boats-img-out-") as tmp_out:
             for idx, rpath in enumerate(out_paths):
-                expected_path = f"{expected_prefix}{idx}.png"
-                if str(rpath) != expected_path:
+                rpath_str = str(rpath)
+                expected_webp = f"{expected_prefix}{idx}.webp"
+                expected_png = f"{expected_prefix}{idx}.png"
+                if rpath_str == expected_webp:
+                    expected_ext = "webp"
+                elif rpath_str == expected_png:
+                    expected_ext = "png"
+                else:
                     raise EndpointError(
                         "IMAGE_OUTPUT_PATH_INVALID",
                         f"Remote worker returned unexpected output path at index {idx}",
                         status_code=502,
                     )
-                local_out = Path(tmp_out) / f"{idx}.png"
+                local_out = Path(tmp_out) / f"{idx}.{expected_ext}"
                 dl_res = None
                 for dl_attempt in range(1, 4):
                     if dl_attempt > 1:
@@ -7571,7 +7702,7 @@ class EndpointManager:
                     dl_res = await provider.download(
                         ep.account_id,
                         session,
-                        expected_path,
+                        rpath_str,
                         local_out,
                         job_id=f"ep-{ep.id}-{gen_id}",
                         max_bytes=max_single_bytes,
@@ -7615,13 +7746,13 @@ class EndpointManager:
                 except ValueError as exc:
                     raise EndpointError(
                         "IMAGE_OUTPUT_INVALID",
-                        f"Remote output {idx} is not a valid PNG: {exc}",
+                        f"Remote output {idx} is not a valid image: {exc}",
                         status_code=502,
                     ) from exc
-                if fmt != "png":
+                if fmt != expected_ext:
                     raise EndpointError(
                         "IMAGE_OUTPUT_INVALID",
-                        f"Remote output {idx} must be PNG (got {fmt})",
+                        f"Remote output {idx} must be {expected_ext.upper()} (got {fmt})",
                         status_code=502,
                     )
                 cur_seed = (

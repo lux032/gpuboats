@@ -303,3 +303,290 @@ async def test_bootstrap_retries_on_transient_colab_ws_drop(
         assert exec_attempts == 2
     finally:
         await store.close()
+
+
+def _exec_worker_helpers(tmp_path: Path) -> dict[str, object]:
+    """Execute only the import/helper definitions of the generated ComfyUI worker script."""
+    script = _build_remote_worker_script(_make_image_ep("L4"))
+    tree = ast.parse(script)
+    token_file = tmp_path / ".gpuboats_ep_token"
+    token_file.write_text("test-worker-token", encoding="utf-8")
+
+    # Stop right before the server startup (`_ensure_comfyui()` / `_srv = ...`)
+    helper_nodes: list[ast.stmt] = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_ensure_comfyui":
+            helper_nodes.append(node)
+            break
+        helper_nodes.append(node)
+    mod = ast.Module(body=helper_nodes, type_ignores=[])
+    ns: dict[str, object] = {}
+    import os
+
+    prev_workdir = os.environ.get("GPUBOATS_WORKDIR")
+    os.environ["GPUBOATS_WORKDIR"] = str(tmp_path)
+    try:
+        exec(compile(mod, "<comfyui_helpers>", "exec"), ns)  # noqa: S102
+    finally:
+        if prev_workdir is None:
+            os.environ.pop("GPUBOATS_WORKDIR", None)
+        else:
+            os.environ["GPUBOATS_WORKDIR"] = prev_workdir
+    return ns
+
+
+def test_comfyui_filtered_requirements_skips_bloat_and_preinstalled_torch(tmp_path: Path) -> None:
+    ns = _exec_worker_helpers(tmp_path)
+    build_filtered = ns["_build_filtered_requirements"]
+    assert callable(build_filtered)
+
+    comfy_dir = tmp_path / ".gpuboats_comfyui"
+    comfy_dir.mkdir(parents=True, exist_ok=True)
+    req_file = comfy_dir / "requirements.txt"
+    req_file.write_text(
+        "\n".join(
+            [
+                "comfyui-frontend-package==1.61.21",
+                "comfyui-workflow-templates==0.11.135",
+                "comfyui-embedded-docs==0.5.20",
+                "torch",
+                "torchsde",
+                "torchvision",
+                "torchaudio",
+                "transformers>=4.50.3",
+                "comfy-aimdo==0.6.2",
+                "comfy-kitchen==0.2.44",
+                "#non essential dependencies:",
+                "kornia>=0.7.1",
+                "spandrel",
+                "PyOpenGL>=3.1.8",
+                "comfy-angle",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Case 1: torch & torchvision preinstalled (typical Colab runtime)
+    ns["_is_pkg_installed"] = lambda name: name in {"torch", "torchvision"}
+    filtered_path = build_filtered(req_file)
+    lines = [
+        ln.strip()
+        for ln in Path(str(filtered_path)).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert "comfyui-frontend-package==1.61.21" in lines
+    assert "torchsde" in lines
+    assert "torchaudio" in lines  # not installed -> kept
+    assert "transformers>=4.50.3" in lines
+    assert "comfy-aimdo==0.6.2" in lines
+    assert "comfy-kitchen==0.2.44" in lines
+    assert "kornia>=0.7.1" in lines
+    assert "spandrel" in lines
+    assert "torch" not in lines
+    assert "torchvision" not in lines
+    assert not any("workflow-templates" in ln for ln in lines)
+    assert not any("embedded-docs" in ln for ln in lines)
+    assert not any("PyOpenGL" in ln for ln in lines)
+    assert not any("comfy-angle" in ln for ln in lines)
+
+    # Case 2: fresh env without torch -> keeps torch & torchvision
+    ns["_is_pkg_installed"] = lambda _name: False
+    filtered_path2 = build_filtered(req_file)
+    lines2 = [
+        ln.strip()
+        for ln in Path(str(filtered_path2)).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert "torch" in lines2
+    assert "torchvision" in lines2
+
+
+def test_comfyui_deps_installer_prefers_uv_falls_back_to_pip_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    ns = _exec_worker_helpers(tmp_path)
+    install_deps = ns["_install_comfyui_deps"]
+    assert callable(install_deps)
+
+    comfy_dir = tmp_path / ".gpuboats_comfyui"
+    comfy_dir.mkdir(parents=True, exist_ok=True)
+    req_file = comfy_dir / "requirements.txt"
+    req_file.write_text("einops\ncomfy-kitchen==0.2.44\n", encoding="utf-8")
+
+    # 1) Fast path: uv succeeds and writes marker
+    calls: list[tuple[list[str], int, dict[str, str] | None]] = []
+
+    def fake_run_ok(
+        argv: list[str],
+        cwd: str | None = None,
+        timeout: int = 300,
+        capture: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> str:
+        del cwd, capture
+        calls.append((list(argv), timeout, env))
+        return ""
+
+    ns["_run_cmd"] = fake_run_ok
+    ns["_resolve_uv_cmd"] = lambda: ["/usr/local/bin/uv"]
+    ns["_is_pkg_installed"] = lambda name: name == "huggingface_hub"
+
+    install_deps(req_file)
+    assert len(calls) == 1
+    argv, timeout, env = calls[0]
+    assert argv[:4] == ["/usr/local/bin/uv", "pip", "install", "--system"]
+    assert "--no-cache" in argv
+    assert "huggingface_hub" in argv
+    assert "hf-xet" in argv
+    assert timeout == 300
+    assert env is not None and env.get("UV_LINK_MODE") == "copy"
+
+    # 2) Idempotent second call: marker exists -> skips install
+    calls.clear()
+    install_deps(req_file)
+    assert calls == []
+
+    # 3) Fallback path: remove marker and simulate uv failure -> falls back to pip (600s)
+    (comfy_dir / ".gpuboats_deps_ref").unlink()
+
+    def fake_run_uv_fails(
+        argv: list[str],
+        cwd: str | None = None,
+        timeout: int = 300,
+        capture: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> str:
+        del cwd, capture
+        calls.append((list(argv), timeout, env))
+        if argv[0] == "/usr/local/bin/uv":
+            raise RuntimeError("uv resolver error")
+        return ""
+
+    ns["_run_cmd"] = fake_run_uv_fails
+    install_deps(req_file)
+    assert len(calls) == 2
+    assert calls[0][0][0] == "/usr/local/bin/uv"
+    pip_argv, pip_timeout, _ = calls[1]
+    assert pip_argv[1:4] == ["-m", "pip", "install"]
+    assert "--no-cache-dir" in pip_argv
+    assert "--prefer-binary" in pip_argv
+    assert "--upgrade-strategy" in pip_argv
+    assert "--progress-bar" in pip_argv
+    assert pip_timeout == 600
+    assert (comfy_dir / ".gpuboats_deps_ref").exists()
+
+
+def _make_minimal_valid_webp_bytes() -> bytes:
+    """Build a valid 1x1 lossless WebP (VP8L) payload without requiring Pillow."""
+    # VP8L 1x1 bitstream (valid RIFF/WEBP container recognized by _validate_webp_bytes)
+    vp8l = b"\x2f\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00"
+    chunk = b"VP8L" + len(vp8l).to_bytes(4, "little") + vp8l
+    if len(vp8l) & 1:
+        chunk += b"\x00"
+    riff_size = 4 + len(chunk)
+    return b"RIFF" + riff_size.to_bytes(4, "little") + b"WEBP" + chunk
+
+
+def test_comfyui_worker_script_exports_high_quality_webp_and_cleans_both_exts() -> None:
+    script = _build_remote_worker_script(_make_image_ep("G4"))
+    ast.parse(script)
+    assert "_export_output_image" in script
+    assert "format='WEBP', quality=95, method=4" in script
+    assert "OUT_DIR.glob(f'{gid}_*.webp')" in script
+    assert "OUT_DIR.glob(f'{gid}_*.png')" in script
+
+
+@pytest.mark.asyncio
+async def test_download_remote_image_outputs_accepts_webp_and_png_and_persists_ext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from gpu_boats.providers.base import ExecResult
+
+    settings = Settings(data_dir=tmp_path / "data", provider_mode="live")
+    store = Storage(tmp_path / "db.sqlite")
+    await store.open()
+    try:
+        await store.create_account(account_id="acc-1", provider="colab", label="Colab")
+        mock = MockProvider(tmp_path / "logs", create_delay=0.0, exec_delay=0.0)
+        reg = ProviderRegistry()
+        reg.register("colab", mock)
+        mgr = EndpointManager(settings, store, reg)
+        ep = _make_image_ep("G4")
+
+        webp_bytes = _make_minimal_valid_webp_bytes()
+        png_bytes = synthesize_deterministic_png(16, 16, prompt="test", seed=7)
+
+        async def fake_download(
+            _account_id: str,
+            _session: str,
+            remote_path: str,
+            local_path: Path,
+            **_kwargs: object,
+        ) -> ExecResult:
+            payload = webp_bytes if remote_path.endswith(".webp") else png_bytes
+            await asyncio.to_thread(local_path.write_bytes, payload)
+            return ExecResult(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(mock, "download", fake_download)
+
+        # WebP output accepted and validated
+        payloads = await mgr._download_remote_image_outputs(
+            provider=mock,
+            ep=ep,
+            session="sess-1",
+            gen_id="gen-webp-1",
+            batch_size=1,
+            base_seed=42,
+            out_paths=["/content/gpuboats_out/gen-webp-1_0.webp"],
+            resolved_seeds=[42],
+        )
+        assert len(payloads) == 1
+        assert payloads[0][0] == 42
+        assert payloads[0][1] == webp_bytes
+        assert payloads[0][2] == 1 and payloads[0][3] == 1
+
+        # Legacy PNG output still accepted
+        png_payloads = await mgr._download_remote_image_outputs(
+            provider=mock,
+            ep=ep,
+            session="sess-1",
+            gen_id="gen-png-1",
+            batch_size=1,
+            base_seed=7,
+            out_paths=["/content/gpuboats_out/gen-png-1_0.png"],
+            resolved_seeds=[7],
+        )
+        assert len(png_payloads) == 1
+        assert png_payloads[0][1] == png_bytes
+
+        # Mismatched format (PNG bytes in .webp path) rejected
+        async def fake_download_mismatch(
+            _account_id: str,
+            _session: str,
+            _remote_path: str,
+            local_path: Path,
+            **_kwargs: object,
+        ) -> ExecResult:
+            await asyncio.to_thread(local_path.write_bytes, png_bytes)
+            return ExecResult(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(mock, "download", fake_download_mismatch)
+        with pytest.raises(EndpointError) as exc_info:
+            await mgr._download_remote_image_outputs(
+                provider=mock,
+                ep=ep,
+                session="sess-1",
+                gen_id="gen-bad-1",
+                batch_size=1,
+                base_seed=1,
+                out_paths=["/content/gpuboats_out/gen-bad-1_0.webp"],
+                resolved_seeds=[1],
+            )
+        assert exc_info.value.error_code == "IMAGE_OUTPUT_INVALID"
+    finally:
+        await store.close()
+
+

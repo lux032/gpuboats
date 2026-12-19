@@ -2164,9 +2164,14 @@ async def download_image_studio_asset_route(
             "Vary": "Authorization, Cookie",
             "X-Content-Type-Options": "nosniff",
         }
+    media_type = (
+        "image/webp"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+        else "image/png"
+    )
     return Response(
         content=raw,
-        media_type="image/png",
+        media_type=media_type,
         headers=cache_headers,
     )
 

@@ -590,3 +590,72 @@ async def test_mixed_entitlement_rejection_and_capacity_miss_still_hunts(tmp_pat
     finally:
         await mgr.wait_hunting_tasks()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_colab_http_503_with_401_or_403_in_session_hex_is_capacity_not_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: hex session IDs like 'ep-76ce7e67e6c5-cb7401d8' must not trigger HTTP 401/403."""
+    from gpu_boats.endpoints import _is_non_transient_hunt_error, _is_transient_capacity_miss
+    from gpu_boats.providers.base import ExecResult
+    from gpu_boats.providers.colab import ColabProvider, ColabProviderError
+    from gpu_boats.security import CredentialVault
+
+    vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "run")
+    prov = ColabProvider(vault, tmp_path / "logs")
+
+    for hex_sess in ("ep-76ce7e67e6c5-cb7401d8", "ep-76ce7e67e6c5-ab403cde"):
+        stderr_503 = (
+            "[colab] Backend returned HTTP 503 while allocating A100. "
+            "Otherwise, capacity for this runtime may be temporarily unavailable."
+        )
+        stdout_hex = f"[colab] Creating session '{hex_sess}'...\n"
+
+        async def fake_run_cli(
+            *_args: object,
+            _out: str = stdout_hex,
+            _err: str = stderr_503,
+            **_kwargs: object,
+        ) -> ExecResult:
+            return ExecResult(returncode=1, stdout=_out, stderr=_err)
+
+        monkeypatch.setattr(prov, "_run_cli", fake_run_cli)
+        with pytest.raises(ProviderCapacityError) as exc_info:
+            await prov.create_runtime(
+                "acc-1", hex_sess, accelerator="A100", high_mem=True, job_id="job-1"
+            )
+        assert exc_info.value.confirmed_no_runtime is True
+        assert exc_info.value.entitlement_rejected is False
+
+        # Also verify endpoints.py error classifiers with session name embedded in error text
+        wrapped = RuntimeError(f"session '{hex_sess}': {stderr_503}")
+        is_non_trans, pause_reason = _is_non_transient_hunt_error(wrapped)
+        assert is_non_trans is False
+        assert pause_reason is None
+        assert _is_transient_capacity_miss(wrapped) is True
+
+    # Genuine HTTP 401/403 must still be classified as non-capacity auth errors
+    for auth_err in (
+        "[colab] Backend returned HTTP 401 while allocating A100 (capacity check)",
+        "[colab] status=403 while allocating G4 (temporarily unavailable)",
+    ):
+
+        async def fake_run_auth(
+            *_args: object,
+            _err: str = auth_err,
+            **_kwargs: object,
+        ) -> ExecResult:
+            return ExecResult(returncode=1, stdout="", stderr=_err)
+
+        monkeypatch.setattr(prov, "_run_cli", fake_run_auth)
+        with pytest.raises(ColabProviderError) as auth_exc_info:
+            await prov.create_runtime(
+                "acc-1", "ep-clean-1234abcd", accelerator="A100", job_id="job-2"
+            )
+        assert not isinstance(auth_exc_info.value, ProviderCapacityError)
+        is_non_trans, pause_reason = _is_non_transient_hunt_error(auth_exc_info.value)
+        assert is_non_trans is True
+        assert pause_reason == "account_inactive"
+        assert _is_transient_capacity_miss(auth_exc_info.value) is False
+
