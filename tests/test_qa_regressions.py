@@ -324,8 +324,14 @@ async def test_bug008_and_codex_idle_budget_reap_on_remote_provider(tmp_path: Pa
         assert ep.provider_runtime_id == "m-s-1"
         assert "ep-r1" in mgr._worker_tokens
 
-        # Simulate Control Plane restart: in-memory worker token dict is cleared
+        # Simulate Control Plane restart with intact Vault: recovers token and preserves warm GPU
         mgr._worker_tokens.clear()
+        ep_kept = await mgr.wake("ep-r1")
+        assert ep_kept.provider_runtime_id == "m-s-1"
+        assert "ep-r1" in mgr._worker_tokens
+
+        # Simulate lost/corrupted Vault token too: orphaned warm runtime MUST be stopped first
+        await mgr._delete_worker_token("ep-r1")
         ep2 = await mgr.wake("ep-r1")
         assert "m-s-1" in fake.stopped, "BUG-008: orphaned warm runtime must be stopped first"
         assert ep2.provider_runtime_id == "m-s-2"
@@ -988,9 +994,9 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
         # Exactly one T4 min startup fee (~0.0653 CU) recorded (no double-bill)
         assert ep_after_c.daily_estimated_cu == pytest.approx(0.0653, abs=0.005)
 
-        # 3) 2026-12-20 23:00:00 UTC -> 2026-12-21 01:00:00 UTC (2h total, ONLY 1h in new UTC day!)
-        day1_23h = 1797807600 * 1000  # 2026-12-20T23:00:00Z
-        day2_01h = day1_23h + 7_200_000  # 2026-12-21T01:00:00Z
+        # 3) Future UTC midnight split (23:00 -> 01:00 UTC next day: 2h total, 1h in new day)
+        day1_23h = 1798498800 * 1000  # 2026-12-28T23:00:00Z
+        day2_01h = day1_23h + 7_200_000  # 2026-12-29T01:00:00Z
         ep = await storage.atomic_finalize_endpoint_wake(
             "ep-utc",
             provider_runtime_id="mock-rt-utc",

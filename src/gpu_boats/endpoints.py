@@ -74,6 +74,7 @@ from gpu_boats.models import (
     PrewarmProgressSnapshot,
     StudioScheduleConfig,
     UpdateEndpointRequest,
+    validate_public_https_lora_url,
 )
 from gpu_boats.object_store import ArtifactObjectStore
 from gpu_boats.providers.base import (
@@ -82,7 +83,12 @@ from gpu_boats.providers.base import (
     ProviderCapacityError,
 )
 from gpu_boats.providers.registry import ProviderRegistry
-from gpu_boats.security import CredentialVault, LogSanitizer, VaultLockTimeoutError
+from gpu_boats.security import (
+    CredentialVault,
+    LogSanitizer,
+    VaultLockTimeoutError,
+    safe_resolve_under,
+)
 from gpu_boats.storage import Storage, now_ms
 
 logger = logging.getLogger(__name__)
@@ -875,7 +881,8 @@ def _build_comfyui_worker_script(
             "        resolved_names[(asset['subdir'], asset['repo_id'], asset['repo_file'])] = (",
             "            local_name",
             "        )",
-            "        if final_path.exists() and final_path.stat().st_size > 1_000_000:",
+            "        min_cached_bytes = 16 if asset['subdir'] == 'loras' else 1_000_000",
+            "        if final_path.exists() and final_path.stat().st_size >= min_cached_bytes:",
             "            _touch_lru(key, asset['shared'])",
             "            _wlog(f'Cached ({idx}/{total}): {asset[\"filename\"]}')",
             "            continue",
@@ -2908,7 +2915,7 @@ class EndpointManager:
         cached = self._worker_tokens.get(ep.id)
         if cached:
             return cached
-        if self.vault is None or not ep.provider_runtime_id or ep.lifecycle_mode != "always_on":
+        if self.vault is None or not ep.provider_runtime_id:
             return None
         try:
             payload = await asyncio.to_thread(
@@ -4274,15 +4281,12 @@ class EndpointManager:
                 )
 
             worker_token = secrets.token_urlsafe(32)
-            if ep.lifecycle_mode == "always_on":
-                await self._save_worker_token(
-                    ep.id,
-                    worker_token,
-                    lease_epoch=reserved_ep.lease_epoch,
-                    provider_runtime_id=provider_rt_id,
-                )
-            else:
-                self._worker_tokens[ep.id] = worker_token
+            await self._save_worker_token(
+                ep.id,
+                worker_token,
+                lease_epoch=reserved_ep.lease_epoch,
+                provider_runtime_id=provider_rt_id,
+            )
 
             if caps.name != "mock":
                 await self._bootstrap_remote_worker(
@@ -7258,6 +7262,10 @@ class EndpointManager:
                     "filename": rec.filename,
                     "size_gib": rec.size_gib,
                     "strength": float(att.strength),
+                    "source_type": rec.source_type,
+                    "source_url": rec.source_url,
+                    "object_key": rec.object_key,
+                    "sha256": rec.sha256,
                 }
             )
             gallery_meta.append(
@@ -7763,6 +7771,435 @@ class EndpointManager:
                 png_payloads.append((cur_seed, raw_bytes, actual_w, actual_h))
         return png_payloads
 
+    @staticmethod
+    def _remote_lora_cache_filename(repo_id: str, repo_file: str, filename: str) -> str:
+        tag = hashlib.sha256(f"{repo_id}:{repo_file}".encode()).hexdigest()[:12]
+        return f"{tag}_{filename.lower()}"
+
+    @staticmethod
+    def _strip_lora_control_fields(worker_loras: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": lr["id"],
+                "repo_id": lr["repo_id"],
+                "repo_file": lr["repo_file"],
+                "filename": lr["filename"],
+                "size_gib": lr["size_gib"],
+                "strength": lr["strength"],
+            }
+            for lr in worker_loras
+        ]
+
+    async def _stage_remote_non_hf_loras(
+        self,
+        *,
+        provider: ComputeProvider,
+        ep: ModelEndpointRecord,
+        session: str,
+        gen_id: str,
+        worker_loras: Sequence[dict[str, Any]],
+        task_id: str | None = None,
+        cancel_ev: asyncio.Event | None = None,
+    ) -> None:
+        """Ensure uploaded and direct-URL LoRAs exist in remote ComfyUI models/loras/ cache."""
+        non_hf = [lr for lr in worker_loras if lr.get("source_type") in ("upload", "url")]
+        if not non_hf:
+            return
+
+        def _check_cancel() -> None:
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise _MediaTaskCancelled()
+
+        _check_cancel()
+        upload_items: list[tuple[dict[str, Any], Path, str, str]] = []
+        url_items: list[dict[str, str]] = []
+        lora_dir = self.settings.data_dir / "media_loras"
+        for lr in non_hf:
+            local_cache_name = self._remote_lora_cache_filename(
+                str(lr["repo_id"]), str(lr["repo_file"]), str(lr["filename"])
+            )
+            remote_path = f"{_REMOTE_CONTENT_DIR}/.gpuboats_comfyui/models/loras/{local_cache_name}"
+            if lr.get("source_type") == "upload":
+                obj_key = str(lr.get("object_key") or "").strip()
+                expected_sha = str(lr.get("sha256") or "").strip().lower()
+                if not obj_key or not expected_sha:
+                    raise EndpointError(
+                        "LORA_FILE_MISSING",
+                        f"Uploaded LoRA '{lr['id']}' is missing its stored file metadata",
+                        status_code=404,
+                    )
+                local_path = safe_resolve_under(lora_dir, obj_key)
+                if not await asyncio.to_thread(local_path.exists):
+                    raise EndpointError(
+                        "LORA_FILE_MISSING",
+                        f"Uploaded LoRA '{lr['id']}' file is missing on server; re-upload it",
+                        status_code=404,
+                    )
+                upload_items.append((lr, local_path, expected_sha, remote_path))
+            elif lr.get("source_type") == "url":
+                src_url = str(lr.get("source_url") or "").strip()
+                try:
+                    src_url = validate_public_https_lora_url(src_url)
+                except ValueError as exc:
+                    raise EndpointError("INVALID_LORA_CONFIG", str(exc), status_code=422) from exc
+                url_items.append(
+                    {
+                        "id": str(lr["id"]),
+                        "url": src_url,
+                        "remote_path": remote_path,
+                    }
+                )
+
+        if upload_items:
+            _check_cancel()
+            if task_id is not None:
+                await self.storage.update_media_generation_task(
+                    task_id,
+                    status="downloading",
+                    progress_stage="downloading",
+                    progress_detail="Syncing uploaded LoRA weights to remote GPU...",
+                    only_if_non_terminal=True,
+                )
+            check_paths = [rpath for _, _, _, rpath in upload_items]
+            check_lit = json.dumps(check_paths)
+            check_script = (
+                "import hashlib, json\n"
+                "from pathlib import Path\n"
+                f"paths = json.loads({check_lit!r})\n"
+                "out = {}\n"
+                "for p in paths:\n"
+                "    fp = Path(p)\n"
+                "    fp.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    if fp.exists():\n"
+                "        h = hashlib.sha256()\n"
+                "        with fp.open('rb') as f:\n"
+                "            while True:\n"
+                "                b = f.read(1048576)\n"
+                "                if not b:\n"
+                "                    break\n"
+                "                h.update(b)\n"
+                "        out[p] = h.hexdigest()\n"
+                "    else:\n"
+                "        out[p] = ''\n"
+                "print('LORA_SHA:' + json.dumps(out))\n"
+            )
+            remote_shas: dict[str, str] = {}
+            with tempfile.TemporaryDirectory(prefix="boats-lora-chk-") as td:
+                chk_file = Path(td) / "check_loras.py"
+                await asyncio.to_thread(chk_file.write_text, check_script, "utf-8")
+                chk_res = await provider.execute_script(
+                    ep.account_id,
+                    session,
+                    chk_file,
+                    job_id=f"ep-{ep.id}-{gen_id}-lchk",
+                    timeout_seconds=90,
+                    cancel_event=cancel_ev,
+                )
+                if chk_res.returncode == 0:
+                    for line in (chk_res.stdout or "").splitlines():
+                        if line.startswith("LORA_SHA:"):
+                            with contextlib.suppress(Exception):
+                                parsed = json.loads(line[9:])
+                                if isinstance(parsed, dict):
+                                    remote_shas = {str(k): str(v) for k, v in parsed.items()}
+                            break
+            for lr, local_path, expected_sha, remote_path in upload_items:
+                _check_cancel()
+                if remote_shas.get(remote_path) == expected_sha:
+                    continue
+                tmp_remote = f"{remote_path}.tmp_{secrets.token_hex(4)}"
+                up_res = None
+                for up_attempt in range(1, 4):
+                    _check_cancel()
+                    up_res = await provider.upload(
+                        ep.account_id,
+                        session,
+                        local_path,
+                        tmp_remote,
+                        job_id=f"ep-{ep.id}-{gen_id}-lora-{lr['id']}",
+                    )
+                    if up_res.returncode == 0:
+                        break
+                    if up_attempt < 3:
+                        await asyncio.sleep(2.0)
+                assert up_res is not None
+                if up_res.returncode != 0:
+                    raise EndpointError(
+                        "LORA_UPLOAD_FAILED",
+                        f"Failed to upload LoRA '{lr['id']}' to remote GPU "
+                        f"(rc={up_res.returncode})",
+                        status_code=502,
+                    )
+                _check_cancel()
+                ver_lit = json.dumps(
+                    {
+                        "tmp": tmp_remote,
+                        "dst": remote_path,
+                        "sha256": expected_sha,
+                    }
+                )
+                ver_script = (
+                    "import hashlib, json, os\n"
+                    "from pathlib import Path\n"
+                    f"cfg = json.loads({ver_lit!r})\n"
+                    "tmp = Path(cfg['tmp'])\n"
+                    "dst = Path(cfg['dst'])\n"
+                    "try:\n"
+                    "    h = hashlib.sha256()\n"
+                    "    with tmp.open('rb') as f:\n"
+                    "        while True:\n"
+                    "            b = f.read(1048576)\n"
+                    "            if not b:\n"
+                    "                break\n"
+                    "            h.update(b)\n"
+                    "    got = h.hexdigest()\n"
+                    "    if got != cfg['sha256']:\n"
+                    "        raise ValueError(f'SHA-256 mismatch: {got} != {cfg[\"sha256\"]}')\n"
+                    "    os.replace(tmp, dst)\n"
+                    "except Exception:\n"
+                    "    tmp.unlink(missing_ok=True)\n"
+                    "    raise\n"
+                )
+                with tempfile.TemporaryDirectory(prefix="boats-lora-ver-") as td:
+                    ver_file = Path(td) / "verify_lora.py"
+                    await asyncio.to_thread(ver_file.write_text, ver_script, "utf-8")
+                    ver_res = await provider.execute_script(
+                        ep.account_id,
+                        session,
+                        ver_file,
+                        job_id=f"ep-{ep.id}-{gen_id}-lver",
+                        timeout_seconds=90,
+                        cancel_event=cancel_ev,
+                    )
+                if ver_res.returncode != 0:
+                    err_tail = (ver_res.stderr or ver_res.stdout or "").strip()[-300:]
+                    raise EndpointError(
+                        "LORA_UPLOAD_FAILED",
+                        f"Uploaded LoRA '{lr['id']}' integrity check failed: {err_tail}",
+                        status_code=502,
+                    )
+
+        if url_items:
+            _check_cancel()
+            if task_id is not None:
+                await self.storage.update_media_generation_task(
+                    task_id,
+                    status="downloading",
+                    progress_stage="downloading",
+                    progress_detail="Downloading direct-URL LoRA weights on remote GPU...",
+                    only_if_non_terminal=True,
+                )
+            items_lit = json.dumps(url_items)
+            dl_script = "\n".join(
+                [
+                    "import http.client, ipaddress, json, os, socket, ssl, struct",
+                    "from pathlib import Path",
+                    "from urllib.parse import urljoin, urlsplit",
+                    f"ITEMS = json.loads({items_lit!r})",
+                    "MAX_BYTES = 2 * 1024 * 1024 * 1024",
+                    "MAX_HDR_BYTES = 8 * 1024 * 1024",
+                    "MAX_HOPS = 5",
+                    "DTYPE_SIZES = {",
+                    "    'BOOL': 1, 'U8': 1, 'I8': 1, 'F8_E5M2': 1, 'F8_E4M3': 1,",
+                    "    'I16': 2, 'U16': 2, 'F16': 2, 'BF16': 2,",
+                    "    'I32': 4, 'U32': 4, 'F32': 4, 'I64': 8, 'U64': 8, 'F64': 8,",
+                    "}",
+                    "SSL_CTX = ssl.create_default_context()",
+                    "def _resolve_public_ips(u):",
+                    "    p = urlsplit(u)",
+                    "    if p.scheme.lower() != 'https':",
+                    "        raise ValueError(f'Non-HTTPS URL blocked: {p.scheme}')",
+                    "    if p.username or p.password:",
+                    "        raise ValueError('Embedded URL credentials blocked')",
+                    "    host = (p.hostname or '').strip().lower().rstrip('.')",
+                    "    bad_hosts = {'localhost', 'metadata.google.internal', 'metadata'}",
+                    "    if not host or host in bad_hosts:",
+                    "        raise ValueError('Private host blocked')",
+                    "    if host.endswith(('.localhost', '.local', '.internal')):",
+                    "        raise ValueError('Internal host blocked')",
+                    "    port = p.port or 443",
+                    "    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)",
+                    "    ips = []",
+                    "    for fam, _st, _pr, _cn, sa in infos:",
+                    "        ip_str = sa[0]",
+                    "        ip = ipaddress.ip_address(ip_str)",
+                    "        if not ip.is_global:",
+                    "            raise ValueError(f'Non-public IP blocked: {ip}')",
+                    "        if (fam, ip_str) not in ips:",
+                    "            ips.append((fam, ip_str))",
+                    "    if not ips:",
+                    "        raise ValueError('No public IP resolved')",
+                    "    path = p.path or '/'",
+                    "    if p.query:",
+                    "        path = f'{path}?{p.query}'",
+                    "    return host, port, path, ips",
+                    "class _PinnedHTTPS(http.client.HTTPSConnection):",
+                    "    def __init__(self, host, port, ips, timeout=180):",
+                    "        super().__init__(host, port=port, timeout=timeout, context=SSL_CTX)",
+                    "        self._pinned_ips = ips",
+                    "    def connect(self):",
+                    "        last_err = None",
+                    "        for fam, ip_str in self._pinned_ips:",
+                    "            raw_sock = None",
+                    "            try:",
+                    "                raw_sock = socket.socket(fam, socket.SOCK_STREAM)",
+                    "                raw_sock.settimeout(self.timeout)",
+                    "                raw_sock.connect((ip_str, self.port))",
+                    "                self.sock = self._context.wrap_socket(",
+                    "                    raw_sock, server_hostname=self.host",
+                    "                )",
+                    "                return",
+                    "            except OSError as exc:",
+                    "                last_err = exc",
+                    "                if raw_sock is not None:",
+                    "                    try:",
+                    "                        raw_sock.close()",
+                    "                    except OSError:",
+                    "                        pass",
+                    "        raise OSError(f'Failed to connect to validated IPs: {last_err}')",
+                    "def _validate_st(fp):",
+                    "    sz = fp.stat().st_size",
+                    "    if sz < 16:",
+                    "        raise ValueError('Downloaded file too small')",
+                    "    with fp.open('rb') as f:",
+                    "        hlen = struct.unpack('<Q', f.read(8))[0]",
+                    "        if hlen < 2 or hlen > MAX_HDR_BYTES or 8 + hlen > sz:",
+                    "            raise ValueError(",
+                    "                'Downloaded payload is not a valid .safetensors file '",
+                    "                '(possible HTML/Cloudflare or login wall)'",
+                    "            )",
+                    "        meta = json.loads(f.read(hlen).decode('utf-8'))",
+                    "    if not isinstance(meta, dict) or not meta:",
+                    "        raise ValueError('Invalid safetensors JSON header')",
+                    "    data_len = sz - 8 - hlen",
+                    "    tensors = 0",
+                    "    max_end = 0",
+                    "    for k, v in meta.items():",
+                    "        if k == '__metadata__':",
+                    "            if not isinstance(v, dict):",
+                    "                raise ValueError('Invalid __metadata__')",
+                    "            continue",
+                    "        if not isinstance(v, dict):",
+                    "            raise ValueError(f'Invalid tensor entry: {k}')",
+                    "        dt = v.get('dtype')",
+                    "        sh = v.get('shape')",
+                    "        offs = v.get('data_offsets')",
+                    "        if not isinstance(dt, str) or dt not in DTYPE_SIZES:",
+                    "            raise ValueError(f'Unsupported dtype: {dt}')",
+                    "        if not isinstance(sh, list) or len(sh) > 16:",
+                    "            raise ValueError(f'Invalid shape: {k}')",
+                    "        if not isinstance(offs, list) or len(offs) != 2:",
+                    "            raise ValueError(f'Invalid offsets: {k}')",
+                    "        s0, e0 = offs[0], offs[1]",
+                    "        if (",
+                    "            not isinstance(s0, int) or isinstance(s0, bool)",
+                    "            or not isinstance(e0, int) or isinstance(e0, bool)",
+                    "            or s0 < 0 or e0 < s0 or e0 > data_len",
+                    "        ):",
+                    "            raise ValueError(f'Out-of-bounds offsets: {k}')",
+                    "        elems = 1",
+                    "        for d in sh:",
+                    "            if not isinstance(d, int) or isinstance(d, bool) or d < 0:",
+                    "                raise ValueError(f'Invalid dim: {k}')",
+                    "            elems *= d",
+                    "            if elems > data_len:",
+                    "                break",
+                    "        if e0 - s0 != elems * DTYPE_SIZES[dt]:",
+                    "            raise ValueError(f'Tensor byte size mismatch: {k}')",
+                    "        tensors += 1",
+                    "        if e0 > max_end:",
+                    "            max_end = e0",
+                    "    if tensors == 0 or max_end != data_len:",
+                    "        raise ValueError('Incomplete or empty safetensors payload')",
+                    "def _download_pinned(url, part):",
+                    "    cur = url",
+                    "    for _hop in range(MAX_HOPS + 1):",
+                    "        host, port, path, ips = _resolve_public_ips(cur)",
+                    "        conn = _PinnedHTTPS(host, port, ips, timeout=180)",
+                    "        try:",
+                    "            hdrs = {'Host': host, 'User-Agent': 'Mozilla/5.0 GPU.Boats/1.0'}",
+                    "            conn.request('GET', path, headers=hdrs)",
+                    "            resp = conn.getresponse()",
+                    "            if resp.status in (301, 302, 303, 307, 308):",
+                    "                loc = resp.getheader('Location')",
+                    "                resp.close()",
+                    "                conn.close()",
+                    "                if not loc:",
+                    "                    raise ValueError('Redirect missing Location header')",
+                    "                cur = urljoin(cur, loc)",
+                    "                continue",
+                    "            if resp.status != 200:",
+                    "                status = resp.status",
+                    "                resp.close()",
+                    "                raise ValueError(f'HTTP {status} downloading LoRA')",
+                    "            cl_hdr = resp.getheader('Content-Length') or ''",
+                    "            expected_cl = int(cl_hdr) if cl_hdr.isdigit() else None",
+                    "            if expected_cl is not None and expected_cl > MAX_BYTES:",
+                    "                resp.close()",
+                    "                raise ValueError('Remote LoRA exceeds 2 GiB safety cap')",
+                    "            total = 0",
+                    "            with part.open('wb') as out:",
+                    "                while True:",
+                    "                    chunk = resp.read(1048576)",
+                    "                    if not chunk:",
+                    "                        break",
+                    "                    total += len(chunk)",
+                    "                    if total > MAX_BYTES:",
+                    "                        raise ValueError('Remote LoRA exceeds 2 GiB cap')",
+                    "                    out.write(chunk)",
+                    "            if expected_cl is not None and total != expected_cl:",
+                    "                raise ValueError(",
+                    "                    f'Truncated download ({total} != {expected_cl} bytes)'",
+                    "                )",
+                    "            return total",
+                    "        finally:",
+                    "            conn.close()",
+                    "    raise ValueError('Too many redirects downloading LoRA')",
+                    "for it in ITEMS:",
+                    "    dst = Path(it['remote_path'])",
+                    "    dst.parent.mkdir(parents=True, exist_ok=True)",
+                    "    if dst.exists() and dst.stat().st_size >= 16:",
+                    "        print('LORA_URL_CACHED:' + it['id'])",
+                    "        continue",
+                    "    part = dst.with_suffix('.part')",
+                    "    try:",
+                    "        total = _download_pinned(it['url'], part)",
+                    "        _validate_st(part)",
+                    "        os.replace(part, dst)",
+                    "        print(f\"LORA_URL_OK:{it['id']}:{total}\")",
+                    "    except Exception:",
+                    "        part.unlink(missing_ok=True)",
+                    "        raise",
+                ]
+            )
+            with tempfile.TemporaryDirectory(prefix="boats-lora-url-") as td:
+                dl_file = Path(td) / "download_url_loras.py"
+                await asyncio.to_thread(dl_file.write_text, dl_script, "utf-8")
+                dl_res = None
+                for dl_attempt in range(1, 3):
+                    _check_cancel()
+                    dl_res = await provider.execute_script(
+                        ep.account_id,
+                        session,
+                        dl_file,
+                        job_id=f"ep-{ep.id}-{gen_id}-lurl",
+                        timeout_seconds=360,
+                        cancel_event=cancel_ev,
+                    )
+                    if dl_res.returncode == 0:
+                        break
+                    if dl_res.returncode != -15 or dl_attempt == 2:
+                        break
+                    await asyncio.sleep(2.0)
+                assert dl_res is not None
+                if dl_res.returncode != 0:
+                    err_tail = (dl_res.stderr or dl_res.stdout or "").strip()[-400:]
+                    raise EndpointError(
+                        "LORA_DOWNLOAD_FAILED",
+                        f"Failed to download direct-URL LoRA on remote GPU: {err_tail}",
+                        status_code=502,
+                    )
+
     async def _upload_remote_references(
         self,
         *,
@@ -7905,11 +8342,18 @@ class EndpointManager:
                         gen_id=gen_id,
                         ref_infos=prep["ref_infos"],
                     )
+                    await self._stage_remote_non_hf_loras(
+                        provider=provider,
+                        ep=ep,
+                        session=session,
+                        gen_id=gen_id,
+                        worker_loras=prep["worker_loras"],
+                    )
                     worker_payload: dict[str, Any] = {
                         "generation_id": gen_id,
                         "preset_id": preset.id,
                         "preset_spec": serialize_image_preset(preset, accelerator=eff_acc),
-                        "loras": prep["worker_loras"],
+                        "loras": self._strip_lora_control_fields(prep["worker_loras"]),
                         "mode": mode,
                         "prompt": prep["prompt"],
                         "negative_prompt": prep["negative_prompt"],
@@ -8333,12 +8777,23 @@ class EndpointManager:
                         )
                         if cancel_ev.is_set():
                             raise _MediaTaskCancelled()
+                        await self._stage_remote_non_hf_loras(
+                            provider=provider,
+                            ep=ep,
+                            session=session,
+                            gen_id=gen_id,
+                            worker_loras=prep["worker_loras"],
+                            task_id=task_id,
+                            cancel_ev=cancel_ev,
+                        )
+                        if cancel_ev.is_set():
+                            raise _MediaTaskCancelled()
                         worker_payload: dict[str, Any] = {
                             "worker_job_id": worker_job_id,
                             "generation_id": gen_id,
                             "preset_id": preset.id,
                             "preset_spec": serialize_image_preset(preset, accelerator=eff_acc),
-                            "loras": prep["worker_loras"],
+                            "loras": self._strip_lora_control_fields(prep["worker_loras"]),
                             "mode": prep["mode"],
                             "prompt": prep["prompt"],
                             "negative_prompt": prep["negative_prompt"],

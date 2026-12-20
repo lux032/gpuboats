@@ -462,10 +462,13 @@ export function ImageStudioView({
   const [newModelSizeGib, setNewModelSizeGib] = useState('19.5');
 
   const [showRegLora, setShowRegLora] = useState(false);
+  const [newLoraSource, setNewLoraSource] = useState<'upload' | 'url' | 'huggingface'>('upload');
   const [newLoraId, setNewLoraId] = useState('');
   const [newLoraName, setNewLoraName] = useState('');
   const [newLoraRepo, setNewLoraRepo] = useState('');
   const [newLoraFile, setNewLoraFile] = useState('');
+  const [newLoraUrl, setNewLoraUrl] = useState('');
+  const [newLoraUploadFile, setNewLoraUploadFile] = useState<File | null>(null);
   const [newLoraStrength, setNewLoraStrength] = useState('0.8');
   const [catalogBusy, setCatalogBusy] = useState(false);
 
@@ -862,6 +865,23 @@ export function ImageStudioView({
     }
   };
 
+  const handlePickLoraFile = (file: File | null) => {
+    setNewLoraUploadFile(file);
+    if (!file) return;
+    const stem = file.name.replace(/\.safetensors$/i, '');
+    if (!newLoraName.trim()) {
+      setNewLoraName(stem.slice(0, 64));
+    }
+    if (!newLoraId.trim()) {
+      const slug = stem
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^[^a-z0-9]+|[-_]+$/g, '')
+        .slice(0, 48);
+      setNewLoraId(slug.length >= 2 ? slug : `lora-${Date.now().toString(36).slice(-5)}`);
+    }
+  };
+
   const handleCreateCustomLora = async () => {
     const trimmed = newLoraStrength.trim();
     const parsedStr = trimmed === '' ? 0.8 : Number(trimmed);
@@ -872,14 +892,40 @@ export function ImageStudioView({
     const targetFamily = selectedPreset?.family ?? 'minimax_h3_image';
     setCatalogBusy(true);
     try {
-      const created = await client.createCustomMediaLora({
-        id: newLoraId.trim().toLowerCase(),
-        display_name: newLoraName.trim(),
-        family: targetFamily,
-        repo_id: newLoraRepo.trim(),
-        repo_file: newLoraFile.trim(),
-        default_strength: parsedStr,
-      });
+      let created: CustomMediaLoraRecord;
+      if (newLoraSource === 'upload') {
+        if (!newLoraUploadFile) {
+          onNotify('danger', isZh ? '请先选择 .safetensors 文件' : 'Please select a .safetensors file.');
+          return;
+        }
+        const form = new FormData();
+        form.append('id', newLoraId.trim().toLowerCase());
+        form.append('display_name', newLoraName.trim());
+        form.append('family', targetFamily);
+        form.append('default_strength', String(parsedStr));
+        form.append('file', newLoraUploadFile);
+        created = await client.uploadCustomMediaLora(form);
+      } else if (newLoraSource === 'url') {
+        created = await client.createCustomMediaLora({
+          id: newLoraId.trim().toLowerCase(),
+          display_name: newLoraName.trim(),
+          family: targetFamily,
+          source_type: 'url',
+          source_url: newLoraUrl.trim(),
+          filename: newLoraFile.trim() || undefined,
+          default_strength: parsedStr,
+        });
+      } else {
+        created = await client.createCustomMediaLora({
+          id: newLoraId.trim().toLowerCase(),
+          display_name: newLoraName.trim(),
+          family: targetFamily,
+          source_type: 'huggingface',
+          repo_id: newLoraRepo.trim(),
+          repo_file: newLoraFile.trim(),
+          default_strength: parsedStr,
+        });
+      }
       await queryClient.invalidateQueries({ queryKey: ['media-studio-loras'] });
       setSelectedLoras((prev) =>
         prev.length < 4 ? [...prev, { lora_id: created.id, strength: created.default_strength }] : prev
@@ -888,8 +934,10 @@ export function ImageStudioView({
       setNewLoraName('');
       setNewLoraRepo('');
       setNewLoraFile('');
+      setNewLoraUrl('');
+      setNewLoraUploadFile(null);
       setShowRegLora(false);
-      onNotify('ok', isZh ? `已注册并挂载 LoRA「${created.display_name}」` : `Registered LoRA ${created.display_name}.`);
+      onNotify('ok', isZh ? `已添加并挂载 LoRA「${created.display_name}」` : `Added LoRA ${created.display_name}.`);
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
@@ -2018,13 +2066,61 @@ export function ImageStudioView({
                       onClick={() => setShowRegLora((v) => !v)}
                       className="rounded-lg border border-brand-border bg-brand-soft/60 px-2 py-1 text-[11px] font-medium text-brand hover:bg-brand-soft cursor-pointer"
                     >
-                      {showRegLora ? (isZh ? '收起' : 'Close') : isZh ? '+ 注册 HF LoRA' : '+ Add LoRA'}
+                      {showRegLora ? (isZh ? '收起' : 'Close') : isZh ? '+ 添加 LoRA' : '+ Add LoRA'}
                     </button>
                   )}
                 </div>
 
                 {showRegLora && canManageEndpoints && (
                   <div className="rounded-xl border border-hairline bg-canvas p-2.5 space-y-2">
+                    <div className="flex items-center gap-1 rounded-lg bg-surface p-0.5 border border-hairline">
+                      {(
+                        [
+                          { id: 'upload', zh: '本地上传', en: 'Upload' },
+                          { id: 'url', zh: 'HTTPS 直链', en: 'Direct URL' },
+                          { id: 'huggingface', zh: 'Hugging Face', en: 'HF Repo' },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setNewLoraSource(tab.id)}
+                          className={`flex-1 rounded-md py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            newLoraSource === tab.id
+                              ? 'bg-brand text-white'
+                              : 'text-secondary hover:text-ink'
+                          }`}
+                        >
+                          {isZh ? tab.zh : tab.en}
+                        </button>
+                      ))}
+                    </div>
+
+                    {newLoraSource === 'upload' && (
+                      <div className="space-y-1">
+                        <label className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-hairline bg-surface px-2.5 py-2 text-xs text-secondary hover:border-brand focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/30 cursor-pointer">
+                          <span className="truncate">
+                            {newLoraUploadFile
+                              ? `${newLoraUploadFile.name} (${(newLoraUploadFile.size / (1024 * 1024)).toFixed(1)} MB)`
+                              : isZh
+                                ? '点击选择本地 .safetensors 文件（最大 600 MB）'
+                                : 'Choose local .safetensors file (max 600 MB)'}
+                          </span>
+                          <input
+                            type="file"
+                            accept=".safetensors"
+                            className="sr-only"
+                            onChange={(e) => handlePickLoraFile(e.target.files?.[0] ?? null)}
+                          />
+                        </label>
+                        <p className="text-[10.5px] leading-relaxed text-muted">
+                          {isZh
+                            ? '文件会持久化保存在你自己的服务器磁盘上，换卡或重启容器后可直接复用，无需重复上传。'
+                            : 'Saved persistently on your server disk and reused across GPU swaps without re-uploading.'}
+                        </p>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-2 gap-2">
                       <input
                         type="text"
@@ -2040,21 +2136,50 @@ export function ImageStudioView({
                         onChange={(e) => setNewLoraName(e.target.value)}
                         className="h-8 rounded-lg border border-hairline bg-surface px-2 text-xs text-ink"
                       />
-                      <input
-                        type="text"
-                        placeholder="HF repo (org/repo)"
-                        value={newLoraRepo}
-                        onChange={(e) => setNewLoraRepo(e.target.value)}
-                        className="h-8 rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
-                      />
-                      <input
-                        type="text"
-                        placeholder="file (*.safetensors)"
-                        value={newLoraFile}
-                        onChange={(e) => setNewLoraFile(e.target.value)}
-                        className="h-8 rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
-                      />
+                      {newLoraSource === 'huggingface' && (
+                        <>
+                          <input
+                            type="text"
+                            placeholder="HF repo (org/repo)"
+                            value={newLoraRepo}
+                            onChange={(e) => setNewLoraRepo(e.target.value)}
+                            className="h-8 rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
+                          />
+                          <input
+                            type="text"
+                            placeholder="file (*.safetensors)"
+                            value={newLoraFile}
+                            onChange={(e) => setNewLoraFile(e.target.value)}
+                            className="h-8 rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
+                          />
+                        </>
+                      )}
+                      {newLoraSource === 'url' && (
+                        <>
+                          <input
+                            type="url"
+                            placeholder="https://... (*.safetensors 或下载直链)"
+                            value={newLoraUrl}
+                            onChange={(e) => setNewLoraUrl(e.target.value)}
+                            className="col-span-2 h-8 rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
+                          />
+                          <input
+                            type="text"
+                            placeholder={isZh ? '可选文件名 (my_lora.safetensors)' : 'Optional filename'}
+                            value={newLoraFile}
+                            onChange={(e) => setNewLoraFile(e.target.value)}
+                            className="col-span-2 h-8 rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink"
+                          />
+                        </>
+                      )}
                     </div>
+                    {newLoraSource === 'url' && (
+                      <p className="text-[10.5px] leading-relaxed text-muted">
+                        {isZh
+                          ? '请粘贴真实的 .safetensors 下载直链（非网页详情页）；若 Civitai/CivArchive 触发 Cloudflare 拦截，建议先下载再用「本地上传」。'
+                          : 'Paste a direct .safetensors HTTPS download URL (not a webpage); use Upload if the host has Cloudflare checks.'}
+                      </p>
+                    )}
                     <div className="flex items-center justify-between gap-2">
                       <label className="inline-flex items-center gap-1.5 text-[11px] text-secondary">
                         <span>{isZh ? '默认强度' : 'Strength'}</span>
@@ -2075,12 +2200,23 @@ export function ImageStudioView({
                           catalogBusy ||
                           !newLoraId.trim() ||
                           !newLoraName.trim() ||
-                          !newLoraRepo.trim() ||
-                          !newLoraFile.trim()
+                          (newLoraSource === 'upload' && !newLoraUploadFile) ||
+                          (newLoraSource === 'url' && !newLoraUrl.trim()) ||
+                          (newLoraSource === 'huggingface' && (!newLoraRepo.trim() || !newLoraFile.trim()))
                         }
                         onClick={() => void handleCreateCustomLora()}
                       >
-                        {isZh ? '注册并挂载' : 'Add & Mount'}
+                        {catalogBusy
+                          ? isZh
+                            ? '处理中…'
+                            : 'Saving…'
+                          : newLoraSource === 'upload'
+                            ? isZh
+                              ? '上传并挂载'
+                              : 'Upload & Mount'
+                            : isZh
+                              ? '注册并挂载'
+                              : 'Add & Mount'}
                       </Button>
                     </div>
                   </div>
@@ -2089,13 +2225,24 @@ export function ImageStudioView({
                 {matchingLoras.length === 0 ? (
                   <p className="text-xs text-muted py-2">
                     {isZh
-                      ? '当前模型家族尚未注册 LoRA，点击右上角「+ 注册 HF LoRA」即可热加载使用。'
-                      : 'No LoRAs registered for this model family yet.'}
+                      ? '当前模型家族尚未添加 LoRA，点击右上角「+ 添加 LoRA」支持本地上传、HTTPS 直链或 HF 仓库热加载。'
+                      : 'No LoRAs added for this model family yet.'}
                   </p>
                 ) : (
                   <div className="space-y-2">
                     {matchingLoras.map((lr) => {
                       const mounted = selectedLoras.find((x) => x.lora_id === lr.id);
+                      const sizeMb = Math.max(1, Math.round((lr.size_gib || 0) * 1024));
+                      const srcLabel =
+                        lr.source_type === 'upload'
+                          ? isZh
+                            ? `已存服务器 · ${sizeMb}MB`
+                            : `Server · ${sizeMb}MB`
+                          : lr.source_type === 'url'
+                            ? isZh
+                              ? '直链'
+                              : 'URL'
+                            : 'HF';
                       return (
                         <div
                           key={lr.id}
@@ -2107,10 +2254,15 @@ export function ImageStudioView({
                             <button
                               type="button"
                               onClick={() => toggleLora(lr)}
-                              className="text-left text-xs font-semibold text-ink hover:text-brand cursor-pointer"
+                              className="inline-flex items-center gap-1.5 text-left text-xs font-semibold text-ink hover:text-brand cursor-pointer min-w-0"
                             >
-                              {mounted ? '✓ ' : '+ '}
-                              {lr.display_name}
+                              <span className="truncate">
+                                {mounted ? '✓ ' : '+ '}
+                                {lr.display_name}
+                              </span>
+                              <span className="shrink-0 rounded bg-subtle px-1 py-0.5 font-mono text-[9.5px] font-medium text-muted">
+                                {srcLabel}
+                              </span>
                             </button>
                             <div className="flex items-center gap-1.5">
                               {mounted && (

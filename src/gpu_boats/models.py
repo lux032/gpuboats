@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import re
+import struct
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -1516,9 +1521,191 @@ MediaTaskStatus = Literal[
     "cancelled",
 ]
 
+LoraSourceType = Literal["huggingface", "url", "upload"]
+
 _SAFE_MEDIA_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _SAFE_HF_REPO_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}/[a-zA-Z0-9._-]{1,128}$")
 _SAFE_SAFETENSORS_SEG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_HTML_MODEL_PAGE_RE = re.compile(r"^/models/\d+/?$", re.IGNORECASE)
+
+
+_MAX_SAFETENSORS_HEADER_BYTES = 8 * 1024 * 1024  # 8 MiB metadata cap
+_SAFETENSORS_DTYPE_SIZES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+_SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "token",
+        "api_key",
+        "apikey",
+        "key",
+        "auth",
+        "access_token",
+        "sig",
+        "signature",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
+        "secret",
+        "password",
+    }
+)
+
+
+def validate_safetensors_file(path: Path) -> int:
+    """Validate bounded safetensors header, tensor descriptors, and full payload coverage."""
+    size = path.stat().st_size
+    if size < 16:
+        raise ValueError("File is too small to be a valid .safetensors weight file")
+    with path.open("rb") as fp:
+        raw_len = fp.read(8)
+        if len(raw_len) != 8:
+            raise ValueError("Truncated .safetensors header")
+        (header_len,) = struct.unpack("<Q", raw_len)
+        if header_len < 2 or header_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > size:
+            raise ValueError(
+                "Invalid .safetensors header (file may be an HTML error page, archive, or corrupt)"
+            )
+        raw_header = fp.read(header_len)
+    if len(raw_header) != header_len:
+        raise ValueError("Truncated .safetensors JSON metadata header")
+    try:
+        parsed = json.loads(raw_header.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid .safetensors JSON metadata header: {exc}") from exc
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValueError("Invalid .safetensors header: expected non-empty JSON object")
+
+    data_len = size - 8 - header_len
+    tensor_count = 0
+    max_end = 0
+    for key, entry in parsed.items():
+        if key == "__metadata__":
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid .safetensors __metadata__ block")
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid tensor entry in .safetensors header: {key!r}")
+        dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        offsets = entry.get("data_offsets")
+        if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPE_SIZES:
+            raise ValueError(f"Unsupported safetensors dtype {dtype!r} for tensor {key!r}")
+        if (
+            not isinstance(shape, list)
+            or len(shape) > 16
+            or any(not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in shape)
+        ):
+            raise ValueError(f"Invalid tensor shape for {key!r}")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(not isinstance(o, int) or isinstance(o, bool) for o in offsets)
+        ):
+            raise ValueError(f"Invalid data_offsets for {key!r}")
+        start, end = offsets[0], offsets[1]
+        if start < 0 or end < start or end > data_len:
+            raise ValueError(f"Tensor {key!r} offsets [{start}, {end}] exceed payload length")
+        elem_count = 1
+        for dim in shape:
+            elem_count *= dim
+            if elem_count > data_len:
+                break
+        expected_bytes = elem_count * _SAFETENSORS_DTYPE_SIZES[dtype]
+        if end - start != expected_bytes:
+            raise ValueError(
+                f"Tensor {key!r} byte length mismatch ({end - start} != {expected_bytes})"
+            )
+        tensor_count += 1
+        if end > max_end:
+            max_end = end
+
+    if tensor_count == 0:
+        raise ValueError("Invalid .safetensors file: header contains no tensors")
+    if max_end != data_len:
+        raise ValueError(
+            f"Truncated or mismatched .safetensors payload ({data_len} bytes != {max_end})"
+        )
+    return size
+
+
+def sanitize_safetensors_filename(raw: str, *, fallback_stem: str = "lora") -> str:
+    """Normalize a user/URL filename into a strict single-segment *.safetensors name."""
+    base = raw.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    stem = base[:-12] if base.lower().endswith(".safetensors") else base
+    cleaned_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
+    if not cleaned_stem:
+        cleaned_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", fallback_stem).strip("_-") or "lora"
+    cleaned_stem = cleaned_stem[:100]
+    candidate = f"{cleaned_stem}.safetensors"
+    if not _SAFE_SAFETENSORS_SEG_RE.match(candidate) or ".." in candidate:
+        return "lora.safetensors"
+    return candidate
+
+
+def validate_public_https_lora_url(raw: str) -> str:
+    """Validate a public HTTPS direct-download LoRA URL (SSRF-hardened)."""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 2048 or any(ch.isspace() for ch in cleaned):
+        raise ValueError("Invalid LoRA download URL")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("LoRA download URL must use https://")
+    if parsed.username or parsed.password:
+        raise ValueError("LoRA download URL must not embed credentials")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("LoRA download URL contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("LoRA download URL port must be in 1..65535")
+    if parsed.query:
+        for qk, _qv in parse_qsl(parsed.query, keep_blank_values=True):
+            if qk.strip().lower() in _SENSITIVE_QUERY_KEYS:
+                raise ValueError(
+                    "Credential-bearing or pre-signed download URLs cannot be stored; "
+                    "download the file locally and use Local Upload instead."
+                )
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("LoRA download URL must include a valid hostname")
+    if host in {
+        "localhost",
+        "metadata.google.internal",
+        "metadata",
+    } or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("Private or internal hostnames are not allowed for LoRA URLs")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and not ip_obj.is_global:
+        raise ValueError("Private, loopback, or link-local IP addresses are not allowed")
+    if host in {"civarchive.com", "www.civarchive.com", "civitai.com", "www.civitai.com"} and (
+        _HTML_MODEL_PAGE_RE.match(parsed.path or "")
+    ):
+        raise ValueError(
+            "This is a model detail webpage, not a direct .safetensors download URL. "
+            "Copy the direct download link (e.g. /api/download/models/...) or download the "
+            "file locally and use Local Upload."
+        )
+    return cleaned
 
 
 def _validate_hf_repo_id(raw: str) -> str:
@@ -1633,30 +1820,49 @@ class CreateCustomMediaLoraRequest(BaseModel):
     id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
     display_name: str = Field(min_length=1, max_length=128)
     family: MediaFamily
-    repo_id: str = Field(min_length=3, max_length=225)
-    repo_file: str = Field(min_length=13, max_length=256)
+    source_type: Literal["huggingface", "url"] = "huggingface"
+    repo_id: str | None = Field(default=None, max_length=225)
+    repo_file: str | None = Field(default=None, max_length=256)
+    source_url: str | None = Field(default=None, max_length=2048)
+    filename: str | None = Field(default=None, max_length=128)
     size_gib: float = Field(default=0.25, gt=0.001, le=20.0)
     default_strength: float = Field(default=0.8, ge=-2.0, le=2.0)
     compatibility_note: str = Field(default="", max_length=256)
 
-    @field_validator("repo_id")
-    @classmethod
-    def _check_lora_repo_id(cls, v: str) -> str:
-        return _validate_hf_repo_id(v)
-
-    @field_validator("repo_file")
-    @classmethod
-    def _check_lora_repo_file(cls, v: str) -> str:
-        return _validate_safetensors_repo_file(v)
+    @model_validator(mode="after")
+    def _validate_lora_source(self) -> CreateCustomMediaLoraRequest:
+        if self.source_type == "huggingface":
+            if not self.repo_id or not self.repo_file:
+                raise ValueError("repo_id and repo_file are required for Hugging Face LoRAs")
+            self.repo_id = _validate_hf_repo_id(self.repo_id)
+            self.repo_file = _validate_safetensors_repo_file(self.repo_file)
+            self.source_url = None
+        else:
+            if not self.source_url:
+                raise ValueError("source_url is required for direct URL LoRAs")
+            self.source_url = validate_public_https_lora_url(self.source_url)
+            if self.filename:
+                self.filename = sanitize_safetensors_filename(self.filename, fallback_stem=self.id)
+            else:
+                url_tail = urlsplit(self.source_url).path.rsplit("/", 1)[-1]
+                self.filename = sanitize_safetensors_filename(
+                    url_tail if url_tail.lower().endswith(".safetensors") else self.id,
+                    fallback_stem=self.id,
+                )
+        return self
 
 
 class CustomMediaLoraRecord(BaseModel):
     id: str
     display_name: str
     family: MediaFamily
+    source_type: LoraSourceType = "huggingface"
     repo_id: str
     repo_file: str
     filename: str
+    source_url: str | None = None
+    object_key: str | None = None
+    sha256: str | None = None
     size_gib: float = 0.25
     default_strength: float = 0.8
     compatibility_note: str = ""

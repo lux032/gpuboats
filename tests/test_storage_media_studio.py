@@ -66,8 +66,8 @@ async def test_custom_media_models_and_loras_crud(tmp_path: Path) -> None:
         assert len(await st.list_custom_media_loras(family="sdxl")) == 1
         assert len(await st.list_custom_media_loras(family="anima")) == 0
 
-        assert await st.delete_custom_media_lora("ink-style") is True
-        assert await st.delete_custom_media_lora("ink-style") is False
+        assert await st.delete_custom_media_lora("ink-style") == (True, None)
+        assert await st.delete_custom_media_lora("ink-style") == (False, None)
         assert await st.delete_custom_media_model("my-sdxl-mix") is True
         assert await st.get_custom_media_model("my-sdxl-mix") is None
     finally:

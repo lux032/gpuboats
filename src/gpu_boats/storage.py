@@ -36,6 +36,7 @@ from gpu_boats.models import (
     ImageGenMode,
     JobRecord,
     JobStatus,
+    LoraSourceType,
     MediaFamily,
     MediaGenerationTaskRecord,
     MediaKind,
@@ -345,9 +346,14 @@ CREATE TABLE IF NOT EXISTS media_custom_loras (
     id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     family TEXT NOT NULL CHECK(family IN ('anima','sdxl','qwen_image','minimax_h3_image')),
+    source_type TEXT NOT NULL DEFAULT 'huggingface'
+        CHECK(source_type IN ('huggingface','url','upload')),
     repo_id TEXT NOT NULL,
     repo_file TEXT NOT NULL,
     filename TEXT NOT NULL,
+    source_url TEXT,
+    object_key TEXT,
+    sha256 TEXT,
     size_gib REAL NOT NULL DEFAULT 0.25,
     default_strength REAL NOT NULL DEFAULT 0.8,
     compatibility_note TEXT NOT NULL DEFAULT '',
@@ -1444,6 +1450,21 @@ class Storage:
             "CREATE INDEX IF NOT EXISTS idx_image_generations_owner_ep_created "
             "ON image_generations(owner_id, endpoint_id, created_at DESC, id DESC)"
         )
+        # Idempotent media_custom_loras migration: multi-source (huggingface/url/upload)
+        cur_ml = await conn.execute("PRAGMA table_info(media_custom_loras)")
+        ml_cols = {str(row[1]) for row in await cur_ml.fetchall()}
+        await cur_ml.close()
+        if "source_type" not in ml_cols:
+            await conn.execute(
+                "ALTER TABLE media_custom_loras "
+                "ADD COLUMN source_type TEXT NOT NULL DEFAULT 'huggingface'"
+            )
+        if "source_url" not in ml_cols:
+            await conn.execute("ALTER TABLE media_custom_loras ADD COLUMN source_url TEXT")
+        if "object_key" not in ml_cols:
+            await conn.execute("ALTER TABLE media_custom_loras ADD COLUMN object_key TEXT")
+        if "sha256" not in ml_cols:
+            await conn.execute("ALTER TABLE media_custom_loras ADD COLUMN sha256 TEXT")
         # Backfill job_staged_refs for pre-upgrade active jobs referencing staged_uploads (N-02)
         cur_bf = await conn.execute(
             """
@@ -6132,15 +6153,19 @@ class Storage:
             id=str(row[0]),
             display_name=str(row[1]),
             family=cast(MediaFamily, str(row[2])),
-            repo_id=str(row[3]),
-            repo_file=str(row[4]),
-            filename=str(row[5]),
-            size_gib=float(row[6]),
-            default_strength=float(row[7]),
-            compatibility_note=str(row[8]),
-            owner_id=str(row[9]) if row[9] is not None else None,
-            created_at=int(row[10]),
-            updated_at=int(row[11]),
+            source_type=cast(LoraSourceType, str(row[3] or "huggingface")),
+            repo_id=str(row[4]),
+            repo_file=str(row[5]),
+            filename=str(row[6]),
+            source_url=str(row[7]) if row[7] is not None else None,
+            object_key=str(row[8]) if row[8] is not None else None,
+            sha256=str(row[9]) if row[9] is not None else None,
+            size_gib=float(row[10]),
+            default_strength=float(row[11]),
+            compatibility_note=str(row[12]),
+            owner_id=str(row[13]) if row[13] is not None else None,
+            created_at=int(row[14]),
+            updated_at=int(row[15]),
         )
 
     async def create_custom_media_lora(
@@ -6150,19 +6175,24 @@ class Storage:
             cur = await conn.execute(
                 """
                 INSERT INTO media_custom_loras (
-                    id, display_name, family, repo_id, repo_file, filename,
+                    id, display_name, family, source_type, repo_id, repo_file, filename,
+                    source_url, object_key, sha256,
                     size_gib, default_strength, compatibility_note, owner_id,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
                     record.display_name,
                     record.family,
+                    record.source_type,
                     record.repo_id,
                     record.repo_file,
                     record.filename,
+                    record.source_url,
+                    record.object_key,
+                    record.sha256,
                     record.size_gib,
                     record.default_strength,
                     record.compatibility_note,
@@ -6179,7 +6209,8 @@ class Storage:
         conn = self._require_read_conn()
         cur = await conn.execute(
             """
-            SELECT id, display_name, family, repo_id, repo_file, filename,
+            SELECT id, display_name, family, source_type, repo_id, repo_file, filename,
+                   source_url, object_key, sha256,
                    size_gib, default_strength, compatibility_note, owner_id,
                    created_at, updated_at
             FROM media_custom_loras
@@ -6197,7 +6228,8 @@ class Storage:
         conn = self._require_read_conn()
         cur = await conn.execute(
             """
-            SELECT id, display_name, family, repo_id, repo_file, filename,
+            SELECT id, display_name, family, source_type, repo_id, repo_file, filename,
+                   source_url, object_key, sha256,
                    size_gib, default_strength, compatibility_note, owner_id,
                    created_at, updated_at
             FROM media_custom_loras
@@ -6210,16 +6242,18 @@ class Storage:
         await cur.close()
         return [self._row_to_custom_media_lora(r) for r in rows]
 
-    async def delete_custom_media_lora(self, lora_id: str) -> bool:
+    async def delete_custom_media_lora(self, lora_id: str) -> tuple[bool, str | None]:
         async with self._write_tx() as conn:
             cur = await conn.execute(
-                "DELETE FROM media_custom_loras WHERE id = ?",
+                "DELETE FROM media_custom_loras WHERE id = ? RETURNING object_key",
                 (lora_id,),
             )
-            deleted = (cur.rowcount or 0) > 0
+            row = await cur.fetchone()
             await cur.close()
             await conn.commit()
-        return deleted
+        if row is None:
+            return False, None
+        return True, (str(row[0]) if row[0] is not None else None)
 
     @staticmethod
     def _row_to_media_generation_task(row: Any) -> MediaGenerationTaskRecord:

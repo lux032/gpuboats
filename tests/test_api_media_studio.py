@@ -462,3 +462,187 @@ async def test_decoupled_studio_runtime_h3_a100_l4_preflight_and_schedule_api(
         slept = await client.post("/api/v1/media-studio/runtime/sleep")
         assert slept.status_code == 200
         assert slept.json()["state"] == "sleeping"
+
+
+def _make_valid_safetensors_bytes() -> bytes:
+    import json
+    import struct
+
+    header = json.dumps(
+        {
+            "__metadata__": {"format": "pt"},
+            "lora_unet.weight": {"dtype": "F16", "shape": [2], "data_offsets": [0, 4]},
+        }
+    ).encode("utf-8")
+    return struct.pack("<Q", len(header)) + header + b"\x00\x00\x00\x00"
+
+
+@pytest.mark.asyncio
+async def test_multi_source_loras_upload_url_ssrf_and_remote_cache_parity(
+    tmp_path: Path,
+) -> None:
+    from gpu_boats.endpoints import EndpointManager
+
+    admin_key = "gb_admin_lora_multisource_01"
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+        altcha_enabled=False,
+    )
+    app = create_app(settings, provider=MockProvider(settings.log_dir), start_scheduler=False)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="https://test",
+            headers={"Authorization": f"Bearer {admin_key}"},
+        ) as client,
+    ):
+        # 1) Reject HTML model detail page URL, credential-bearing URLs, bad ports, and SSRF URLs
+        for bad_url in (
+            "https://civarchive.com/models/3054468?modelVersionId=3516461",
+            "http://example.com/lora.safetensors",
+            "https://127.0.0.1/lora.safetensors",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/lora.safetensors",
+            "https://civitai.com/api/download/models/3516461?token=secret123",
+            "https://cdn.example.com/lora.safetensors?X-Amz-Signature=deadbeef",
+            "https://example.com:99999/lora.safetensors",
+            "https://example.com:notaport/lora.safetensors",
+        ):
+            r_bad = await client.post(
+                "/api/v1/media-studio/loras",
+                json={
+                    "id": "bad-url-lora",
+                    "display_name": "Bad URL",
+                    "family": "sdxl",
+                    "source_type": "url",
+                    "source_url": bad_url,
+                },
+            )
+            assert r_bad.status_code == 422, f"Expected 422 for {bad_url}, got {r_bad.status_code}"
+
+        # 2) Register valid direct HTTPS URL LoRA
+        r_url = await client.post(
+            "/api/v1/media-studio/loras",
+            json={
+                "id": "civit-direct-lora",
+                "display_name": "Civit Direct LoRA",
+                "family": "sdxl",
+                "source_type": "url",
+                "source_url": "https://civitai.com/api/download/models/3516461",
+                "filename": "cool_style.safetensors",
+                "default_strength": 0.75,
+            },
+        )
+        assert r_url.status_code == 201, r_url.text
+        url_rec = r_url.json()
+        assert url_rec["source_type"] == "url"
+        assert url_rec["repo_id"] == "url/direct"
+        assert url_rec["filename"] == "cool_style.safetensors"
+        assert url_rec["source_url"] == "https://civitai.com/api/download/models/3516461"
+
+        # 3) Reject fake/HTML, metadata-only, and truncated files disguised as .safetensors
+        import json as _json
+        import struct as _struct
+
+        valid_st = _make_valid_safetensors_bytes()
+        meta_only_hdr = _json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
+        meta_only_st = _struct.pack("<Q", len(meta_only_hdr)) + meta_only_hdr
+        truncated_st = valid_st[:-2]  # missing last 2 tensor payload bytes
+        for bad_name, bad_payload in (
+            ("fake.safetensors", b"<!DOCTYPE html><html><body>Cloudflare</body></html>"),
+            ("meta_only.safetensors", meta_only_st),
+            ("trunc.safetensors", truncated_st),
+        ):
+            r_bad_f = await client.post(
+                "/api/v1/media-studio/loras/upload",
+                data={
+                    "id": "fake-html-lora",
+                    "display_name": "Fake LoRA",
+                    "family": "minimax_h3_image",
+                },
+                files={"file": (bad_name, bad_payload, "application/octet-stream")},
+            )
+            assert r_bad_f.status_code == 422, f"Expected 422 for {bad_name}: {r_bad_f.text}"
+
+        # 4) Upload valid .safetensors LoRA
+        r_up = await client.post(
+            "/api/v1/media-studio/loras/upload",
+            data={
+                "id": "local-h3-lora",
+                "display_name": "Local H3 LoRA",
+                "family": "minimax_h3_image",
+                "default_strength": "0.9",
+            },
+            files={"file": ("my_style.safetensors", valid_st, "application/octet-stream")},
+        )
+        assert r_up.status_code == 201, r_up.text
+        up_rec = r_up.json()
+        assert up_rec["source_type"] == "upload"
+        assert up_rec["repo_id"] == "local/uploads"
+        assert up_rec["filename"] == "my_style.safetensors"
+        assert up_rec["object_key"] is not None
+        stored_file = settings.data_dir / "media_loras" / up_rec["object_key"]
+        assert stored_file.exists()
+
+        # Duplicate upload with same ID returns 409 and MUST NOT unlink the winning file
+        r_dup = await client.post(
+            "/api/v1/media-studio/loras/upload",
+            data={
+                "id": "local-h3-lora",
+                "display_name": "Duplicate LoRA",
+                "family": "minimax_h3_image",
+            },
+            files={"file": ("my_style.safetensors", valid_st, "application/octet-stream")},
+        )
+        assert r_dup.status_code == 409
+        assert stored_file.exists()
+
+        # Verify remote cache filename helper matches worker formula
+        cache_name = EndpointManager._remote_lora_cache_filename(
+            up_rec["repo_id"], up_rec["repo_file"], up_rec["filename"]
+        )
+        assert cache_name.endswith("_my_style.safetensors")
+
+        # 5) Delete uploaded LoRA atomically cleans up stored file on disk
+        r_del = await client.delete("/api/v1/media-studio/loras/local-h3-lora")
+        assert r_del.status_code == 204
+        assert not stored_file.exists()
+
+    # 6) Verify browser cookie-session + X-CSRF-Token multipart upload (allow_multipart=True)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="https://test",
+            headers={"Origin": "https://test", "Sec-Fetch-Site": "same-origin"},
+        ) as cookie_client,
+    ):
+        setup_tok = (settings.data_dir / ".setup_token").read_text(encoding="utf-8").strip()
+        r_setup = await cookie_client.post(
+            "/api/v1/auth/setup",
+            json={
+                "setup_token": setup_tok,
+                "username": "lora_admin",
+                "display_name": "LoRA Admin",
+                "password": "LoraAdminPass#2026!",
+            },
+        )
+        assert r_setup.status_code == 201, r_setup.text
+        csrf_tok = str(r_setup.json()["csrf_token"])
+        r_cookie_up = await cookie_client.post(
+            "/api/v1/media-studio/loras/upload",
+            headers={"X-CSRF-Token": csrf_tok},
+            data={
+                "id": "cookie-h3-lora",
+                "display_name": "Cookie H3 LoRA",
+                "family": "minimax_h3_image",
+            },
+            files={"file": ("cookie_style.safetensors", valid_st, "application/octet-stream")},
+        )
+        assert r_cookie_up.status_code == 201, r_cookie_up.text
+        assert r_cookie_up.json()["source_type"] == "upload"
+

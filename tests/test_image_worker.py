@@ -590,3 +590,69 @@ async def test_download_remote_image_outputs_accepts_webp_and_png_and_persists_e
         await store.close()
 
 
+@pytest.mark.asyncio
+async def test_scale_to_zero_warm_endpoint_survives_control_plane_restart_via_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: scale_to_zero warm GPUs persist worker token in Vault and survive restarts."""
+    from gpu_boats.security import CredentialVault
+
+    settings = Settings(data_dir=tmp_path / "data", run_root=tmp_path / "run", provider_mode="live")
+    vault = CredentialVault(settings.vault_dir, settings.master_key_path, settings.run_root)
+    store = Storage(tmp_path / "db.sqlite")
+    await store.open()
+    try:
+        await store.create_account(account_id="acc-1", provider="colab", label="Colab")
+        mock = MockProvider(tmp_path / "logs", create_delay=0.0, exec_delay=0.0)
+        orig_caps = mock.capabilities()
+        monkeypatch.setattr(mock, "capabilities", lambda: replace(orig_caps, name="colab"))
+        reg = ProviderRegistry()
+        reg.register("colab", mock)
+
+        mgr1 = EndpointManager(settings, store, reg, vault=vault)
+
+        async def fake_bootstrap(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        monkeypatch.setattr(mgr1, "_bootstrap_remote_worker", fake_bootstrap)
+
+        ep = await store.create_endpoint(
+            endpoint_id="ep-studio-survive",
+            name="Studio Survive",
+            capability="image",
+            engine="comfyui",
+            account_id="acc-1",
+            model_name="studio/comfyui",
+            model_revision=None,
+            quantization="auto",
+            accelerator="A100",
+            lifecycle_mode="scale_to_zero",
+            idle_ttl_seconds=14400,
+            max_session_seconds=43200,
+            max_daily_cu=100.0,
+        )
+        warmed = await mgr1.wake(ep.id)
+        assert warmed.state == "warm"
+        assert warmed.provider_runtime_id is not None
+
+        # Simulate Control Plane restart: brand-new EndpointManager with empty in-memory tokens
+        mgr2 = EndpointManager(settings, store, reg, vault=vault)
+        assert ep.id not in mgr2._worker_tokens
+
+        async def fake_probe_ok(*_args: object, **_kwargs: object) -> str:
+            return "ok"
+
+        monkeypatch.setattr(mgr2, "_probe_remote_healthz", fake_probe_ok)
+        reaped = await mgr2.reap_stale_endpoints(include_warming=True)
+        assert reaped == 0
+
+        after = await store.get_endpoint(ep.id)
+        assert after is not None
+        assert after.state == "warm"
+        assert after.provider_runtime_id == warmed.provider_runtime_id
+        assert ep.id in mgr2._worker_tokens
+    finally:
+        await store.close()
+
+
+

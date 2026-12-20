@@ -8,7 +8,10 @@ import hmac
 import ipaddress
 import json
 import math
+import os
+import tempfile
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
@@ -1709,6 +1712,70 @@ async def create_custom_media_lora_route(
     auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
 ) -> CustomMediaLoraRecord:
     return await services.create_custom_media_lora(req, principal=auth)
+
+
+_MAX_LORA_UPLOAD_BYTES = 600 * 1024 * 1024  # 600 MiB
+
+
+@router.post(
+    "/api/v1/media-studio/loras/upload",
+    response_model=CustomMediaLoraRecord,
+    status_code=201,
+)
+async def upload_custom_media_lora_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_scope("endpoints:manage", allow_multipart=True)],
+    id: Annotated[str, Form(min_length=2, max_length=64)],
+    display_name: Annotated[str, Form(min_length=1, max_length=128)],
+    family: Annotated[MediaFamily, Form()],
+    file: Annotated[UploadFile, File()],
+    default_strength: Annotated[float, Form()] = 0.8,
+    compatibility_note: Annotated[str, Form(max_length=256)] = "",
+) -> CustomMediaLoraRecord:
+    raw_name = (file.filename or f"{id}.safetensors").strip()
+    if not raw_name.lower().endswith(".safetensors"):
+        raise ServiceError(
+            "INVALID_LORA_FILE",
+            "Uploaded LoRA file must have a .safetensors extension",
+            status_code=422,
+        )
+    tmp_path: Path | None = None
+    try:
+        def _open_temp() -> Path:
+            fd, name = tempfile.mkstemp(prefix="boats-lora-up-", suffix=".safetensors")
+            os.chmod(name, 0o600)
+            os.close(fd)
+            return Path(name)
+
+        tmp_path = await asyncio.to_thread(_open_temp)
+        total_written = 0
+        with tmp_path.open("wb") as out_fp:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > _MAX_LORA_UPLOAD_BYTES:
+                    raise ServiceError(
+                        "LORA_FILE_TOO_LARGE",
+                        "Uploaded LoRA exceeds maximum size of 600 MiB",
+                        status_code=413,
+                    )
+                await asyncio.to_thread(out_fp.write, chunk)
+        return await services.upload_custom_media_lora(
+            lora_id=id,
+            display_name=display_name,
+            family=family,
+            original_filename=raw_name,
+            temp_file_path=tmp_path,
+            default_strength=default_strength,
+            compatibility_note=compatibility_note,
+            principal=auth,
+        )
+    finally:
+        await file.close()
+        if tmp_path is not None:
+            await asyncio.to_thread(tmp_path.unlink, True)
 
 
 @router.delete("/api/v1/media-studio/loras/{lora_id}", status_code=204)

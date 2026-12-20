@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import time
 from collections import deque
@@ -103,6 +104,8 @@ from gpu_boats.models import (
     WebhookDeliveryRecord,
     WebhookRecord,
     WebhookTestResponse,
+    sanitize_safetensors_filename,
+    validate_safetensors_file,
 )
 from gpu_boats.notifications import TelegramNotifier
 from gpu_boats.object_store import ArtifactObjectStore, LocalArtifactStore
@@ -256,6 +259,7 @@ class ControlPlaneServices:
     ) -> None:
         self.settings = settings
         self.storage = storage
+        self._lora_validate_sem = asyncio.Semaphore(2)
         if isinstance(provider, ProviderRegistry):
             self.providers = provider
         else:
@@ -1495,15 +1499,29 @@ class ControlPlaneServices:
                 f"Custom LoRA '{req.id}' already exists",
                 status_code=409,
             )
-        filename = req.repo_file.rsplit("/", 1)[-1]
+        if req.source_type == "url":
+            assert req.source_url is not None
+            filename = req.filename or sanitize_safetensors_filename(req.id, fallback_stem=req.id)
+            url_tag = hashlib.sha256(req.source_url.encode("utf-8")).hexdigest()[:12]
+            repo_id = "url/direct"
+            repo_file = f"{url_tag}_{filename}"
+            source_url: str | None = req.source_url
+        else:
+            assert req.repo_id is not None and req.repo_file is not None
+            repo_id = req.repo_id
+            repo_file = req.repo_file
+            filename = repo_file.rsplit("/", 1)[-1]
+            source_url = None
         ts = now_ms()
         record = CustomMediaLoraRecord(
             id=req.id,
             display_name=req.display_name,
             family=req.family,
-            repo_id=req.repo_id,
-            repo_file=req.repo_file,
+            source_type=req.source_type,
+            repo_id=repo_id,
+            repo_file=repo_file,
             filename=filename,
+            source_url=source_url,
             size_gib=req.size_gib,
             default_strength=req.default_strength,
             compatibility_note=req.compatibility_note,
@@ -1520,14 +1538,132 @@ class ControlPlaneServices:
                 status_code=409,
             ) from exc
 
+    async def upload_custom_media_lora(
+        self,
+        *,
+        lora_id: str,
+        display_name: str,
+        family: MediaFamily,
+        original_filename: str,
+        temp_file_path: Path,
+        default_strength: float = 0.8,
+        compatibility_note: str = "",
+        principal: AuthPrincipal | None = None,
+    ) -> CustomMediaLoraRecord:
+        cleaned_id = lora_id.strip().lower()
+        if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", cleaned_id):
+            raise ServiceError(
+                "INVALID_LORA_CONFIG",
+                "LoRA id must be 2-64 lowercase alphanumeric/dash/underscore characters",
+                status_code=422,
+            )
+        cleaned_name = display_name.strip()
+        if not (1 <= len(cleaned_name) <= 128):
+            raise ServiceError(
+                "INVALID_LORA_CONFIG",
+                "display_name must be 1-128 characters",
+                status_code=422,
+            )
+        if not (-2.0 <= float(default_strength) <= 2.0):
+            raise ServiceError(
+                "INVALID_LORA_CONFIG",
+                "default_strength must be between -2.0 and 2.0",
+                status_code=422,
+            )
+        if await self.storage.get_custom_media_lora(cleaned_id) is not None:
+            raise ServiceError(
+                "ALREADY_EXISTS",
+                f"Custom LoRA '{cleaned_id}' already exists",
+                status_code=409,
+            )
+        try:
+            async with self._lora_validate_sem:
+                size_bytes = await asyncio.to_thread(validate_safetensors_file, temp_file_path)
+        except ValueError as exc:
+            raise ServiceError("INVALID_LORA_FILE", str(exc), status_code=422) from exc
+
+        unique_suffix = secrets.token_hex(6)
+
+        def _hash_and_store() -> tuple[str, str, Path]:
+            h = hashlib.sha256()
+            with temp_file_path.open("rb") as fp:
+                while True:
+                    chunk = fp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            digest = h.hexdigest()
+            lora_dir = self.settings.data_dir / "media_loras"
+            lora_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(lora_dir, 0o700)
+            obj_key = f"{cleaned_id}_{digest[:12]}_{unique_suffix}.safetensors"
+            dst = safe_resolve_under(lora_dir, obj_key)
+            tmp_dst = lora_dir / f".tmp_{cleaned_id}_{unique_suffix}.safetensors"
+            try:
+                shutil.copyfile(temp_file_path, tmp_dst)
+                os.chmod(tmp_dst, 0o600)
+                os.replace(tmp_dst, dst)
+            finally:
+                tmp_dst.unlink(missing_ok=True)
+            return digest, obj_key, dst
+
+        store_task = asyncio.create_task(asyncio.to_thread(_hash_and_store))
+        try:
+            sha, obj_key, stored_path = await asyncio.shield(store_task)
+        except BaseException:
+            # Ensure worker thread settles and remove any published uncommitted file
+            with contextlib.suppress(BaseException):
+                _d, _k, orphan_path = await store_task
+                await asyncio.to_thread(orphan_path.unlink, True)
+            raise
+
+        safe_fname = sanitize_safetensors_filename(original_filename, fallback_stem=cleaned_id)
+        ts = now_ms()
+        record = CustomMediaLoraRecord(
+            id=cleaned_id,
+            display_name=cleaned_name,
+            family=family,
+            source_type="upload",
+            repo_id="local/uploads",
+            repo_file=f"{sha[:12]}_{safe_fname}",
+            filename=safe_fname,
+            source_url=None,
+            object_key=obj_key,
+            sha256=sha,
+            size_gib=max(0.001, round(size_bytes / (1024**3), 4)),
+            default_strength=float(default_strength),
+            compatibility_note=compatibility_note.strip()[:256],
+            owner_id=self._principal_owner_id(principal),
+            created_at=ts,
+            updated_at=ts,
+        )
+        try:
+            return await self.storage.create_custom_media_lora(record)
+        except sqlite3.IntegrityError as exc:
+            await asyncio.to_thread(stored_path.unlink, True)
+            raise ServiceError(
+                "ALREADY_EXISTS",
+                f"Custom LoRA '{cleaned_id}' already exists",
+                status_code=409,
+            ) from exc
+        except BaseException:
+            await asyncio.to_thread(stored_path.unlink, True)
+            raise
+
     async def delete_custom_media_lora(self, lora_id: str) -> None:
-        deleted = await self.storage.delete_custom_media_lora(lora_id.strip().lower())
+        cleaned_id = lora_id.strip().lower()
+        deleted, deleted_obj_key = await self.storage.delete_custom_media_lora(cleaned_id)
         if not deleted:
             raise ServiceError(
                 "NOT_FOUND",
                 f"Custom LoRA '{lora_id}' not found",
                 status_code=404,
             )
+        if deleted_obj_key:
+            lora_dir = self.settings.data_dir / "media_loras"
+            with contextlib.suppress(Exception):
+                target = safe_resolve_under(lora_dir, deleted_obj_key)
+                await asyncio.to_thread(target.unlink, True)
 
     async def submit_media_studio_task(
         self,

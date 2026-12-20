@@ -61,11 +61,13 @@ class _BodySizeLimitMiddleware:
         max_json_bytes: int,
         max_upload_bytes: int,
         max_image_edit_bytes: int = 4 * 16 * 1024 * 1024 + 512 * 1024,
+        max_lora_upload_bytes: int = 600 * 1024 * 1024 + 2 * 1024 * 1024,
     ) -> None:
         self.app = app
         self.max_json_bytes = max_json_bytes
         self.max_upload_bytes = max_upload_bytes
         self.max_image_edit_bytes = max_image_edit_bytes
+        self.max_lora_upload_bytes = max_lora_upload_bytes
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -88,12 +90,15 @@ class _BodySizeLimitMiddleware:
                 or (path.endswith("/studio/tasks") and is_multipart)
             )
         ) or (path == "/api/v1/media-studio/tasks" and is_multipart)
+        is_lora_upload = path == "/api/v1/media-studio/loras/upload" and is_multipart
         is_upload = (
             path == "/api/v1/uploads"
             or path.endswith("/artifacts")
             or path.endswith("/checkpoints")
         )
-        if is_image_edit:
+        if is_lora_upload:
+            limit = self.max_lora_upload_bytes
+        elif is_image_edit:
             limit = self.max_image_edit_bytes
         elif is_upload:
             limit = self.max_upload_bytes

@@ -425,13 +425,19 @@ export interface CreateCustomMediaModelRequest {
   description?: string;
 }
 
+export type LoraSourceType = 'huggingface' | 'url' | 'upload';
+
 export interface CustomMediaLoraRecord {
   id: string;
   display_name: string;
   family: MediaFamily;
+  source_type?: LoraSourceType;
   repo_id: string;
   repo_file: string;
   filename: string;
+  source_url?: string | null;
+  object_key?: string | null;
+  sha256?: string | null;
   size_gib: number;
   default_strength: number;
   compatibility_note: string;
@@ -444,8 +450,11 @@ export interface CreateCustomMediaLoraRequest {
   id: string;
   display_name: string;
   family: MediaFamily;
-  repo_id: string;
-  repo_file: string;
+  source_type?: 'huggingface' | 'url';
+  repo_id?: string;
+  repo_file?: string;
+  source_url?: string;
+  filename?: string;
   size_gib?: number;
   default_strength?: number;
   compatibility_note?: string;
@@ -1579,6 +1588,18 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(body),
     });
+  }
+
+  async uploadCustomMediaLora(form: FormData): Promise<CustomMediaLoraRecord> {
+    const resp = await this.rawFetch(
+      '/api/v1/media-studio/loras/upload',
+      {
+        method: 'POST',
+        body: form,
+      },
+      { isMultipart: true, timeoutMs: 600_000 }
+    );
+    return (await resp.json()) as CustomMediaLoraRecord;
   }
 
   async deleteCustomMediaLora(loraId: string): Promise<void> {

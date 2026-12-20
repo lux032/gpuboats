@@ -17,6 +17,7 @@ export const HUNTING_STRATEGY_TEMPLATES: readonly HuntingStrategyTemplate[] = [
     tiers: [
       { accelerator: 'G4', high_mem: true },
       { accelerator: 'H100', high_mem: true },
+      { accelerator: 'A100', high_mem: false },
       { accelerator: 'A100', high_mem: true },
       { accelerator: 'L4', high_mem: true },
     ],
@@ -35,8 +36,8 @@ export const HUNTING_STRATEGY_TEMPLATES: readonly HuntingStrategyTemplate[] = [
     zh: '均衡抢卡',
     en: 'Balanced',
     tiers: [
+      { accelerator: 'A100', high_mem: false },
       { accelerator: 'L4', high_mem: false },
-      { accelerator: 'A100', high_mem: true },
       { accelerator: 'T4', high_mem: false },
     ],
   },
@@ -137,10 +138,13 @@ export function HuntingLadderEditor({
     onChangeTiers(tiers.filter((_, i) => i !== idx));
   };
 
-  const addTier = (gpu: string) => {
+  const addTier = (gpu: string, highMemOverride?: boolean) => {
     if (disabled || tiers.length >= 8) return;
     const acc = gpu.toUpperCase();
-    const defaultHm = supportsHighMem && acc !== 'CPU' && ['G4', 'H100', 'A100'].includes(acc);
+    const defaultHm =
+      highMemOverride !== undefined
+        ? supportsHighMem && acc !== 'CPU' && highMemOverride
+        : supportsHighMem && acc !== 'CPU' && ['G4', 'H100'].includes(acc);
     onChangeTiers([...tiers, { accelerator: acc, high_mem: defaultHm }]);
   };
 
@@ -234,18 +238,18 @@ export function HuntingLadderEditor({
                       onClick={() => toggleHighMem(idx)}
                       title={
                         isZh
-                          ? '切换 Colab --high-mem 大内存档位（跑 H3 / 大模型强烈建议开启）'
-                          : 'Toggle --high-mem system RAM tier'
+                          ? '点击切换标准内存 / High-RAM（Colab --high-mem）'
+                          : 'Click to toggle Standard / High-RAM (--high-mem)'
                       }
                       className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
                         disabled ? 'cursor-default opacity-75' : 'cursor-pointer'
                       } ${
                         tier.high_mem
                           ? 'bg-brand text-white'
-                          : 'bg-subtle text-muted hover:text-ink'
+                          : 'border border-hairline bg-subtle text-secondary hover:border-brand hover:text-brand'
                       }`}
                     >
-                      High-RAM
+                      {tier.high_mem ? 'High-RAM' : isZh ? '标准内存' : 'Standard'}
                     </button>
                   )}
                   {isHit && (
@@ -305,18 +309,51 @@ export function HuntingLadderEditor({
               <span className="text-[11px] text-muted">
                 {isZh ? '添加档位（最多 8 档）：' : 'Add tier (max 8):'}
               </span>
-              {addableGpus.map((gpu) => (
-                <button
-                  key={gpu}
-                  type="button"
-                  disabled={tiers.length >= 8}
-                  onClick={() => addTier(gpu)}
-                  className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand disabled:opacity-40 cursor-pointer"
-                >
-                  <Plus className="h-3 w-3" />
-                  {gpu}
-                </button>
-              ))}
+              {addableGpus.map((gpu) =>
+                gpu === 'A100' && supportsHighMem ? (
+                  <span key={gpu} className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={tiers.length >= 8}
+                      onClick={() => addTier('A100', false)}
+                      title={
+                        isZh
+                          ? '添加标准 A100（不带 --high-mem，Colab 标准 A100 已有 83.5GB 内存）'
+                          : 'Add standard A100 (without --high-mem)'
+                      }
+                      className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand disabled:opacity-40 cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      {isZh ? 'A100 标准' : 'A100 Std'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={tiers.length >= 8}
+                      onClick={() => addTier('A100', true)}
+                      title={
+                        isZh
+                          ? '添加高内存 A100（带 --high-mem）'
+                          : 'Add High-RAM A100 (with --high-mem)'
+                      }
+                      className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand disabled:opacity-40 cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      A100 High-RAM
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    key={gpu}
+                    type="button"
+                    disabled={tiers.length >= 8}
+                    onClick={() => addTier(gpu)}
+                    className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    {gpu}
+                  </button>
+                )
+              )}
             </>
           )}
         </div>
