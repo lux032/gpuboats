@@ -9,6 +9,7 @@ import {
   Image as ImageIcon,
   Keyboard,
   PaperPlaneTilt,
+  PlugsConnected,
   Plus,
   SlidersHorizontal,
   Sparkle,
@@ -43,6 +44,7 @@ import {
 import { formatEndpointState, type Locale } from '../lib/i18n';
 import { useFocusTrap } from '../lib/useFocusTrap';
 import { StudioComputeDrawer } from './StudioComputeDrawer';
+import { StudioExternalApiModal } from './StudioExternalApiModal';
 import { Badge, Button, EmptyState } from './ui/primitives';
 
 interface ImageStudioViewProps {
@@ -448,6 +450,7 @@ export function ImageStudioView({
   // --- Opus 5.5 Popovers, Drawers, Drag-Drop & Loupe State ---
   const [activePopover, setActivePopover] = useState<DockPopover>(null);
   const [computeDrawerOpen, setComputeDrawerOpen] = useState(false);
+  const [externalApiModalOpen, setExternalApiModalOpen] = useState(false);
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [draggingPrint, setDraggingPrint] = useState<GalleryItemRef | null>(null);
   const [dockDragOver, setDockDragOver] = useState(false);
@@ -462,6 +465,7 @@ export function ImageStudioView({
   const [newModelSizeGib, setNewModelSizeGib] = useState('19.5');
 
   const [showRegLora, setShowRegLora] = useState(false);
+  const [confirmDeleteLoraId, setConfirmDeleteLoraId] = useState<string | null>(null);
   const [newLoraSource, setNewLoraSource] = useState<'upload' | 'url' | 'huggingface'>('upload');
   const [newLoraId, setNewLoraId] = useState('');
   const [newLoraName, setNewLoraName] = useState('');
@@ -629,6 +633,7 @@ export function ImageStudioView({
           setLoupeItem(null);
           setCompareB(null);
         } else if (activePopover) setActivePopover(null);
+        else if (externalApiModalOpen) setExternalApiModalOpen(false);
         else if (computeDrawerOpen) setComputeDrawerOpen(false);
         else if (promptExpanded) setPromptExpanded(false);
         else if (comparePendingA) setComparePendingA(null);
@@ -667,7 +672,7 @@ export function ImageStudioView({
         }
       }
 
-      if (inInput || computeDrawerOpen || pendingDeleteGen) return;
+      if (inInput || computeDrawerOpen || externalApiModalOpen || pendingDeleteGen) return;
       if (e.key === '/') {
         e.preventDefault();
         promptRef.current?.focus();
@@ -683,6 +688,7 @@ export function ImageStudioView({
     loupeItem,
     activePopover,
     computeDrawerOpen,
+    externalApiModalOpen,
     comparePendingA,
     compareB,
     flatPrints,
@@ -951,7 +957,8 @@ export function ImageStudioView({
       await client.deleteCustomMediaLora(id);
       await queryClient.invalidateQueries({ queryKey: ['media-studio-loras'] });
       setSelectedLoras((prev) => prev.filter((x) => x.lora_id !== id));
-      onNotify('ok', isZh ? `已删除 LoRA ${id}` : `Deleted LoRA ${id}.`);
+      setConfirmDeleteLoraId((cur) => (cur === id ? null : cur));
+      onNotify('ok', isZh ? `已从服务器永久删除 LoRA ${id}` : `Deleted LoRA ${id} from server.`);
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
@@ -1299,6 +1306,22 @@ export function ImageStudioView({
               </span>
             )}
           </button>
+
+          {canManageEndpoints && (
+            <button
+              type="button"
+              onClick={() => setExternalApiModalOpen(true)}
+              title={
+                isZh
+                  ? '查看外部绘图 API 地址、每次部署随机 API Key 与 Agent 接入指令'
+                  : 'External Image API & Per-Deploy Random API Key'
+              }
+              className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-secondary hover:border-brand-border hover:text-brand transition-colors cursor-pointer"
+            >
+              <PlugsConnected className="h-3.5 w-3.5 text-brand" />
+              <span className="hidden sm:inline">{isZh ? '外部 API' : 'API'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -2224,14 +2247,19 @@ export function ImageStudioView({
 
                 {matchingLoras.length === 0 ? (
                   <p className="text-xs text-muted py-2">
-                    {isZh
-                      ? '当前模型家族尚未添加 LoRA，点击右上角「+ 添加 LoRA」支持本地上传、HTTPS 直链或 HF 仓库热加载。'
-                      : 'No LoRAs added for this model family yet.'}
+                    {allLoras.length > 0
+                      ? isZh
+                        ? `当前模型家族暂无 LoRA（服务器其他模型家族中已保存 ${allLoras.length} 个 LoRA）。`
+                        : `No LoRAs for this model family (${allLoras.length} saved under other families).`
+                      : isZh
+                        ? '当前模型家族尚未添加 LoRA，点击右上角「+ 添加 LoRA」支持本地上传、HTTPS 直链或 HF 仓库热加载。'
+                        : 'No LoRAs added for this model family yet.'}
                   </p>
                 ) : (
                   <div className="space-y-2">
                     {matchingLoras.map((lr) => {
                       const mounted = selectedLoras.find((x) => x.lora_id === lr.id);
+                      const isConfirmingDel = confirmDeleteLoraId === lr.id;
                       const sizeMb = Math.max(1, Math.round((lr.size_gib || 0) * 1024));
                       const srcLabel =
                         lr.source_type === 'upload'
@@ -2264,7 +2292,7 @@ export function ImageStudioView({
                                 {srcLabel}
                               </span>
                             </button>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 shrink-0">
                               {mounted && (
                                 <span
                                   className={`font-mono text-xs font-semibold ${
@@ -2278,11 +2306,33 @@ export function ImageStudioView({
                                   {mounted.strength >= 0 ? `+${mounted.strength.toFixed(2)}` : mounted.strength.toFixed(2)}
                                 </span>
                               )}
-                              {canManageEndpoints && (
+                              <button
+                                type="button"
+                                onClick={() => toggleLora(lr)}
+                                className={`rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium cursor-pointer transition-colors ${
+                                  mounted
+                                    ? 'border-brand-border bg-surface text-brand hover:bg-brand-soft'
+                                    : 'border-hairline bg-surface text-secondary hover:border-brand-border hover:text-brand'
+                                }`}
+                              >
+                                {mounted
+                                  ? isZh
+                                    ? '卸载'
+                                    : 'Unmount'
+                                  : isZh
+                                    ? '挂载'
+                                    : 'Mount'}
+                              </button>
+                              {canManageEndpoints && !isConfirmingDel && (
                                 <button
                                   type="button"
                                   disabled={catalogBusy}
-                                  onClick={() => void handleDeleteCustomLora(lr.id)}
+                                  onClick={() => setConfirmDeleteLoraId(lr.id)}
+                                  title={
+                                    isZh
+                                      ? '从服务器永久删除该 LoRA（如只想本次不用请点「卸载」）'
+                                      : 'Permanently delete from server (use Unmount to keep file)'
+                                  }
                                   aria-label={`Delete LoRA ${lr.id}`}
                                   className="rounded p-1 text-muted hover:text-danger cursor-pointer"
                                 >
@@ -2291,6 +2341,37 @@ export function ImageStudioView({
                               )}
                             </div>
                           </div>
+                          {isConfirmingDel && canManageEndpoints && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/35 bg-danger-soft/60 px-2.5 py-1.5 text-[11px]">
+                              <span className="text-danger">
+                                {lr.source_type === 'upload'
+                                  ? isZh
+                                    ? '将从服务器磁盘永久删除该文件，确定？'
+                                    : 'Permanently delete file from server disk?'
+                                  : isZh
+                                    ? '确定永久移除此 LoRA 记录？'
+                                    : 'Permanently remove this LoRA entry?'}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={catalogBusy}
+                                  onClick={() => setConfirmDeleteLoraId(null)}
+                                  className="rounded border border-hairline bg-surface px-2 py-0.5 text-secondary hover:text-ink cursor-pointer"
+                                >
+                                  {isZh ? '取消' : 'Cancel'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={catalogBusy}
+                                  onClick={() => void handleDeleteCustomLora(lr.id)}
+                                  className="rounded bg-danger px-2 py-0.5 font-medium text-white hover:opacity-90 cursor-pointer"
+                                >
+                                  {isZh ? '确认删除' : 'Delete'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
                           {mounted && (
                             <input
                               type="range"
@@ -2907,6 +2988,18 @@ export function ImageStudioView({
           ]);
         }}
       />
+
+      {canManageEndpoints && (
+        <StudioExternalApiModal
+          open={externalApiModalOpen}
+          onClose={() => setExternalApiModalOpen(false)}
+          client={client}
+          locale={locale}
+          models={presets}
+          loras={allLoras}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* ============================================================
           Fullscreen「放大镜」Loupe Inspector with A/B Split Compare

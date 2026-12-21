@@ -2886,6 +2886,7 @@ class EndpointManager:
         self._media_pending_payloads: dict[str, dict[str, Any]] = {}
         self._media_active_worker_jobs: dict[str, tuple[str, str]] = {}
         self._media_cancel_events: dict[str, asyncio.Event] = {}
+        self._verified_remote_loras: dict[str, tuple[str, dict[str, str]]] = {}
 
     async def _save_worker_token(
         self,
@@ -2940,6 +2941,7 @@ class EndpointManager:
 
     async def _delete_worker_token(self, endpoint_id: str) -> None:
         self._worker_tokens.pop(endpoint_id, None)
+        self._verified_remote_loras.pop(endpoint_id, None)
         if self.vault is not None:
             try:
                 await asyncio.to_thread(
@@ -3413,14 +3415,26 @@ class EndpointManager:
         return key
 
     def sign_image_asset_url(
-        self, generation_id: str, index: int, *, ttl_seconds: int = 3600
+        self,
+        generation_id: str,
+        index: int,
+        *,
+        ttl_seconds: int = 3600,
+        external_path: bool = False,
+        base_origin: str | None = None,
     ) -> str:
         """Create a short-lived HMAC-signed absolute URL for a single generated image."""
         exp = int(time.time()) + max(60, int(ttl_seconds))
         msg = f"{generation_id}:{index}:{exp}".encode()
         sig = hmac.new(self._image_signing_key(), msg, hashlib.sha256).hexdigest()
-        rel = f"/api/v1/image-studio/generations/{generation_id}/images/{index}?exp={exp}&sig={sig}"
-        origin = (self.settings.public_origin or "").strip().rstrip("/")
+        if external_path:
+            rel = f"/v1/images/assets/{generation_id}/{index}?exp={exp}&sig={sig}"
+        else:
+            rel = (
+                f"/api/v1/image-studio/generations/{generation_id}/images/{index}"
+                f"?exp={exp}&sig={sig}"
+            )
+        origin = (base_origin or self.settings.public_origin or "").strip().rstrip("/")
         if not origin:
             origin = f"http://{self.settings.host}:{self.settings.port}"
         return f"{origin}{rel}"
@@ -7293,6 +7307,8 @@ class EndpointManager:
         req: EndpointImageGenerationRequest,
         *,
         owner_id: str | None = None,
+        external_asset_urls: bool = False,
+        public_origin: str | None = None,
     ) -> EndpointImageGenerationResponse:
         """OpenAI-compatible txt2img generation persisted to ArtifactObjectStore & SQLite."""
         return await self._run_image_studio_request(
@@ -7310,10 +7326,13 @@ class EndpointManager:
             seed=req.seed,
             denoise=1.0,
             loras=req.loras,
+            expand_prompt=req.expand_prompt,
             response_format=req.response_format,
             wait=req.wait,
             reference_images=None,
             owner_id=owner_id,
+            external_asset_urls=external_asset_urls,
+            public_origin=public_origin,
         )
 
     async def invoke_image_edit(
@@ -7335,9 +7354,12 @@ class EndpointManager:
         seed: int | None = None,
         denoise: float = 0.65,
         loras: list[MediaLoraAttachment] | None = None,
+        expand_prompt: bool = False,
         response_format: str = "url",
         wait: bool = True,
         owner_id: str | None = None,
+        external_asset_urls: bool = False,
+        public_origin: str | None = None,
     ) -> EndpointImageGenerationResponse:
         """OpenAI-compatible img2img / multi-ref edit generation with strict upload checks."""
         if mode not in ("img2img", "edit"):
@@ -7389,10 +7411,13 @@ class EndpointManager:
             seed=seed,
             denoise=denoise,
             loras=loras,
+            expand_prompt=expand_prompt,
             response_format=response_format,
             wait=wait,
             reference_images=refs,
             owner_id=owner_id,
+            external_asset_urls=external_asset_urls,
+            public_origin=public_origin,
         )
 
     async def _validate_and_prepare_media_request(
@@ -7448,7 +7473,16 @@ class EndpointManager:
                 status_code=400,
             )
 
-        preset_key = (model_or_preset or ep_snap.model_name).strip()
+        raw_model = (model_or_preset or "").strip()
+        if not raw_model or raw_model.lower() in ("default", "auto"):
+            if ep_snap.model_name == "studio/comfyui":
+                eng_cfg = ep_snap.engine_config or {}
+                prewarm_id = str(eng_cfg.get("prewarm_model_id") or "").strip()
+                preset_key = prewarm_id or "minimax-h3-image"
+            else:
+                preset_key = ep_snap.model_name.strip()
+        else:
+            preset_key = raw_model
         preset = await self.resolve_media_preset(preset_key)
         if preset is None:
             all_ids = [p.id for p in list_image_presets()]
@@ -7559,6 +7593,8 @@ class EndpointManager:
         task_id: str | None = None,
         total_steps: int = 1,
         cancel_ev: asyncio.Event | None = None,
+        external_asset_urls: bool = False,
+        public_origin: str | None = None,
     ) -> EndpointImageGenerationResponse:
         assert self.artifact_store is not None
         preset: ImagePresetSpec = prep["preset"]
@@ -7608,7 +7644,12 @@ class EndpointManager:
                         )
                     )
                 else:
-                    signed_url = self.sign_image_asset_url(gen_id, idx)
+                    signed_url = self.sign_image_asset_url(
+                        gen_id,
+                        idx,
+                        external_path=external_asset_urls,
+                        base_origin=public_origin,
+                    )
                     data_items.append(EndpointImageDataItem(url=signed_url, seed=cur_seed))
 
             record = ImageGenerationRecord(
@@ -7811,6 +7852,14 @@ class EndpointManager:
                 raise _MediaTaskCancelled()
 
         _check_cancel()
+        rt_key = ep.provider_runtime_id or session
+        prev_entry = self._verified_remote_loras.get(ep.id)
+        if prev_entry is None or prev_entry[0] != rt_key:
+            cached_for_rt: dict[str, str] = {}
+            self._verified_remote_loras[ep.id] = (rt_key, cached_for_rt)
+        else:
+            cached_for_rt = prev_entry[1]
+
         upload_items: list[tuple[dict[str, Any], Path, str, str]] = []
         url_items: list[dict[str, str]] = []
         lora_dir = self.settings.data_dir / "media_loras"
@@ -7828,6 +7877,8 @@ class EndpointManager:
                         f"Uploaded LoRA '{lr['id']}' is missing its stored file metadata",
                         status_code=404,
                     )
+                if cached_for_rt.get(remote_path) == expected_sha:
+                    continue
                 local_path = safe_resolve_under(lora_dir, obj_key)
                 if not await asyncio.to_thread(local_path.exists):
                     raise EndpointError(
@@ -7842,6 +7893,8 @@ class EndpointManager:
                     src_url = validate_public_https_lora_url(src_url)
                 except ValueError as exc:
                     raise EndpointError("INVALID_LORA_CONFIG", str(exc), status_code=422) from exc
+                if cached_for_rt.get(remote_path) == f"url:{src_url}":
+                    continue
                 url_items.append(
                     {
                         "id": str(lr["id"]),
@@ -7852,14 +7905,6 @@ class EndpointManager:
 
         if upload_items:
             _check_cancel()
-            if task_id is not None:
-                await self.storage.update_media_generation_task(
-                    task_id,
-                    status="downloading",
-                    progress_stage="downloading",
-                    progress_detail="Syncing uploaded LoRA weights to remote GPU...",
-                    only_if_non_terminal=True,
-                )
             check_paths = [rpath for _, _, _, rpath in upload_items]
             check_lit = json.dumps(check_paths)
             check_script = (
@@ -7887,15 +7932,23 @@ class EndpointManager:
             with tempfile.TemporaryDirectory(prefix="boats-lora-chk-") as td:
                 chk_file = Path(td) / "check_loras.py"
                 await asyncio.to_thread(chk_file.write_text, check_script, "utf-8")
-                chk_res = await provider.execute_script(
-                    ep.account_id,
-                    session,
-                    chk_file,
-                    job_id=f"ep-{ep.id}-{gen_id}-lchk",
-                    timeout_seconds=90,
-                    cancel_event=cancel_ev,
-                )
-                if chk_res.returncode == 0:
+                chk_res = None
+                for chk_attempt in range(1, 4):
+                    _check_cancel()
+                    chk_res = await provider.execute_script(
+                        ep.account_id,
+                        session,
+                        chk_file,
+                        job_id=f"ep-{ep.id}-{gen_id}-lchk",
+                        timeout_seconds=90,
+                        cancel_event=cancel_ev,
+                    )
+                    if chk_res.returncode == 0:
+                        break
+                    if chk_res.returncode != -15 or chk_attempt == 3:
+                        break
+                    await asyncio.sleep(2.0)
+                if chk_res is not None and chk_res.returncode == 0:
                     for line in (chk_res.stdout or "").splitlines():
                         if line.startswith("LORA_SHA:"):
                             with contextlib.suppress(Exception):
@@ -7903,10 +7956,23 @@ class EndpointManager:
                                 if isinstance(parsed, dict):
                                     remote_shas = {str(k): str(v) for k, v in parsed.items()}
                             break
-            for lr, local_path, expected_sha, remote_path in upload_items:
-                _check_cancel()
+            pending_uploads: list[tuple[dict[str, Any], Path, str, str]] = []
+            for item in upload_items:
+                _lr, _lp, expected_sha, remote_path = item
                 if remote_shas.get(remote_path) == expected_sha:
-                    continue
+                    cached_for_rt[remote_path] = expected_sha
+                else:
+                    pending_uploads.append(item)
+            if pending_uploads and task_id is not None:
+                await self.storage.update_media_generation_task(
+                    task_id,
+                    status="downloading",
+                    progress_stage="downloading",
+                    progress_detail="Syncing uploaded LoRA weights to remote GPU...",
+                    only_if_non_terminal=True,
+                )
+            for lr, local_path, expected_sha, remote_path in pending_uploads:
+                _check_cancel()
                 tmp_remote = f"{remote_path}.tmp_{secrets.token_hex(4)}"
                 up_res = None
                 for up_attempt in range(1, 4):
@@ -7944,9 +8010,13 @@ class EndpointManager:
                     f"cfg = json.loads({ver_lit!r})\n"
                     "tmp = Path(cfg['tmp'])\n"
                     "dst = Path(cfg['dst'])\n"
+                    "if not tmp.exists() and dst.exists():\n"
+                    "    target = dst\n"
+                    "else:\n"
+                    "    target = tmp\n"
                     "try:\n"
                     "    h = hashlib.sha256()\n"
-                    "    with tmp.open('rb') as f:\n"
+                    "    with target.open('rb') as f:\n"
                     "        while True:\n"
                     "            b = f.read(1048576)\n"
                     "            if not b:\n"
@@ -7955,7 +8025,8 @@ class EndpointManager:
                     "    got = h.hexdigest()\n"
                     "    if got != cfg['sha256']:\n"
                     "        raise ValueError(f'SHA-256 mismatch: {got} != {cfg[\"sha256\"]}')\n"
-                    "    os.replace(tmp, dst)\n"
+                    "    if target == tmp:\n"
+                    "        os.replace(tmp, dst)\n"
                     "except Exception:\n"
                     "    tmp.unlink(missing_ok=True)\n"
                     "    raise\n"
@@ -7963,14 +8034,23 @@ class EndpointManager:
                 with tempfile.TemporaryDirectory(prefix="boats-lora-ver-") as td:
                     ver_file = Path(td) / "verify_lora.py"
                     await asyncio.to_thread(ver_file.write_text, ver_script, "utf-8")
-                    ver_res = await provider.execute_script(
-                        ep.account_id,
-                        session,
-                        ver_file,
-                        job_id=f"ep-{ep.id}-{gen_id}-lver",
-                        timeout_seconds=90,
-                        cancel_event=cancel_ev,
-                    )
+                    ver_res = None
+                    for ver_attempt in range(1, 4):
+                        _check_cancel()
+                        ver_res = await provider.execute_script(
+                            ep.account_id,
+                            session,
+                            ver_file,
+                            job_id=f"ep-{ep.id}-{gen_id}-lver",
+                            timeout_seconds=90,
+                            cancel_event=cancel_ev,
+                        )
+                        if ver_res.returncode == 0:
+                            break
+                        if ver_res.returncode != -15 or ver_attempt == 3:
+                            break
+                        await asyncio.sleep(2.0)
+                assert ver_res is not None
                 if ver_res.returncode != 0:
                     err_tail = (ver_res.stderr or ver_res.stdout or "").strip()[-300:]
                     raise EndpointError(
@@ -7978,6 +8058,7 @@ class EndpointManager:
                         f"Uploaded LoRA '{lr['id']}' integrity check failed: {err_tail}",
                         status_code=502,
                     )
+                cached_for_rt[remote_path] = expected_sha
 
         if url_items:
             _check_cancel()
@@ -8199,6 +8280,8 @@ class EndpointManager:
                         f"Failed to download direct-URL LoRA on remote GPU: {err_tail}",
                         status_code=502,
                     )
+                for it in url_items:
+                    cached_for_rt[it["remote_path"]] = f"url:{it['url']}"
 
     async def _upload_remote_references(
         self,
@@ -8253,11 +8336,14 @@ class EndpointManager:
         seed: int | None,
         denoise: float,
         loras: list[MediaLoraAttachment] | None = None,
+        expand_prompt: bool = False,
         response_format: str = "url",
         wait: bool = True,
         reference_bytes: bytes | None = None,
         reference_images: list[bytes] | None = None,
         owner_id: str | None = None,
+        external_asset_urls: bool = False,
+        public_origin: str | None = None,
     ) -> EndpointImageGenerationResponse:
         refs = (
             list(reference_images)
@@ -8282,6 +8368,7 @@ class EndpointManager:
             response_format=response_format,
             wait=wait,
             reference_images=refs,
+            expand_prompt=expand_prompt,
         )
         preset: ImagePresetSpec = prep["preset"]
         gen_id = f"gen-{secrets.token_hex(8)}"
@@ -8405,6 +8492,8 @@ class EndpointManager:
                 eff_acc=eff_acc,
                 png_payloads=png_payloads,
                 timings_ms=timings_ms,
+                external_asset_urls=external_asset_urls,
+                public_origin=public_origin,
             )
 
     # --- Async Media Studio Generation Queue ---

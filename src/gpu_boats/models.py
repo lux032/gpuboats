@@ -1098,6 +1098,92 @@ class MediaStudioRuntimeResponse(BaseModel):
     prewarm_status: PrewarmProgressSnapshot | None = None
 
 
+StudioExternalApiRotationReason = Literal["initial", "service_boot", "runtime_warm", "manual"]
+
+
+class StudioExternalApiResponse(BaseModel):
+    """External OpenAI-compatible Image API configuration & per-deploy ephemeral key view."""
+
+    enabled: bool = True
+    rotate_on_deploy: bool = True
+    revoke_on_sleep: bool = False
+    base_url: str = ""
+    key_active: bool = False
+    key_id: str | None = None
+    key_prefix: str | None = None
+    plaintext_key: str | None = None
+    rotated_at: int | None = None
+    rotation_reason: StudioExternalApiRotationReason | None = None
+    bound_runtime_id: str | None = None
+    runtime_configured: bool = False
+    runtime_state: EndpointState = "sleeping"
+    active_accelerator: str | None = None
+    default_model: str = "minimax-h3-image"
+
+
+class UpdateStudioExternalApiRequest(BaseModel):
+    """Update external Image API settings (omitted fields stay unchanged)."""
+
+    enabled: bool | None = None
+    rotate_on_deploy: bool | None = None
+    revoke_on_sleep: bool | None = None
+
+
+class ExternalImageModelItem(BaseModel):
+    """OpenAI-compatible /v1/models entry for Media Studio image presets & custom models."""
+
+    id: str
+    object: Literal["model"] = "model"
+    created: int
+    owned_by: str = "gpu-boats"
+    display_name: str
+    family: str
+    supported_modes: list[str] = Field(default_factory=list)
+    default_width: int
+    default_height: int
+    default_steps: int
+    default_cfg: float
+    supports_loras: bool = True
+    supports_expand_prompt: bool = False
+    is_custom: bool = False
+
+
+class ExternalImageModelsResponse(BaseModel):
+    object: Literal["list"] = "list"
+    data: list[ExternalImageModelItem] = Field(default_factory=list)
+
+
+class ExternalImageLoraItem(BaseModel):
+    id: str
+    display_name: str
+    family: str
+    source_type: str
+    default_strength: float
+    compatibility_note: str = ""
+
+
+class ExternalImageLorasResponse(BaseModel):
+    object: Literal["list"] = "list"
+    data: list[ExternalImageLoraItem] = Field(default_factory=list)
+
+
+class ExternalImageStatusResponse(BaseModel):
+    """Read-only runtime status for external AI agents before calling /v1/images/*."""
+
+    configured: bool = False
+    state: EndpointState = "sleeping"
+    ready: bool = False
+    active_accelerator: str | None = None
+    active_high_mem: bool = False
+    default_model: str = "minimax-h3-image"
+    prewarm_model_id: str | None = None
+    prewarm_ready: bool = False
+    deploy_stage: str | None = None
+    deploy_stage_detail: str | None = None
+    active_tasks: int = 0
+    queued_tasks: int = 0
+
+
 class EndpointPreflightFinding(BaseModel):
     code: str
     message: str
@@ -1942,6 +2028,31 @@ class EndpointImageGenerationResponse(BaseModel):
     mode: ImageGenMode
     seeds: list[int] = Field(default_factory=list)
     data: list[EndpointImageDataItem]
+
+
+class ExternalImageTaskResponse(BaseModel):
+    """External /v1/images/tasks/{task_id} poll response with signed output asset URLs."""
+
+    id: str
+    endpoint_id: str
+    media_kind: MediaKind = "image"
+    preset_id: str
+    mode: ImageGenMode
+    status: MediaTaskStatus = "queued"
+    progress_stage: str = "queued"
+    progress_step: int = 0
+    progress_total: int = 0
+    progress_detail: str = ""
+    prompt: str = ""
+    active_accelerator: str | None = None
+    generation_id: str | None = None
+    images: list[EndpointImageDataItem] = Field(default_factory=list)
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: int
+    started_at: int | None = None
+    updated_at: int
+    finished_at: int | None = None
 
 
 class ImageGenerationAssetRecord(BaseModel):

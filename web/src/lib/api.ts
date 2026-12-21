@@ -735,6 +735,32 @@ export interface AltchaChallengeResponse {
   signature: string;
 }
 
+export type StudioExternalApiRotationReason = 'initial' | 'service_boot' | 'runtime_warm' | 'manual';
+
+export interface StudioExternalApiResponse {
+  enabled: boolean;
+  rotate_on_deploy: boolean;
+  revoke_on_sleep: boolean;
+  base_url: string;
+  key_active: boolean;
+  key_id: string | null;
+  key_prefix: string | null;
+  plaintext_key: string | null;
+  rotated_at: number | null;
+  rotation_reason: StudioExternalApiRotationReason | null;
+  bound_runtime_id: string | null;
+  runtime_configured: boolean;
+  runtime_state: ModelEndpointRecord['state'];
+  active_accelerator: string | null;
+  default_model: string;
+}
+
+export interface UpdateStudioExternalApiRequest {
+  enabled?: boolean;
+  rotate_on_deploy?: boolean;
+  revoke_on_sleep?: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   errorCode: string | null;
@@ -1671,6 +1697,28 @@ export class ApiClient {
       { method: 'POST' },
       { timeoutMs: 120_000 }
     );
+  }
+
+  getStudioExternalApi(opts?: { reveal?: boolean }): Promise<StudioExternalApiResponse> {
+    const qs = opts?.reveal ? '?reveal=true' : '';
+    return this.request(`/api/v1/media-studio/external-api${qs}`);
+  }
+
+  updateStudioExternalApi(
+    body: UpdateStudioExternalApiRequest,
+    opts?: { reveal?: boolean }
+  ): Promise<StudioExternalApiResponse> {
+    const qs = opts?.reveal ? '?reveal=true' : '';
+    return this.request(`/api/v1/media-studio/external-api${qs}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  rotateStudioExternalApiKey(): Promise<StudioExternalApiResponse> {
+    return this.request('/api/v1/media-studio/external-api/rotate', {
+      method: 'POST',
+    });
   }
 
   submitMediaStudioRuntimeTaskJson(body: {

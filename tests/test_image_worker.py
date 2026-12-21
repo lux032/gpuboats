@@ -655,4 +655,122 @@ async def test_scale_to_zero_warm_endpoint_survives_control_plane_restart_via_va
         await store.close()
 
 
+@pytest.mark.asyncio
+async def test_stage_remote_uploaded_lora_caches_per_runtime_and_retries_lchk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uploaded LoRAs cache in-memory per runtime_id and retry transient rc=-15 on lchk."""
+    import asyncio
+    import hashlib
+    import json as _json
+
+    from gpu_boats.providers.base import ExecResult
+
+    settings = Settings(data_dir=tmp_path / "data", provider_mode="live")
+    store = Storage(tmp_path / "db.sqlite")
+    await store.open()
+    try:
+        lora_dir = settings.data_dir / "media_loras"
+        lora_dir.mkdir(parents=True, exist_ok=True)
+        payload = b"dummy-lora-bytes-for-cache-test"
+        sha = hashlib.sha256(payload).hexdigest()
+        obj_key = "test-lora_abc123_0001.safetensors"
+        (lora_dir / obj_key).write_bytes(payload)
+
+        mock = MockProvider(tmp_path / "logs", create_delay=0.0, exec_delay=0.0)
+        reg = ProviderRegistry()
+        reg.register("colab", mock)
+        mgr = EndpointManager(settings, store, reg)
+
+        ep = _make_image_ep("L4").model_copy(
+            update={"provider_runtime_id": "gpu-l4-rt-1", "session_name": "sess-l4-1"}
+        )
+        worker_loras = [
+            {
+                "id": "test-lora",
+                "repo_id": "local/uploads",
+                "repo_file": f"{sha[:12]}_style.safetensors",
+                "filename": "style.safetensors",
+                "size_gib": 0.25,
+                "strength": 0.8,
+                "source_type": "upload",
+                "source_url": None,
+                "object_key": obj_key,
+                "sha256": sha,
+            }
+        ]
+        cache_name = EndpointManager._remote_lora_cache_filename(
+            "local/uploads", f"{sha[:12]}_style.safetensors", "style.safetensors"
+        )
+        remote_path = f"/content/.gpuboats_comfyui/models/loras/{cache_name}"
+
+        exec_calls: list[str] = []
+        upload_calls: list[str] = []
+        lchk_calls = 0
+
+        async def fake_exec(
+            _acc: str, _sess: str, _script: Path, *, job_id: str | None = None, **_kw: object
+        ) -> ExecResult:
+            nonlocal lchk_calls
+            jid = str(job_id or "")
+            exec_calls.append(jid)
+            if jid.endswith("-lchk"):
+                lchk_calls += 1
+                if lchk_calls == 1:
+                    return ExecResult(
+                        returncode=0,
+                        stdout=f"LORA_SHA:{_json.dumps({remote_path: ''})}\n",
+                        stderr="",
+                    )
+                if lchk_calls == 2:
+                    # Simulate transient Colab WS disconnect on first attempt after restart
+                    return ExecResult(returncode=-15, stdout="", stderr="Connection was lost.")
+                return ExecResult(
+                    returncode=0,
+                    stdout=f"LORA_SHA:{_json.dumps({remote_path: sha})}\n",
+                    stderr="",
+                )
+            return ExecResult(returncode=0, stdout="", stderr="")
+
+        async def fake_upload(
+            _acc: str, _sess: str, _local: Path, rpath: str, **_kw: object
+        ) -> ExecResult:
+            upload_calls.append(rpath)
+            return ExecResult(returncode=0, stdout="", stderr="")
+
+        async def fast_sleep(_delay: float) -> None:
+            return None
+
+        monkeypatch.setattr(mock, "execute_script", fake_exec)
+        monkeypatch.setattr(mock, "upload", fake_upload)
+        monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+        # 1) First generation: checks remote, uploads once, verifies once
+        await mgr._stage_remote_non_hf_loras(
+            provider=mock, ep=ep, session="sess-l4-1", gen_id="g1", worker_loras=worker_loras
+        )
+        assert len(upload_calls) == 1
+        assert len(exec_calls) == 2  # lchk + lver
+
+        # 2) Second generation on SAME runtime: 0 remote calls, 0 uploads!
+        exec_calls.clear()
+        upload_calls.clear()
+        await mgr._stage_remote_non_hf_loras(
+            provider=mock, ep=ep, session="sess-l4-1", gen_id="g2", worker_loras=worker_loras
+        )
+        assert exec_calls == []
+        assert upload_calls == []
+
+        # 3) Simulated restart: lchk hits rc=-15 then retries and hits cache -> 0 uploads!
+        mgr._verified_remote_loras.clear()
+        await mgr._stage_remote_non_hf_loras(
+            provider=mock, ep=ep, session="sess-l4-1", gen_id="g3", worker_loras=worker_loras
+        )
+        assert len(exec_calls) == 2  # 1 failed rc=-15 + 1 succeeded retry
+        assert upload_calls == []
+    finally:
+        await store.close()
+
+
+
 

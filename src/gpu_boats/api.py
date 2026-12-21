@@ -61,6 +61,10 @@ from gpu_boats.models import (
     ErrorResponse,
     EstimateFitRequest,
     EstimateFitResponse,
+    ExternalImageLorasResponse,
+    ExternalImageModelsResponse,
+    ExternalImageStatusResponse,
+    ExternalImageTaskResponse,
     ImageGenerationRecord,
     ImageGenMode,
     JobCancelResponse,
@@ -74,11 +78,13 @@ from gpu_boats.models import (
     ModelPresetInfo,
     RunTemplateRequest,
     RuntimeRecord,
+    StudioExternalApiResponse,
     SubmitJobRequest,
     TelegramNotificationConfig,
     TelegramTestResponse,
     TemplateInfo,
     UpdateEndpointRequest,
+    UpdateStudioExternalApiRequest,
     UpdateTelegramNotificationRequest,
     UpdateUserRequest,
     UpsertMediaStudioRuntimeRequest,
@@ -561,6 +567,54 @@ def require_web_session(*, verify_csrf: bool = False) -> Any:
         return principal
 
     return Depends(_dep)
+
+
+def require_bearer_any_scope(*scopes: str) -> Any:
+    """Require Bearer API key authentication (never session cookies) with at least one scope."""
+
+    async def _dep(
+        services: Annotated[ControlPlaneServices, Depends(get_services)],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> AuthPrincipal:
+        if authorization is None or not authorization.lower().startswith("bearer "):
+            raise ServiceError(
+                "UNAUTHORIZED",
+                "Bearer API key required in Authorization header",
+                status_code=401,
+            )
+        token = authorization[7:].strip()
+        if not token:
+            raise ServiceError("UNAUTHORIZED", "Missing Bearer API key", status_code=401)
+        return await services.authenticate_external_image_api_principal(
+            token, required_scopes=scopes
+        )
+
+    return Depends(_dep)
+
+
+def _resolve_request_public_origin(request: Request, services: ControlPlaneServices) -> str | None:
+    """Resolve an authoritative scheme://host origin for external API URLs."""
+    configured = (services.settings.public_origin or "").strip().rstrip("/")
+    if configured:
+        return configured
+    _ip, is_https, _loopback, peer_trusted = _extract_client_context(request, services)
+    scheme = "https" if is_https else "http"
+    default_port = 443 if is_https else 80
+    raw_host = ""
+    if peer_trusted:
+        xf_host = (request.headers.get("x-forwarded-host") or "").split(",", 1)[0].strip()
+        if xf_host:
+            raw_host = xf_host
+    if not raw_host:
+        raw_host = (request.headers.get("host") or "").strip()
+    parts = _extract_host_parts(raw_host, default_port=default_port)
+    if parts is None:
+        return None
+    host, port = parts
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port == default_port:
+        return f"{scheme}://{host_fmt}"
+    return f"{scheme}://{host_fmt}:{port}"
 
 
 def require_job_or_owner_action(
@@ -1865,6 +1919,41 @@ async def sleep_media_studio_runtime_route(
     return await services.sleep_media_studio_runtime()
 
 
+@router.get("/api/v1/media-studio/external-api", response_model=StudioExternalApiResponse)
+async def get_studio_external_api_route(
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+    reveal: Annotated[bool, Query()] = False,
+) -> StudioExternalApiResponse:
+    origin = _resolve_request_public_origin(request, services)
+    return await services.get_studio_external_api_status(reveal=reveal, request_origin=origin)
+
+
+@router.put("/api/v1/media-studio/external-api", response_model=StudioExternalApiResponse)
+async def update_studio_external_api_route(
+    req: UpdateStudioExternalApiRequest,
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+    reveal: Annotated[bool, Query()] = False,
+) -> StudioExternalApiResponse:
+    origin = _resolve_request_public_origin(request, services)
+    return await services.update_studio_external_api_config(
+        req, reveal=reveal, request_origin=origin
+    )
+
+
+@router.post("/api/v1/media-studio/external-api/rotate", response_model=StudioExternalApiResponse)
+async def rotate_studio_external_api_key_route(
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> StudioExternalApiResponse:
+    origin = _resolve_request_public_origin(request, services)
+    return await services.rotate_studio_external_api_key(request_origin=origin)
+
+
 async def _parse_media_task_request(
     request: Request,
 ) -> dict[str, Any]:
@@ -2250,3 +2339,194 @@ async def delete_image_studio_generation_route(
     auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
 ) -> None:
     await services.delete_image_studio_generation(generation_id, principal=auth)
+
+
+# --- External OpenAI-Compatible Media Studio API (/v1/*, Bearer API Key Only) ---
+
+
+@router.get("/v1/models", response_model=ExternalImageModelsResponse)
+async def external_v1_models_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke", "jobs:read")],
+) -> ExternalImageModelsResponse:
+    return await services.list_external_image_models()
+
+
+@router.get("/v1/images/status", response_model=ExternalImageStatusResponse)
+async def external_v1_images_status_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke", "jobs:read")],
+) -> ExternalImageStatusResponse:
+    return await services.get_external_image_status()
+
+
+@router.get("/v1/images/loras", response_model=ExternalImageLorasResponse)
+async def external_v1_images_loras_route(
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke", "jobs:read")],
+    family: Annotated[MediaFamily | None, Query()] = None,
+) -> ExternalImageLorasResponse:
+    return await services.list_external_image_loras(family=family)
+
+
+@router.post("/v1/images/generations", response_model=EndpointImageGenerationResponse)
+async def external_v1_images_generations_route(
+    req: EndpointImageGenerationRequest,
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke")],
+) -> EndpointImageGenerationResponse:
+    origin = _resolve_request_public_origin(request, services)
+    return await services.invoke_external_image_generation(
+        req, principal=auth, public_origin=origin
+    )
+
+
+@router.post("/v1/images/edits", response_model=EndpointImageGenerationResponse)
+async def external_v1_images_edits_route(
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke")],
+    prompt: Annotated[str, Form(min_length=1, max_length=8192)],
+    image: Annotated[list[UploadFile] | None, File()] = None,
+    images: Annotated[list[UploadFile] | None, File()] = None,
+    model: Annotated[str | None, Form(max_length=128)] = None,
+    mode: Annotated[ImageGenMode | None, Form()] = None,
+    negative_prompt: Annotated[str | None, Form(max_length=4096)] = None,
+    n: Annotated[int, Form(ge=1, le=4)] = 1,
+    size: Annotated[str | None, Form(pattern=r"^[0-9]{3,4}x[0-9]{3,4}$")] = None,
+    width: Annotated[int | None, Form(ge=256, le=6272)] = None,
+    height: Annotated[int | None, Form(ge=256, le=6272)] = None,
+    steps: Annotated[int | None, Form(ge=1, le=80)] = None,
+    cfg: Annotated[float | None, Form(ge=0.0, le=20.0)] = None,
+    seed: Annotated[int | None, Form(ge=0, le=MAX_SAFE_SEED)] = None,
+    denoise: Annotated[float, Form(ge=0.1, le=1.0)] = 0.65,
+    loras: Annotated[str | None, Form(max_length=4096)] = None,
+    expand_prompt: Annotated[bool, Form()] = False,
+    response_format: Annotated[Literal["url", "b64_json"], Form()] = "url",
+    wait: Annotated[bool, Form()] = True,
+) -> EndpointImageGenerationResponse:
+    uploads: list[UploadFile] = []
+    if images:
+        uploads.extend(images)
+    if image:
+        uploads.extend(image)
+    if not uploads:
+        raise ServiceError(
+            "INVALID_IMAGE_UPLOAD", "At least one image file is required", status_code=400
+        )
+    if len(uploads) > _MAX_IMAGE_EDIT_FILES:
+        raise ServiceError(
+            "TOO_MANY_REFERENCE_IMAGES",
+            f"At most {_MAX_IMAGE_EDIT_FILES} reference images are allowed per request",
+            status_code=422,
+        )
+    ref_list = [await _read_bounded_upload_file(up) for up in uploads]
+    parsed_loras = _parse_loras_form_field(loras)
+    if mode is not None and mode not in ("img2img", "edit"):
+        raise ServiceError(
+            "UNSUPPORTED_IMAGE_MODE",
+            f"Edit endpoint requires mode 'img2img' or 'edit' (got '{mode}')",
+            status_code=422,
+        )
+    origin = _resolve_request_public_origin(request, services)
+    return await services.invoke_external_image_edit(
+        reference_images=ref_list,
+        prompt=prompt,
+        mode=mode,
+        model=model,
+        negative_prompt=negative_prompt,
+        n=n,
+        size=size,
+        width=width,
+        height=height,
+        steps=steps,
+        cfg=cfg,
+        seed=seed,
+        denoise=denoise,
+        loras=parsed_loras,
+        expand_prompt=expand_prompt,
+        response_format=response_format,
+        wait=wait,
+        principal=auth,
+        public_origin=origin,
+    )
+
+
+@router.post("/v1/images/tasks", response_model=MediaGenerationTaskRecord, status_code=202)
+async def external_v1_submit_image_task_route(
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke")],
+) -> MediaGenerationTaskRecord:
+    parsed = await _parse_media_task_request(request)
+    return await services.submit_external_image_task(**parsed, principal=auth)
+
+
+@router.get("/v1/images/tasks/{task_id}", response_model=ExternalImageTaskResponse)
+async def external_v1_get_image_task_route(
+    task_id: str,
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke", "jobs:read")],
+) -> ExternalImageTaskResponse:
+    origin = _resolve_request_public_origin(request, services)
+    return await services.get_external_image_task(task_id, principal=auth, public_origin=origin)
+
+
+@router.post("/v1/images/tasks/{task_id}/cancel", response_model=MediaGenerationTaskRecord)
+async def external_v1_cancel_image_task_route(
+    task_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    auth: Annotated[AuthPrincipal, require_bearer_any_scope("endpoints:invoke")],
+) -> MediaGenerationTaskRecord:
+    return await services.cancel_external_image_task(task_id, principal=auth)
+
+
+@router.get("/v1/images/assets/{generation_id}/{index}")
+async def external_v1_download_image_asset_route(
+    generation_id: str,
+    index: int,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    authorization: Annotated[str | None, Header()] = None,
+    exp: Annotated[int | None, Query()] = None,
+    sig: Annotated[str | None, Query()] = None,
+) -> Response:
+    if exp is not None or sig is not None:
+        if exp is None or not sig:
+            raise ServiceError("FORBIDDEN", "Incomplete signed image URL", status_code=403)
+        raw = await services.get_external_image_asset_bytes(
+            generation_id, index, signed_exp=exp, signed_sig=sig
+        )
+        cache_headers = {
+            "Cache-Control": "private, max-age=300",
+            "Vary": "Authorization",
+            "X-Content-Type-Options": "nosniff",
+        }
+    else:
+        if authorization is None or not authorization.lower().startswith("bearer "):
+            raise ServiceError(
+                "UNAUTHORIZED",
+                "Bearer API key or signed URL query required",
+                status_code=401,
+            )
+        token = authorization[7:].strip()
+        if not token:
+            raise ServiceError("UNAUTHORIZED", "Missing Bearer API key", status_code=401)
+        principal = await services.authenticate_external_image_api_principal(
+            token, required_scopes=("endpoints:invoke", "jobs:read")
+        )
+        raw = await services.get_external_image_asset_bytes(
+            generation_id, index, principal=principal
+        )
+        cache_headers = {
+            "Cache-Control": "private, max-age=86400",
+            "Vary": "Authorization",
+            "X-Content-Type-Options": "nosniff",
+        }
+    media_type = (
+        "image/webp"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+        else "image/png"
+    )
+    return Response(content=raw, media_type=media_type, headers=cache_headers)

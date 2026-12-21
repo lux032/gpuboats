@@ -74,7 +74,7 @@ class _BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
         path = str(scope.get("path", ""))
-        if not path.startswith("/api/v1/"):
+        if not (path.startswith("/api/v1/") or path.startswith("/v1/")):
             await self.app(scope, receive, send)
             return
         content_type = ""
@@ -84,12 +84,17 @@ class _BodySizeLimitMiddleware:
                 break
         is_multipart = content_type.startswith("multipart/form-data")
         is_image_edit = (
-            path.startswith("/api/v1/endpoints/")
-            and (
-                path.endswith("/images/edits")
-                or (path.endswith("/studio/tasks") and is_multipart)
+            (
+                path.startswith("/api/v1/endpoints/")
+                and (
+                    path.endswith("/images/edits")
+                    or (path.endswith("/studio/tasks") and is_multipart)
+                )
             )
-        ) or (path == "/api/v1/media-studio/tasks" and is_multipart)
+            or (path == "/api/v1/media-studio/tasks" and is_multipart)
+            or path == "/v1/images/edits"
+            or (path == "/v1/images/tasks" and is_multipart)
+        )
         is_lora_upload = path == "/api/v1/media-studio/loras/upload" and is_multipart
         is_upload = (
             path == "/api/v1/uploads"
@@ -180,6 +185,8 @@ _ENDPOINT_CORS_RE_SUFFIXES: tuple[str, ...] = (
 
 
 def _is_endpoint_invoke_cors_path(path: str) -> bool:
+    if path.startswith("/v1/"):
+        return path == "/v1/models" or path.startswith("/v1/images/")
     if not path.startswith("/api/v1/endpoints/"):
         return False
     return any(path.endswith(suffix) for suffix in _ENDPOINT_CORS_RE_SUFFIXES)
@@ -511,6 +518,8 @@ def create_app(
             def _on_ep_state_change(ep: Any) -> None:
                 webhooks.dispatch_endpoint_event(ep, "endpoint.state_changed")
                 telegram.handle_endpoint_state_change(ep)
+                if services is not None:
+                    services.schedule_studio_runtime_key_sync(ep)
 
             endpoints = EndpointManager(
                 cfg,
@@ -545,6 +554,7 @@ def create_app(
             )
             scheduler.set_in_flight_vault_refs_provider(lambda: set(services._in_flight_vault_refs))
             await services.ensure_auth_bootstrap()
+            await services.sync_studio_external_api_on_boot()
 
             fastapi_app.state.settings = cfg
             fastapi_app.state.storage = storage

@@ -66,6 +66,7 @@ from gpu_boats.models import (
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointImageDataItem,
     EndpointImageGenerationRequest,
     EndpointImageGenerationResponse,
     EndpointModelItem,
@@ -76,6 +77,12 @@ from gpu_boats.models import (
     EndpointRerankResponse,
     EstimateFitRequest,
     EstimateFitResponse,
+    ExternalImageLoraItem,
+    ExternalImageLorasResponse,
+    ExternalImageModelItem,
+    ExternalImageModelsResponse,
+    ExternalImageStatusResponse,
+    ExternalImageTaskResponse,
     ImageGenerationRecord,
     ImageGenMode,
     JobRecord,
@@ -91,11 +98,14 @@ from gpu_boats.models import (
     RunTemplateRequest,
     RuntimeRecord,
     RuntimeState,
+    StudioExternalApiResponse,
+    StudioExternalApiRotationReason,
     SubmitJobRequest,
     TelegramNotificationConfig,
     TelegramTestResponse,
     TemplateInfo,
     UpdateEndpointRequest,
+    UpdateStudioExternalApiRequest,
     UpdateTelegramNotificationRequest,
     UpdateUserRequest,
     UpsertMediaStudioRuntimeRequest,
@@ -154,6 +164,11 @@ from gpu_boats.webhooks import WebhookDispatcher, WebhookValidationError
 
 logger = logging.getLogger(__name__)
 JOB_ENV_VAULT_NAMESPACE = "job_env"
+STUDIO_EXTERNAL_API_META_KEY = "studio_external_api_config"
+STUDIO_EXTERNAL_API_VAULT_ACCOUNT = "global"
+STUDIO_EXTERNAL_API_VAULT_NAMESPACE = "studio_external_api_key"
+STUDIO_EXTERNAL_API_KEY_NAME = "studio-external-ephemeral"
+STUDIO_EXTERNAL_API_SCOPES: tuple[str, ...] = ("endpoints:invoke", "jobs:read")
 
 _CREDENTIAL_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {"ssh", "runpod", "autodl", "compshare", "kaggle", "modal"}
@@ -292,6 +307,9 @@ class ControlPlaneServices:
         self._inflight_global: int = 0
         self._in_flight_vault_refs: set[str] = set()
         self._hf_transport: Any = None
+        self._studio_key_lock = asyncio.Lock()
+        self._studio_key_tasks: set[asyncio.Task[None]] = set()
+        self._ephemeral_studio_key_mem: tuple[str, str] | None = None
 
     def _get_altcha_hmac_key(self) -> bytes:
         if self._altcha_key_cache is None:
@@ -403,6 +421,9 @@ class ControlPlaneServices:
         return self._setup_token
 
     def shutdown_auth_resources(self) -> None:
+        for task in list(self._studio_key_tasks):
+            task.cancel()
+        self._studio_key_tasks.clear()
         self._password_pool.shutdown()
 
     def _require_endpoints(self) -> EndpointManager:
@@ -1276,6 +1297,666 @@ class ControlPlaneServices:
             return MediaStudioRuntimeResponse(configured=False)
         slept = await self.sleep_endpoint(ep.id)
         return self._endpoint_to_studio_runtime(slept)
+
+    # --- External OpenAI-Compatible Image API & Per-Deploy Random API Key ---
+
+    def _studio_external_base_url(self, request_origin: str | None = None) -> str:
+        origin = (self.settings.public_origin or request_origin or "").strip().rstrip("/")
+        if not origin:
+            origin = f"http://{self.settings.host}:{self.settings.port}"
+        return f"{origin}/v1"
+
+    async def _load_studio_external_api_meta(self) -> dict[str, Any]:
+        raw = await self.storage.get_meta(STUDIO_EXTERNAL_API_META_KEY)
+        data: dict[str, Any] = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except json.JSONDecodeError:
+                data = {}
+        return {
+            "enabled": bool(data.get("enabled", True)),
+            "rotate_on_deploy": bool(data.get("rotate_on_deploy", True)),
+            "revoke_on_sleep": bool(data.get("revoke_on_sleep", False)),
+            "active_key_id": (
+                str(data["active_key_id"]) if data.get("active_key_id") else None
+            ),
+            "active_key_prefix": (
+                str(data["active_key_prefix"]) if data.get("active_key_prefix") else None
+            ),
+            "active_key_hash": (
+                str(data["active_key_hash"]) if data.get("active_key_hash") else None
+            ),
+            "rotated_at": int(data["rotated_at"]) if data.get("rotated_at") else None,
+            "rotation_reason": (
+                str(data["rotation_reason"])
+                if data.get("rotation_reason")
+                in ("initial", "service_boot", "runtime_warm", "manual")
+                else None
+            ),
+            "bound_runtime_id": (
+                str(data["bound_runtime_id"]) if data.get("bound_runtime_id") else None
+            ),
+        }
+
+    async def _save_studio_external_api_meta(self, meta: dict[str, Any]) -> None:
+        await self.storage.set_meta(
+            STUDIO_EXTERNAL_API_META_KEY, json.dumps(meta, sort_keys=True)
+        )
+
+    def _save_studio_external_key_secret(self, key_id: str, plaintext_key: str) -> None:
+        self._ephemeral_studio_key_mem = (key_id, plaintext_key)
+        if self.vault is None:
+            return
+        self.vault.save_account_secret_json(
+            STUDIO_EXTERNAL_API_VAULT_ACCOUNT,
+            STUDIO_EXTERNAL_API_VAULT_NAMESPACE,
+            {"key_id": key_id, "plaintext_key": plaintext_key},
+            overwrite=True,
+        )
+
+    def _load_studio_external_key_secret(self, expected_key_id: str | None) -> str | None:
+        if not expected_key_id:
+            return None
+        if self.vault is not None:
+            try:
+                payload = self.vault.load_account_secret_json(
+                    STUDIO_EXTERNAL_API_VAULT_ACCOUNT,
+                    STUDIO_EXTERNAL_API_VAULT_NAMESPACE,
+                )
+            except FileNotFoundError:
+                payload = None
+            except Exception:
+                logger.warning("Failed to decrypt studio external API key from vault")
+                payload = None
+            if (
+                isinstance(payload, dict)
+                and payload.get("key_id") == expected_key_id
+                and isinstance(payload.get("plaintext_key"), str)
+                and payload["plaintext_key"].strip()
+            ):
+                return str(payload["plaintext_key"]).strip()
+        if (
+            self._ephemeral_studio_key_mem is not None
+            and self._ephemeral_studio_key_mem[0] == expected_key_id
+        ):
+            return self._ephemeral_studio_key_mem[1]
+        return None
+
+    def _delete_studio_external_key_secret(self) -> None:
+        self._ephemeral_studio_key_mem = None
+        if self.vault is None:
+            return
+        self.vault.delete_account_secret_json(
+            STUDIO_EXTERNAL_API_VAULT_ACCOUNT,
+            STUDIO_EXTERNAL_API_VAULT_NAMESPACE,
+        )
+
+    async def _revoke_studio_external_keys_unlocked(self, meta: dict[str, Any]) -> None:
+        self._delete_studio_external_key_secret()
+        meta["active_key_id"] = None
+        meta["active_key_prefix"] = None
+        meta["active_key_hash"] = None
+
+    async def _mint_studio_external_key_unlocked(
+        self,
+        meta: dict[str, Any],
+        *,
+        reason: StudioExternalApiRotationReason,
+        bound_runtime_id: str | None,
+    ) -> tuple[str, str]:
+        await self._revoke_studio_external_keys_unlocked(meta)
+        plaintext, prefix, key_hash = AuthCrypto.generate_api_key()
+        key_id = f"studio-ext-{secrets.token_hex(6)}"
+        self._save_studio_external_key_secret(key_id, plaintext)
+        meta["active_key_id"] = key_id
+        meta["active_key_prefix"] = prefix
+        meta["active_key_hash"] = key_hash
+        meta["rotated_at"] = now_ms()
+        meta["rotation_reason"] = reason
+        meta["bound_runtime_id"] = bound_runtime_id
+        await self._save_studio_external_api_meta(meta)
+        logger.info(
+            "Rotated ephemeral studio external API key (prefix=%s, reason=%s, runtime=%s)",
+            prefix,
+            reason,
+            bound_runtime_id or "-",
+        )
+        return key_id, plaintext
+
+    async def authenticate_external_image_api_principal(
+        self,
+        plaintext: str,
+        *,
+        required_scopes: tuple[str, ...],
+    ) -> AuthPrincipal:
+        """Authenticate /v1/* Bearer token against ephemeral studio key or static API keys."""
+        meta = await self._load_studio_external_api_meta()
+        ephem_id = meta.get("active_key_id")
+        ephem_hash = meta.get("active_key_hash")
+        if (
+            meta.get("enabled", True)
+            and isinstance(ephem_id, str)
+            and ephem_id
+            and isinstance(ephem_hash, str)
+            and ephem_hash
+            and AuthCrypto.verify_api_key(plaintext, ephem_hash)
+        ):
+            principal = AuthPrincipal(
+                kind="api_key",
+                scopes=list(STUDIO_EXTERNAL_API_SCOPES),
+                api_key_id=ephem_id,
+            )
+            if not any(principal.has_scope(s) for s in required_scopes):
+                raise ServiceError(
+                    "FORBIDDEN",
+                    f"API key lacks required scope ({' or '.join(required_scopes)})",
+                    status_code=403,
+                )
+            return principal
+        principal = await self.authenticate_api_key_principal(plaintext, required_scope=None)
+        if not any(principal.has_scope(s) for s in required_scopes):
+            raise ServiceError(
+                "FORBIDDEN",
+                f"API key lacks required scope ({' or '.join(required_scopes)})",
+                status_code=403,
+            )
+        return principal
+
+    @staticmethod
+    def _has_active_ephemeral_key(meta: dict[str, Any]) -> bool:
+        return bool(meta.get("active_key_id") and meta.get("active_key_hash"))
+
+    @staticmethod
+    def _default_studio_model_id(ep: ModelEndpointRecord | None) -> str:
+        if ep is not None:
+            pw = str((ep.engine_config or {}).get("prewarm_model_id") or "").strip()
+            if pw:
+                return pw
+            if ep.model_name and ep.model_name != STUDIO_RUNTIME_MODEL_SENTINEL:
+                return ep.model_name
+        return "minimax-h3-image"
+
+    async def _build_studio_external_api_response(
+        self,
+        meta: dict[str, Any],
+        *,
+        reveal: bool = False,
+        request_origin: str | None = None,
+    ) -> StudioExternalApiResponse:
+        ep = await self._resolve_studio_runtime_endpoint()
+        key_active = self._has_active_ephemeral_key(meta)
+        key_id = str(meta["active_key_id"]) if key_active and meta.get("active_key_id") else None
+        key_prefix = (
+            str(meta["active_key_prefix"])
+            if key_active and meta.get("active_key_prefix")
+            else None
+        )
+        plaintext: str | None = None
+        if reveal and key_active and key_id is not None:
+            plaintext = self._load_studio_external_key_secret(key_id)
+        reason_raw = meta.get("rotation_reason")
+        reason: StudioExternalApiRotationReason | None = (
+            reason_raw
+            if reason_raw in ("initial", "service_boot", "runtime_warm", "manual")
+            else None
+        )
+        return StudioExternalApiResponse(
+            enabled=bool(meta.get("enabled", True)),
+            rotate_on_deploy=bool(meta.get("rotate_on_deploy", True)),
+            revoke_on_sleep=bool(meta.get("revoke_on_sleep", False)),
+            base_url=self._studio_external_base_url(request_origin),
+            key_active=key_active,
+            key_id=key_id,
+            key_prefix=key_prefix,
+            plaintext_key=plaintext,
+            rotated_at=int(meta["rotated_at"]) if meta.get("rotated_at") else None,
+            rotation_reason=reason,
+            bound_runtime_id=(
+                str(meta["bound_runtime_id"]) if meta.get("bound_runtime_id") else None
+            ),
+            runtime_configured=ep is not None,
+            runtime_state=ep.state if ep is not None else "sleeping",
+            active_accelerator=ep.active_accelerator if ep is not None else None,
+            default_model=self._default_studio_model_id(ep),
+        )
+
+    async def sync_studio_external_api_on_boot(self) -> None:
+        """Rotate or reconcile the ephemeral Studio External API key on Control Plane startup."""
+        async with self._studio_key_lock:
+            meta = await self._load_studio_external_api_meta()
+            ep = await self._resolve_studio_runtime_endpoint()
+            if not meta["enabled"]:
+                await self._revoke_studio_external_keys_unlocked(meta)
+                await self._save_studio_external_api_meta(meta)
+                return
+            is_warm = ep is not None and ep.state == "warm"
+            if meta["revoke_on_sleep"] and not is_warm:
+                await self._revoke_studio_external_keys_unlocked(meta)
+                meta["bound_runtime_id"] = None
+                await self._save_studio_external_api_meta(meta)
+                return
+            rt_id = ep.provider_runtime_id if is_warm and ep is not None else None
+            if meta["rotate_on_deploy"]:
+                await self._mint_studio_external_key_unlocked(
+                    meta, reason="service_boot", bound_runtime_id=rt_id
+                )
+                return
+            if not self._has_active_ephemeral_key(meta):
+                await self._mint_studio_external_key_unlocked(
+                    meta, reason="initial", bound_runtime_id=rt_id
+                )
+
+    def schedule_studio_runtime_key_sync(self, ep: ModelEndpointRecord) -> None:
+        """Fire-and-forget safe hook triggered on EndpointManager state transitions."""
+        if ep.capability != "image":
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.handle_studio_runtime_state_change(ep))
+        self._studio_key_tasks.add(task)
+        task.add_done_callback(self._studio_key_tasks.discard)
+
+    async def handle_studio_runtime_state_change(self, ep: ModelEndpointRecord) -> None:
+        """Rotate ephemeral API key when a fresh Studio GPU deployment becomes warm."""
+        try:
+            studio_ep = await self._resolve_studio_runtime_endpoint()
+            if studio_ep is None or studio_ep.id != ep.id:
+                return
+            async with self._studio_key_lock:
+                meta = await self._load_studio_external_api_meta()
+                if not meta["enabled"]:
+                    return
+                if ep.state == "warm":
+                    rt_id = ep.provider_runtime_id
+                    has_active = self._has_active_ephemeral_key(meta)
+                    if meta["rotate_on_deploy"]:
+                        if not has_active or (rt_id and rt_id != meta.get("bound_runtime_id")):
+                            await self._mint_studio_external_key_unlocked(
+                                meta, reason="runtime_warm", bound_runtime_id=rt_id
+                            )
+                    elif not has_active:
+                        await self._mint_studio_external_key_unlocked(
+                            meta, reason="initial", bound_runtime_id=rt_id
+                        )
+                elif ep.state in ("sleeping", "error") and meta["revoke_on_sleep"]:
+                    await self._revoke_studio_external_keys_unlocked(meta)
+                    meta["bound_runtime_id"] = None
+                    await self._save_studio_external_api_meta(meta)
+        except Exception:
+            logger.exception("Studio external API key sync failed for endpoint %s", ep.id)
+
+    async def get_studio_external_api_status(
+        self, *, reveal: bool = False, request_origin: str | None = None
+    ) -> StudioExternalApiResponse:
+        async with self._studio_key_lock:
+            meta = await self._load_studio_external_api_meta()
+            return await self._build_studio_external_api_response(
+                meta, reveal=reveal, request_origin=request_origin
+            )
+
+    async def update_studio_external_api_config(
+        self,
+        req: UpdateStudioExternalApiRequest,
+        *,
+        reveal: bool = False,
+        request_origin: str | None = None,
+    ) -> StudioExternalApiResponse:
+        async with self._studio_key_lock:
+            meta = await self._load_studio_external_api_meta()
+            if req.enabled is not None:
+                meta["enabled"] = bool(req.enabled)
+            if req.rotate_on_deploy is not None:
+                meta["rotate_on_deploy"] = bool(req.rotate_on_deploy)
+            if req.revoke_on_sleep is not None:
+                meta["revoke_on_sleep"] = bool(req.revoke_on_sleep)
+
+            ep = await self._resolve_studio_runtime_endpoint()
+            is_warm = ep is not None and ep.state == "warm"
+            if not meta["enabled"]:
+                await self._revoke_studio_external_keys_unlocked(meta)
+                await self._save_studio_external_api_meta(meta)
+            elif meta["revoke_on_sleep"] and not is_warm:
+                await self._revoke_studio_external_keys_unlocked(meta)
+                meta["bound_runtime_id"] = None
+                await self._save_studio_external_api_meta(meta)
+            else:
+                if not self._has_active_ephemeral_key(meta):
+                    await self._mint_studio_external_key_unlocked(
+                        meta,
+                        reason="manual",
+                        bound_runtime_id=ep.provider_runtime_id if is_warm and ep else None,
+                    )
+                else:
+                    await self._save_studio_external_api_meta(meta)
+            return await self._build_studio_external_api_response(
+                meta, reveal=reveal, request_origin=request_origin
+            )
+
+    async def rotate_studio_external_api_key(
+        self, *, request_origin: str | None = None
+    ) -> StudioExternalApiResponse:
+        async with self._studio_key_lock:
+            meta = await self._load_studio_external_api_meta()
+            if not meta["enabled"]:
+                raise ServiceError(
+                    "EXTERNAL_API_DISABLED",
+                    "Enable the External Image API before rotating its API key",
+                    status_code=409,
+                )
+            ep = await self._resolve_studio_runtime_endpoint()
+            is_warm = ep is not None and ep.state == "warm"
+            await self._mint_studio_external_key_unlocked(
+                meta,
+                reason="manual",
+                bound_runtime_id=ep.provider_runtime_id if is_warm and ep else None,
+            )
+            return await self._build_studio_external_api_response(
+                meta, reveal=True, request_origin=request_origin
+            )
+
+    async def _assert_studio_external_api_enabled(self) -> None:
+        meta = await self._load_studio_external_api_meta()
+        if not meta["enabled"]:
+            raise ServiceError(
+                "EXTERNAL_API_DISABLED",
+                "External Media Studio Image API is currently disabled by administrator",
+                status_code=403,
+            )
+
+    async def list_external_image_models(self) -> ExternalImageModelsResponse:
+        await self._assert_studio_external_api_enabled()
+        raw_models = await self.list_media_models()
+        created_s = int(time.time())
+        items = [
+            ExternalImageModelItem(
+                id=str(m["id"]),
+                created=created_s,
+                owned_by="custom" if m.get("is_custom") else "gpu-boats",
+                display_name=str(m.get("display_name") or m["id"]),
+                family=str(m.get("family") or "custom"),
+                supported_modes=[str(x) for x in (m.get("supported_modes") or ["txt2img"])],
+                default_width=int(m.get("default_width") or 1024),
+                default_height=int(m.get("default_height") or 1024),
+                default_steps=int(m.get("default_steps") or 10),
+                default_cfg=float(m.get("default_cfg") or 1.0),
+                supports_loras=bool(m.get("supports_loras", True)),
+                supports_expand_prompt=str(m.get("family") or "") == "minimax_h3_image",
+                is_custom=bool(m.get("is_custom", False)),
+            )
+            for m in raw_models
+        ]
+        return ExternalImageModelsResponse(data=items)
+
+    async def list_external_image_loras(
+        self, *, family: MediaFamily | None = None
+    ) -> ExternalImageLorasResponse:
+        await self._assert_studio_external_api_enabled()
+        loras = await self.list_custom_media_loras(family=family)
+        return ExternalImageLorasResponse(
+            data=[
+                ExternalImageLoraItem(
+                    id=item.id,
+                    display_name=item.display_name,
+                    family=item.family,
+                    source_type=item.source_type,
+                    default_strength=item.default_strength,
+                    compatibility_note=item.compatibility_note,
+                )
+                for item in loras
+            ]
+        )
+
+    async def get_external_image_status(self) -> ExternalImageStatusResponse:
+        await self._assert_studio_external_api_enabled()
+        rt = await self.get_media_studio_runtime()
+        active_tasks = 0
+        queued_tasks = 0
+        if rt.configured and rt.runtime_id:
+            tasks = await self.storage.list_media_generation_tasks(
+                endpoint_id=rt.runtime_id, active_only=True, limit=100
+            )
+            for t in tasks:
+                if t.status == "queued":
+                    queued_tasks += 1
+                elif t.status in ("running", "downloading"):
+                    active_tasks += 1
+        prewarm_ready = bool(rt.prewarm_status and rt.prewarm_status.status == "ready")
+        ep = await self._resolve_studio_runtime_endpoint()
+        return ExternalImageStatusResponse(
+            configured=rt.configured,
+            state=rt.state,
+            ready=rt.state == "warm",
+            active_accelerator=rt.active_accelerator,
+            active_high_mem=rt.active_high_mem,
+            default_model=self._default_studio_model_id(ep),
+            prewarm_model_id=rt.prewarm_model_id,
+            prewarm_ready=prewarm_ready,
+            deploy_stage=rt.deploy_stage,
+            deploy_stage_detail=rt.deploy_stage_detail,
+            active_tasks=active_tasks,
+            queued_tasks=queued_tasks,
+        )
+
+    async def invoke_external_image_generation(
+        self,
+        req: EndpointImageGenerationRequest,
+        *,
+        principal: AuthPrincipal,
+        public_origin: str | None = None,
+    ) -> EndpointImageGenerationResponse:
+        await self._assert_studio_external_api_enabled()
+        ep = await self._resolve_studio_runtime_endpoint()
+        if ep is None:
+            raise ServiceError(
+                "STUDIO_RUNTIME_NOT_CONFIGURED",
+                "Configure the Media Studio compute engine before calling /v1/images/generations",
+                status_code=503,
+            )
+        await self._assert_endpoint_allowed(ep)
+        owner_id = self._principal_owner_id(principal)
+        try:
+            return await self._require_endpoints().invoke_image_generation(
+                ep.id,
+                req,
+                owner_id=owner_id,
+                external_asset_urls=True,
+                public_origin=public_origin,
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def invoke_external_image_edit(
+        self,
+        *,
+        reference_images: list[bytes],
+        prompt: str,
+        mode: ImageMode | None = None,
+        model: str | None = None,
+        negative_prompt: str | None = None,
+        n: int = 1,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
+        denoise: float = 0.65,
+        loras: list[MediaLoraAttachment] | None = None,
+        expand_prompt: bool = False,
+        response_format: str = "url",
+        wait: bool = True,
+        principal: AuthPrincipal,
+        public_origin: str | None = None,
+    ) -> EndpointImageGenerationResponse:
+        await self._assert_studio_external_api_enabled()
+        ep = await self._resolve_studio_runtime_endpoint()
+        if ep is None:
+            raise ServiceError(
+                "STUDIO_RUNTIME_NOT_CONFIGURED",
+                "Configure the Media Studio compute engine before calling /v1/images/edits",
+                status_code=503,
+            )
+        await self._assert_endpoint_allowed(ep)
+        mgr = self._require_endpoints()
+        eff_mode: ImageMode
+        if mode is not None:
+            eff_mode = mode
+        else:
+            raw_m = (model or "").strip()
+            target_id = (
+                self._default_studio_model_id(ep)
+                if (not raw_m or raw_m.lower() in ("default", "auto"))
+                else raw_m
+            )
+            preset = await mgr.resolve_media_preset(target_id)
+            eff_mode = "edit" if (preset and "edit" in preset.supported_modes) else "img2img"
+        owner_id = self._principal_owner_id(principal)
+        try:
+            return await mgr.invoke_image_edit(
+                ep.id,
+                reference_images=reference_images,
+                prompt=prompt,
+                mode=eff_mode,
+                model=model,
+                negative_prompt=negative_prompt,
+                n=n,
+                size=size,
+                width=width,
+                height=height,
+                steps=steps,
+                cfg=cfg,
+                seed=seed,
+                denoise=denoise,
+                loras=loras,
+                expand_prompt=expand_prompt,
+                response_format=response_format,
+                wait=wait,
+                owner_id=owner_id,
+                external_asset_urls=True,
+                public_origin=public_origin,
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def submit_external_image_task(
+        self,
+        *,
+        mode: ImageMode,
+        model: str | None,
+        prompt: str,
+        negative_prompt: str | None = None,
+        n: int = 1,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        seed: int | None = None,
+        denoise: float = 0.65,
+        loras: list[MediaLoraAttachment] | None = None,
+        expand_prompt: bool = False,
+        reference_images: list[bytes] | None = None,
+        principal: AuthPrincipal,
+    ) -> MediaGenerationTaskRecord:
+        await self._assert_studio_external_api_enabled()
+        return await self.submit_media_studio_runtime_task(
+            mode=mode,
+            model=model,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            n=n,
+            size=size,
+            width=width,
+            height=height,
+            steps=steps,
+            cfg=cfg,
+            seed=seed,
+            denoise=denoise,
+            loras=loras,
+            expand_prompt=expand_prompt,
+            reference_images=reference_images,
+            principal=principal,
+        )
+
+    async def get_external_image_task(
+        self,
+        task_id: str,
+        *,
+        principal: AuthPrincipal,
+        public_origin: str | None = None,
+    ) -> ExternalImageTaskResponse:
+        await self._assert_studio_external_api_enabled()
+        task = await self.get_media_studio_task(task_id, principal=principal)
+        images_out: list[EndpointImageDataItem] = []
+        if task.generation_id and self.endpoints is not None:
+            gen = await self.storage.get_image_generation(task.generation_id)
+            if gen is not None:
+                images_out = [
+                    EndpointImageDataItem(
+                        url=self.endpoints.sign_image_asset_url(
+                            gen.id,
+                            img.index,
+                            external_path=True,
+                            base_origin=public_origin,
+                        ),
+                        seed=img.seed,
+                    )
+                    for img in gen.images
+                ]
+        return ExternalImageTaskResponse(
+            id=task.id,
+            endpoint_id=task.endpoint_id,
+            media_kind=task.media_kind,
+            preset_id=task.preset_id,
+            mode=task.mode,
+            status=task.status,
+            progress_stage=task.progress_stage,
+            progress_step=task.progress_step,
+            progress_total=task.progress_total,
+            progress_detail=task.progress_detail,
+            prompt=task.prompt,
+            active_accelerator=task.active_accelerator,
+            generation_id=task.generation_id,
+            images=images_out,
+            error_code=task.error_code,
+            error_message=task.error_message,
+            created_at=task.created_at,
+            started_at=task.started_at,
+            updated_at=task.updated_at,
+            finished_at=task.finished_at,
+        )
+
+    async def cancel_external_image_task(
+        self,
+        task_id: str,
+        *,
+        principal: AuthPrincipal,
+    ) -> MediaGenerationTaskRecord:
+        await self._assert_studio_external_api_enabled()
+        return await self.cancel_media_studio_task(task_id, principal=principal)
+
+    async def get_external_image_asset_bytes(
+        self,
+        generation_id: str,
+        index: int,
+        *,
+        principal: AuthPrincipal | None = None,
+        signed_exp: int | None = None,
+        signed_sig: str | None = None,
+    ) -> bytes:
+        await self._assert_studio_external_api_enabled()
+        return await self.get_image_studio_asset_bytes(
+            generation_id,
+            index,
+            principal=principal,
+            signed_exp=signed_exp,
+            signed_sig=signed_sig,
+        )
 
     async def submit_media_studio_runtime_task(
         self,
