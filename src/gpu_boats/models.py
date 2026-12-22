@@ -576,13 +576,30 @@ LLAMACPP_INTEGRITY_KEYS: frozenset[str] = frozenset(
         "expected_sha256",
     }
 )
+SERVER_OWNED_ENGINE_CONFIG_KEYS: frozenset[str] = LLAMACPP_INTEGRITY_KEYS | frozenset(
+    {"tier_max_model_lens"}
+)
 
 
 def strip_server_integrity_keys(raw: dict[str, Any] | None) -> dict[str, Any]:
-    """Remove server-owned GGUF integrity metadata before merging operator config."""
+    """Remove server-owned metadata (GGUF integrity & per-tier context caps) from operator input."""
     if not raw:
         return {}
-    return {k: v for k, v in raw.items() if k not in LLAMACPP_INTEGRITY_KEYS}
+    return {k: v for k, v in raw.items() if k not in SERVER_OWNED_ENGINE_CONFIG_KEYS}
+
+
+def _normalize_tier_max_model_lens(raw_map: Any) -> dict[str, int]:
+    """Validate server-computed per-accelerator safe context cap mapping."""
+    if not isinstance(raw_map, dict):
+        return {}
+    out: dict[str, int] = {}
+    for acc_k, ctx_v in raw_map.items():
+        if not isinstance(acc_k, str) or isinstance(ctx_v, bool) or not isinstance(ctx_v, int):
+            continue
+        norm_acc = acc_k.strip().upper()
+        if re.match(_ACCELERATOR_PATTERN, norm_acc) and 512 <= ctx_v <= 131_072:
+            out[norm_acc] = ctx_v
+    return out
 
 
 def normalize_engine_config(
@@ -591,7 +608,8 @@ def normalize_engine_config(
     """Validate and normalize engine_config payload (strict bounds, no arbitrary bloat)."""
     if not raw:
         return {}
-    if len(raw) > 24:
+    op_field_count = sum(1 for k in raw if k not in SERVER_OWNED_ENGINE_CONFIG_KEYS)
+    if op_field_count > 24:
         raise ValueError("engine_config cannot exceed 24 fields")
     if engine == "llamacpp" or (
         engine in (None, "auto")
@@ -623,6 +641,7 @@ def normalize_engine_config(
                 "shard_sha256s",
                 "expected_size_bytes",
                 "expected_sha256",
+                "tier_max_model_lens",
             }
         }
         core = LlamaCppEngineConfig.model_validate(
@@ -689,11 +708,20 @@ def normalize_engine_config(
             sha = allowed["expected_sha256"].strip().lower()
             if len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
                 core["expected_sha256"] = sha
+        if "tier_max_model_lens" in allowed:
+            clean_tiers = _normalize_tier_max_model_lens(allowed["tier_max_model_lens"])
+            if clean_tiers:
+                core["tier_max_model_lens"] = clean_tiers
         return core
     cleaned: dict[str, Any] = {}
     for k, v in raw.items():
         if not isinstance(k, str) or len(k) > 64:
             raise ValueError("Invalid engine_config key")
+        if k == "tier_max_model_lens":
+            clean_tiers = _normalize_tier_max_model_lens(v)
+            if clean_tiers:
+                cleaned[k] = clean_tiers
+            continue
         if isinstance(v, (str, int, float, bool)) or v is None:
             cleaned[k] = v
         else:
@@ -802,7 +830,7 @@ class CreateEndpointRequest(BaseModel):
     lifecycle_mode: EndpointLifecycleMode = "scale_to_zero"
     idle_ttl_seconds: int = Field(default=300, ge=0, le=43_200)
     max_session_seconds: int = Field(default=3600, ge=300, le=43_200)
-    max_daily_cu: float = Field(default=5.0, gt=0, le=500.0)
+    max_daily_cu: float = Field(default=5.0, gt=0, le=1000.0)
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
     engine_config: dict[str, Any] | None = None
     allow_risky_deploy: bool = False
@@ -840,7 +868,8 @@ class CreateEndpointRequest(BaseModel):
     ) -> dict[str, Any] | None:
         if v is None:
             return None
-        return normalize_engine_config(v, engine=info.data.get("engine"))
+        stripped = strip_server_integrity_keys(v)
+        return normalize_engine_config(stripped, engine=info.data.get("engine")) if stripped else {}
 
 
 class UpdateEndpointRequest(BaseModel):
@@ -849,7 +878,7 @@ class UpdateEndpointRequest(BaseModel):
     keep_warm_active: bool | None = None
     idle_ttl_seconds: int | None = Field(default=None, ge=0, le=43_200)
     max_session_seconds: int | None = Field(default=None, ge=300, le=43_200)
-    max_daily_cu: float | None = Field(default=None, gt=0, le=500.0)
+    max_daily_cu: float | None = Field(default=None, gt=0, le=1000.0)
     model_name: str | None = Field(default=None, min_length=3, max_length=256)
     model_revision: str | None = Field(default=None, max_length=128)
     model_file: str | None = Field(default=None, max_length=256)
@@ -899,7 +928,8 @@ class UpdateEndpointRequest(BaseModel):
     ) -> dict[str, Any] | None:
         if v is None:
             return None
-        return normalize_engine_config(v, engine=info.data.get("engine"))
+        stripped = strip_server_integrity_keys(v)
+        return normalize_engine_config(stripped, engine=info.data.get("engine")) if stripped else {}
 
 
 class EndpointPreflightRequest(BaseModel):
@@ -908,12 +938,40 @@ class EndpointPreflightRequest(BaseModel):
     model_file: str | None = Field(default=None, max_length=256)
     capability: EndpointCapability = "llm"
     accelerator: str = Field(default="T4", pattern=_ACCELERATOR_PATTERN)
+    candidate_accelerators: list[str] | None = Field(default=None, max_length=12)
     high_mem: bool = False
     quantization: EndpointQuantization = "auto"
     engine: EndpointEngine = "auto"
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
     engine_config: dict[str, Any] | None = None
     fetch_hf: bool = True
+
+    @field_validator("accelerator", mode="before")
+    @classmethod
+    def _normalize_preflight_accelerator(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().upper()
+        return v
+
+    @field_validator("candidate_accelerators", mode="before")
+    @classmethod
+    def _normalize_candidate_accelerators(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if not isinstance(v, list):
+            raise ValueError("candidate_accelerators must be a list of accelerator names")
+        out: list[str] = []
+        for item in v:
+            if not isinstance(item, str):
+                raise ValueError("candidate_accelerators entries must be strings")
+            norm = item.strip().upper()
+            if not norm:
+                continue
+            if not re.match(_ACCELERATOR_PATTERN, norm):
+                raise ValueError(f"Unsupported accelerator '{norm}' in candidate_accelerators")
+            if norm not in out:
+                out.append(norm)
+        return out or None
 
     @field_validator("model_name")
     @classmethod
@@ -943,7 +1001,8 @@ class EndpointPreflightRequest(BaseModel):
     ) -> dict[str, Any] | None:
         if v is None:
             return None
-        return normalize_engine_config(v, engine=info.data.get("engine"))
+        stripped = strip_server_integrity_keys(v)
+        return normalize_engine_config(stripped, engine=info.data.get("engine")) if stripped else {}
 
 
 class UpsertMediaStudioRuntimeRequest(BaseModel):
@@ -953,7 +1012,7 @@ class UpsertMediaStudioRuntimeRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     accelerator_fallback: list[AcceleratorTierSpec] = Field(min_length=1, max_length=8)
     hunting_config: HuntingConfig = Field(default_factory=HuntingConfig)
-    max_daily_cu: float = Field(default=35.0, gt=0, le=500.0)
+    max_daily_cu: float = Field(default=35.0, gt=0, le=1000.0)
     idle_ttl_seconds: int = Field(default=7200, ge=0, le=43_200)
     max_session_seconds: int = Field(default=43_200, ge=300, le=43_200)
     schedule_config: StudioScheduleConfig | None = None
@@ -996,13 +1055,15 @@ class PrewarmProgressSnapshot(BaseModel):
 
 
 class MediaStudioRuntimeLogsResponse(BaseModel):
-    """Live sanitized deployment, hunting, and remote ComfyUI model-loading logs."""
+    """Live sanitized deployment, hunting, and remote worker logs for any endpoint."""
 
     configured: bool = False
     runtime_id: str | None = None
     state: EndpointState = "sleeping"
+    engine: str | None = None
     active_accelerator: str | None = None
     active_high_mem: bool = False
+    active_max_model_len: int | None = None
     deploy_stage: str = "sleeping"
     deploy_stage_detail: str = ""
     prewarm_status: PrewarmProgressSnapshot | None = None
@@ -1011,6 +1072,9 @@ class MediaStudioRuntimeLogsResponse(BaseModel):
     control_plane_logs: list[str] = Field(default_factory=list)
     remote_worker_logs: list[str] = Field(default_factory=list)
     updated_at: int | None = None
+
+
+EndpointRuntimeLogsResponse = MediaStudioRuntimeLogsResponse
 
 
 class TelegramNotificationConfig(BaseModel):
@@ -1193,6 +1257,7 @@ class EndpointPreflightFinding(BaseModel):
 class VramBreakdown(BaseModel):
     weights_total_gb: float
     weights_gpu_gb: float
+    weights_ram_gb: float = 0.0
     kv_cache_gb: float
     cuda_runtime_gb: float
     compute_buffer_gb: float
@@ -1218,6 +1283,7 @@ class GgufVariantInfo(BaseModel):
     shard_sha256s: dict[str, str] = Field(default_factory=dict)
     sha256: str | None = None
     estimated_total_vram_gb: float | None = None
+    estimated_ram_gb: float | None = None
     headroom_gb: float | None = None
     recommended_max_model_len: int | None = None
     verification_status: VerificationStatus = "theoretical"
@@ -1242,6 +1308,22 @@ class T4RecommendationProfile(BaseModel):
     headroom_gb: float
     performance_note: str
     requires_risky_override: bool = False
+
+
+class AcceleratorPreflightItem(BaseModel):
+    """Per-GPU compatibility & VRAM projection inside a single pre-flight probe."""
+
+    accelerator: str
+    usable_vram_gb: float
+    status: Literal["compatible", "risky", "incompatible"]
+    primary_issue_code: str | None = None
+    primary_issue_message: str | None = None
+    estimated_total_vram_gb: float | None = None
+    estimated_ram_gb: float | None = None
+    headroom_gb: float | None = None
+    recommended_max_model_len: int | None = None
+    cu_per_hour: float | None = None
+    estimated_daily_cu: float | None = None
 
 
 class EndpointPreflightResponse(BaseModel):
@@ -1273,6 +1355,8 @@ class EndpointPreflightResponse(BaseModel):
     recommended_max_model_len: int | None = None
     recommended_engine_config: dict[str, Any] | None = None
     t4_recommendations: list[T4RecommendationProfile] = Field(default_factory=list)
+    target_recommendations: list[T4RecommendationProfile] = Field(default_factory=list)
+    accelerator_matrix: list[AcceleratorPreflightItem] = Field(default_factory=list)
     gated: bool = False
     requires_trust_remote_code: bool = False
     detected_revision: str | None = None
@@ -1367,7 +1451,11 @@ class EndpointRerankResponse(BaseModel):
 
 class ChatMessage(BaseModel):
     role: Literal["system", "developer", "user", "assistant", "tool"]
-    content: str = Field(default="", max_length=32_768)
+    content: str = Field(default="", max_length=262_144)
+    name: str | None = Field(default=None, max_length=128)
+    tool_call_id: str | None = Field(default=None, max_length=128)
+    tool_calls: list[dict[str, Any]] | None = Field(default=None, max_length=64)
+    reasoning_content: str | None = Field(default=None, max_length=131_072)
 
     @field_validator("content", mode="before")
     @classmethod
@@ -1395,10 +1483,10 @@ class ChatMessage(BaseModel):
 
 
 class EndpointChatRequest(BaseModel):
-    messages: list[ChatMessage] = Field(min_length=1, max_length=64)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=256)
     model: str | None = None
-    max_tokens: int | None = Field(default=None, ge=1, le=8192)
-    max_completion_tokens: int | None = Field(default=None, ge=1, le=8192)
+    max_tokens: int | None = Field(default=None, ge=1, le=32_768)
+    max_completion_tokens: int | None = Field(default=None, ge=1, le=32_768)
     temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
     stop: str | list[str] | None = None
@@ -1406,7 +1494,22 @@ class EndpointChatRequest(BaseModel):
     presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     stream: bool = False
     enable_thinking: bool | None = None
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=128)
+    tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
     wait: bool = True
+
+    @field_validator("tools")
+    @classmethod
+    def _validate_tools_size(cls, v: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        if v is None:
+            return None
+        import json
+
+        if len(json.dumps(v, ensure_ascii=False)) > 512_000:
+            raise ValueError("tools definition payload exceeds 512000-byte limit")
+        return v
 
     @field_validator("stop")
     @classmethod
@@ -1435,9 +1538,35 @@ class EndpointChatRequest(BaseModel):
         return 0.7 if self.temperature is None else self.temperature
 
 
+class EndpointChatResponseMessage(BaseModel):
+    role: Literal["system", "developer", "user", "assistant", "tool"] = "assistant"
+    content: str = ""
+    reasoning_content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _normalize_content(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            return v
+        if isinstance(v, list):
+            parts: list[str] = []
+            for item in v:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") == "text":
+                    text_val = item.get("text")
+                    if isinstance(text_val, str):
+                        parts.append(text_val)
+            return "\n".join(parts)
+        return str(v)
+
+
 class EndpointChatChoice(BaseModel):
     index: int = 0
-    message: ChatMessage
+    message: EndpointChatResponseMessage
     finish_reason: str | None = "stop"
 
 
@@ -1596,7 +1725,7 @@ class AdminResetPasswordRequest(BaseModel):
 
 MAX_SAFE_SEED = (2**53) - 1  # IEEE-754 JS Number.MAX_SAFE_INTEGER for lossless browser round-trips
 MediaKind = Literal["image", "video"]
-MediaFamily = Literal["anima", "sdxl", "qwen_image", "minimax_h3_image"]
+MediaFamily = Literal["anima", "sdxl", "qwen_image", "minimax_h3_image", "moss_image"]
 MediaTaskStatus = Literal[
     "queued",
     "downloading",
@@ -1824,6 +1953,7 @@ _FAMILY_ALLOWED_MODES: dict[str, frozenset[str]] = {
     "anima": frozenset({"txt2img", "img2img"}),
     "qwen_image": frozenset({"txt2img", "img2img", "edit"}),
     "minimax_h3_image": frozenset({"txt2img", "edit"}),
+    "moss_image": frozenset({"txt2img", "img2img"}),
 }
 
 

@@ -75,6 +75,7 @@ from gpu_boats.models import (
     EndpointPreflightResponse,
     EndpointRerankRequest,
     EndpointRerankResponse,
+    EndpointRuntimeLogsResponse,
     EstimateFitRequest,
     EstimateFitResponse,
     ExternalImageLoraItem,
@@ -610,6 +611,7 @@ class ControlPlaneServices:
                     model_file=req.model_file,
                     capability=req.capability,
                     accelerator=req.accelerator,
+                    candidate_accelerators=distinct_accs,
                     high_mem=tier_hm_map.get(req.accelerator.upper(), False),
                     quantization=req.quantization,
                     engine=req.engine,
@@ -619,9 +621,24 @@ class ControlPlaneServices:
                 ),
                 transport=hf_transport,
             )
-            if pf.blockers:
-                first = pf.blockers[0]
-                detail = "; ".join(b.message for b in pf.blockers)
+            matrix_by_acc = {item.accelerator.upper(): item for item in pf.accelerator_matrix}
+            primary_acc = req.accelerator.upper()
+            primary_entry = matrix_by_acc.get(primary_acc)
+            # Strategy 2A: on multi-GPU ladders, context-only overflow on the primary tier is
+            # handled via adaptive clamping when the matrix confirms weights + min_ctx fit.
+            allow_primary_ctx_clamp = bool(
+                req.capability == "llm"
+                and len(distinct_accs) > 1
+                and primary_entry is not None
+                and primary_entry.status != "incompatible"
+                and primary_entry.primary_issue_code == "CONTEXT_ADAPTIVE_CLAMP"
+            )
+            effective_blockers = [
+                b for b in pf.blockers if not (allow_primary_ctx_clamp and b.code == "OOM")
+            ]
+            if effective_blockers:
+                first = effective_blockers[0]
+                detail = "; ".join(b.message for b in effective_blockers)
                 raise ServiceError(first.code, detail, status_code=422)
             if pf.risks and not req.allow_risky_deploy:
                 detail = "; ".join(r.message for r in pf.risks)
@@ -638,54 +655,85 @@ class ControlPlaneServices:
                 "comfyui",
             ):
                 resolved_engine = cast(EndpointEngine, pf.resolved_engine)
-            # Validate every additional selectable fallback tier against model compatibility
-            for fb_acc in distinct_accs:
-                if fb_acc == req.accelerator.upper():
-                    continue
-                fb_pf = await preflight_endpoint_model(
-                    EndpointPreflightRequest(
-                        model_name=req.model_name,
-                        model_revision=req.model_revision,
-                        model_file=req.model_file,
-                        capability=req.capability,
-                        accelerator=fb_acc,
-                        high_mem=tier_hm_map.get(fb_acc, False),
-                        quantization=req.quantization,
-                        engine=resolved_engine,
-                        max_model_len=req.max_model_len,
-                        engine_config=req.engine_config,
-                        fetch_hf=True,
-                    ),
-                    transport=hf_transport,
-                )
-                if fb_pf.blockers:
-                    first = fb_pf.blockers[0]
-                    detail = "; ".join(b.message for b in fb_pf.blockers)
-                    raise ServiceError(
-                        first.code, f"Fallback tier '{fb_acc}': {detail}", status_code=422
+
+            # Validate EVERY tier (including primary) using the single-probe matrix (Strategy 2A:
+            # reject hard blockers, record per-tier safe max_model_len caps for offline clamp).
+            tier_max_model_lens: dict[str, int] = {}
+            if matrix_by_acc and all(acc_k in matrix_by_acc for acc_k in distinct_accs):
+                for fb_acc in distinct_accs:
+                    entry = matrix_by_acc[fb_acc]
+                    tier_prefix = "" if fb_acc == primary_acc else f"Fallback tier '{fb_acc}': "
+                    if entry.status == "incompatible":
+                        raise ServiceError(
+                            entry.primary_issue_code or "OOM",
+                            f"{tier_prefix}"
+                            f"{entry.primary_issue_message or 'Incompatible GPU tier'}",
+                            status_code=422,
+                        )
+                    if entry.status == "risky" and not req.allow_risky_deploy:
+                        raise ServiceError(
+                            "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                            f"{tier_prefix}"
+                            f"{entry.primary_issue_message or 'Trial deploy risk'} "
+                            "(Pass allow_risky_deploy=true to opt into trial deployment.)",
+                            status_code=422,
+                        )
+                    if req.capability == "llm" and entry.recommended_max_model_len is not None:
+                        tier_max_model_lens[fb_acc] = entry.recommended_max_model_len
+            else:
+                for fb_acc in distinct_accs:
+                    if fb_acc == req.accelerator.upper():
+                        continue
+                    fb_pf = await preflight_endpoint_model(
+                        EndpointPreflightRequest(
+                            model_name=req.model_name,
+                            model_revision=req.model_revision,
+                            model_file=req.model_file,
+                            capability=req.capability,
+                            accelerator=fb_acc,
+                            high_mem=tier_hm_map.get(fb_acc, False),
+                            quantization=req.quantization,
+                            engine=resolved_engine,
+                            max_model_len=req.max_model_len,
+                            engine_config=req.engine_config,
+                            fetch_hf=True,
+                        ),
+                        transport=hf_transport,
                     )
-                if fb_pf.risks and not req.allow_risky_deploy:
-                    detail = "; ".join(r.message for r in fb_pf.risks)
-                    raise ServiceError(
-                        "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
-                        f"Fallback tier '{fb_acc}': {detail} "
-                        "(Pass allow_risky_deploy=true to opt into trial deployment.)",
-                        status_code=422,
-                    )
+                    if fb_pf.blockers:
+                        first = fb_pf.blockers[0]
+                        detail = "; ".join(b.message for b in fb_pf.blockers)
+                        raise ServiceError(
+                            first.code, f"Fallback tier '{fb_acc}': {detail}", status_code=422
+                        )
+                    if fb_pf.risks and not req.allow_risky_deploy:
+                        detail = "; ".join(r.message for r in fb_pf.risks)
+                        raise ServiceError(
+                            "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                            f"Fallback tier '{fb_acc}': {detail} "
+                            "(Pass allow_risky_deploy=true to opt into trial deployment.)",
+                            status_code=422,
+                        )
             if resolved_engine == "llamacpp":
                 if pf.selected_model_file or pf.recommended_model_file:
                     resolved_model_file = pf.selected_model_file or pf.recommended_model_file
                 if pf.detected_revision:
                     resolved_revision = pf.detected_revision
-                if pf.recommended_engine_config:
-                    op_cfg = strip_server_integrity_keys(req.engine_config)
-                    merged_cfg = {**op_cfg, **pf.recommended_engine_config}
-                    resolved_engine_config = normalize_engine_config(
-                        merged_cfg, engine="llamacpp"
-                    )
+                op_cfg = strip_server_integrity_keys(req.engine_config)
+                merged_cfg = {**op_cfg, **(pf.recommended_engine_config or {})}
+                if tier_max_model_lens:
+                    merged_cfg["tier_max_model_lens"] = tier_max_model_lens
+                resolved_engine_config = normalize_engine_config(
+                    merged_cfg, engine="llamacpp"
+                )
             else:
                 resolved_model_file = None
-                resolved_engine_config = strip_server_integrity_keys(req.engine_config)
+                op_cfg = strip_server_integrity_keys(req.engine_config)
+                if tier_max_model_lens:
+                    op_cfg["tier_max_model_lens"] = tier_max_model_lens
+                resolved_engine_config = normalize_engine_config(
+                    op_cfg, engine=resolved_engine
+                )
             if resolved_max_model_len is None and pf.recommended_max_model_len is not None:
                 resolved_max_model_len = pf.recommended_max_model_len
 
@@ -846,6 +894,7 @@ class ControlPlaneServices:
                         model_file=target_file,
                         capability=ep.capability,
                         accelerator=target_acc,
+                        candidate_accelerators=distinct_accs,
                         high_mem=fb_hm_map.get(target_acc.upper(), False),
                         quantization=cast(EndpointQuantization, target_quant),
                         engine=target_engine,
@@ -856,9 +905,22 @@ class ControlPlaneServices:
                 except ValueError as exc:
                     raise ServiceError("INVALID_REQUEST", str(exc), status_code=422) from exc
                 pf = await preflight_endpoint_model(pf_req, transport=hf_transport)
-                if pf.blockers:
-                    first = pf.blockers[0]
-                    detail = "; ".join(b.message for b in pf.blockers)
+                matrix_by_acc = {item.accelerator.upper(): item for item in pf.accelerator_matrix}
+                primary_acc = target_acc.upper()
+                primary_entry = matrix_by_acc.get(primary_acc)
+                allow_primary_ctx_clamp = bool(
+                    ep.capability == "llm"
+                    and len(distinct_accs) > 1
+                    and primary_entry is not None
+                    and primary_entry.status != "incompatible"
+                    and primary_entry.primary_issue_code == "CONTEXT_ADAPTIVE_CLAMP"
+                )
+                effective_blockers = [
+                    b for b in pf.blockers if not (allow_primary_ctx_clamp and b.code == "OOM")
+                ]
+                if effective_blockers:
+                    first = effective_blockers[0]
+                    detail = "; ".join(b.message for b in effective_blockers)
                     raise ServiceError(first.code, detail, status_code=422)
                 if pf.risks and not req.allow_risky_deploy:
                     detail = "; ".join(r.message for r in pf.risks)
@@ -876,42 +938,94 @@ class ControlPlaneServices:
                 ):
                     overrides["engine"] = cast(EndpointEngine, pf.resolved_engine)
                     target_engine = cast(EndpointEngine, pf.resolved_engine)
-                for fb_acc in distinct_accs:
-                    if fb_acc == target_acc.upper():
-                        continue
-                    try:
-                        fb_req = EndpointPreflightRequest(
-                            model_name=target_model,
-                            model_revision=target_rev,
-                            model_file=target_file,
-                            capability=ep.capability,
-                            accelerator=fb_acc,
-                            high_mem=fb_hm_map.get(fb_acc, False),
-                            quantization=cast(EndpointQuantization, target_quant),
-                            engine=target_engine,
-                            max_model_len=target_max_len,
-                            engine_config=target_cfg,
-                            fetch_hf=True,
-                        )
-                    except ValueError as exc:
-                        raise ServiceError("INVALID_REQUEST", str(exc), status_code=422) from exc
-                    fb_pf = await preflight_endpoint_model(fb_req, transport=hf_transport)
-                    if fb_pf.blockers:
-                        first = fb_pf.blockers[0]
-                        detail = "; ".join(b.message for b in fb_pf.blockers)
-                        raise ServiceError(
-                            first.code,
-                            f"Fallback tier '{fb_acc}': {detail}",
-                            status_code=422,
-                        )
-                    if fb_pf.risks and not req.allow_risky_deploy:
-                        detail = "; ".join(r.message for r in fb_pf.risks)
-                        raise ServiceError(
-                            "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
-                            f"Fallback tier '{fb_acc}': {detail} "
-                            "(Pass allow_risky_deploy=true to opt into trial deployment.)",
-                            status_code=422,
-                        )
+
+                tier_max_model_lens: dict[str, int] = {}
+                if matrix_by_acc and all(acc_k in matrix_by_acc for acc_k in distinct_accs):
+                    for fb_acc in distinct_accs:
+                        entry = matrix_by_acc[fb_acc]
+                        tier_prefix = "" if fb_acc == primary_acc else f"Fallback tier '{fb_acc}': "
+                        if entry.status == "incompatible":
+                            raise ServiceError(
+                                entry.primary_issue_code or "OOM",
+                                f"{tier_prefix}"
+                                f"{entry.primary_issue_message or 'Incompatible GPU tier'}",
+                                status_code=422,
+                            )
+                        if entry.status == "risky" and not req.allow_risky_deploy:
+                            raise ServiceError(
+                                "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                                f"{tier_prefix}"
+                                f"{entry.primary_issue_message or 'Trial deploy risk'} "
+                                "(Pass allow_risky_deploy=true to opt into trial deployment.)",
+                                status_code=422,
+                            )
+                        if ep.capability == "llm" and entry.recommended_max_model_len is not None:
+                            tier_max_model_lens[fb_acc] = entry.recommended_max_model_len
+                else:
+                    for fb_acc in distinct_accs:
+                        if fb_acc == target_acc.upper():
+                            continue
+                        try:
+                            fb_req = EndpointPreflightRequest(
+                                model_name=target_model,
+                                model_revision=target_rev,
+                                model_file=target_file,
+                                capability=ep.capability,
+                                accelerator=fb_acc,
+                                high_mem=fb_hm_map.get(fb_acc, False),
+                                quantization=cast(EndpointQuantization, target_quant),
+                                engine=target_engine,
+                                max_model_len=target_max_len,
+                                engine_config=target_cfg,
+                                fetch_hf=True,
+                            )
+                        except ValueError as exc:
+                            raise ServiceError(
+                                "INVALID_REQUEST", str(exc), status_code=422
+                            ) from exc
+                        fb_pf = await preflight_endpoint_model(fb_req, transport=hf_transport)
+                        if fb_pf.blockers:
+                            first = fb_pf.blockers[0]
+                            detail = "; ".join(b.message for b in fb_pf.blockers)
+                            raise ServiceError(
+                                first.code,
+                                f"Fallback tier '{fb_acc}': {detail}",
+                                status_code=422,
+                            )
+                        if fb_pf.risks and not req.allow_risky_deploy:
+                            detail = "; ".join(r.message for r in fb_pf.risks)
+                            raise ServiceError(
+                                "RISKY_DEPLOYMENT_CONFIRMATION_REQUIRED",
+                                f"Fallback tier '{fb_acc}': {detail} "
+                                "(Pass allow_risky_deploy=true to opt into trial deployment.)",
+                                status_code=422,
+                            )
+                existing_caps_raw = (ep.engine_config or {}).get("tier_max_model_lens")
+                existing_tier_caps: dict[str, int] = (
+                    {
+                        str(k).upper(): int(v)
+                        for k, v in existing_caps_raw.items()
+                        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+                    }
+                    if isinstance(existing_caps_raw, dict)
+                    else {}
+                )
+                model_sizing_unchanged = (
+                    target_model == ep.model_name
+                    and target_rev == ep.model_revision
+                    and target_file == ep.model_file
+                    and target_quant == ep.quantization
+                    and target_engine == ep.engine
+                    and target_max_len == ep.max_model_len
+                    and strip_server_integrity_keys(target_cfg)
+                    == strip_server_integrity_keys(ep.engine_config)
+                )
+                effective_tier_caps = dict(tier_max_model_lens)
+                if not effective_tier_caps and existing_tier_caps and model_sizing_unchanged:
+                    effective_tier_caps = {
+                        k: v for k, v in existing_tier_caps.items() if k in set(distinct_accs)
+                    }
+
                 if target_engine == "llamacpp":
                     canon_file = pf.selected_model_file or pf.recommended_model_file
                     if canon_file:
@@ -920,9 +1034,11 @@ class ControlPlaneServices:
                     if pf.detected_revision:
                         overrides["model_revision"] = pf.detected_revision
                         overrides["set_model_revision"] = True
-                    if pf.recommended_engine_config:
+                    if pf.recommended_engine_config or effective_tier_caps:
                         op_cfg = strip_server_integrity_keys(target_cfg)
-                        merged = {**op_cfg, **pf.recommended_engine_config}
+                        merged = {**op_cfg, **(pf.recommended_engine_config or {})}
+                        if effective_tier_caps:
+                            merged["tier_max_model_lens"] = effective_tier_caps
                         overrides["engine_config"] = normalize_engine_config(
                             merged, engine="llamacpp"
                         )
@@ -931,7 +1047,14 @@ class ControlPlaneServices:
                     if ep.model_file is not None or target_file is not None:
                         overrides["model_file"] = None
                         overrides["set_model_file"] = True
-                    if switching_away_from_llama or (
+                    op_cfg = strip_server_integrity_keys(target_cfg)
+                    if effective_tier_caps:
+                        op_cfg["tier_max_model_lens"] = effective_tier_caps
+                        overrides["engine_config"] = normalize_engine_config(
+                            op_cfg, engine=target_engine
+                        )
+                        overrides["set_engine_config"] = True
+                    elif switching_away_from_llama or (
                         "engine_config" in req.model_fields_set and target_cfg is None
                     ):
                         overrides["engine_config"] = {}
@@ -963,15 +1086,27 @@ class ControlPlaneServices:
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc
 
-    async def wake_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
+    async def wake_endpoint(
+        self, endpoint_id: str, *, wait: bool = True
+    ) -> ModelEndpointRecord:
         ep = await self.storage.get_endpoint(endpoint_id)
         if ep is None:
             raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
         await self._assert_endpoint_allowed(ep)
         try:
-            return await self._require_endpoints().wake(endpoint_id)
+            return await self._require_endpoints().wake(endpoint_id, wait=wait)
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc
+
+    async def get_endpoint_runtime_logs(
+        self, endpoint_id: str, *, tail: int = 120, refresh_remote: bool = False
+    ) -> EndpointRuntimeLogsResponse:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        return await self._require_endpoints().get_endpoint_runtime_logs(
+            ep, tail=tail, refresh_remote=refresh_remote
+        )
 
     async def sleep_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
         try:
@@ -2118,7 +2253,7 @@ class ControlPlaneServices:
         else:
             default_modes = ["txt2img", "img2img"]
         default_tier = req.min_gpu_tier or (
-            "L4" if req.family in ("minimax_h3_image", "qwen_image") else "T4"
+            "L4" if req.family in ("minimax_h3_image", "qwen_image", "moss_image") else "T4"
         )
         ts = now_ms()
         record = CustomMediaModelRecord(

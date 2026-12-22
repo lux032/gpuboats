@@ -413,3 +413,95 @@ async def test_telegram_state_change_dedup(tmp_path: Path) -> None:
 
     await notifier.shutdown()
     await storage.close()
+
+
+def test_api_generic_endpoint_logs_and_async_wake(tmp_path: Path) -> None:
+    """Task 2.4 + 2.3 API: GET /api/v1/endpoints/{id}/logs and POST /wake?wait=false."""
+    cfg = _test_settings(tmp_path)
+    app = create_app(cfg, start_scheduler=False)
+    headers = {"Authorization": f"Bearer {cfg.bootstrap_api_key}"}
+    with TestClient(app) as client:
+
+        r_acc = client.post(
+            "/api/v1/accounts",
+            headers=headers,
+            json={"id": "colab-ep", "provider": "colab", "label": "Colab Ep"},
+        )
+        assert r_acc.status_code == 201
+
+        r_ep = client.post(
+            "/api/v1/endpoints",
+            headers=headers,
+            json={
+                "id": "ep-llm-logs",
+                "name": "LLM Logs",
+                "capability": "llm",
+                "engine": "vllm",
+                "account_id": "colab-ep",
+                "model_name": "Qwen/Qwen2.5-3B-Instruct",
+                "quantization": "fp16",
+                "accelerator": "L4",
+                "max_model_len": 8192,
+                "max_daily_cu": 120.0,
+            },
+        )
+        assert r_ep.status_code == 201, r_ep.text
+
+        # B-P2-4: While sleeping (no active GPU), active_max_model_len must be None
+        r_sleep_logs = client.get("/api/v1/endpoints/ep-llm-logs/logs?tail=80", headers=headers)
+        assert r_sleep_logs.status_code == 200
+        assert r_sleep_logs.json()["active_max_model_len"] is None
+
+        # Non-blocking wake via ?wait=false
+        r_wake = client.post("/api/v1/endpoints/ep-llm-logs/wake?wait=false", headers=headers)
+        assert r_wake.status_code == 200, r_wake.text
+        assert r_wake.json()["state"] in ("warming", "warm")
+
+        # Wait briefly for async mock wake to acquire GPU & transition to warm
+        import time
+
+        body: dict[str, object] = {}
+        for _ in range(40):
+            r_logs = client.get("/api/v1/endpoints/ep-llm-logs/logs?tail=80", headers=headers)
+            assert r_logs.status_code == 200, r_logs.text
+            body = r_logs.json()
+            if body.get("state") == "warm":
+                break
+            time.sleep(0.05)
+
+        # Generic endpoint logs route returns engine-aware vLLM logs (never ComfyUI)
+        assert body["configured"] is True
+        assert body["runtime_id"] == "ep-llm-logs"
+        assert body["state"] == "warm"
+        assert body["engine"] == "vllm"
+        assert body["active_max_model_len"] == 8192
+        assert "ComfyUI" not in str(body["deploy_stage_detail"])
+        assert all("ComfyUI" not in str(ln) for ln in body["control_plane_logs"])  # type: ignore[union-attr]
+
+        # Non-LLM embedding endpoint never reports active_max_model_len even when warm
+        r_emb = client.post(
+            "/api/v1/endpoints",
+            headers=headers,
+            json={
+                "id": "ep-emb-logs",
+                "name": "Emb Logs",
+                "capability": "embedding",
+                "engine": "auto",
+                "account_id": "colab-ep",
+                "model_name": "BAAI/bge-m3",
+                "quantization": "fp16",
+                "accelerator": "T4",
+                "max_daily_cu": 50.0,
+            },
+        )
+        assert r_emb.status_code == 201, r_emb.text
+        r_emb_wake = client.post("/api/v1/endpoints/ep-emb-logs/wake", headers=headers)
+        assert r_emb_wake.status_code == 200
+        r_emb_logs = client.get("/api/v1/endpoints/ep-emb-logs/logs", headers=headers)
+        assert r_emb_logs.status_code == 200
+        assert r_emb_logs.json()["active_max_model_len"] is None
+
+        # Missing endpoint -> 404
+        r_missing = client.get("/api/v1/endpoints/does-not-exist/logs", headers=headers)
+        assert r_missing.status_code == 404
+

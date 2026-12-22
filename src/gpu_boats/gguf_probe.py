@@ -486,7 +486,15 @@ def parse_gguf_header_bytes(buf: bytes) -> dict[str, Any]:
             raise ValueError("truncated string body")
         return buf[offset : offset + slen].decode("utf-8", errors="replace"), offset + slen
 
-    def _skip_val(offset: int, vtype: int) -> tuple[Any, int]:
+    _CAPTURE_ARRAY_SUFFIXES = (
+        ".ple.head_vocab_sizes",
+        ".ple.layers",
+        ".attention.recurrent_layers",
+    )
+
+    def _skip_val(
+        offset: int, vtype: int, *, capture_scalar_array: bool = False
+    ) -> tuple[Any, int]:
         fmt = _GGUF_SCALAR_FMTS.get(vtype)
         if fmt is not None:
             sz = struct.calcsize(fmt)
@@ -504,9 +512,16 @@ def parse_gguf_header_bytes(buf: bytes) -> dict[str, Any]:
                 raise ValueError("array too large")
             elem_fmt = _GGUF_SCALAR_FMTS.get(elem_type)
             if elem_fmt is not None:
-                total_sz = count * struct.calcsize(elem_fmt)
+                elem_sz = struct.calcsize(elem_fmt)
+                total_sz = count * elem_sz
                 if offset + total_sz > len(buf):
                     raise ValueError("truncated scalar array")
+                if capture_scalar_array and count <= 512:
+                    vals = [
+                        struct.unpack_from(elem_fmt, buf, offset + idx * elem_sz)[0]
+                        for idx in range(count)
+                    ]
+                    return vals, offset + total_sz
                 return None, offset + total_sz
             # Large string arrays (e.g. tokenizer.ggml.tokens) exceed 64 KiB header window
             for _ in range(count):
@@ -523,7 +538,8 @@ def parse_gguf_header_bytes(buf: bytes) -> dict[str, Any]:
                 break
             vtype = struct.unpack_from("<I", buf, off)[0]
             off += 4
-            val, off = _skip_val(off, vtype)
+            want_arr = vtype == 9 and key.lower().endswith(_CAPTURE_ARRAY_SUFFIXES)
+            val, off = _skip_val(off, vtype, capture_scalar_array=want_arr)
             if val is not None and not key.startswith("tokenizer.ggml.tokens"):
                 raw_kv[key] = val
         except ValueError:
@@ -573,6 +589,40 @@ def parse_gguf_header_bytes(buf: bytes) -> dict[str, Any]:
             meta["head_dim"] = max(32, hidden // heads)
         if val_len is not None:
             meta["value_head_dim"] = val_len
+
+        # Hybrid linear/full attention KV layer count (e.g. qwen4exp / qwen35 / jamba)
+        rec_layers = raw_kv.get(prefix + "attention.recurrent_layers") or kv_low.get(
+            p_low + "attention.recurrent_layers"
+        )
+        if isinstance(rec_layers, list) and 1 <= len(rec_layers) <= 512:
+            if layers is None:
+                layers = len(rec_layers)
+                meta["num_hidden_layers"] = layers
+            full_cnt = sum(1 for flag in rec_layers if not bool(flag))
+            if full_cnt > 0:
+                meta["kv_cache_layers"] = full_cnt
+        full_attn_iv = _int_field("full_attention_interval", 1, 64)
+        if full_attn_iv is not None:
+            meta["full_attention_interval"] = full_attn_iv
+            if "kv_cache_layers" not in meta and layers is not None and full_attn_iv > 1:
+                meta["kv_cache_layers"] = max(1, layers // full_attn_iv)
+
+        # Host-RAM-resident Per-Layer Embedding (PLE / Engram n-gram) table parameter count
+        ple_vocabs = raw_kv.get(prefix + "ple.head_vocab_sizes") or kv_low.get(
+            p_low + "ple.head_vocab_sizes"
+        )
+        ple_dim = _int_field("embedding_length_per_layer_input", 1, 16_384)
+        ple_layers = raw_kv.get(prefix + "ple.layers") or kv_low.get(p_low + "ple.layers")
+        if (
+            isinstance(ple_vocabs, list)
+            and ple_vocabs
+            and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in ple_vocabs)
+            and ple_dim is not None
+        ):
+            ple_layer_cnt = (
+                len(ple_layers) if isinstance(ple_layers, list) and len(ple_layers) > 0 else 1
+            )
+            meta["ple_table_params"] = int(sum(ple_vocabs)) * int(ple_dim) * int(ple_layer_cnt)
 
     gtype = raw_kv.get("general.type")
     if isinstance(gtype, str) and gtype.strip():

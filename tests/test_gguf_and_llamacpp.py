@@ -1098,3 +1098,259 @@ async def test_codex_review_security_concurrency_integrity_and_sse_regressions(
         "host.tail.ts.net:8447",
         xf_proto="https",
     )
+
+
+@pytest.mark.asyncio
+async def test_preflight_35b_gguf_single_probe_multi_gpu_matrix_and_target_recs() -> None:
+    """Task 1.2: single HF probe evaluates 35B GGUF across G4/H100/A100/L4/T4 + target recs."""
+    hdr = _build_synthetic_gguf_header(
+        architecture="qwen2",
+        layers=40,
+        ctx_len=32768,
+        hidden_size=5120,
+        heads=40,
+        kv_heads=8,
+        key_len=128,
+    )
+    api_calls = 0
+    resolve_calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal api_calls, resolve_calls
+        url = str(request.url)
+        if "/api/models/org/qwen-35b-gguf" in url and "/tree/" not in url:
+            api_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": "org/qwen-35b-gguf",
+                    "sha": "b" * 40,
+                    "gated": False,
+                    "siblings": [
+                        {
+                            "rfilename": "qwen-35b-Q4_K_M.gguf",
+                            "size": int(20.0 * (1024**3)),
+                            "lfs": {"size": int(20.0 * (1024**3)), "sha256": "c" * 64},
+                        },
+                        {
+                            "rfilename": "qwen-35b-Q8_0.gguf",
+                            "size": int(36.0 * (1024**3)),
+                            "lfs": {"size": int(36.0 * (1024**3)), "sha256": "d" * 64},
+                        },
+                    ],
+                },
+            )
+        if "/resolve/" in url and url.endswith(".gguf"):
+            resolve_calls += 1
+            return httpx.Response(206, content=hdr)
+        return httpx.Response(404)
+
+    pf = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="org/qwen-35b-gguf",
+            capability="llm",
+            accelerator="A100",
+            candidate_accelerators=["G4", "H100", "A100", "L4", "T4"],
+            engine="auto",
+            max_model_len=16384,
+        ),
+        transport=httpx.MockTransport(_handler),
+    )
+    assert api_calls == 1
+    assert resolve_calls == 1
+    assert pf.resolved_engine == "llamacpp"
+    assert pf.selected_model_file == "qwen-35b-Q4_K_M.gguf"
+    assert pf.status in ("compatible", "warning")
+    assert len(pf.target_recommendations) >= 2  # A100 gets valid recommendations!
+    by_acc = {item.accelerator: item for item in pf.accelerator_matrix}
+    assert list(by_acc.keys()) == ["G4", "H100", "A100", "L4", "T4"]
+    assert by_acc["T4"].status == "incompatible"
+    assert by_acc["T4"].primary_issue_code == "OOM"
+    assert by_acc["L4"].status == "incompatible"
+    assert by_acc["L4"].primary_issue_code == "OOM"
+    assert by_acc["A100"].status == "compatible"
+    assert by_acc["H100"].status == "compatible"
+    assert by_acc["G4"].status == "compatible"
+    assert by_acc["A100"].recommended_max_model_len is not None
+    assert by_acc["A100"].recommended_max_model_len >= 16384
+
+
+@pytest.mark.asyncio
+async def test_qwen4_35b_a3b_gguf_routes_to_llamacpp_not_strata() -> None:
+    """Regression: qwen4exp GGUF routes to llamacpp and splits PLE host-RAM table from VRAM."""
+    from gpu_boats.endpoints import _resolve_endpoint_engine
+    from gpu_boats.gguf_probe import parse_gguf_header_bytes
+    from gpu_boats.models import ModelEndpointRecord
+
+    # Build a synthetic qwen4exp GGUF v3 header with PLE table + full_attention_interval=4
+    buf = bytearray(b"GGUF")
+    kvs_scalar: list[tuple[str, int, str | int]] = [
+        ("general.architecture", 8, "qwen4exp"),
+        ("general.type", 8, "model"),
+        ("qwen4exp.block_count", 4, 40),
+        ("qwen4exp.context_length", 4, 1048576),
+        ("qwen4exp.embedding_length", 4, 2048),
+        ("qwen4exp.attention.head_count", 4, 16),
+        ("qwen4exp.attention.head_count_kv", 4, 2),
+        ("qwen4exp.attention.key_length", 4, 256),
+        ("qwen4exp.attention.value_length", 4, 256),
+        ("qwen4exp.full_attention_interval", 4, 4),
+        ("qwen4exp.embedding_length_per_layer_input", 4, 128),
+    ]
+    ple_vocabs = [10_000_180] * 16  # 160,002,880 * 128 ~= 20.48B params
+    ple_layers = [1]
+    buf.extend(struct.pack("<IQQ", 3, 882, len(kvs_scalar) + 2))
+    for k, vt, val in kvs_scalar:
+        kb = k.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(kb)))
+        buf.extend(kb)
+        buf.extend(struct.pack("<I", vt))
+        if vt == 8:
+            vb = str(val).encode("utf-8")
+            buf.extend(struct.pack("<Q", len(vb)))
+            buf.extend(vb)
+        else:
+            buf.extend(struct.pack("<I", int(val)))
+    for arr_k, arr_vals in (
+        ("qwen4exp.ple.head_vocab_sizes", ple_vocabs),
+        ("qwen4exp.ple.layers", ple_layers),
+    ):
+        kb = arr_k.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(kb)))
+        buf.extend(kb)
+        buf.extend(struct.pack("<IIQ", 9, 4, len(arr_vals)))
+        for item in arr_vals:
+            buf.extend(struct.pack("<I", item))
+    hdr = bytes(buf)
+
+    parsed_hdr = parse_gguf_header_bytes(hdr)
+    assert parsed_hdr["architecture"] == "qwen4exp"
+    assert parsed_hdr["kv_cache_layers"] == 10
+    assert parsed_hdr["ple_table_params"] == sum(ple_vocabs) * 128
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/api/models/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF" in url and "/tree/" not in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+                    "sha": "e" * 40,
+                    "gated": False,
+                    "siblings": [
+                        {
+                            "rfilename": "Qwen4-35B-A3B-Cyber-Q3_K_M.gguf",
+                            "size": int(26.65 * (1024**3)),
+                            "lfs": {"size": int(26.65 * (1024**3)), "sha256": "a" * 64},
+                        },
+                        {
+                            "rfilename": "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf",
+                            "size": int(30.63 * (1024**3)),
+                            "lfs": {"size": int(30.63 * (1024**3)), "sha256": "b" * 64},
+                        },
+                        {
+                            "rfilename": "Qwen4-35B-A3B-Cyber-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+                            "size": int(12.47 * (1024**3)),
+                            "lfs": {"size": int(12.47 * (1024**3)), "sha256": "c" * 64},
+                        },
+                        {
+                            "rfilename": "Qwen4-35B-A3B-Cyber-GSQ-RCO-IQ2_S-00002-of-00002.gguf",
+                            "size": int(20.27 * (1024**3)),
+                            "lfs": {"size": int(20.27 * (1024**3)), "sha256": "d" * 64},
+                        },
+                    ],
+                },
+            )
+        if "/resolve/" in url and url.endswith(".gguf"):
+            return httpx.Response(206, content=hdr)
+        if "/api/models/strata-engine/Qwen4-35B-A3B-Strata" in url and "/tree/" not in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "strata-engine/Qwen4-35B-A3B-Strata",
+                    "sha": "f" * 40,
+                    "gated": False,
+                    "siblings": [{"rfilename": "model.safetensors"}],
+                    "safetensors": {"parameters": {"BF16": 35_000_000_000}},
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+
+    # 1. GGUF repo with 'qwen4-35b-a3b' routes to llamacpp & separates RAM PLE table -> L4 fits!
+    pf_gguf = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+            capability="llm",
+            accelerator="L4",
+            candidate_accelerators=["T4", "L4", "G4", "A100", "H100"],
+            engine="auto",
+        ),
+        transport=transport,
+    )
+    assert pf_gguf.resolved_engine == "llamacpp"
+    assert not pf_gguf.blockers
+    assert pf_gguf.vram_breakdown is not None
+    assert pf_gguf.vram_breakdown.weights_ram_gb >= 10.0
+    assert pf_gguf.vram_breakdown.weights_gpu_gb < 20.5
+    assert any(w.code == "HOST_RAM_TABLE_OFFLOAD" for w in pf_gguf.warnings)
+    by_acc = {m.accelerator: m for m in pf_gguf.accelerator_matrix}
+    assert by_acc["T4"].status == "incompatible" and by_acc["T4"].primary_issue_code == "OOM"
+    assert by_acc["L4"].status == "risky"
+    assert by_acc["L4"].headroom_gb is not None and by_acc["L4"].headroom_gb > 0
+    assert by_acc["G4"].status == "risky"
+    assert by_acc["G4"].primary_issue_code == "UNVERIFIED_GGUF_ARCH"
+    assert by_acc["A100"].status == "risky"
+    assert by_acc["H100"].status == "risky"
+
+    # 2. Exact 2-shard GSQ-RCO IQ2_S (12.47 GiB GPU + 20.27 GiB RAM) fits T4 with High-RAM notice
+    pf_iq2_t4 = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+            model_file="Qwen4-35B-A3B-Cyber-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+            capability="llm",
+            accelerator="T4",
+            candidate_accelerators=["T4", "L4"],
+            engine="auto",
+        ),
+        transport=transport,
+    )
+    assert not pf_iq2_t4.blockers
+    assert pf_iq2_t4.vram_breakdown is not None
+    assert pf_iq2_t4.vram_breakdown.weights_gpu_gb == 12.47
+    assert pf_iq2_t4.vram_breakdown.weights_ram_gb == 20.27
+    assert any(r.code == "HOST_RAM_HIGH_MEM_REQUIRED" for r in pf_iq2_t4.risks)
+    t4_mat = {m.accelerator: m for m in pf_iq2_t4.accelerator_matrix}["T4"]
+    assert t4_mat.status == "risky"
+    assert t4_mat.primary_issue_code == "HOST_RAM_HIGH_MEM_REQUIRED"
+
+    # 3. Non-GGUF Strata checkpoint still routes to strata
+    pf_strata = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="strata-engine/Qwen4-35B-A3B-Strata",
+            capability="llm",
+            accelerator="L4",
+            engine="auto",
+        ),
+        transport=transport,
+    )
+    assert pf_strata.resolved_engine == "strata"
+
+    # 4. Runtime engine resolver respects GGUF repo names even before model_file is set
+    ep_gguf = ModelEndpointRecord(
+        id="ep-qwen4-gguf",
+        name="Qwen4 GGUF",
+        capability="llm",
+        engine="auto",
+        account_id="acc-1",
+        model_name="sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+        accelerator="L4",
+        created_at=1000,
+        updated_at=1000,
+    )
+    assert _resolve_endpoint_engine(ep_gguf) == "llamacpp"
+    ep_strata = ep_gguf.model_copy(update={"model_name": "strata-engine/Qwen4-35B-A3B-Strata"})
+    assert _resolve_endpoint_engine(ep_strata) == "strata"
+
+

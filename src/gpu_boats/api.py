@@ -15,7 +15,18 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    Header,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import ValidationError
@@ -58,6 +69,7 @@ from gpu_boats.models import (
     EndpointPreflightResponse,
     EndpointRerankRequest,
     EndpointRerankResponse,
+    EndpointRuntimeLogsResponse,
     ErrorResponse,
     EstimateFitRequest,
     EstimateFitResponse,
@@ -1530,8 +1542,22 @@ async def wake_endpoint(
     endpoint_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_any_scope("endpoints:invoke", "endpoints:manage")],
+    wait: Annotated[bool, Query()] = True,
 ) -> ModelEndpointRecord:
-    return await services.wake_endpoint(endpoint_id)
+    return await services.wake_endpoint(endpoint_id, wait=wait)
+
+
+@router.get("/api/v1/endpoints/{endpoint_id}/logs", response_model=EndpointRuntimeLogsResponse)
+async def get_endpoint_logs(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+    tail: Annotated[int, Query(ge=10, le=300)] = 120,
+    refresh_remote: Annotated[bool, Query()] = False,
+) -> EndpointRuntimeLogsResponse:
+    return await services.get_endpoint_runtime_logs(
+        endpoint_id, tail=tail, refresh_remote=refresh_remote
+    )
 
 
 @router.post("/api/v1/endpoints/{endpoint_id}/sleep", response_model=ModelEndpointRecord)
@@ -1605,8 +1631,6 @@ async def endpoint_chat_completions(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
 ) -> EndpointChatResponse | StreamingResponse:
-    from starlette.background import BackgroundTask
-
     cancel_event = asyncio.Event()
     if not req.stream:
         async def _watch_disconnect() -> None:
@@ -1649,11 +1673,13 @@ async def endpoint_chat_completions(
             await _release_stream()
 
     try:
+        bg = BackgroundTasks()
+        bg.add_task(_release_stream)
         return StreamingResponse(
             _sse_relay(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            background=BackgroundTask(_release_stream),
+            background=bg,
         )
     except BaseException:
         await _release_stream()

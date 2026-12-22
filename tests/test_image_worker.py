@@ -772,5 +772,224 @@ async def test_stage_remote_uploaded_lora_caches_per_runtime_and_retries_lchk(
         await store.close()
 
 
+def test_comfyui_worker_supports_moss_image_validation_and_graph_rendering() -> None:
+    import hashlib
+    import json
+    import re
+    from collections.abc import Callable
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from gpu_boats.image_presets import (
+        MINIMAX_H3_PROMPT_EXPANDER_ASSET,
+        get_image_preset,
+        serialize_image_preset,
+    )
+
+    src = _build_remote_worker_script(_make_image_ep("L4"))
+    compile(src, "comfy_worker_moss_l4.py", "exec")
+
+    tree = ast.parse(src)
+    wanted = {
+        "_align_multiple",
+        "_build_graph",
+        "_validate_comfyui_nodes",
+        "_local_asset_filename",
+        "_validate_asset",
+    }
+    fn_nodes: list[ast.stmt] = [
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted
+    ]
+
+    # 1. Actually execute _validate_comfyui_nodes against mocked /object_info payloads
+    mock_obj_info: dict[str, Any] = {}
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_urllib = SimpleNamespace(
+        request=SimpleNamespace(urlopen=lambda _url, timeout=15: _FakeResp(mock_obj_info))
+    )
+    ns: dict[str, Any] = {
+        "ACCELERATOR": "L4",
+        "COMFY_PORT": 8188,
+        "urllib": fake_urllib,
+        "json": json,
+        "hashlib": hashlib,
+        "re": re,
+        "_ALLOWED_SUBDIRS": {"checkpoints", "diffusion_models", "text_encoders", "vae", "loras"},
+        "_SAFE_FNAME_RE": re.compile(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.safetensors$", re.IGNORECASE
+        ),
+        "_SAFE_REPO_RE": re.compile(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        ),
+    }
+    code = compile(ast.Module(body=fn_nodes, type_ignores=[]), "<moss_worker>", "exec")
+    exec(code, ns)  # noqa: S102
+    build_graph = cast(Callable[..., dict[str, Any]], ns["_build_graph"])
+    validate_nodes = cast(Callable[[], None], ns["_validate_comfyui_nodes"])
+    validate_asset = cast(Callable[[dict[str, Any]], dict[str, Any]], ns["_validate_asset"])
+
+    all_nodes = {
+        "CheckpointLoaderSimple",
+        "UNETLoader",
+        "CLIPLoader",
+        "VAELoader",
+        "LoraLoader",
+        "LoraLoaderModelOnly",
+        "CLIPTextEncode",
+        "TextEncodeQwenImageEdit",
+        "EmptyLatentImage",
+        "EmptySD3LatentImage",
+        "EmptyFlux2LatentImage",
+        "LoadImage",
+        "ImageScale",
+        "VAEEncode",
+        "RepeatLatentBatch",
+        "KSampler",
+        "VAEDecode",
+        "VAEDecodeTiled",
+        "SaveImage",
+        "MiniMaxH3ImageConditioning",
+        "ConditioningZeroOut",
+        "TextGenerateV2",
+        "PreviewAny",
+        "PrimitiveStringMultiline",
+    }
+    base_obj_info: dict[str, Any] = {name: {} for name in all_nodes}
+    base_obj_info["CLIPLoader"] = {
+        "input": {"required": {"type": [["cosmos", "qwen_image", "minimax", "moss_image"]]}}
+    }
+
+    # Complete installation passes
+    mock_obj_info.clear()
+    mock_obj_info.update(base_obj_info)
+    validate_nodes()
+
+    # Missing EmptyFlux2LatentImage rejected
+    mock_obj_info.clear()
+    mock_obj_info.update({k: v for k, v in base_obj_info.items() if k != "EmptyFlux2LatentImage"})
+    with pytest.raises(RuntimeError, match="EmptyFlux2LatentImage"):
+        validate_nodes()
+
+    # Missing moss_image CLIP type rejected
+    mock_obj_info.clear()
+    mock_obj_info.update(base_obj_info)
+    mock_obj_info["CLIPLoader"] = {
+        "input": {"required": {"type": [["cosmos", "qwen_image", "minimax"]]}}
+    }
+    with pytest.raises(RuntimeError, match="CLIPLoader missing type: moss_image"):
+        validate_nodes()
+
+    # 2. Content-SHA256 cache deduplication preserves repo provenance across Comfy-Org repos
+    moss = get_image_preset("moss-image-sft")
+    assert moss is not None
+    preset_dict = serialize_image_preset(moss, accelerator="L4")
+    moss_te_asset = next(
+        a for a in preset_dict["assets"] if a["filename"] == "qwen3.5_9b_w4a8_gptq.safetensors"
+    )
+    h3_pe_asset = {
+        "repo_id": MINIMAX_H3_PROMPT_EXPANDER_ASSET.repo_id,
+        "repo_file": MINIMAX_H3_PROMPT_EXPANDER_ASSET.repo_file,
+        "subdir": MINIMAX_H3_PROMPT_EXPANDER_ASSET.subdir,
+        "filename": MINIMAX_H3_PROMPT_EXPANDER_ASSET.filename,
+        "size_gib": MINIMAX_H3_PROMPT_EXPANDER_ASSET.size_gib,
+        "shared": MINIMAX_H3_PROMPT_EXPANDER_ASSET.shared,
+        "sha256": MINIMAX_H3_PROMPT_EXPANDER_ASSET.sha256,
+    }
+    val_moss_te = validate_asset(moss_te_asset)
+    val_h3_pe = validate_asset(h3_pe_asset)
+    assert val_moss_te["repo_id"] == "Comfy-Org/MOSS-Image"
+    assert val_h3_pe["repo_id"] == "Comfy-Org/Qwen3.5"
+    assert val_moss_te["local_filename"] == val_h3_pe["local_filename"]
+    with pytest.raises(ValueError, match="INVALID_ASSET_SHA256"):
+        validate_asset({**moss_te_asset, "sha256": "not-a-valid-sha"})
+
+    # 3. txt2img with 16-px snap + LoRA
+    g_t2i = build_graph(
+        preset_dict,
+        {
+            "mode": "txt2img",
+            "prompt": "candid portrait by window light",
+            "width": 1030,
+            "height": 1545,
+        },
+        [],
+        "gb_moss",
+        loras=[{"filename": "asian_style.safetensors", "strength": 0.75}],
+        seed_override=123,
+    )
+    assert g_t2i["2"]["inputs"]["type"] == "moss_image"
+    assert g_t2i["6"]["class_type"] == "EmptyFlux2LatentImage"
+    assert g_t2i["6"]["inputs"]["width"] == 1024
+    assert g_t2i["6"]["inputs"]["height"] == 1552
+    assert g_t2i["L0"]["class_type"] == "LoraLoaderModelOnly"
+    assert g_t2i["7"]["inputs"]["model"] == ["L0", 0]
+    assert g_t2i["8"]["class_type"] == "VAEDecode"
+    assert "nsfw" not in g_t2i["5"]["inputs"]["text"].lower()
+
+    # 4. img2img with 16-px snap
+    g_i2i = build_graph(
+        preset_dict,
+        {
+            "mode": "img2img",
+            "prompt": "soft daylight",
+            "width": 1350,
+            "height": 1799,
+            "denoise": 0.65,
+        },
+        ["ref.png"],
+        "gb_moss_i2i",
+        loras=[],
+        seed_override=456,
+    )
+    assert g_i2i["10"]["class_type"] == "LoadImage"
+    assert g_i2i["12"]["inputs"]["width"] == 1344
+    assert g_i2i["12"]["inputs"]["height"] == 1792
+    assert g_i2i["11"]["class_type"] == "VAEEncode"
+    assert g_i2i["7"]["inputs"]["denoise"] == pytest.approx(0.65)
+
+    # 5. Aligned-area tiled VAE threshold parity (2048x2048 vs 2041x2057 -> 2048x2064)
+    g_2k = build_graph(
+        preset_dict,
+        {"mode": "txt2img", "prompt": "2k", "width": 2048, "height": 2048},
+        [],
+        "gb_moss_2k",
+        loras=[],
+        seed_override=700,
+    )
+    assert g_2k["8"]["class_type"] == "VAEDecode"
+
+    g_tiled = build_graph(
+        preset_dict,
+        {
+            "mode": "txt2img",
+            "prompt": "highres 2k portrait",
+            "width": 2041,
+            "height": 2057,
+        },
+        [],
+        "gb_moss_tiled",
+        loras=[],
+        seed_override=789,
+    )
+    assert g_tiled["6"]["class_type"] == "EmptyFlux2LatentImage"
+    assert g_tiled["6"]["inputs"]["width"] == 2048
+    assert g_tiled["6"]["inputs"]["height"] == 2064
+    assert g_tiled["8"]["class_type"] == "VAEDecodeTiled"
+
+
+
 
 

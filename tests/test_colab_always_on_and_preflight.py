@@ -1138,8 +1138,93 @@ def test_real_vllm_serve_chat_response_schema_compat() -> None:
     }
     parsed = EndpointChatResponse.model_validate(raw_vllm)
     assert parsed.choices[0].message.content == "你好, 常驻 GPU 端点运行正常!"
+    assert parsed.choices[0].message.reasoning_content is None
     assert parsed.usage["total_tokens"] == 48
     assert parsed.usage["prompt_tokens_details"] is None
+
+    # Reasoning models (Qwen4/DeepSeek-R1) return non-empty reasoning_content even if content==""
+    raw_reasoning = {
+        **raw_vllm,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Let me think through the three points first...",
+                },
+                "finish_reason": "length",
+            }
+        ],
+    }
+    parsed_r = EndpointChatResponse.model_validate(raw_reasoning)
+    assert parsed_r.choices[0].message.content == ""
+    assert (
+        parsed_r.choices[0].message.reasoning_content
+        == "Let me think through the three points first..."
+    )
+
+    # OpenAI Tool Calling (tools, tool_choice, tool_calls, tool_call_id, null content)
+    from gpu_boats.endpoints import EndpointManager, _build_remote_worker_script
+    from gpu_boats.models import EndpointChatRequest, ModelEndpointRecord
+
+    tool_req = EndpointChatRequest.model_validate(
+        {
+            "messages": [
+                {"role": "user", "content": "Check disk space"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": '{"command":"df -h"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "name": "bash", "content": "200G free"},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "description": "Run shell command",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+            "reasoning_effort": "low",
+        }
+    )
+    payload = EndpointManager._build_chat_payload(tool_req, stream=True)
+    assert payload["tools"][0]["function"]["name"] == "bash"
+    assert payload["tool_choice"] == "auto"
+    assert payload["parallel_tool_calls"] is True
+    assert payload["reasoning_effort"] == "low"
+    assert payload["messages"][1]["tool_calls"][0]["id"] == "call_1"
+    assert payload["messages"][2]["tool_call_id"] == "call_1"
+    assert payload["messages"][2]["name"] == "bash"
+
+    ep_llama = ModelEndpointRecord(
+        id="ep-tc",
+        name="TC",
+        capability="llm",
+        engine="llamacpp",
+        account_id="acc1",
+        model_name="org/qwen4-gguf",
+        model_file="m.gguf",
+        accelerator="A100",
+        created_at=1000,
+        updated_at=1000,
+    )
+    worker_src = _build_remote_worker_script(ep_llama)
+    compile(worker_src, "gpuboats_ep_worker_tc.py", "exec")
+    assert "'tools', 'tool_choice', 'parallel_tool_calls'" in worker_src
+    assert "x.get('content') is not None" in worker_src
 
 
 @pytest.mark.asyncio
@@ -1596,6 +1681,715 @@ async def test_codex_p1_p2_lifecycle_cors_webhook_and_preflight_regressions(
     assert "--timeout" in res_help_wake.output
     _ = UpdateEndpointRequest(lifecycle_mode="always_on")
     _ = _json.dumps({"ok": True})
+
+
+@pytest.mark.asyncio
+async def test_models_cu_cap_1000_server_keys_and_fp8_accelerator_matrix() -> None:
+    """Task 1.1+1.2: widened max_daily_cu, server key stripping, and FP8 multi-GPU matrix."""
+    import httpx
+
+    from gpu_boats.estimator import preflight_endpoint_model
+    from gpu_boats.models import (
+        EndpointPreflightRequest,
+        EndpointRuntimeLogsResponse,
+        UpsertMediaStudioRuntimeRequest,
+        normalize_engine_config,
+    )
+
+    # 1. max_daily_cu up to 1000.0 accepted; 1000.5 rejected
+    req_600 = CreateEndpointRequest(
+        id="ep-h100-cap",
+        name="H100 Cap",
+        capability="llm",
+        account_id="acc1",
+        model_name="org/model",
+        accelerator="H100",
+        max_daily_cu=600.0,
+        engine_config={"tier_max_model_lens": {"L4": 131072}, "custom_flag": "ok"},
+    )
+    assert req_600.max_daily_cu == 600.0
+    assert req_600.engine_config == {"custom_flag": "ok"}  # server-owned key stripped!
+
+    req_1000 = CreateEndpointRequest(
+        id="ep-h100-max",
+        name="H100 Max",
+        capability="llm",
+        account_id="acc1",
+        model_name="org/model",
+        accelerator="H100",
+        max_daily_cu=1000.0,
+    )
+    assert req_1000.max_daily_cu == 1000.0
+
+    with pytest.raises(ValidationError):
+        CreateEndpointRequest(
+            id="ep-h100-over",
+            name="Over",
+            capability="llm",
+            account_id="acc1",
+            model_name="org/model",
+            max_daily_cu=1001.0,
+        )
+    with pytest.raises(ValidationError):
+        UpdateEndpointRequest(max_daily_cu=1001.0)
+    with pytest.raises(ValidationError):
+        UpsertMediaStudioRuntimeRequest(
+            accelerator_fallback=[{"accelerator": "H100", "high_mem": True}],  # type: ignore[list-item]
+            max_daily_cu=1001.0,
+        )
+
+    # normalize_engine_config accepts valid server-computed tier_max_model_lens for vllm & llamacpp
+    vllm_norm = normalize_engine_config(
+        {"tier_max_model_lens": {"a100": 16384, "L4": 4096, "bad!": 999999}},
+        engine="vllm",
+    )
+    assert vllm_norm == {"tier_max_model_lens": {"A100": 16384, "L4": 4096}}
+    llama_norm = normalize_engine_config(
+        {"n_gpu_layers": -1, "tier_max_model_lens": {"L4": 8192}},
+        engine="llamacpp",
+    )
+    assert llama_norm["tier_max_model_lens"] == {"L4": 8192}
+
+    logs_obj = EndpointRuntimeLogsResponse(
+        configured=True,
+        runtime_id="ep-1",
+        engine="llamacpp",
+        active_accelerator="L4",
+        active_max_model_len=4096,
+    )
+    assert logs_obj.engine == "llamacpp"
+    assert logs_obj.active_max_model_len == 4096
+
+    # 2. Single-probe FP8 SafeTensors matrix: T4/A100 blocked, L4/H100 compatible
+    api_calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal api_calls
+        url = str(request.url)
+        if "/api/models/org/fp8-7b" in url:
+            api_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": "org/fp8-7b",
+                    "sha": "a" * 40,
+                    "gated": False,
+                    "pipeline_tag": "text-generation",
+                    "siblings": [{"rfilename": "model.safetensors"}],
+                    "safetensors": {"parameters": {"F8_E4M3": 7_000_000_000}},
+                },
+            )
+        if "/raw/" in url and url.endswith("config.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "architectures": ["Qwen2ForCausalLM"],
+                    "model_type": "qwen2",
+                    "num_hidden_layers": 28,
+                    "hidden_size": 3584,
+                    "num_attention_heads": 28,
+                    "num_key_value_heads": 4,
+                    "max_position_embeddings": 32768,
+                    "quantization_config": {"quant_method": "fp8"},
+                },
+            )
+        return httpx.Response(404)
+
+    pf = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="org/fp8-7b",
+            capability="llm",
+            accelerator="T4",
+            candidate_accelerators=["t4", "a100", "l4", "h100"],
+            quantization="auto",
+            engine="auto",
+            max_model_len=16384,
+        ),
+        transport=httpx.MockTransport(_handler),
+    )
+    assert api_calls == 1
+    assert pf.status == "incompatible"  # primary T4 cannot run FP8
+    by_acc = {item.accelerator: item for item in pf.accelerator_matrix}
+    assert list(by_acc.keys()) == ["T4", "A100", "L4", "H100"]
+    assert by_acc["T4"].status == "incompatible"
+    assert by_acc["T4"].primary_issue_code == "UNSUPPORTED_QUANTIZATION"
+    assert by_acc["A100"].status == "incompatible"
+    assert by_acc["A100"].primary_issue_code == "UNSUPPORTED_QUANTIZATION"
+    assert by_acc["L4"].status == "compatible"
+    assert by_acc["H100"].status == "compatible"
+    assert by_acc["H100"].recommended_max_model_len is not None
+    assert by_acc["H100"].cu_per_hour == 22.0
+
+
+@pytest.mark.asyncio
+async def test_extended_idle_scale_to_zero_receives_keepalive_and_still_sleeps_at_ttl(
+    tmp_path: Path,
+) -> None:
+    """Task 2.5: scale_to_zero with idle_ttl > 1800s gets Colab keep-alive & sleeps at TTL."""
+    from typing import Any
+
+    from gpu_boats.endpoints import EndpointManager
+    from gpu_boats.providers import MockProvider, ProviderRegistry
+    from gpu_boats.security import CredentialVault
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        provider_mode="mock",
+        endpoint_keepalive_interval_seconds=600,
+    )
+    storage = Storage(settings.db_path)
+    await storage.open()
+    try:
+        await storage.create_account(account_id="acc-ext", label="Ext", provider="colab")
+        mock = MockProvider(settings.log_dir)
+        reg = ProviderRegistry()
+        reg.register("colab", mock)
+        vault = CredentialVault(settings.vault_dir, settings.master_key_path, settings.run_root)
+        mgr = EndpointManager(settings, storage, reg, vault=vault)
+
+        ep = await storage.create_endpoint(
+            endpoint_id="ep-ext-4h",
+            name="Extended Idle 4h",
+            capability="llm",
+            engine="vllm",
+            account_id="acc-ext",
+            model_name="Qwen/Qwen2.5-3B-Instruct",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="L4",
+            lifecycle_mode="scale_to_zero",
+            idle_ttl_seconds=14400,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        woken = await mgr.wake(ep.id)
+        assert woken.state == "warm"
+        assert woken.warmed_at is not None
+        base_ts = woken.warmed_at
+        # Seed last_invoked_at explicitly to test that keep-alive does NOT reset it
+        await storage.update_endpoint_state(ep.id, state="warm", last_invoked_at=base_ts)
+
+        probed_count = 0
+        orig_probe = mgr._probe_remote_healthz
+
+        async def _counting_probe(
+            provider: Any, ep: Any, worker_token: str | None
+        ) -> str:
+            nonlocal probed_count
+            probed_count += 1
+            return await orig_probe(provider, ep, worker_token)
+
+        mgr._probe_remote_healthz = _counting_probe  # type: ignore[method-assign]
+
+        # 1. Advance 20 min (< 4h idle TTL, > 10m keepalive interval): probes & stays warm
+        t_20m = base_ts + 20 * 60 * 1000
+        reaped_1 = await mgr.reap_stale_endpoints(now=t_20m)
+        assert reaped_1 == 0
+        assert probed_count == 1
+        ep_after_ka = await storage.get_endpoint(ep.id)
+        assert ep_after_ka is not None
+        assert ep_after_ka.state == "warm"
+        assert ep_after_ka.last_keepalive_at == t_20m
+        assert ep_after_ka.last_invoked_at == base_ts  # idle clock preserved!
+
+        # 2. Advance past 4h idle TTL (4h + 1m since last_invoked_at): sleeps to 0 CU, no self-heal
+        t_over_4h = base_ts + (14400 + 60) * 1000
+        reaped_2 = await mgr.reap_stale_endpoints(now=t_over_4h)
+        assert reaped_2 == 1
+        ep_slept = await storage.get_endpoint(ep.id)
+        assert ep_slept is not None
+        assert ep_slept.state == "sleeping"
+        assert ep_slept.next_rewake_at is None
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_workbench_preflight_services_and_model_regressions(
+    tmp_path: Path,
+) -> None:
+    """Codex P1/P2 regressions: 24-key engine_config, H100 65k ctx, sub-2048 ctx,
+    image matrix, primary FP8 matrix blocker, and offline PATCH tier_max_model_lens preservation."""
+    import httpx
+
+    from gpu_boats.endpoints import EndpointManager
+    from gpu_boats.estimator import preflight_endpoint_model
+    from gpu_boats.models import (
+        AcceleratorTierSpec,
+        CreateAccountRequest,
+        EndpointPreflightRequest,
+        normalize_engine_config,
+    )
+    from gpu_boats.providers import MockProvider, ProviderRegistry
+    from gpu_boats.scheduler import Scheduler
+    from gpu_boats.security import CredentialVault
+    from gpu_boats.services import ControlPlaneServices, ServiceError
+    from gpu_boats.templates import TemplateRegistry
+
+    # 1. B-P2-9: 24 operator vLLM fields + server-owned tier_max_model_lens does not raise
+    op_fields: dict[str, object] = {f"opt_{i}": i for i in range(24)}
+    op_fields["tier_max_model_lens"] = {"A100": 16384, "L4": 4096}
+    norm = normalize_engine_config(op_fields, engine="vllm")
+    assert len(norm) == 25
+    assert norm["tier_max_model_lens"] == {"A100": 16384, "L4": 4096}
+
+    # 2. B-P1-8 & B-P2-2: H100 explicit 65536 ctx not capped at 32768; sub-2048 vLLM ctx works
+    def _vllm_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/api/models/org/longctx-3b" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "org/longctx-3b",
+                    "sha": "1" * 40,
+                    "gated": False,
+                    "pipeline_tag": "text-generation",
+                    "siblings": [{"rfilename": "model.safetensors"}],
+                    "safetensors": {"parameters": {"BF16": 3_000_000_000}},
+                },
+            )
+        if "/org/longctx-3b/raw/" in url and url.endswith("config.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "architectures": ["Qwen2ForCausalLM"],
+                    "model_type": "qwen2",
+                    "num_hidden_layers": 36,
+                    "hidden_size": 2048,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "max_position_embeddings": 131072,
+                    "torch_dtype": "bfloat16",
+                },
+            )
+        if "/api/models/org/tight-fp16" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "org/tight-fp16",
+                    "sha": "2" * 40,
+                    "gated": False,
+                    "pipeline_tag": "text-generation",
+                    "siblings": [{"rfilename": "model.safetensors"}],
+                    "safetensors": {"parameters": {"FP16": 5_400_000_000}},
+                },
+            )
+        if "/org/tight-fp16/raw/" in url and url.endswith("config.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
+                    "num_hidden_layers": 40,
+                    "hidden_size": 4096,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 32,
+                    "max_position_embeddings": 8192,
+                    "torch_dtype": "float16",
+                },
+            )
+        if "/api/models/org/fp8-primary-7b" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "org/fp8-primary-7b",
+                    "sha": "3" * 40,
+                    "gated": False,
+                    "pipeline_tag": "text-generation",
+                    "siblings": [{"rfilename": "model.safetensors"}],
+                    "safetensors": {"parameters": {"F8_E4M3": 7_000_000_000}},
+                },
+            )
+        if "/org/fp8-primary-7b/raw/" in url and url.endswith("config.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "architectures": ["Qwen2ForCausalLM"],
+                    "model_type": "qwen2",
+                    "num_hidden_layers": 28,
+                    "hidden_size": 3584,
+                    "num_attention_heads": 28,
+                    "num_key_value_heads": 4,
+                    "max_position_embeddings": 32768,
+                    "quantization_config": {"quant_method": "fp8"},
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_vllm_handler)
+
+    pf_64k = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="org/longctx-3b",
+            capability="llm",
+            accelerator="H100",
+            candidate_accelerators=["H100", "L4"],
+            quantization="fp16",
+            engine="vllm",
+            max_model_len=65536,
+        ),
+        transport=transport,
+    )
+    assert pf_64k.status in ("compatible", "warning")
+    assert pf_64k.recommended_max_model_len == 65536
+    by_acc_64k = {m.accelerator: m for m in pf_64k.accelerator_matrix}
+    assert by_acc_64k["H100"].recommended_max_model_len == 65536
+
+    # Sub-2048 explicit context (1024) accepted when 2048 would exceed tight KV budget on T4
+    pf_1k = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="org/tight-fp16",
+            capability="llm",
+            accelerator="T4",
+            candidate_accelerators=["T4", "L4"],
+            quantization="fp16",
+            engine="vllm",
+            max_model_len=1024,
+        ),
+        transport=transport,
+    )
+    by_acc_1k = {m.accelerator: m for m in pf_1k.accelerator_matrix}
+    assert pf_1k.status != "incompatible"
+    assert by_acc_1k["T4"].status != "incompatible"
+    assert by_acc_1k["T4"].recommended_max_model_len == 1024
+    # Same model without explicit sub-2048 ctx still requires >=2048 tokens -> OOM on T4
+    pf_default_ctx = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="org/tight-fp16",
+            capability="llm",
+            accelerator="T4",
+            candidate_accelerators=["T4", "L4"],
+            quantization="fp16",
+            engine="vllm",
+        ),
+        transport=transport,
+    )
+    assert pf_default_ctx.status == "incompatible"
+    assert {m.accelerator: m for m in pf_default_ctx.accelerator_matrix}["T4"].status == (
+        "incompatible"
+    )
+
+    # 3. B-P2-7: Image preflight populates accelerator_matrix
+    pf_img = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="minimax-h3-image",
+            capability="image",
+            accelerator="L4",
+            candidate_accelerators=["H100", "L4", "T4"],
+            fetch_hf=False,
+        ),
+        transport=transport,
+    )
+    assert [m.accelerator for m in pf_img.accelerator_matrix] == ["H100", "L4", "T4"]
+
+    # 4. B-P1-6 & B-P1-7: Primary GPU FP8 blocked on A100; offline PATCH preserves tier caps
+    cfg = Settings(data_dir=tmp_path / "data", run_root=tmp_path / "run", provider_mode="mock")
+    storage = Storage(cfg.db_path)
+    await storage.open()
+    try:
+        vault = CredentialVault(cfg.vault_dir, cfg.master_key_path, cfg.run_root)
+        mock = MockProvider(cfg.log_dir)
+        reg = ProviderRegistry({"colab": mock})
+        mgr = EndpointManager(cfg, storage, reg, vault=vault)
+        sched = Scheduler(cfg, storage, reg)
+        svc = ControlPlaneServices(
+            cfg,
+            storage,
+            reg,
+            sched,
+            TemplateRegistry(Path("templates")),
+            vault=vault,
+            endpoints=mgr,
+        )
+        svc._hf_transport = transport  # type: ignore[attr-defined]
+        await svc.create_account(
+            CreateAccountRequest(id="acc-reg", provider="colab", label="Mock Colab")
+        )
+
+        # Primary A100 with FP8 SafeTensors -> deterministic 422 UNSUPPORTED_QUANTIZATION
+        with pytest.raises(ServiceError) as exc_fp8:
+            await svc.create_endpoint(
+                CreateEndpointRequest(
+                    id="ep-a100-fp8",
+                    name="A100 FP8",
+                    capability="llm",
+                    engine="vllm",
+                    account_id="acc-reg",
+                    model_name="org/fp8-primary-7b",
+                    quantization="auto",
+                    accelerator="A100",
+                    allow_risky_deploy=True,
+                )
+            )
+        assert exc_fp8.value.status_code == 422
+        assert exc_fp8.value.error_code == "UNSUPPORTED_QUANTIZATION"
+
+        # Mixed H100 -> L4 creates tier_max_model_lens, and offline non-model PATCH preserves it
+        created = await svc.create_endpoint(
+            CreateEndpointRequest(
+                id="ep-keep-caps",
+                name="Keep Caps",
+                capability="llm",
+                engine="vllm",
+                account_id="acc-reg",
+                model_name="org/longctx-3b",
+                quantization="fp16",
+                accelerator="H100",
+                accelerator_fallback=[
+                    AcceleratorTierSpec(accelerator="H100", high_mem=True),
+                    AcceleratorTierSpec(accelerator="L4", high_mem=False),
+                ],
+                max_model_len=65536,
+                max_daily_cu=120.0,
+            )
+        )
+        orig_caps = created.engine_config.get("tier_max_model_lens")
+        assert isinstance(orig_caps, dict)
+        assert orig_caps["H100"] == 65536
+        assert "L4" in orig_caps
+
+        patched = await svc.update_endpoint(
+            "ep-keep-caps",
+            UpdateEndpointRequest(name="Keep Caps Renamed", max_daily_cu=150.0),
+        )
+        assert patched.name == "Keep Caps Renamed"
+        assert patched.engine_config.get("tier_max_model_lens") == orig_caps
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_dedups_rapid_retry_bursts_and_recovers_on_grace_probe(
+    tmp_path: Path,
+) -> None:
+    """Rapid client retry bursts coalesce into 1 strike, and grace /healthz probe preserves
+    recovered GPUs instead of immediately calling stop_runtime."""
+    import asyncio
+    from typing import Any
+
+    from gpu_boats.endpoints import EndpointManager
+    from gpu_boats.providers import MockProvider, ProviderRegistry
+    from gpu_boats.security import CredentialVault
+
+    settings = Settings(data_dir=tmp_path / "cb_dedup", provider_mode="mock")
+    storage = Storage(settings.db_path)
+    await storage.open()
+    try:
+        await storage.create_account(account_id="acc-cb1", label="CB1", provider="colab")
+        mock = MockProvider(settings.log_dir)
+        stop_calls: list[str] = []
+        orig_stop = mock.stop_runtime
+
+        async def _tracking_stop(
+            account_id: str, session_or_endpoint: str, *, job_id: str | None = None
+        ) -> Any:
+            stop_calls.append(session_or_endpoint)
+            return await orig_stop(account_id, session_or_endpoint, job_id=job_id)
+
+        mock.stop_runtime = _tracking_stop  # type: ignore[method-assign]
+        reg = ProviderRegistry()
+        reg.register("colab", mock)
+        vault = CredentialVault(settings.vault_dir, settings.master_key_path, settings.run_root)
+        mgr = EndpointManager(
+            settings,
+            storage,
+            reg,
+            vault=vault,
+            failure_dedup_window_seconds=30.0,
+            circuit_breaker_grace_seconds=0.12,
+            circuit_breaker_confirm_probe=True,
+        )
+        ep = await storage.create_endpoint(
+            endpoint_id="ep-cb-dedup",
+            name="CB Dedup",
+            capability="llm",
+            engine="llamacpp",
+            account_id="acc-cb1",
+            model_name="org/qwen-test",
+            model_revision=None,
+            quantization="auto",
+            accelerator="A100",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        warm = await mgr.wake(ep.id)
+        assert warm.state == "warm"
+
+        # 1. Rapid sequential + concurrent retry burst (5 failures within <30s) -> only 1 strike!
+        await asyncio.gather(
+            mgr._record_worker_failure(warm, "ENDPOINT_INVOKE_FAILED"),
+            mgr._record_worker_failure(warm, "ENDPOINT_INVOKE_FAILED"),
+            mgr._record_worker_failure(warm, "ENDPOINT_INVOKE_FAILED"),
+        )
+        await mgr._record_worker_failure(warm, "ENDPOINT_STREAM_ERROR")
+        await mgr._record_worker_failure(warm, "ENDPOINT_STREAM_FAILED")
+        after_burst = await storage.get_endpoint(ep.id)
+        assert after_burst is not None
+        assert after_burst.health_failures == 1
+        assert after_burst.state == "warm"
+        assert stop_calls == []
+
+        # 2. Success resets both health_failures and dedup marker
+        await mgr._record_worker_success(warm)
+        after_ok = await storage.get_endpoint(ep.id)
+        assert after_ok is not None
+        assert after_ok.health_failures == 0
+        assert ep.id not in mgr._last_failure_counted_mono
+
+        # 3. Simulate 3 spaced failures (disable dedup to trip cleanly) + grace probe returning "ok"
+        mgr._failure_dedup_window_seconds = 0.0
+        probe_calls = 0
+
+        async def _recover_probe(provider: Any, ep: Any, worker_token: str | None) -> str:
+            nonlocal probe_calls
+            probe_calls += 1
+            return "ok"
+
+        mgr._probe_remote_healthz = _recover_probe  # type: ignore[method-assign]
+        for _ in range(3):
+            await mgr._record_worker_failure(warm, "ENDPOINT_INVOKE_FAILED")
+
+        draining = await storage.get_endpoint(ep.id)
+        assert draining is not None
+        assert draining.state == "draining"
+        assert ep.id in mgr._cb_confirming
+
+        # Reaper must NOT prematurely kill the runtime while grace confirmation is active
+        reaped = await mgr.reap_stale_endpoints()
+        assert reaped == 0
+        assert stop_calls == []
+
+        # Wait for grace confirmation probe to recover draining -> warm
+        for _ in range(40):
+            cur = await storage.get_endpoint(ep.id)
+            if cur is not None and cur.state == "warm":
+                break
+            await asyncio.sleep(0.02)
+
+        recovered = await storage.get_endpoint(ep.id)
+        assert recovered is not None
+        assert recovered.state == "warm"
+        assert recovered.health_failures == 0
+        assert recovered.last_error is None
+        assert recovered.provider_runtime_id == warm.provider_runtime_id
+        assert probe_calls == 1
+        assert stop_calls == []
+        await mgr.shutdown()
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_grace_probe_releases_dead_runtime_and_honors_kill_switch(
+    tmp_path: Path,
+) -> None:
+    """When grace /healthz still fails (or kill_switch activates), circuit breaker releases GPU."""
+    import asyncio
+    from typing import Any
+
+    from gpu_boats.endpoints import EndpointManager
+    from gpu_boats.providers import MockProvider, ProviderRegistry
+    from gpu_boats.security import CredentialVault
+
+    settings = Settings(data_dir=tmp_path / "cb_dead", provider_mode="mock")
+    storage = Storage(settings.db_path)
+    await storage.open()
+    try:
+        await storage.create_account(account_id="acc-cb2", label="CB2", provider="colab")
+        mock = MockProvider(settings.log_dir)
+        reg = ProviderRegistry()
+        reg.register("colab", mock)
+        vault = CredentialVault(settings.vault_dir, settings.master_key_path, settings.run_root)
+        mgr = EndpointManager(
+            settings,
+            storage,
+            reg,
+            vault=vault,
+            failure_dedup_window_seconds=0.0,
+            circuit_breaker_grace_seconds=0.03,
+            circuit_breaker_confirm_probe=True,
+        )
+
+        # Case A: Grace probe still returns "failed" -> must stop runtime cleanly (0 CU)
+        ep_dead = await storage.create_endpoint(
+            endpoint_id="ep-cb-dead",
+            name="CB Dead",
+            capability="llm",
+            engine="llamacpp",
+            account_id="acc-cb2",
+            model_name="org/qwen-test",
+            model_revision=None,
+            quantization="auto",
+            accelerator="A100",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        warm_dead = await mgr.wake(ep_dead.id)
+        assert warm_dead.state == "warm"
+
+        async def _dead_probe(provider: Any, ep: Any, worker_token: str | None) -> str:
+            return "failed"
+
+        mgr._probe_remote_healthz = _dead_probe  # type: ignore[method-assign]
+        for _ in range(3):
+            await mgr._record_worker_failure(warm_dead, "ENDPOINT_INVOKE_FAILED")
+
+        for _ in range(50):
+            cur = await storage.get_endpoint(ep_dead.id)
+            if cur is not None and cur.state == "sleeping":
+                break
+            await asyncio.sleep(0.02)
+
+        final_dead = await storage.get_endpoint(ep_dead.id)
+        assert final_dead is not None
+        assert final_dead.state == "sleeping"
+        assert final_dead.provider_runtime_id is None
+
+        # Case B: Kill switch activates during grace -> must NOT recover even if probe would be ok
+        ep_ks = await storage.create_endpoint(
+            endpoint_id="ep-cb-ks",
+            name="CB KillSwitch",
+            capability="llm",
+            engine="llamacpp",
+            account_id="acc-cb2",
+            model_name="org/qwen-test",
+            model_revision=None,
+            quantization="auto",
+            accelerator="A100",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        warm_ks = await mgr.wake(ep_ks.id)
+        assert warm_ks.state == "warm"
+
+        async def _ok_probe(provider: Any, ep: Any, worker_token: str | None) -> str:
+            return "ok"
+
+        mgr._probe_remote_healthz = _ok_probe  # type: ignore[method-assign]
+        settings.gpu_kill_switch = True
+        for _ in range(3):
+            await mgr._record_worker_failure(warm_ks, "ENDPOINT_INVOKE_FAILED")
+
+        for _ in range(50):
+            cur = await storage.get_endpoint(ep_ks.id)
+            if cur is not None and cur.state == "sleeping":
+                break
+            await asyncio.sleep(0.02)
+
+        final_ks = await storage.get_endpoint(ep_ks.id)
+        assert final_ks is not None
+        assert final_ks.state == "sleeping"
+        assert final_ks.provider_runtime_id is None
+        await mgr.shutdown()
+    finally:
+        await storage.close()
+
+
+
+
 
 
 

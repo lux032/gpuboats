@@ -659,3 +659,505 @@ async def test_colab_http_503_with_401_or_403_in_session_hex_is_capacity_not_aut
         assert pause_reason == "account_inactive"
         assert _is_transient_capacity_miss(auth_exc_info.value) is False
 
+
+@pytest.mark.asyncio
+async def test_mixed_vram_ladder_persists_tier_caps_and_clamps_context_offline(
+    tmp_path: Path,
+) -> None:
+    """Tasks 2.1 + 2.2: A100->L4 ladder persists tier_max_model_lens and clamps ctx offline."""
+    import struct
+
+    import httpx
+
+    from gpu_boats.endpoints import _build_remote_worker_script
+    from gpu_boats.models import CreateEndpointRequest
+    from gpu_boats.scheduler import Scheduler
+    from gpu_boats.security import CredentialVault
+    from gpu_boats.services import ControlPlaneServices, ServiceError
+    from gpu_boats.templates import TemplateRegistry
+
+    kvs: list[tuple[str, int, str | int]] = [
+        ("general.architecture", 8, "qwen2"),
+        ("general.type", 8, "model"),
+        ("general.file_type", 4, 15),
+        ("qwen2.block_count", 4, 40),
+        ("qwen2.context_length", 4, 32768),
+        ("qwen2.embedding_length", 4, 5120),
+        ("qwen2.attention.head_count", 4, 40),
+        ("qwen2.attention.head_count_kv", 4, 8),
+        ("qwen2.attention.key_length", 4, 128),
+        ("qwen2.attention.value_length", 4, 128),
+    ]
+    buf = bytearray(b"GGUF")
+    buf.extend(struct.pack("<IQQ", 3, 354, len(kvs)))
+    for k, vt, val in kvs:
+        kb = k.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(kb)))
+        buf.extend(kb)
+        buf.extend(struct.pack("<I", vt))
+        if vt == 8:
+            vb = str(val).encode("utf-8")
+            buf.extend(struct.pack("<Q", len(vb)))
+            buf.extend(vb)
+        else:
+            buf.extend(struct.pack("<I", int(val)))
+    hdr = bytes(buf)
+    api_info_calls = 0
+
+    def _hf_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal api_info_calls
+        url = str(request.url)
+        if "/api/models/org/qwen-24b-gguf" in url and "/tree/" not in url:
+            api_info_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": "org/qwen-24b-gguf",
+                    "sha": "e" * 40,
+                    "gated": False,
+                    "siblings": [
+                        {
+                            "rfilename": "qwen-24b-Q4_K_M.gguf",
+                            "size": int(16.0 * (1024**3)),
+                            "lfs": {"size": int(16.0 * (1024**3)), "sha256": "f" * 64},
+                        }
+                    ],
+                },
+            )
+        if "/resolve/" in url and url.endswith(".gguf"):
+            return httpx.Response(206, content=hdr)
+        return httpx.Response(404)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        templates_dir=Path("templates"),
+        provider_mode="mock",
+    )
+    store = Storage(settings.db_path)
+    await store.open()
+    await store.create_account(account_id="acc-mix", label="Mix", provider="colab")
+    mock = MockProvider(settings.log_dir)
+    reg = ProviderRegistry()
+    reg.register("colab", mock)
+    vault = CredentialVault(settings.vault_dir, settings.master_key_path, settings.run_root)
+    mgr = EndpointManager(settings, store, reg, vault=vault, hunting_sleep_scale=0.0)
+    sched = Scheduler(settings, store, reg)
+    services = ControlPlaneServices(
+        settings,
+        store,
+        reg,
+        sched,
+        TemplateRegistry(settings.templates_dir),
+        vault=vault,
+        endpoints=mgr,
+    )
+    services._hf_transport = httpx.MockTransport(_hf_handler)  # type: ignore[attr-defined]
+
+    try:
+        # 1. Mixed ladder A100 -> L4 with 16384 desired ctx succeeds in ONE HF probe
+        ep = await services.create_endpoint(
+            CreateEndpointRequest(
+                id="ep-mix-24b",
+                name="Mix 24B",
+                capability="llm",
+                engine="auto",
+                account_id="acc-mix",
+                model_name="org/qwen-24b-gguf",
+                accelerator="A100",
+                accelerator_fallback=[
+                    AcceleratorTierSpec(accelerator="A100", high_mem=False),
+                    AcceleratorTierSpec(accelerator="L4", high_mem=False),
+                ],
+                hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=3),
+                max_model_len=16384,
+                max_daily_cu=120.0,
+            )
+        )
+        assert api_info_calls == 1
+        assert ep.engine == "llamacpp"
+        tier_caps = ep.engine_config.get("tier_max_model_lens")
+        assert isinstance(tier_caps, dict)
+        assert tier_caps["A100"] >= 16384
+        assert 2048 <= tier_caps["L4"] < 16384
+
+        # 2. Including T4 (hard OOM for 16 GiB weights) is deterministically rejected (422)
+        with pytest.raises(ServiceError) as exc_oom:
+            await services.create_endpoint(
+                CreateEndpointRequest(
+                    id="ep-mix-t4-oom",
+                    name="Mix T4 OOM",
+                    capability="llm",
+                    engine="auto",
+                    account_id="acc-mix",
+                    model_name="org/qwen-24b-gguf",
+                    accelerator="A100",
+                    accelerator_fallback=[
+                        AcceleratorTierSpec(accelerator="A100", high_mem=False),
+                        AcceleratorTierSpec(accelerator="T4", high_mem=False),
+                    ],
+                    max_model_len=16384,
+                )
+            )
+        assert exc_oom.value.status_code == 422
+        assert exc_oom.value.error_code == "OOM"
+
+        # 3. A100 503 miss -> falls back to L4 -> clamps worker max_model_len offline + engine logs
+        orig_create = mock.create_runtime
+
+        async def _a100_miss_l4_ok(
+            account_id: str,
+            session_name: str,
+            accelerator: str,
+            *,
+            job_id: str = "",
+            cancel_event: asyncio.Event | None = None,
+            high_mem: bool = False,
+            fast_fail: bool = False,
+        ) -> str:
+            _ = cancel_event
+            if accelerator.upper() == "A100":
+                raise ProviderCapacityError(
+                    "colab new capacity denied (503)",
+                    confirmed_no_runtime=True,
+                    entitlement_rejected=False,
+                )
+            return await orig_create(
+                account_id,
+                session_name,
+                accelerator,
+                job_id=job_id,
+                high_mem=high_mem,
+                fast_fail=fast_fail,
+            )
+
+        mock.create_runtime = _a100_miss_l4_ok  # type: ignore[method-assign]
+        woken = await mgr.wake(ep.id)
+        assert woken.state == "warm"
+        assert woken.active_accelerator == "L4"
+
+        script = _build_remote_worker_script(woken)
+        assert f'"max_model_len": {tier_caps["L4"]}' in script
+        assert '"max_model_len": 16384' not in script
+
+        logs = await mgr.get_endpoint_runtime_logs(woken)
+        assert logs.engine == "llamacpp"
+        assert logs.active_max_model_len == tier_caps["L4"]
+        joined_logs = "\n".join(logs.control_plane_logs)
+        assert "llama.cpp" in joined_logs
+        assert "ComfyUI" not in joined_logs
+        assert f"16384 -> {tier_caps['L4']}" in joined_logs
+        await mgr.sleep(ep.id)
+    finally:
+        await mgr.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_async_wake_wait_false_fast_return_fast_fail_and_cancel(tmp_path: Path) -> None:
+    """Task 2.3: wait=false returns warming immediately, fails fast on guards, cancels cleanly."""
+    store, mock, mgr, settings = await _make_env(tmp_path)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    orig_create = mock.create_runtime
+
+    async def _gated_create(
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str = "",
+        high_mem: bool = False,
+        fast_fail: bool = False,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        started.set()
+        if cancel_event is not None:
+            wait_gate = asyncio.create_task(gate.wait())
+            wait_cancel = asyncio.create_task(cancel_event.wait())
+            _done, pending = await asyncio.wait(
+                {wait_gate, wait_cancel}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+            if cancel_event.is_set():
+                from gpu_boats.providers.base import PreCreateValidationError
+
+                raise PreCreateValidationError("GPU hunting cancelled")
+        else:
+            await gate.wait()
+        return await orig_create(
+            account_id,
+            session_name,
+            accelerator,
+            job_id=job_id,
+            high_mem=high_mem,
+            fast_fail=fast_fail,
+        )
+
+    mock.create_runtime = _gated_create  # type: ignore[method-assign]
+    try:
+        ep = await store.create_endpoint(
+            endpoint_id="ep-async-1",
+            name="Async Always-On",
+            capability="llm",
+            engine="vllm",
+            account_id="acc-1",
+            model_name="org/model",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="L4",
+            lifecycle_mode="always_on",
+            idle_ttl_seconds=0,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        # 1. Fast fail on kill switch (synchronously before spawning any bg task)
+        settings.gpu_kill_switch = True
+        with pytest.raises(EndpointError) as ks_exc:
+            await mgr.wake(ep.id, wait=False)
+        assert ks_exc.value.error_code == "GPU_KILL_SWITCH_ACTIVE"
+        assert ep.id not in mgr._async_wake_tasks
+        settings.gpu_kill_switch = False
+
+        # 2. wait=False returns warming immediately while create_runtime is still blocked
+        warming = await mgr.wake(ep.id, wait=False)
+        assert warming.state == "warming"
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+
+        # Idempotent second wait=False returns warming without error
+        again = await mgr.wake(ep.id, wait=False)
+        assert again.state == "warming"
+
+        # Release gate -> background wake completes and activates always-on keep_warm_active
+        gate.set()
+        for _ in range(40):
+            cur = await store.get_endpoint(ep.id)
+            if cur is not None and cur.state == "warm":
+                break
+            await asyncio.sleep(0.05)
+        warm_ep = await store.get_endpoint(ep.id)
+        assert warm_ep is not None
+        assert warm_ep.state == "warm"
+        assert warm_ep.keep_warm_active is True
+        await mgr.sleep(ep.id)
+
+        # 3. Cancel in-flight async wake via sleep() -> settles cleanly to sleeping (0 CU)
+        gate.clear()
+        started.clear()
+        warming2 = await mgr.wake(ep.id, wait=False)
+        assert warming2.state == "warming"
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+        slept = await mgr.sleep(ep.id)
+        assert slept.state == "sleeping"
+        assert slept.provider_runtime_id is None
+    finally:
+        gate.set()
+        await mgr.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_async_wake_pre_alloc_orphan_shutdown_and_bootstrap_cancel(
+    tmp_path: Path,
+) -> None:
+    """Codex P1/P2 regressions: pre-alloc immediate sleep/shutdown (0 CU, no freeze),
+    orphaned warming 409, non-mock bootstrap cancel_event, engine-aware healthz logs."""
+    from typing import Any, cast
+
+    from gpu_boats.endpoints import _build_remote_worker_script
+    from gpu_boats.providers.base import ExecResult, ProviderCapabilities, RemoteSession, UsageInfo
+
+    class _FakeBootstrapProvider:
+        def __init__(self) -> None:
+            self.created: list[str] = []
+            self.stopped: list[str] = []
+            self.sessions: dict[str, tuple[str, str]] = {}
+            self.block_exec = False
+            self.exec_started = asyncio.Event()
+            self.exec_release = asyncio.Event()
+
+        def capabilities(self) -> ProviderCapabilities:
+            return ProviderCapabilities(
+                name="colab",
+                supports_endpoints=True,
+                supports_persistent_background_process=True,
+                supports_session_list=True,
+                supports_named_sessions=True,
+                billing_unit="CU",
+                execution_model="runtime",
+            )
+
+        async def get_usage(self, account_id: str) -> UsageInfo:
+            return UsageInfo(cu_balance=100.0, usage_rate_per_hr=4.82, active_assignments=0, raw="")
+
+        async def list_sessions(self, account_id: str) -> list[RemoteSession]:
+            return [
+                RemoteSession(endpoint_id=rt_id, local_name=sname, hardware="L4", shape="Standard")
+                for rt_id, sname in self.sessions.values()
+            ]
+
+        async def create_runtime(
+            self,
+            account_id: str,
+            session_name: str,
+            accelerator: str,
+            *,
+            job_id: str = "",
+            cancel_event: asyncio.Event | None = None,
+            high_mem: bool = False,
+            fast_fail: bool = False,
+        ) -> str:
+            rt_id = f"m-s-boot-{len(self.created) + 1}"
+            self.created.append(rt_id)
+            self.sessions[rt_id] = (rt_id, session_name)
+            return rt_id
+
+        async def upload(
+            self,
+            account_id: str,
+            session_name: str,
+            local_path: Path,
+            remote_path: str,
+            *,
+            job_id: str,
+        ) -> ExecResult:
+            return ExecResult(0, "", "")
+
+        async def execute_script(
+            self,
+            account_id: str,
+            session_name: str,
+            local_script: Path,
+            *,
+            job_id: str,
+            env_vars: dict[str, str] | None = None,
+            timeout_seconds: int = 300,
+            cancel_event: asyncio.Event | None = None,
+        ) -> ExecResult:
+            if self.block_exec:
+                self.exec_started.set()
+                await self.exec_release.wait()
+            return ExecResult(
+                0,
+                'WORKER_READY:{"status":"ok","engine":"vllm","free_disk_gb":82.4,'
+                '"recent_logs":["vllm server ready"]}',
+                "",
+            )
+
+        async def stop_runtime(
+            self, account_id: str, session_or_endpoint: str, *, job_id: str | None = None
+        ) -> ExecResult:
+            self.stopped.append(session_or_endpoint)
+            for k, (rt_id, sname) in list(self.sessions.items()):
+                if session_or_endpoint in (rt_id, sname):
+                    self.sessions.pop(k, None)
+            return ExecResult(0, "stopped", "")
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="colab",
+    )
+    store = Storage(settings.db_path)
+    await store.open()
+    await store.create_account(account_id="acc-b", label="Boot Colab", provider="colab")
+    fake = _FakeBootstrapProvider()
+    reg = ProviderRegistry({"colab": cast(Any, fake)})
+    vault = CredentialVault(settings.vault_dir, settings.master_key_path, settings.run_root)
+    mgr = EndpointManager(
+        settings,
+        store,
+        reg,
+        vault=vault,
+        absence_verify_attempts=1,
+        absence_verify_delay=0.0,
+        hunting_sleep_scale=0.0,
+    )
+    try:
+        ep = await store.create_endpoint(
+            endpoint_id="ep-boot-reg",
+            name="Boot Reg",
+            capability="llm",
+            engine="vllm",
+            account_id="acc-b",
+            model_name="Qwen/Qwen2.5-3B-Instruct",
+            model_revision=None,
+            quantization="fp16",
+            accelerator="L4",
+            max_model_len=8192,
+            idle_ttl_seconds=1800,
+            max_session_seconds=43200,
+            max_daily_cu=100.0,
+        )
+
+        # 1. B-P1-2: Immediate sleep() right after wake(wait=False) before bg task runs
+        #    -> 0 CU settlement, no remote stop, account stays active (NOT frozen)
+        w0 = await mgr.wake(ep.id, wait=False)
+        assert w0.state == "warming"
+        s0 = await mgr.sleep(ep.id)
+        assert s0.state == "sleeping"
+        assert s0.daily_estimated_cu == 0.0
+        assert fake.created == []
+        assert fake.stopped == []
+        acc0 = await store.get_account("acc-b")
+        assert acc0 is not None and acc0.status == AccountStatus.ACTIVE
+
+        # 2. B-P2-3: Orphaned persisted warming lease (no live _async_wake_tasks owner) -> 409
+        await store.update_endpoint_state(
+            ep.id, state="warming", session_name="ep-orphan-sess", bump_epoch=True
+        )
+        with pytest.raises(EndpointError) as orphan_exc:
+            await mgr.wake(ep.id, wait=False)
+        assert orphan_exc.value.status_code == 409
+        assert orphan_exc.value.error_code == "ENDPOINT_CLEANUP_PENDING"
+        # Reset back to sleeping for next checks
+        await store.update_endpoint_state(
+            ep.id, state="sleeping", clear_runtime=True
+        )
+
+        # 3. B-P2-5 & B-P2-6: Normal non-mock bootstrap emits vLLM healthz log + recent_logs script
+        worker_src = _build_remote_worker_script(ep)
+        compile(worker_src, "gpuboats_ep_worker_vllm.py", "exec")
+        assert "'recent_logs': _recent" in worker_src
+        assert "'free_disk_gb': _free_gb" in worker_src
+        w1 = await mgr.wake(ep.id, wait=True)
+        assert w1.state == "warm"
+        logs1 = await mgr.get_endpoint_runtime_logs(w1)
+        joined1 = "\n".join(logs1.control_plane_logs)
+        assert "远端 vLLM Worker /healthz 校验通过" in joined1
+        assert "ComfyUI" not in joined1
+        assert logs1.free_disk_gb == 82.4
+        assert any("vllm server ready" in ln for ln in logs1.remote_worker_logs)
+        await mgr.sleep(ep.id)
+
+        # 4. B-P1-3: Cancel during _bootstrap_remote_worker triggers clean verified rollback
+        fake.block_exec = True
+        fake.exec_started.clear()
+        fake.exec_release.clear()
+        w2 = await mgr.wake(ep.id, wait=False)
+        assert w2.state == "warming"
+        await asyncio.wait_for(fake.exec_started.wait(), timeout=3.0)
+        s2 = await mgr.sleep(ep.id)
+        fake.exec_release.set()
+        assert s2.state == "sleeping"
+        assert s2.provider_runtime_id is None
+        acc2 = await store.get_account("acc-b")
+        assert acc2 is not None and acc2.status == AccountStatus.ACTIVE
+        assert len(fake.stopped) >= 2
+
+        # 5. B-P1-4: Immediate shutdown() right after wake(wait=False) settles pre-alloc lease 0 CU
+        fake.block_exec = False
+        w3 = await mgr.wake(ep.id, wait=False)
+        assert w3.state == "warming"
+        await mgr.shutdown()
+        after_sd = await store.get_endpoint(ep.id)
+        assert after_sd is not None
+        assert after_sd.state == "sleeping"
+        assert after_sd.provider_runtime_id is None
+    finally:
+        fake.exec_release.set()
+        await mgr.shutdown()
+        await store.close()
+
+
+

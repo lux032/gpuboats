@@ -179,3 +179,148 @@ export function summarizeBalancesByUnit(
     summaryText: segments.length > 0 ? segments.map((s) => s.text).join(' · ') : null,
   };
 }
+
+const HF_MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\/[a-zA-Z0-9._-]{1,128}$/;
+
+/**
+ * Clean pasted Hugging Face URLs (e.g. https://huggingface.co/org/repo/tree/main)
+ * or whitespace into canonical `org/repo` form.
+ */
+export function sanitizeHfModelInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const urlMatch = trimmed.match(
+    /^(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co|hf-mirror\.com)\/([^?\s#]+)/i
+  );
+  if (urlMatch && urlMatch[1]) {
+    const segs = urlMatch[1].split('/').filter(Boolean);
+    if (segs.length >= 2 && segs[0] !== 'datasets' && segs[0] !== 'spaces') {
+      return `${segs[0]}/${segs[1]}`;
+    }
+  }
+  return trimmed.replace(/^\/+|\/+$/g, '');
+}
+
+export function isValidHfModelId(value: string): boolean {
+  const cleaned = value.trim();
+  if (!cleaned || cleaned.includes('..')) return false;
+  return HF_MODEL_ID_RE.test(cleaned);
+}
+
+export interface LadderRateRange {
+  minRate: number;
+  maxRate: number;
+  minGpu: string;
+  maxGpu: string;
+  primaryRate: number;
+  primaryGpu: string;
+  complete: boolean;
+}
+
+export function getLadderRateRange(
+  accelerators: string[],
+  rateOverrides?: Record<string, number | null | undefined>
+): LadderRateRange | null {
+  const valid: Array<{ gpu: string; rate: number }> = [];
+  let missingAny = false;
+  for (const raw of accelerators) {
+    const gpu = raw.trim().toUpperCase();
+    if (!gpu) continue;
+    const override = rateOverrides?.[gpu];
+    const rate =
+      typeof override === 'number' && Number.isFinite(override) && override > 0
+        ? override
+        : GPU_CU_RATES[gpu];
+    if (rate !== undefined && rate > 0) {
+      valid.push({ gpu, rate });
+    } else {
+      missingAny = true;
+    }
+  }
+  if (valid.length === 0) return null;
+  let minItem = valid[0];
+  let maxItem = valid[0];
+  for (const item of valid) {
+    if (item.rate < minItem.rate) minItem = item;
+    if (item.rate > maxItem.rate) maxItem = item;
+  }
+  return {
+    minRate: minItem.rate,
+    maxRate: maxItem.rate,
+    minGpu: minItem.gpu,
+    maxGpu: maxItem.gpu,
+    primaryRate: valid[0].rate,
+    primaryGpu: valid[0].gpu,
+    complete: !missingAny,
+  };
+}
+
+function roundNiceCu(raw: number): number {
+  const clamped = Math.min(1000, Math.max(1, raw));
+  if (clamped <= 10) return Math.ceil(clamped);
+  if (clamped <= 50) return Math.ceil(clamped / 5) * 5;
+  return Math.min(1000, Math.ceil(clamped / 10) * 10);
+}
+
+export interface DynamicCuChip {
+  value: number;
+  label: string;
+  hint: string;
+}
+
+export function buildDynamicDailyCuPresets(
+  accelerators: string[],
+  locale: Locale,
+  rateOverrides?: Record<string, number | null | undefined>
+): DynamicCuChip[] {
+  const range = getLadderRateRange(accelerators, rateOverrides);
+  if (!range || !range.complete) {
+    return [];
+  }
+  const baseRate = range.primaryRate;
+  const baseGpu = range.primaryGpu;
+  const specs = [
+    { hrs: 2, zh: '~2h 轻用', en: '~2h light' },
+    { hrs: 6, zh: '~6h 日间', en: '~6h day' },
+    { hrs: 12, zh: '~12h 半天', en: '~12h half' },
+    { hrs: 24, zh: '24h 全天', en: '24h full' },
+  ];
+  const seen = new Set<number>();
+  const out: DynamicCuChip[] = [];
+  for (const sp of specs) {
+    const val = roundNiceCu(baseRate * sp.hrs);
+    if (seen.has(val)) continue;
+    seen.add(val);
+    out.push({
+      value: val,
+      label: `${val} CU`,
+      hint: locale === 'zh' ? `${baseGpu} ${sp.zh}` : `${baseGpu} ${sp.en}`,
+    });
+  }
+  return out;
+}
+
+export function formatLadderCoverageForCu(
+  cu: number,
+  accelerators: string[],
+  locale: Locale,
+  rateOverrides?: Record<string, number | null | undefined>
+): string {
+  const range = getLadderRateRange(accelerators, rateOverrides);
+  if (!range || !range.complete || !Number.isFinite(cu) || cu <= 0) {
+    return locale === 'zh' ? '在线时长按平台实时费率核算' : 'Runtime varies by platform rate';
+  }
+  if (range.minGpu === range.maxGpu || Math.abs(range.minRate - range.maxRate) < 0.01) {
+    const hrs = cu / range.primaryRate;
+    if (hrs >= 24) {
+      return locale === 'zh' ? '可覆盖全天 24 小时' : 'Covers full 24h/day';
+    }
+    return locale === 'zh' ? `约可连续在线 ${hrs.toFixed(1)} 小时` : `~${hrs.toFixed(1)}h continuous`;
+  }
+  const minHrs = cu / range.maxRate;
+  const maxHrs = cu / range.minRate;
+  const fmt = (h: number) => (h >= 24 ? '24h+' : `${h.toFixed(1)}h`);
+  return locale === 'zh'
+    ? `${range.maxGpu} 约 ${fmt(minHrs)} ～ ${range.minGpu} 约 ${fmt(maxHrs)}`
+    : `~${fmt(minHrs)} on ${range.maxGpu} – ~${fmt(maxHrs)} on ${range.minGpu}`;
+}

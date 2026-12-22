@@ -646,3 +646,112 @@ async def test_multi_source_loras_upload_url_ssrf_and_remote_cache_parity(
         assert r_cookie_up.status_code == 201, r_cookie_up.text
         assert r_cookie_up.json()["source_type"] == "upload"
 
+
+@pytest.mark.asyncio
+async def test_moss_image_sft_catalog_custom_assets_and_generation_api(tmp_path: Path) -> None:
+    admin_key = "gb_admin_moss_studio_0001"
+    cfg = Settings(
+        data_dir=tmp_path / "data",
+        run_root=tmp_path / "run",
+        provider_mode="mock",
+        bootstrap_api_key=admin_key,
+    )
+    mock_prov = MockProvider(cfg.log_dir)
+    app = create_app(cfg, provider=mock_prov, start_scheduler=False)
+
+    async with app.router.lifespan_context(app), AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="https://test",
+        headers={"Authorization": f"Bearer {admin_key}"},
+    ) as client:
+        # 1. Both /media-studio/models and legacy /image-presets expose moss-image-sft
+        cat_l4 = await client.get("/api/v1/media-studio/models?accelerator=L4")
+        assert cat_l4.status_code == 200
+        moss_l4 = next(m for m in cat_l4.json() if m["id"] == "moss-image-sft")
+        assert moss_l4["family"] == "moss_image"
+        assert moss_l4["source"] == "builtin"
+        assert moss_l4["supported_modes"] == ["txt2img", "img2img"]
+        assert moss_l4["default_width"] == 1024
+        assert moss_l4["default_height"] == 1536
+        assert moss_l4["min_gpu_tier"] == "L4"
+        assert moss_l4["accelerator_fit"] == "recommended"
+        assert moss_l4["weights_gib"] == pytest.approx(12.11, abs=0.02)
+        assert "nsfw" not in moss_l4["default_negative_prompt"].lower()
+
+        legacy = await client.get("/api/v1/image-presets?accelerator=T4")
+        assert legacy.status_code == 200
+        moss_t4 = next(m for m in legacy.json() if m["id"] == "moss-image-sft")
+        assert moss_t4["accelerator_fit"] == "risky"
+
+        # 2. Register custom moss_image model + LoRA
+        cm = await client.post(
+            "/api/v1/media-studio/models",
+            json={
+                "id": "moss-base-custom",
+                "display_name": "MOSS Base Custom",
+                "family": "moss_image",
+                "primary_repo_id": "Comfy-Org/MOSS-Image",
+                "primary_repo_file": "diffusion_models/moss_image_base_int8_convrot.safetensors",
+                "size_gib": 5.04,
+            },
+        )
+        assert cm.status_code == 201, cm.text
+        assert cm.json()["min_gpu_tier"] == "L4"
+        assert cm.json()["supported_modes"] == ["txt2img", "img2img"]
+
+        cl = await client.post(
+            "/api/v1/media-studio/loras",
+            json={
+                "id": "moss-asian-style",
+                "display_name": "MOSS Asian Style",
+                "family": "moss_image",
+                "repo_id": "artist/moss-loras",
+                "repo_file": "asian_style.safetensors",
+                "default_strength": 0.75,
+            },
+        )
+        assert cl.status_code == 201, cl.text
+
+        # 3. Create L4 endpoint, run txt2img with LoRA, and verify unsupported edit rejected (422)
+        assert (
+            await client.post(
+                "/api/v1/accounts",
+                json={"id": "acc-l4", "provider": "colab", "label": "Colab L4"},
+            )
+        ).status_code == 201
+        ep_res = await client.post(
+            "/api/v1/endpoints",
+            json={
+                "id": "studio-moss",
+                "name": "MOSS Studio",
+                "capability": "image",
+                "engine": "comfyui",
+                "account_id": "acc-l4",
+                "model_name": "moss-image-sft",
+                "accelerator": "L4",
+            },
+        )
+        assert ep_res.status_code == 201, ep_res.text
+
+        gen = await client.post(
+            "/api/v1/endpoints/studio-moss/images/generations",
+            json={
+                "model": "moss-image-sft",
+                "prompt": "candid portrait of a Japanese woman, window light",
+                "size": "1344x1792",
+                "loras": [{"lora_id": "moss-asian-style", "strength": 0.75}],
+            },
+        )
+        assert gen.status_code == 200, gen.text
+        assert gen.json()["preset_id"] == "moss-image-sft"
+
+        ref = synthesize_deterministic_png(128, 128, prompt="ref", seed=7)
+        bad_edit = await client.post(
+            "/api/v1/endpoints/studio-moss/images/edits",
+            files=[("image", ("ref.png", ref, "image/png"))],
+            data={"model": "moss-image-sft", "mode": "edit", "prompt": "edit outfit"},
+        )
+        assert bad_edit.status_code == 422
+        assert bad_edit.json()["error_code"] == "UNSUPPORTED_IMAGE_MODE"
+
+

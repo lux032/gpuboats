@@ -214,3 +214,236 @@ async def test_image_generations_v6_idempotent_migration_and_multiref_loras(
         assert got.loras == [{"lora_id": "style-1", "strength": 0.6}]
     finally:
         await st.close()
+
+
+@pytest.mark.asyncio
+async def test_media_custom_tables_moss_image_check_migration_preserves_rows(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "legacy_media_custom.sqlite"
+    ts = now_ms()
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE media_custom_models (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                media_kind TEXT NOT NULL DEFAULT 'image' CHECK(media_kind IN ('image','video')),
+                family TEXT NOT NULL CHECK(
+                    family IN ('anima','sdxl','qwen_image','minimax_h3_image')
+                ),
+                primary_repo_id TEXT NOT NULL,
+                primary_repo_file TEXT NOT NULL,
+                primary_subdir TEXT NOT NULL,
+                primary_filename TEXT NOT NULL,
+                size_gib REAL NOT NULL DEFAULT 6.5,
+                supported_modes_json TEXT NOT NULL DEFAULT '["txt2img","img2img"]',
+                defaults_json TEXT NOT NULL DEFAULT '{}',
+                min_gpu_tier TEXT NOT NULL DEFAULT 'T4',
+                description TEXT NOT NULL DEFAULT '',
+                owner_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE media_custom_loras (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                family TEXT NOT NULL CHECK(
+                    family IN ('anima','sdxl','qwen_image','minimax_h3_image')
+                ),
+                repo_id TEXT NOT NULL,
+                repo_file TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                size_gib REAL NOT NULL DEFAULT 0.25,
+                default_strength REAL NOT NULL DEFAULT 0.8,
+                compatibility_note TEXT NOT NULL DEFAULT '',
+                owner_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO media_custom_models (
+                id, display_name, media_kind, family, primary_repo_id, primary_repo_file,
+                primary_subdir, primary_filename, size_gib, supported_modes_json,
+                defaults_json, min_gpu_tier, description, owner_id, created_at, updated_at
+            ) VALUES (?, ?, 'image', 'sdxl', 'a/b', 'old.safetensors',
+                      'checkpoints', 'old.safetensors', 6.5, '["txt2img","img2img"]',
+                      '{}', 'T4', 'legacy', 'usr_1', ?, ?)
+            """,
+            ("legacy-sdxl", "Legacy SDXL", ts, ts),
+        )
+        await conn.execute(
+            """
+            INSERT INTO media_custom_loras (
+                id, display_name, family, repo_id, repo_file, filename,
+                size_gib, default_strength, compatibility_note, owner_id, created_at, updated_at
+            ) VALUES (?, ?, 'anima', 'a/l', 'old_l.safetensors', 'old_l.safetensors',
+                      0.2, 0.8, 'legacy', 'usr_1', ?, ?)
+            """,
+            ("legacy-lora", "Legacy LoRA", ts, ts),
+        )
+        await conn.commit()
+
+    st = Storage(db_path)
+    await st.open()
+    try:
+        # Existing rows preserved across table rebuild
+        old_m = await st.get_custom_media_model("legacy-sdxl")
+        old_l = await st.get_custom_media_lora("legacy-lora")
+        assert old_m is not None and old_m.display_name == "Legacy SDXL"
+        assert old_l is not None and old_l.source_type == "huggingface"
+
+        # New moss_image custom model and LoRA insert cleanly
+        moss_m = CustomMediaModelRecord(
+            id="moss-base",
+            display_name="MOSS-Image Base",
+            family="moss_image",
+            primary_repo_id="Comfy-Org/MOSS-Image",
+            primary_repo_file="diffusion_models/moss_image_base_int8_convrot.safetensors",
+            primary_subdir="diffusion_models",
+            primary_filename="moss_image_base_int8_convrot.safetensors",
+            size_gib=5.04,
+            supported_modes=["txt2img", "img2img"],
+            min_gpu_tier="L4",
+            owner_id="usr_1",
+            created_at=ts + 1,
+            updated_at=ts + 1,
+        )
+        await st.create_custom_media_model(moss_m)
+        fetched_m = await st.get_custom_media_model("moss-base")
+        assert fetched_m is not None and fetched_m.family == "moss_image"
+
+        moss_l = CustomMediaLoraRecord(
+            id="moss-portrait-lora",
+            display_name="MOSS Portrait LoRA",
+            family="moss_image",
+            source_type="upload",
+            repo_id="upload/moss",
+            repo_file="moss_portrait.safetensors",
+            filename="moss_portrait.safetensors",
+            object_key="loras/moss-portrait-lora.safetensors",
+            sha256="a" * 64,
+            size_gib=0.28,
+            default_strength=0.7,
+            owner_id="usr_1",
+            created_at=ts + 1,
+            updated_at=ts + 1,
+        )
+        await st.create_custom_media_lora(moss_l)
+        fetched_l = await st.get_custom_media_lora("moss-portrait-lora")
+        assert fetched_l is not None
+        assert fetched_l.family == "moss_image"
+        assert fetched_l.source_type == "upload"
+        assert fetched_l.sha256 == "a" * 64
+    finally:
+        await st.close()
+
+
+@pytest.mark.asyncio
+async def test_media_custom_tables_moss_migration_rolls_back_atomically_on_second_table_failure(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "atomic_rollback.sqlite"
+    ts = now_ms()
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE media_custom_models (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                media_kind TEXT NOT NULL DEFAULT 'image' CHECK(media_kind IN ('image','video')),
+                family TEXT NOT NULL CHECK(
+                    family IN ('anima','sdxl','qwen_image','minimax_h3_image')
+                ),
+                primary_repo_id TEXT NOT NULL,
+                primary_repo_file TEXT NOT NULL,
+                primary_subdir TEXT NOT NULL,
+                primary_filename TEXT NOT NULL,
+                size_gib REAL NOT NULL DEFAULT 6.5,
+                supported_modes_json TEXT NOT NULL DEFAULT '["txt2img","img2img"]',
+                defaults_json TEXT NOT NULL DEFAULT '{}',
+                min_gpu_tier TEXT NOT NULL DEFAULT 'T4',
+                description TEXT NOT NULL DEFAULT '',
+                owner_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE media_custom_loras (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                family TEXT NOT NULL CHECK(
+                    family IN ('anima','sdxl','qwen_image','minimax_h3_image')
+                ),
+                source_type TEXT NOT NULL DEFAULT 'huggingface',
+                repo_id TEXT NOT NULL,
+                repo_file TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                source_url TEXT,
+                object_key TEXT,
+                sha256 TEXT,
+                size_gib REAL NOT NULL DEFAULT 0.25,
+                default_strength REAL NOT NULL DEFAULT 0.8,
+                compatibility_note TEXT NOT NULL DEFAULT '',
+                owner_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO media_custom_models (
+                id, display_name, media_kind, family, primary_repo_id, primary_repo_file,
+                primary_subdir, primary_filename, size_gib, supported_modes_json,
+                defaults_json, min_gpu_tier, description, owner_id, created_at, updated_at
+            ) VALUES (?, ?, 'image', 'sdxl', 'a/b', 'old.safetensors',
+                      'checkpoints', 'old.safetensors', 6.5, '["txt2img","img2img"]',
+                      '{}', 'T4', 'legacy', 'usr_1', ?, ?)
+            """,
+            ("legacy-sdxl", "Legacy SDXL", ts, ts),
+        )
+        # Deliberately inject an invalid source_type so the second table copy fails CHECK
+        await conn.execute(
+            """
+            INSERT INTO media_custom_loras (
+                id, display_name, family, source_type, repo_id, repo_file, filename,
+                size_gib, default_strength, compatibility_note, owner_id, created_at, updated_at
+            ) VALUES (?, ?, 'anima', 'corrupt_source', 'a/l', 'old_l.safetensors',
+                      'old_l.safetensors', 0.2, 0.8, 'legacy', 'usr_1', ?, ?)
+            """,
+            ("corrupt-lora", "Corrupt LoRA", ts, ts),
+        )
+        await conn.commit()
+
+    st = Storage(db_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        await st.open()
+    await st.close()
+
+    # Neither table should have been upgraded: media_custom_models rolled back atomically
+    async with aiosqlite.connect(db_path) as check_conn:
+        cur_m = await check_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='media_custom_models'"
+        )
+        m_row = await cur_m.fetchone()
+        await cur_m.close()
+        assert m_row is not None and "'moss_image'" not in str(m_row[0])
+
+        cur_l = await check_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='media_custom_loras'"
+        )
+        l_row = await cur_l.fetchone()
+        await cur_l.close()
+        assert l_row is not None and "'moss_image'" not in str(l_row[0])
+
+        cur_cnt = await check_conn.execute("SELECT COUNT(*) FROM media_custom_models")
+        cnt_row = await cur_cnt.fetchone()
+        await cur_cnt.close()
+        assert cnt_row is not None and int(cnt_row[0]) == 1
+
+

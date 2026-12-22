@@ -77,6 +77,7 @@ const MAX_CONCURRENT_IMAGE_FETCHES = 4;
 
 const MEDIA_FAMILY_OPTIONS: ReadonlyArray<{ id: MediaFamily; label: string }> = [
   { id: 'minimax_h3_image', label: 'MiniMax H3-Image (DiT)' },
+  { id: 'moss_image', label: 'MOSS-Image (DiT)' },
   { id: 'anima', label: 'Anima (Cosmos DiT)' },
   { id: 'sdxl', label: 'SDXL (Checkpoint)' },
   { id: 'qwen_image', label: 'Qwen-Image (DiT)' },

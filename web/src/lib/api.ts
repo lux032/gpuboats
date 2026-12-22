@@ -222,7 +222,7 @@ export interface HuntingConfig {
   max_duration_seconds: number;
 }
 
-export type MediaFamily = 'anima' | 'sdxl' | 'qwen_image' | 'minimax_h3_image';
+export type MediaFamily = 'anima' | 'sdxl' | 'qwen_image' | 'minimax_h3_image' | 'moss_image';
 export type MediaKind = 'image' | 'video';
 export type MediaTaskStatus =
   | 'queued'
@@ -279,8 +279,10 @@ export interface MediaStudioRuntimeLogsResponse {
   configured: boolean;
   runtime_id: string | null;
   state: ModelEndpointRecord['state'];
+  engine?: string | null;
   active_accelerator: string | null;
   active_high_mem: boolean;
+  active_max_model_len?: number | null;
   deploy_stage: string;
   deploy_stage_detail: string;
   prewarm_status: PrewarmProgressSnapshot | null;
@@ -290,6 +292,8 @@ export interface MediaStudioRuntimeLogsResponse {
   remote_worker_logs: string[];
   updated_at: number | null;
 }
+
+export type EndpointRuntimeLogsResponse = MediaStudioRuntimeLogsResponse;
 
 export interface TelegramNotificationConfig {
   enabled: boolean;
@@ -556,6 +560,7 @@ export interface LlamaCppEngineConfig {
 export interface VramBreakdown {
   weights_total_gb: number;
   weights_gpu_gb: number;
+  weights_ram_gb?: number;
   kv_cache_gb: number;
   cuda_runtime_gb: number;
   compute_buffer_gb: number;
@@ -577,6 +582,7 @@ export interface GgufVariantInfo {
   missing_shards: number[];
   sha256: string | null;
   estimated_total_vram_gb: number | null;
+  estimated_ram_gb?: number | null;
   headroom_gb: number | null;
   recommended_max_model_len: number | null;
   verification_status: VerificationStatus;
@@ -609,6 +615,19 @@ export interface EndpointPreflightFinding {
   suggestion: string | null;
 }
 
+export interface AcceleratorPreflightItem {
+  accelerator: string;
+  usable_vram_gb: number;
+  status: 'compatible' | 'risky' | 'incompatible';
+  primary_issue_code: string | null;
+  primary_issue_message: string | null;
+  estimated_total_vram_gb: number | null;
+  headroom_gb: number | null;
+  recommended_max_model_len: number | null;
+  cu_per_hour: number | null;
+  estimated_daily_cu: number | null;
+}
+
 export interface EndpointPreflightResponse {
   status: 'compatible' | 'warning' | 'incompatible';
   verification_status?: VerificationStatus;
@@ -638,6 +657,8 @@ export interface EndpointPreflightResponse {
   recommended_max_model_len: number | null;
   recommended_engine_config?: Record<string, unknown> | null;
   t4_recommendations?: T4RecommendationProfile[];
+  target_recommendations?: T4RecommendationProfile[];
+  accelerator_matrix?: AcceleratorPreflightItem[];
   gated: boolean;
   requires_trust_remote_code: boolean;
   detected_revision: string | null;
@@ -1396,6 +1417,7 @@ export class ApiClient {
     model_file?: string | null;
     capability: EndpointCapabilityKind;
     accelerator: string;
+    candidate_accelerators?: string[] | null;
     quantization?: string;
     engine?: EndpointEngineKind;
     max_model_len?: number | null;
@@ -1429,6 +1451,7 @@ export class ApiClient {
     accelerator: string;
     accelerator_fallback?: AcceleratorTierSpec[] | null;
     hunting_config?: Partial<HuntingConfig> | null;
+    schedule_config?: StudioScheduleConfig | null;
     lifecycle_mode?: EndpointLifecycleMode;
     idle_ttl_seconds: number;
     max_session_seconds: number;
@@ -1459,6 +1482,7 @@ export class ApiClient {
       accelerator?: string;
       accelerator_fallback?: AcceleratorTierSpec[] | null;
       hunting_config?: Partial<HuntingConfig> | null;
+      schedule_config?: StudioScheduleConfig | null;
       engine?: EndpointEngineKind;
       max_model_len?: number | null;
       engine_config?: Record<string, unknown> | null;
@@ -1477,11 +1501,30 @@ export class ApiClient {
     });
   }
 
-  wakeEndpoint(endpointId: string): Promise<ModelEndpointRecord> {
+  wakeEndpoint(
+    endpointId: string,
+    opts?: { wait?: boolean }
+  ): Promise<ModelEndpointRecord> {
+    const qs = opts?.wait === false ? '?wait=false' : '';
     return this.request(
-      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/wake`,
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/wake${qs}`,
       { method: 'POST' },
-      { timeoutMs: 240_000 }
+      { timeoutMs: opts?.wait === false ? 30_000 : 240_000 }
+    );
+  }
+
+  getEndpointLogs(
+    endpointId: string,
+    opts?: { tail?: number; refreshRemote?: boolean }
+  ): Promise<EndpointRuntimeLogsResponse> {
+    const q = new URLSearchParams();
+    if (opts?.tail) q.set('tail', String(opts.tail));
+    if (opts?.refreshRemote) q.set('refresh_remote', 'true');
+    const qs = q.toString();
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/logs${qs ? `?${qs}` : ''}`,
+      undefined,
+      { timeoutMs: opts?.refreshRemote ? 35_000 : 15_000 }
     );
   }
 
@@ -1555,25 +1598,38 @@ export class ApiClient {
   invokeEndpointChat(
     endpointId: string,
     prompt: string,
-    maxTokens = 256
+    maxTokens = 1024,
+    opts?: { enableThinking?: boolean }
   ): Promise<{
     id: string;
     object: string;
     created: number;
     model: string;
-    choices: Array<{ index: number; message: { role: string; content: string } }>;
-    usage: Record<string, number>;
+    choices: Array<{
+      index: number;
+      message: {
+        role: string;
+        content: string;
+        reasoning_content?: string | null;
+      };
+      finish_reason?: string | null;
+    }>;
+    usage: Record<string, unknown>;
   }> {
+    const body: Record<string, unknown> = {
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: maxTokens,
+      temperature: 0.7,
+      wait: true,
+    };
+    if (opts?.enableThinking !== undefined) {
+      body.enable_thinking = opts.enableThinking;
+    }
     return this.request(
       `/api/v1/endpoints/${encodeURIComponent(endpointId)}/chat/completions`,
       {
         method: 'POST',
-        body: JSON.stringify({
-          messages: [{ role: 'user', content: prompt }],
-          max_tokens: maxTokens,
-          temperature: 0.7,
-          wait: true,
-        }),
+        body: JSON.stringify(body),
       },
       { timeoutMs: 240_000 }
     );

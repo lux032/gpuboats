@@ -20,7 +20,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -50,11 +50,11 @@ from gpu_boats.image_presets import (
 from gpu_boats.models import (
     AcceleratorTierSpec,
     AccountStatus,
-    ChatMessage,
     CustomMediaLoraRecord,
     EndpointChatChoice,
     EndpointChatRequest,
     EndpointChatResponse,
+    EndpointChatResponseMessage,
     EndpointEmbeddingItem,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
@@ -99,6 +99,8 @@ def _sanitize_error_text(msg: str, *, max_len: int = 500) -> str:
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MB hard cap on downloaded inference JSON
 _MAX_HEALTH_FAILURES = 3  # Consecutive remote worker failures before circuit-breaker drain (Pi P2)
+_DEFAULT_FAILURE_DEDUP_SECONDS = 25.0  # Coalesce rapid client retry bursts into one strike (live)
+_DEFAULT_CIRCUIT_BREAKER_GRACE_SECONDS = 15.0  # Grace window before final /healthz probe (live)
 _REMOTE_CONTENT_DIR = "/content"  # Maps to /content on Colab or $GPUBOATS_WORKDIR elsewhere
 ENDPOINT_TOKEN_VAULT_NAMESPACE = "endpoint_token"
 _SELF_HEAL_BACKOFF_SECONDS: tuple[int, ...] = (60, 180, 600)
@@ -168,6 +170,40 @@ def _effective_fallback_ladder(ep: ModelEndpointRecord) -> list[AcceleratorTierS
     if ep.accelerator_fallback:
         return list(ep.accelerator_fallback)
     return [AcceleratorTierSpec(accelerator=ep.accelerator.upper(), high_mem=False)]
+
+
+def _engine_display_name(ep: ModelEndpointRecord) -> str:
+    resolved = _resolve_endpoint_engine(ep)
+    if ep.capability == "image" or resolved == "comfyui":
+        return "ComfyUI"
+    if ep.capability in ("embedding", "rerank"):
+        return "SentenceTransformers"
+    if resolved == "llamacpp":
+        return "llama.cpp"
+    if resolved == "vllm":
+        return "vLLM"
+    if resolved == "strata":
+        return "Strata"
+    if resolved == "magnitude":
+        return "Magnitude"
+    return resolved
+
+
+def _effective_max_model_len(ep: ModelEndpointRecord) -> tuple[int | None, bool]:
+    """Resolve effective max_model_len for active_accelerator using server-owned tier caps."""
+    desired = ep.max_model_len
+    if ep.capability != "llm":
+        return desired, False
+    eff_acc = _effective_accelerator(ep)
+    tier_caps = (ep.engine_config or {}).get("tier_max_model_lens")
+    if isinstance(tier_caps, dict):
+        raw_cap = tier_caps.get(eff_acc)
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and 512 <= raw_cap <= 131_072:
+            if desired is None:
+                return raw_cap, False
+            if desired > raw_cap:
+                return raw_cap, True
+    return desired, False
 
 
 _HTTP_AUTH_STATUS_RE = re.compile(
@@ -346,6 +382,11 @@ def _build_comfyui_worker_script(
             "filename": MINIMAX_H3_PROMPT_EXPANDER_ASSET.filename,
             "size_gib": MINIMAX_H3_PROMPT_EXPANDER_ASSET.size_gib,
             "shared": MINIMAX_H3_PROMPT_EXPANDER_ASSET.shared,
+            **(
+                {"sha256": MINIMAX_H3_PROMPT_EXPANDER_ASSET.sha256}
+                if MINIMAX_H3_PROMPT_EXPANDER_ASSET.sha256
+                else {}
+            ),
         },
     }
     cfg_literal = repr(json.dumps(worker_cfg, ensure_ascii=True))
@@ -553,7 +594,8 @@ def _build_comfyui_worker_script(
             "        'CheckpointLoaderSimple', 'UNETLoader', 'CLIPLoader', 'VAELoader',",
             "        'LoraLoader', 'LoraLoaderModelOnly',",
             "        'CLIPTextEncode', 'TextEncodeQwenImageEdit', 'EmptyLatentImage',",
-            "        'EmptySD3LatentImage', 'LoadImage', 'ImageScale', 'VAEEncode',",
+            "        'EmptySD3LatentImage', 'EmptyFlux2LatentImage',",
+            "        'LoadImage', 'ImageScale', 'VAEEncode',",
             "        'RepeatLatentBatch', 'KSampler', 'VAEDecode', 'VAEDecodeTiled', 'SaveImage',",
             "        'MiniMaxH3ImageConditioning', 'ConditioningZeroOut',",
             "        'TextGenerateV2', 'PreviewAny', 'PrimitiveStringMultiline',",
@@ -571,7 +613,7 @@ def _build_comfyui_worker_script(
             "        .get('required', {})",
             "        .get('type', [[]])[0]",
             "    )",
-            "    for needed_type in ('cosmos', 'qwen_image', 'minimax'):",
+            "    for needed_type in ('cosmos', 'qwen_image', 'minimax', 'moss_image'):",
             "        if needed_type not in clip_types:",
             "            raise RuntimeError(f'CLIPLoader missing type: {needed_type}')",
             "",
@@ -736,8 +778,12 @@ def _build_comfyui_worker_script(
             "def _free_disk_gib():",
             "    return round(shutil.disk_usage(BASE_DIR).free / (1024 ** 3), 2)",
             "",
-            "def _local_asset_filename(repo_id, repo_file, filename):",
-            "    tag = hashlib.sha256(f'{repo_id}:{repo_file}'.encode('utf-8')).hexdigest()[:12]",
+            "def _local_asset_filename(repo_id, repo_file, filename, content_sha256=None):",
+            "    if content_sha256:",
+            "        tag = content_sha256[:12]",
+            "    else:",
+            "        digest = hashlib.sha256(f'{repo_id}:{repo_file}'.encode('utf-8'))",
+            "        tag = digest.hexdigest()[:12]",
             "    return f'{tag}_{filename.lower()}'",
             "",
             "def _validate_asset(asset):",
@@ -747,6 +793,13 @@ def _build_comfyui_worker_script(
             "    filename = str(asset.get('filename') or '').strip()",
             "    repo_id = str(asset.get('repo_id') or '').strip()",
             "    repo_file = str(asset.get('repo_file') or '').strip()",
+            "    raw_sha256 = asset.get('sha256')",
+            "    content_sha256 = None",
+            "    if raw_sha256 is not None and str(raw_sha256).strip():",
+            "        cand_sha = str(raw_sha256).strip().lower()",
+            "        if not re.fullmatch(r'[0-9a-f]{64}', cand_sha):",
+            "            raise ValueError(f'INVALID_ASSET_SHA256: {raw_sha256}')",
+            "        content_sha256 = cand_sha",
             "    if subdir not in _ALLOWED_SUBDIRS:",
             "        raise ValueError(f'INVALID_ASSET_SUBDIR: {subdir}')",
             "    if not _SAFE_FNAME_RE.match(filename) or '..' in filename:",
@@ -758,12 +811,15 @@ def _build_comfyui_worker_script(
             "        or '\\\\' in repo_file or not repo_file.lower().endswith('.safetensors')",
             "    ):",
             "        raise ValueError(f'INVALID_ASSET_REPO_FILE: {repo_file}')",
-            "    local_name = _local_asset_filename(repo_id, repo_file, filename)",
+            "    local_name = _local_asset_filename(",
+            "        repo_id, repo_file, filename, content_sha256=content_sha256",
+            "    )",
             "    return {",
             "        'subdir': subdir, 'filename': filename, 'local_filename': local_name,",
             "        'repo_id': repo_id, 'repo_file': repo_file,",
             "        'size_gib': float(asset.get('size_gib') or 1.0),",
             "        'shared': bool(asset.get('shared', False)),",
+            "        'sha256': content_sha256,",
             "    }",
             "",
             "def _unlink_cached_asset(subdir, filename):",
@@ -1103,6 +1159,8 @@ def _build_comfyui_worker_script(
             "        clip_type = 'minimax'",
             "    elif family == 'qwen_image':",
             "        clip_type = 'qwen_image'",
+            "    elif family == 'moss_image':",
+            "        clip_type = 'moss_image'",
             "    else:",
             "        clip_type = 'cosmos'",
             "    g = {",
@@ -1183,7 +1241,9 @@ def _build_comfyui_worker_script(
             "        }",
             "        lat = ['6', 0]",
             "    else:",
-            "        use_tiled_vae = (w * h) > 4_200_000",
+            "        lat_w = _align_multiple(w, 16) if family == 'moss_image' else w",
+            "        lat_h = _align_multiple(h, 16) if family == 'moss_image' else h",
+            "        use_tiled_vae = (lat_w * lat_h) > 4_200_000",
             "        g['4'] = {",
             "            'class_type': 'CLIPTextEncode',",
             "            'inputs': {'text': prompt, 'clip': ['2', 0]},",
@@ -1193,9 +1253,14 @@ def _build_comfyui_worker_script(
             "            'inputs': {'text': neg, 'clip': ['2', 0]},",
             "        }",
             "        if mode == 'txt2img':",
+            "            empty_node = (",
+            "                'EmptyFlux2LatentImage'",
+            "                if family == 'moss_image'",
+            "                else 'EmptySD3LatentImage'",
+            "            )",
             "            g['6'] = {",
-            "                'class_type': 'EmptySD3LatentImage',",
-            "                'inputs': {'width': w, 'height': h, 'batch_size': batch},",
+            "                'class_type': empty_node,",
+            "                'inputs': {'width': lat_w, 'height': lat_h, 'batch_size': batch},",
             "            }",
             "        else:",
             "            g['10'] = {'class_type': 'LoadImage', 'inputs': {'image': ref_list[0]}}",
@@ -1203,7 +1268,7 @@ def _build_comfyui_worker_script(
             "                'class_type': 'ImageScale',",
             "                'inputs': {",
             "                    'image': ['10', 0], 'upscale_method': 'lanczos',",
-            "                    'width': w, 'height': h, 'crop': 'center',",
+            "                    'width': lat_w, 'height': lat_h, 'crop': 'center',",
             "                },",
             "            }",
             "            g['11'] = {",
@@ -2000,6 +2065,8 @@ def _resolve_endpoint_engine(ep: ModelEndpointRecord) -> str:
     if ep.model_file and ep.model_file.lower().endswith(".gguf"):
         return "llamacpp"
     low = ep.model_name.lower()
+    if "gguf" in low:
+        return "llamacpp"
     if "strata" in low or "qwen4-35b-a3b" in low:
         return "strata"
     if "magnitude" in low:
@@ -2056,6 +2123,7 @@ def _build_remote_worker_script(
             prewarm_preset=prewarm_preset,
             prewarm_load_vram=prewarm_load_vram,
         )
+    eff_max_model_len, _ = _effective_max_model_len(ep)
     worker_cfg = {
         "capability": ep.capability,
         "engine": resolved_engine,
@@ -2064,7 +2132,7 @@ def _build_remote_worker_script(
         "model_file": ep.model_file,
         "quantization": ep.quantization,
         "port": ep.worker_port,
-        "max_model_len": ep.max_model_len,
+        "max_model_len": eff_max_model_len,
         "accelerator": _effective_accelerator(ep),
         "engine_config": ep.engine_config or {},
         "llama_cpp_tag": _LLAMA_CPP_PINNED_TAG,
@@ -2663,10 +2731,32 @@ def _build_remote_worker_script(
         "                    'status': 'engine_exited', 'rc': _engine_proc.returncode,",
         "                })",
         "                return",
+        "            _recent = []",
+        "            try:",
+        "                with _engine_diag_lock:",
+        "                    _recent = [str(x)[:320] for x in list(_engine_diag_ring)[-60:]]",
+        "            except Exception:",
+        "                _recent = []",
+        "            if not _recent:",
+        "                try:",
+        "                    _lp = BASE_DIR / 'gpuboats_ep_worker.log'",
+        "                    if _lp.exists():",
+        "                        _tail = _lp.read_text(encoding='utf-8', errors='replace')",
+        "                        _recent = [",
+        "                            ln[:320] for ln in _tail.splitlines()[-60:] if ln.strip()",
+        "                        ]",
+        "                except Exception:",
+        "                    _recent = []",
+        "            _free_gb = None",
+        "            try:",
+        "                _free_gb = round(shutil.disk_usage(str(BASE_DIR)).free / (1024 ** 3), 2)",
+        "            except Exception:",
+        "                _free_gb = None",
         "            self._send(200, {",
         "                'status': 'ok', 'model': MODEL_NAME,",
         "                'engine': ENGINE, 'model_file': MODEL_FILE,",
         "                'timings': _startup_timings, 'gpu_vram': _query_gpu_vram_mb(),",
+        "                'free_disk_gb': _free_gb, 'recent_logs': _recent,",
         "            })",
         "            return",
         "        self._send(404, {'error': 'not_found'})",
@@ -2731,7 +2821,9 @@ def _build_remote_worker_script(
         "            if self.path == '/chat/completions':",
         "                msgs = body['messages']",
         "                if any(",
-        "                    not isinstance(x, dict) or not isinstance(x.get('content'), str)",
+        "                    not isinstance(x, dict)",
+        "                    or (x.get('content') is not None",
+        "                        and not isinstance(x.get('content'), str))",
         "                    for x in msgs",
         "                ):",
         "                    self._send(400, {",
@@ -2749,12 +2841,27 @@ def _build_remote_worker_script(
         "                }",
         "                if want_stream:",
         "                    chat_payload['stream_options'] = {'include_usage': True}",
-        "                for opt_k in ('top_p', 'stop', 'frequency_penalty', 'presence_penalty'):",
+        "                for opt_k in (",
+        "                    'top_p', 'stop', 'frequency_penalty', 'presence_penalty',",
+        "                    'tools', 'tool_choice', 'parallel_tool_calls',",
+        "                ):",
         "                    if body.get(opt_k) is not None:",
         "                        chat_payload[opt_k] = body[opt_k]",
+        "                ct_kwargs = {}",
         "                if body.get('enable_thinking') is not None:",
-        "                    chat_payload['chat_template_kwargs'] = {",
-        "                        'enable_thinking': bool(body['enable_thinking'])}",
+        "                    et_val = bool(body['enable_thinking'])",
+        "                    ct_kwargs['enable_thinking'] = et_val",
+        "                    if not et_val:",
+        "                        ct_kwargs['effort'] = 'off'",
+        "                if body.get('reasoning_effort') is not None:",
+        "                    re_val = str(body['reasoning_effort']).strip().lower()",
+        "                    if re_val == 'none':",
+        "                        ct_kwargs['enable_thinking'] = False",
+        "                        ct_kwargs['effort'] = 'off'",
+        "                    elif re_val in ('minimal', 'low', 'medium', 'high', 'xhigh'):",
+        "                        ct_kwargs['effort'] = re_val",
+        "                if ct_kwargs:",
+        "                    chat_payload['chat_template_kwargs'] = ct_kwargs",
         "                req_key = (self.headers.get('X-Request-Id') or '').strip()",
         "                up_parsed = urllib.parse.urlparse(f'{_engine_base_url}/chat/completions')",
         "                up_conn = http.client.HTTPConnection(",
@@ -2847,6 +2954,9 @@ class EndpointManager:
         absence_verify_delay: float = 0.25,
         max_drain_seconds: float = 160.0,
         hunting_sleep_scale: float = 1.0,
+        failure_dedup_window_seconds: float | None = None,
+        circuit_breaker_grace_seconds: float | None = None,
+        circuit_breaker_confirm_probe: bool | None = None,
         on_state_change: Callable[[ModelEndpointRecord], None] | None = None,
         on_prewarm_ready: Callable[[ModelEndpointRecord, PrewarmProgressSnapshot], None]
         | None = None,
@@ -2860,6 +2970,31 @@ class EndpointManager:
         self._absence_verify_delay = max(0.0, absence_verify_delay)
         self._max_drain_seconds = max(0.05, max_drain_seconds)
         self._hunting_sleep_scale = max(0.0, hunting_sleep_scale)
+        is_live_mode = settings.provider_mode == "live"
+        self._failure_dedup_window_seconds = max(
+            0.0,
+            float(
+                failure_dedup_window_seconds
+                if failure_dedup_window_seconds is not None
+                else (_DEFAULT_FAILURE_DEDUP_SECONDS if is_live_mode else 0.0)
+            ),
+        )
+        self._circuit_breaker_grace_seconds = max(
+            0.0,
+            float(
+                circuit_breaker_grace_seconds
+                if circuit_breaker_grace_seconds is not None
+                else (_DEFAULT_CIRCUIT_BREAKER_GRACE_SECONDS if is_live_mode else 0.0)
+            ),
+        )
+        self._circuit_breaker_confirm_probe = (
+            bool(circuit_breaker_confirm_probe)
+            if circuit_breaker_confirm_probe is not None
+            else is_live_mode
+        )
+        self._last_failure_counted_mono: dict[str, tuple[int, float]] = {}
+        self._cb_confirming: set[str] = set()
+        self._shutdown_event = asyncio.Event()
         self._on_state_change = on_state_change
         self._on_prewarm_ready = on_prewarm_ready
         self._locks: dict[str, asyncio.Lock] = {}
@@ -2869,6 +3004,9 @@ class EndpointManager:
         self._self_heal_tasks: dict[str, asyncio.Task[Any]] = {}
         self._hunting_tasks: dict[str, asyncio.Task[Any]] = {}
         self._hunting_cancel: dict[str, asyncio.Event] = {}
+        self._async_wake_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._wake_cancel: dict[str, asyncio.Event] = {}
+        self._pre_alloc_leases: dict[str, int] = {}
         self._prewarm_watchers: dict[str, asyncio.Task[Any]] = {}
         self._runtime_events: dict[str, deque[str]] = {}
         self._deploy_stage: dict[str, tuple[str, str]] = {}
@@ -3165,7 +3303,8 @@ class EndpointManager:
             saved = self._deploy_stage.get(ep.id)
             if saved and saved[0] in ("allocating", "bootstrapping"):
                 return (saved[0], saved[1], None)
-            return ("bootstrapping", "正在抢卡并部署远端 ComfyUI...", None)
+            eng_label = _engine_display_name(ep)
+            return ("bootstrapping", f"正在抢卡并部署远端 {eng_label}...", None)
         # state == 'warm'
         if pw_snap is not None:
             if pw_snap.status == "downloading":
@@ -3251,12 +3390,21 @@ class EndpointManager:
             if isinstance(telem.get("updated_at"), int):
                 updated_at = telem["updated_at"]
 
+        active_ctx: int | None = None
+        if (
+            ep.capability == "llm"
+            and ep.active_accelerator
+            and ep.state in ("warming", "warm", "draining")
+        ):
+            active_ctx, _ = _effective_max_model_len(ep)
         return MediaStudioRuntimeLogsResponse(
             configured=True,
             runtime_id=ep.id,
             state=ep.state,
+            engine=_resolve_endpoint_engine(ep),
             active_accelerator=ep.active_accelerator,
             active_high_mem=ep.active_high_mem,
+            active_max_model_len=active_ctx,
             deploy_stage=stage,
             deploy_stage_detail=stage_detail,
             prewarm_status=pw_snap,
@@ -3338,6 +3486,11 @@ class EndpointManager:
 
     async def shutdown(self, *, timeout_seconds: float = 30.0) -> None:
         """Cancel and drain ALL background, in-flight, and cleanup tasks within a bounded cap."""
+        self._shutdown_event.set()
+        for ev in list(self._wake_cancel.values()):
+            ev.set()
+        for ev in list(self._hunting_cancel.values()):
+            ev.set()
         deadline = time.monotonic() + max(1.0, timeout_seconds)
         await self.shutdown_media_consumers(timeout_seconds=max(0.5, deadline - time.monotonic()))
         for _ in range(10):
@@ -3348,30 +3501,39 @@ class EndpointManager:
                 for t in list(task_set)
                 if not t.done() and t is not asyncio.current_task()
             ]
+            hunting_tasks = [
+                t
+                for t in list(self._hunting_tasks.values())
+                if not t.done() and t is not asyncio.current_task()
+            ]
             cleanup_tasks = [t for t in list(self._cleanup_tasks) if not t.done()]
-            if not bg_tasks and not inflight_tasks and not cleanup_tasks:
+            if not bg_tasks and not inflight_tasks and not hunting_tasks and not cleanup_tasks:
                 break
             for task in [*bg_tasks, *inflight_tasks]:
                 task.cancel()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                for task in cleanup_tasks:
+                for task in [*hunting_tasks, *cleanup_tasks]:
                     task.cancel()
                 logger.warning(
                     "EndpointManager shutdown timed out after %.1fs with %d pending task(s)",
                     timeout_seconds,
-                    len(bg_tasks) + len(inflight_tasks) + len(cleanup_tasks),
+                    len(bg_tasks) + len(inflight_tasks) + len(hunting_tasks) + len(cleanup_tasks),
                 )
                 break
             try:
                 await asyncio.wait_for(
                     asyncio.gather(
-                        *bg_tasks, *inflight_tasks, *cleanup_tasks, return_exceptions=True
+                        *bg_tasks,
+                        *inflight_tasks,
+                        *hunting_tasks,
+                        *cleanup_tasks,
+                        return_exceptions=True,
                     ),
                     timeout=remaining,
                 )
             except TimeoutError:
-                for task in [*bg_tasks, *inflight_tasks, *cleanup_tasks]:
+                for task in [*bg_tasks, *inflight_tasks, *hunting_tasks, *cleanup_tasks]:
                     if not task.done():
                         task.cancel()
                 logger.warning(
@@ -3379,7 +3541,26 @@ class EndpointManager:
                     timeout_seconds,
                 )
                 break
+        # Guarantee zero-CU epoch-fenced settlement for any pre-allocation async wake reservation
+        # whose runner was cancelled before its first instruction or before provider allocation.
+        for pre_ep_id, pre_epoch in list(self._pre_alloc_leases.items()):
+            self._pre_alloc_leases.pop(pre_ep_id, None)
+            with suppress(Exception):
+                await self.storage.atomic_settle_endpoint_lifecycle(
+                    pre_ep_id,
+                    lease_epoch=pre_epoch,
+                    rate_per_hr=0.0,
+                    min_cu=0.0,
+                    target_state="sleeping",
+                    clear_runtime=True,
+                    last_error="GPU wake cancelled on shutdown",
+                )
         self._bg_tasks.clear()
+        self._async_wake_tasks.clear()
+        self._wake_cancel.clear()
+        self._pre_alloc_leases.clear()
+        self._hunting_tasks.clear()
+        self._hunting_cancel.clear()
         self._drain_tasks.clear()
         self._inflight_tasks.clear()
         self._cleanup_tasks.clear()
@@ -3827,18 +4008,26 @@ class EndpointManager:
         task = asyncio.create_task(_hunt_loop())
         self._hunting_tasks[endpoint_id] = task
 
-    async def _wake_unlocked(
+    async def _reserve_wake_unlocked(
         self,
         ep: ModelEndpointRecord,
         *,
         from_hunting: bool = False,
-        allow_hunt: bool = True,
-        hunting_started_ms: int | None = None,
-        hunting_deadline_ms: int | None = None,
-        round_num: int = 1,
-        cancel_event: asyncio.Event | None = None,
-    ) -> ModelEndpointRecord:
-        """Internal wake helper — caller MUST hold self._lock_for(ep.id)."""
+    ) -> tuple[
+        ModelEndpointRecord,
+        bool,
+        str,
+        str,
+        list[AcceleratorTierSpec],
+        ComputeProvider,
+        Any,
+        float,
+    ]:
+        """Run fast synchronous pre-checks & atomic warming reservation (caller holds lock).
+
+        Returns (ep_record, already_settled, session_name, req_job_id, ladder, provider, caps,
+        min_startup_cu). When already_settled is True, caller should return ep_record directly.
+        """
         ladder = _effective_fallback_ladder(ep)
         if self.settings.gpu_kill_switch and any(t.accelerator.upper() != "CPU" for t in ladder):
             raise EndpointError(
@@ -3858,7 +4047,7 @@ class EndpointManager:
                 )
             loaded_tok = await self._load_worker_token(ep)
             if caps.name == "mock" or loaded_tok is not None:
-                return ep
+                return (ep, True, "", "", ladder, provider, caps, 0.0)
             ep = await self._sleep_unlocked(ep)
         if not (caps.supports_endpoints and caps.supports_persistent_background_process):
             raise EndpointError(
@@ -3883,9 +4072,9 @@ class EndpointManager:
             allow_from_hunting=from_hunting,
         )
         if status == "warm" and reserved_ep is not None:
-            return reserved_ep
+            return (reserved_ep, True, session_name, req_job_id, ladder, provider, caps, 0.0)
         if status == "hunting" and reserved_ep is not None:
-            return reserved_ep
+            return (reserved_ep, True, session_name, req_job_id, ladder, provider, caps, 0.0)
         if status == "not_found" or reserved_ep is None:
             raise EndpointError("NOT_FOUND", f"Endpoint '{ep.id}' not found", status_code=404)
         if status == "cleanup_pending":
@@ -3930,8 +4119,65 @@ class EndpointManager:
                 status_code=503,
                 retry_after=30,
             )
+        return (
+            reserved_ep,
+            False,
+            session_name,
+            req_job_id,
+            ladder,
+            provider,
+            caps,
+            min_startup_cu,
+        )
 
-        self._emit_state_change(reserved_ep)
+    async def _wake_unlocked(
+        self,
+        ep: ModelEndpointRecord,
+        *,
+        from_hunting: bool = False,
+        allow_hunt: bool = True,
+        hunting_started_ms: int | None = None,
+        hunting_deadline_ms: int | None = None,
+        round_num: int = 1,
+        cancel_event: asyncio.Event | None = None,
+        pre_reserved: tuple[
+            ModelEndpointRecord,
+            str,
+            str,
+            list[AcceleratorTierSpec],
+            ComputeProvider,
+            Any,
+            float,
+        ]
+        | None = None,
+    ) -> ModelEndpointRecord:
+        """Internal wake helper — caller MUST hold self._lock_for(ep.id)."""
+        ep_hash = hashlib.sha256(ep.id.encode("utf-8")).hexdigest()[:12]
+        if pre_reserved is not None:
+            (
+                reserved_ep,
+                session_name,
+                req_job_id,
+                ladder,
+                provider,
+                caps,
+                min_startup_cu,
+            ) = pre_reserved
+        else:
+            (
+                reserved_ep,
+                already_settled,
+                session_name,
+                req_job_id,
+                ladder,
+                provider,
+                caps,
+                min_startup_cu,
+            ) = await self._reserve_wake_unlocked(ep, from_hunting=from_hunting)
+            if already_settled:
+                return reserved_ep
+            self._emit_state_change(reserved_ep)
+
         provider_rt_id: str | None = None
         acquired_tier: AcceleratorTierSpec | None = None
         rate = self._billing_rate_for_endpoint(ep, ladder[0].accelerator)
@@ -4049,6 +4295,7 @@ class EndpointManager:
                             status_code=503,
                         )
 
+                self._pre_alloc_leases.pop(ep.id, None)
                 tried_any_tier = True
                 tier_session_name = candidate_session
                 session_name = candidate_session
@@ -4079,13 +4326,15 @@ class EndpointManager:
                         fast_fail=use_fast_fail,
                     )
                     acquired_tier = tier
+                    eng_label = _engine_display_name(ep)
                     self._record_deploy_event(
                         ep.id,
-                        f"已抢到 {tier.accelerator}{tier_hm_tag}! 正在上传并启动远端 Worker...",
+                        f"已抢到 {tier.accelerator}{tier_hm_tag}! "
+                        f"正在上传并启动远端 {eng_label} Worker...",
                         stage="bootstrapping",
                         detail=(
                             f"已抢到 {tier.accelerator}{tier_hm_tag}, "
-                            "正在部署 ComfyUI 与依赖..."
+                            f"正在部署 {eng_label} 与模型..."
                         ),
                     )
                     break
@@ -4278,6 +4527,13 @@ class EndpointManager:
             )
             if warming_ep is not None:
                 ep = warming_ep
+            eff_ctx_val, was_ctx_clamped = _effective_max_model_len(ep)
+            if was_ctx_clamped and eff_ctx_val is not None:
+                self._record_deploy_event(
+                    ep.id,
+                    f"已按实得卡型 {acquired_tier.accelerator} 显存自适应封顶上下文: "
+                    f"{ep.max_model_len} -> {eff_ctx_val}",
+                )
 
             # Recheck cancellation & kill-switch AFTER persisting acquired runtime; never
             # bootstrap a worker when cancellation or kill-switch won the race.
@@ -4304,7 +4560,19 @@ class EndpointManager:
 
             if caps.name != "mock":
                 await self._bootstrap_remote_worker(
-                    provider, ep, session_name, worker_token, req_job_id
+                    provider,
+                    ep,
+                    session_name,
+                    worker_token,
+                    req_job_id,
+                    cancel_event=cancel_event,
+                )
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise EndpointError(
+                    "HUNT_CANCELLED",
+                    "GPU wake cancelled during worker bootstrap; releasing runtime",
+                    status_code=409,
                 )
 
             now = now_ms()
@@ -4439,7 +4707,8 @@ class EndpointManager:
                     )
 
                 if confirmed_absent:
-                    settle_as_sleeping = (
+                    is_cancelled_pre = bool(cancel_event is not None and cancel_event.is_set())
+                    settle_as_sleeping = is_cancelled_pre or (
                         isinstance(exc, ProviderCapacityError)
                         and exc.confirmed_no_runtime
                         and exc.entitlement_rejected
@@ -4451,7 +4720,9 @@ class EndpointManager:
                         min_cu=0.0,
                         target_state="sleeping" if settle_as_sleeping else "error",
                         clear_runtime=True,
-                        last_error=_sanitize_error_text(repr(exc)),
+                        last_error=_sanitize_error_text(
+                            "GPU wake cancelled" if is_cancelled_pre else repr(exc)
+                        ),
                     )
                     self._emit_state_change(err_ep)
                 else:
@@ -4520,8 +4791,154 @@ class EndpointManager:
             )
         return updated
 
-    async def wake(self, endpoint_id: str, *, allow_hunt: bool = True) -> ModelEndpointRecord:
-        """Ensure endpoint runtime is warm (single-flight + atomic capacity reservation)."""
+    async def _activate_always_on_after_wake(
+        self, woken: ModelEndpointRecord
+    ) -> ModelEndpointRecord:
+        if woken.lifecycle_mode == "always_on" and woken.state == "warm":
+            resumed = await self.storage.update_endpoint_always_on_state(
+                woken.id,
+                keep_warm_active=True,
+                clear_pause_reason=True,
+                rewake_attempts=0,
+                clear_next_rewake_at=True,
+            )
+            if resumed is not None:
+                self._emit_state_change(resumed)
+                return resumed
+        return woken
+
+    async def wake(
+        self, endpoint_id: str, *, allow_hunt: bool = True, wait: bool = True
+    ) -> ModelEndpointRecord:
+        """Ensure endpoint runtime is warm (wait=True) or reserve and launch async (wait=False)."""
+        if not wait:
+            existing_task = self._async_wake_tasks.get(endpoint_id)
+            if existing_task is not None and not existing_task.done():
+                cur = await self.storage.get_endpoint(endpoint_id)
+                if cur is not None:
+                    return cur
+            if self._lock_for(endpoint_id).locked():
+                cur = await self.storage.get_endpoint(endpoint_id)
+                if cur is not None and cur.state in ("warm", "hunting", "warming"):
+                    return cur
+            async with self._bounded_lock_for(endpoint_id, timeout_seconds=5.0):
+                ep = await self.storage.get_endpoint(endpoint_id)
+                if ep is None:
+                    raise EndpointError(
+                        "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
+                    )
+                if ep.state == "hunting":
+                    return ep
+                if ep.state == "warming":
+                    live_task = self._async_wake_tasks.get(endpoint_id)
+                    if live_task is not None and not live_task.done():
+                        return ep
+                (
+                    reserved_ep,
+                    already_settled,
+                    session_name,
+                    req_job_id,
+                    ladder,
+                    provider,
+                    caps,
+                    min_startup_cu,
+                ) = await self._reserve_wake_unlocked(ep)
+                if already_settled:
+                    return await self._activate_always_on_after_wake(reserved_ep)
+                self._pre_alloc_leases[endpoint_id] = reserved_ep.lease_epoch
+                self._emit_state_change(reserved_ep)
+                eng_label = _engine_display_name(reserved_ep)
+                self._record_deploy_event(
+                    endpoint_id,
+                    f"已发起后台抢卡与冷启动 ({eng_label})...",
+                    stage="allocating",
+                    detail=f"正在按阶梯探测可用 GPU ({eng_label})...",
+                )
+                cancel_ev = asyncio.Event()
+                self._wake_cancel[endpoint_id] = cancel_ev
+                pre_reserved = (
+                    reserved_ep,
+                    session_name,
+                    req_job_id,
+                    ladder,
+                    provider,
+                    caps,
+                    min_startup_cu,
+                )
+
+                async def _bg_wake_runner() -> None:
+                    try:
+                        async with self._lock_for(endpoint_id):
+                            fresh = await self.storage.get_endpoint(endpoint_id)
+                            if (
+                                fresh is None
+                                or fresh.lease_epoch != reserved_ep.lease_epoch
+                                or fresh.state != "warming"
+                            ):
+                                pre_ep = self._pre_alloc_leases.get(endpoint_id)
+                                if pre_ep == reserved_ep.lease_epoch:
+                                    self._pre_alloc_leases.pop(endpoint_id, None)
+                                return
+                            if cancel_ev.is_set():
+                                self._pre_alloc_leases.pop(endpoint_id, None)
+                                cancelled_ep = await self.storage.atomic_settle_endpoint_lifecycle(
+                                    endpoint_id,
+                                    lease_epoch=reserved_ep.lease_epoch,
+                                    rate_per_hr=0.0,
+                                    min_cu=0.0,
+                                    target_state="sleeping",
+                                    clear_runtime=True,
+                                    last_error="GPU wake cancelled",
+                                )
+                                self._emit_state_change(cancelled_ep)
+                                return
+                            woken = await self._wake_unlocked(
+                                fresh,
+                                allow_hunt=allow_hunt,
+                                cancel_event=cancel_ev,
+                                pre_reserved=pre_reserved,
+                            )
+                            await self._activate_always_on_after_wake(woken)
+                    except EndpointError as exc:
+                        logger.info(
+                            "Async wake for endpoint %s finished with %s: %s",
+                            endpoint_id,
+                            exc.error_code,
+                            exc.message,
+                        )
+                    except asyncio.CancelledError:
+                        if self._pre_alloc_leases.get(endpoint_id) == reserved_ep.lease_epoch:
+                            self._pre_alloc_leases.pop(endpoint_id, None)
+                            with suppress(Exception):
+                                await asyncio.shield(
+                                    self.storage.atomic_settle_endpoint_lifecycle(
+                                        endpoint_id,
+                                        lease_epoch=reserved_ep.lease_epoch,
+                                        rate_per_hr=0.0,
+                                        min_cu=0.0,
+                                        target_state="sleeping",
+                                        clear_runtime=True,
+                                        last_error="GPU wake cancelled",
+                                    )
+                                )
+                        return
+                    except Exception as exc:
+                        logger.warning("Async wake for endpoint %s failed: %s", endpoint_id, exc)
+                    finally:
+                        if self._pre_alloc_leases.get(endpoint_id) == reserved_ep.lease_epoch:
+                            self._pre_alloc_leases.pop(endpoint_id, None)
+                        cur_task = asyncio.current_task()
+                        if self._async_wake_tasks.get(endpoint_id) is cur_task:
+                            self._async_wake_tasks.pop(endpoint_id, None)
+                        if self._wake_cancel.get(endpoint_id) is cancel_ev:
+                            self._wake_cancel.pop(endpoint_id, None)
+
+                task = asyncio.create_task(_bg_wake_runner())
+                self._async_wake_tasks[endpoint_id] = task
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+                return reserved_ep
+
         async with self._lock_for(endpoint_id):
             ep = await self.storage.get_endpoint(endpoint_id)
             if ep is None:
@@ -4529,18 +4946,45 @@ class EndpointManager:
                     "NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404
                 )
             woken = await self._wake_unlocked(ep, allow_hunt=allow_hunt)
-            if woken.lifecycle_mode == "always_on" and woken.state == "warm":
-                resumed = await self.storage.update_endpoint_always_on_state(
-                    woken.id,
-                    keep_warm_active=True,
-                    clear_pause_reason=True,
-                    rewake_attempts=0,
-                    clear_next_rewake_at=True,
+            return await self._activate_always_on_after_wake(woken)
+
+    async def _await_with_cancel(
+        self,
+        coro: Awaitable[Any],
+        cancel_event: asyncio.Event | None,
+    ) -> Any:
+        if cancel_event is None:
+            return await coro
+        if cancel_event.is_set():
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+            raise EndpointError(
+                "HUNT_CANCELLED",
+                "GPU wake cancelled during worker bootstrap; releasing runtime",
+                status_code=409,
+            )
+        op_task: asyncio.Task[Any] = asyncio.ensure_future(coro)
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {op_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if cancel_task in done and not op_task.done():
+                op_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await op_task
+                raise EndpointError(
+                    "HUNT_CANCELLED",
+                    "GPU wake cancelled during worker bootstrap; releasing runtime",
+                    status_code=409,
                 )
-                if resumed is not None:
-                    woken = resumed
-                    self._emit_state_change(woken)
-            return woken
+            return op_task.result()
+        finally:
+            if not cancel_task.done():
+                cancel_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cancel_task
 
     async def _bootstrap_remote_worker(
         self,
@@ -4549,18 +4993,24 @@ class EndpointManager:
         session_name: str,
         worker_token: str,
         job_id: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
+        eng_label = _engine_display_name(ep)
         with tempfile.TemporaryDirectory(prefix="boats-ep-") as tmp:
             tmp_dir = Path(tmp)
             tok_file = tmp_dir / "token"
             tok_file.write_text(worker_token, encoding="utf-8")
             os.chmod(tok_file, 0o600)
-            up_tok = await provider.upload(
-                ep.account_id,
-                session_name,
-                tok_file,
-                f"{_REMOTE_CONTENT_DIR}/.gpuboats_ep_token",
-                job_id=job_id,
+            up_tok = await self._await_with_cancel(
+                provider.upload(
+                    ep.account_id,
+                    session_name,
+                    tok_file,
+                    f"{_REMOTE_CONTENT_DIR}/.gpuboats_ep_token",
+                    job_id=job_id,
+                ),
+                cancel_event,
             )
             if up_tok.returncode != 0:
                 raise RuntimeError(f"Failed to upload worker token (rc={up_tok.returncode})")
@@ -4588,12 +5038,15 @@ class EndpointManager:
                 ),
                 encoding="utf-8",
             )
-            up_worker = await provider.upload(
-                ep.account_id,
-                session_name,
-                worker_file,
-                f"{_REMOTE_CONTENT_DIR}/gpuboats_ep_worker.py",
-                job_id=job_id,
+            up_worker = await self._await_with_cancel(
+                provider.upload(
+                    ep.account_id,
+                    session_name,
+                    worker_file,
+                    f"{_REMOTE_CONTENT_DIR}/gpuboats_ep_worker.py",
+                    job_id=job_id,
+                ),
+                cancel_event,
             )
             if up_worker.returncode != 0:
                 raise RuntimeError(f"Failed to upload worker script (rc={up_worker.returncode})")
@@ -4686,12 +5139,21 @@ class EndpointManager:
             max_boot_attempts = 3
             res = None
             for attempt in range(1, max_boot_attempts + 1):
-                res = await provider.execute_script(
-                    ep.account_id,
-                    session_name,
-                    launcher,
-                    job_id=job_id,
-                    timeout_seconds=exec_timeout_s,
+                if attempt > 1:
+                    self._record_deploy_event(
+                        ep.id,
+                        f"远端 {eng_label} 启动第 {attempt}/{max_boot_attempts} 次重连...",
+                        stage="bootstrapping",
+                    )
+                res = await self._await_with_cancel(
+                    provider.execute_script(
+                        ep.account_id,
+                        session_name,
+                        launcher,
+                        job_id=job_id,
+                        timeout_seconds=exec_timeout_s,
+                    ),
+                    cancel_event,
                 )
                 if res.returncode == 0:
                     break
@@ -4714,7 +5176,18 @@ class EndpointManager:
                         max_boot_attempts,
                         ep.id,
                     )
-                    await asyncio.sleep(3.0)
+                    if cancel_event is not None:
+                        try:
+                            await asyncio.wait_for(cancel_event.wait(), timeout=3.0)
+                            raise EndpointError(
+                                "HUNT_CANCELLED",
+                                "GPU wake cancelled during worker bootstrap; releasing runtime",
+                                status_code=409,
+                            )
+                        except TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(3.0)
                     continue
                 break
             assert res is not None
@@ -4723,7 +5196,7 @@ class EndpointManager:
                 suffix = f": {detail}" if detail else ""
                 self._record_deploy_event(
                     ep.id,
-                    f"远端 Worker 启动失败 (exit={res.returncode})",
+                    f"远端 {eng_label} Worker 启动失败 (exit={res.returncode})",
                     stage="error",
                 )
                 raise RuntimeError(f"Remote worker bootstrap exited {res.returncode}{suffix}")
@@ -4739,7 +5212,7 @@ class EndpointManager:
                     break
             self._record_deploy_event(
                 ep.id,
-                "远端 ComfyUI / Worker /healthz 校验通过",
+                f"远端 {eng_label} Worker /healthz 校验通过",
             )
 
     async def _sleep_unlocked(
@@ -4778,6 +5251,33 @@ class EndpointManager:
                 ep = paused_pre
         self._unverified_startup_endpoints.discard(ep.id)
         await self._cancel_hunting_task(ep.id)
+        # If an async wake reserved 'warming' but has NOT yet attempted any provider allocation,
+        # settle at 0 CU directly without calling remote stop/verification (prevents false
+        # billing and account freeze on immediate sleep right after wake(wait=False)).
+        if (
+            ep.state == "warming"
+            and not ep.provider_runtime_id
+            and self._pre_alloc_leases.get(ep.id) == ep.lease_epoch
+        ):
+            self._pre_alloc_leases.pop(ep.id, None)
+            if pause_reason is not None and ep.lifecycle_mode != "always_on":
+                await self.storage.update_endpoint_config(ep.id, pause_reason=pause_reason)
+            cancelled_pre = await self.storage.atomic_settle_endpoint_lifecycle(
+                ep.id,
+                lease_epoch=ep.lease_epoch,
+                rate_per_hr=0.0,
+                min_cu=0.0,
+                target_state="sleeping",
+                clear_runtime=True,
+                last_error="GPU wake cancelled",
+            )
+            if cancelled_pre is None:
+                refreshed = await self.storage.get_endpoint(ep.id)
+                if refreshed is None:
+                    raise RuntimeError("Endpoint disappeared during pre-allocation cancel")
+                cancelled_pre = refreshed
+            self._emit_state_change(cancelled_pre)
+            return cancelled_pre
         if ep.state == "hunting" and not target:
             if pause_reason is not None and ep.lifecycle_mode != "always_on":
                 await self.storage.update_endpoint_config(ep.id, pause_reason=pause_reason)
@@ -4907,6 +5407,8 @@ class EndpointManager:
                     )
 
         await self._delete_worker_token(ep.id)
+        self._last_failure_counted_mono.pop(ep.id, None)
+        self._cb_confirming.discard(ep.id)
         updated = await self.storage.update_endpoint_state(
             ep.id,
             state="sleeping",
@@ -4993,6 +5495,8 @@ class EndpointManager:
             drain_task = self._drain_tasks.pop(endpoint_id, None)
             if drain_task is not None and not drain_task.done():
                 drain_task.cancel()
+            self._last_failure_counted_mono.pop(ep.id, None)
+            self._cb_confirming.discard(ep.id)
             await self._delete_worker_token(ep.id)
             updated = await self.storage.update_endpoint_state(
                 ep.id,
@@ -5030,7 +5534,10 @@ class EndpointManager:
         """Fail-closed stop of remote runtime; pauses always-on auto-keep-warm."""
         orig_epoch: int | None = None
         orig_rt_id: str | None = None
-        # Signal any active hunting loop immediately so sleep doesn't wait behind a probe
+        # Signal any active hunting or async wake loop immediately so sleep doesn't wait
+        w_ev = self._wake_cancel.get(endpoint_id)
+        if w_ev is not None:
+            w_ev.set()
         ev = self._hunting_cancel.get(endpoint_id)
         if ev is not None:
             ev.set()
@@ -5283,7 +5790,10 @@ class EndpointManager:
         needs_drain = False
         orig_epoch: int | None = None
         orig_rt_id: str | None = None
-        # Signal any active hunting loop immediately so sleep doesn't wait behind a probe
+        # Signal any active hunting or async wake loop immediately so sleep doesn't wait
+        w_ev = self._wake_cancel.get(endpoint_id)
+        if w_ev is not None:
+            w_ev.set()
         ev = self._hunting_cancel.get(endpoint_id)
         if ev is not None:
             ev.set()
@@ -5349,6 +5859,8 @@ class EndpointManager:
             drain_task = self._drain_tasks.pop(endpoint_id, None)
             if drain_task is not None and not drain_task.done():
                 drain_task.cancel()
+            self._last_failure_counted_mono.pop(ep.id, None)
+            self._cb_confirming.discard(ep.id)
             await self._delete_worker_token(ep.id)
             self._inflight.pop(endpoint_id, None)
             self._inflight_zero.pop(endpoint_id, None)
@@ -5356,23 +5868,68 @@ class EndpointManager:
             self._locks.pop(endpoint_id, None)
 
     async def _record_worker_failure(self, ep: ModelEndpointRecord, err_code: str) -> None:
-        """Atomically increment health_failures under CAS; trip circuit breaker at threshold."""
+        """Atomically increment health_failures under CAS; trip circuit breaker at threshold.
+
+        When ``_failure_dedup_window_seconds > 0``, rapid consecutive/concurrent failures on
+        the same lease epoch coalesce into a single strike so client retry bursts cannot
+        instantly trip the circuit breaker and terminate a healthy scarce GPU.
+        """
+        prev_marker: tuple[int, float] | None = None
+        new_marker: tuple[int, float] | None = None
+        if self._failure_dedup_window_seconds > 0:
+            now_m = time.monotonic()
+            prev_marker = self._last_failure_counted_mono.get(ep.id)
+            if (
+                prev_marker is not None
+                and prev_marker[0] == ep.lease_epoch
+                and (now_m - prev_marker[1]) < self._failure_dedup_window_seconds
+            ):
+                logger.info(
+                    "Coalescing rapid worker failure (%s) on endpoint '%s' "
+                    "(%.1fs < %.1fs dedup window; preserving runtime against retry bursts)",
+                    err_code,
+                    ep.id,
+                    now_m - prev_marker[1],
+                    self._failure_dedup_window_seconds,
+                )
+                return
+            new_marker = (ep.lease_epoch, now_m)
+            # Set synchronously before await so concurrent failures coalesce too.
+            self._last_failure_counted_mono[ep.id] = new_marker
+
         updated, tripped = await self.storage.atomic_record_endpoint_worker_failure(
             ep.id,
             expected_epoch=ep.lease_epoch,
             threshold=_MAX_HEALTH_FAILURES,
             err_code=err_code,
         )
-        if tripped and updated is not None:
+        if updated is None:
+            if new_marker is not None and self._last_failure_counted_mono.get(ep.id) == new_marker:
+                if prev_marker is None:
+                    self._last_failure_counted_mono.pop(ep.id, None)
+                else:
+                    self._last_failure_counted_mono[ep.id] = prev_marker
+            return
+        if tripped:
             self._emit_state_change(updated)
+            if self._circuit_breaker_confirm_probe:
+                self._record_deploy_event(
+                    ep.id,
+                    f"连续失败达熔断阈值 ({updated.health_failures}/{_MAX_HEALTH_FAILURES}, "
+                    f"{err_code}), 进入 {round(self._circuit_breaker_grace_seconds)}s "
+                    "宽限期并复检健康状态...",
+                    stage="draining",
+                )
             self._schedule_drain_sleep(
                 ep.id,
                 expected_epoch=updated.lease_epoch,
                 expected_rt_id=updated.provider_runtime_id,
                 allow_reclaimed_absence=True,
+                confirm_before_stop=self._circuit_breaker_confirm_probe,
             )
 
     async def _record_worker_success(self, ep: ModelEndpointRecord) -> None:
+        self._last_failure_counted_mono.pop(ep.id, None)
         await self.storage.atomic_reset_endpoint_worker_failures(
             ep.id, expected_epoch=ep.lease_epoch
         )
@@ -5766,10 +6323,16 @@ class EndpointManager:
         expected_epoch: int | None = None,
         expected_rt_id: str | None = None,
         allow_reclaimed_absence: bool = False,
+        confirm_before_stop: bool = False,
     ) -> None:
         existing = self._drain_tasks.get(endpoint_id)
         if existing is not None and not existing.done():
             return
+
+        if confirm_before_stop:
+            # Mark synchronously before task scheduling so reap_idle_endpoints cannot
+            # race ahead of the bounded circuit-breaker grace probe.
+            self._cb_confirming.add(endpoint_id)
 
         async def _drain() -> None:
             force_stop = False
@@ -5796,6 +6359,23 @@ class EndpointManager:
                             await self._inflight_event(endpoint_id).wait()
                     except TimeoutError:
                         pass
+
+                # Pre-termination grace window for circuit-breaker drains: pause briefly
+                # without client retry spam before deciding whether the GPU is truly dead.
+                if (
+                    confirm_before_stop
+                    and not force_stop
+                    and self._circuit_breaker_grace_seconds > 0
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            self._shutdown_event.wait(),
+                            timeout=self._circuit_breaker_grace_seconds,
+                        )
+                        return
+                    except TimeoutError:
+                        pass
+
                 async with self._lock_for(endpoint_id):
                     ep = await self.storage.get_endpoint(endpoint_id)
                     if ep is None or ep.state != "draining":
@@ -5806,6 +6386,64 @@ class EndpointManager:
                         return
                     if not force_stop and self._inflight.get(endpoint_id, 0) > 0:
                         return
+
+                    if confirm_before_stop and not force_stop:
+                        eff_acc = _effective_accelerator(ep)
+                        now_ts = now_ms()
+                        today = time.strftime("%Y-%m-%d", time.gmtime(now_ts / 1000.0))
+                        used_today = ep.daily_estimated_cu if ep.daily_cu_date >= today else 0.0
+                        guardrail_blocked = (
+                            (self.settings.gpu_kill_switch and eff_acc != "CPU")
+                            or ep.pause_reason is not None
+                            or used_today >= ep.max_daily_cu
+                            or (
+                                ep.warmed_at is not None
+                                and ep.warmed_at + ep.max_session_seconds * 1000 < now_ts
+                            )
+                        )
+                        if not guardrail_blocked:
+                            probe_res = "failed"
+                            try:
+                                provider = await self._provider_for_endpoint(ep)
+                                tok = await self._load_worker_token(ep)
+                                probe_res = await self._probe_remote_healthz(provider, ep, tok)
+                                if probe_res == "lock_busy":
+                                    retry_wait = min(
+                                        5.0, max(0.05, self._circuit_breaker_grace_seconds)
+                                    )
+                                    await asyncio.sleep(retry_wait)
+                                    probe_res = await self._probe_remote_healthz(provider, ep, tok)
+                            except Exception:
+                                probe_res = "failed"
+                            if probe_res == "ok":
+                                recovered = await self.storage.atomic_recover_draining_endpoint(
+                                    ep.id,
+                                    expected_epoch=ep.lease_epoch,
+                                    expected_runtime_id=ep.provider_runtime_id,
+                                )
+                                if recovered is not None:
+                                    self._last_failure_counted_mono.pop(ep.id, None)
+                                    self._emit_state_change(recovered)
+                                    self._record_deploy_event(
+                                        ep.id,
+                                        "宽限期健康复检通过, 远端节点已恢复, "
+                                        "保留当前算力卡 (未释放)",
+                                        stage="ready",
+                                    )
+                                    logger.info(
+                                        "Circuit breaker grace probe recovered endpoint %s "
+                                        "(epoch=%d); preserved runtime %s",
+                                        ep.id,
+                                        ep.lease_epoch,
+                                        ep.provider_runtime_id,
+                                    )
+                                    return
+                            self._record_deploy_event(
+                                ep.id,
+                                "宽限期健康复检仍失败, 确认节点异常, 开始释放算力卡",
+                                stage="draining",
+                            )
+
                     reclaimed_ok = allow_reclaimed_absence or (
                         ep.health_failures >= _MAX_HEALTH_FAILURES
                     )
@@ -5824,6 +6462,8 @@ class EndpointManager:
                             next_rewake_at=now_ms() + _SELF_HEAL_BACKOFF_SECONDS[0] * 1000,
                         )
             finally:
+                if confirm_before_stop:
+                    self._cb_confirming.discard(endpoint_id)
                 if self._drain_tasks.get(endpoint_id) is asyncio.current_task():
                     self._drain_tasks.pop(endpoint_id, None)
 
@@ -6277,13 +6917,21 @@ class EndpointManager:
 
     @staticmethod
     def _build_chat_payload(req: EndpointChatRequest, *, stream: bool) -> dict[str, Any]:
-        norm_messages = [
-            {
+        norm_messages: list[dict[str, Any]] = []
+        for m in req.messages:
+            entry: dict[str, Any] = {
                 "role": "system" if m.role == "developer" else m.role,
                 "content": m.content,
             }
-            for m in req.messages
-        ]
+            if m.name is not None:
+                entry["name"] = m.name
+            if m.tool_call_id is not None:
+                entry["tool_call_id"] = m.tool_call_id
+            if m.tool_calls is not None:
+                entry["tool_calls"] = m.tool_calls
+            if m.reasoning_content is not None:
+                entry["reasoning_content"] = m.reasoning_content
+            norm_messages.append(entry)
         chat_payload: dict[str, Any] = {
             "messages": norm_messages,
             "max_tokens": req.resolved_max_tokens(),
@@ -6300,6 +6948,14 @@ class EndpointManager:
             chat_payload["presence_penalty"] = req.presence_penalty
         if req.enable_thinking is not None:
             chat_payload["enable_thinking"] = req.enable_thinking
+        if req.reasoning_effort is not None:
+            chat_payload["reasoning_effort"] = req.reasoning_effort
+        if req.tools is not None:
+            chat_payload["tools"] = req.tools
+        if req.tool_choice is not None:
+            chat_payload["tool_choice"] = req.tool_choice
+        if req.parallel_tool_calls is not None:
+            chat_payload["parallel_tool_calls"] = req.parallel_tool_calls
         return chat_payload
 
     async def _acquire_concurrency_slot(
@@ -6365,7 +7021,9 @@ class EndpointManager:
                         choices=[
                             EndpointChatChoice(
                                 index=0,
-                                message=ChatMessage(role="assistant", content=reply),
+                                message=EndpointChatResponseMessage(
+                                    role="assistant", content=reply
+                                ),
                                 finish_reason="stop",
                             )
                         ],
@@ -6460,7 +7118,16 @@ class EndpointManager:
                 res = await self._validate_remote_response(ep, EndpointChatResponse, raw)
                 choice0 = res.choices[0] if res.choices else None
                 content = choice0.message.content if choice0 is not None else ""
+                reasoning = (
+                    choice0.message.reasoning_content if choice0 is not None else None
+                )
+                tool_calls = choice0.message.tool_calls if choice0 is not None else None
                 finish_reason = choice0.finish_reason if choice0 is not None else "stop"
+                delta_obj: dict[str, Any] = {"role": "assistant", "content": content}
+                if reasoning:
+                    delta_obj["reasoning_content"] = reasoning
+                if tool_calls:
+                    delta_obj["tool_calls"] = tool_calls
                 c1 = {
                     "id": res.id,
                     "object": "chat.completion.chunk",
@@ -6469,7 +7136,7 @@ class EndpointManager:
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {"role": "assistant", "content": content},
+                            "delta": delta_obj,
                             "finish_reason": None,
                         }
                     ],
@@ -6795,8 +7462,16 @@ class EndpointManager:
             if cand.id in seen:
                 continue
             seen.add(cand.id)
-            # If a live wake is actively holding this endpoint's lock, do not block the reaper.
-            if cand.state == "warming" and not include_warming and self._lock_for(cand.id).locked():
+            # If a live wake (sync or async) is active, do not reap or block on this endpoint.
+            async_wake_t = self._async_wake_tasks.get(cand.id)
+            if (
+                cand.state == "warming"
+                and not include_warming
+                and (
+                    self._lock_for(cand.id).locked()
+                    or (async_wake_t is not None and not async_wake_t.done())
+                )
+            ):
                 continue
             try:
                 async with self._lock_for(cand.id):
@@ -6906,8 +7581,15 @@ class EndpointManager:
                                     )
                                 continue
 
-                            should_sleep = (
+                            drain_task = self._drain_tasks.get(ep.id)
+                            cb_confirming = (
                                 ep.state == "draining"
+                                and ep.id in self._cb_confirming
+                                and drain_task is not None
+                                and not drain_task.done()
+                            )
+                            should_sleep = (
+                                (ep.state == "draining" and not cb_confirming)
                                 or exhausted
                                 or max_sess_expired
                                 or idle_expired
@@ -6915,11 +7597,17 @@ class EndpointManager:
                             )
 
                             # Periodic lightweight /healthz keep-alive probe for idle active
-                            # always-on endpoints (never writes last_health_at CU watermark).
+                            # always-on endpoints AND extended-idle scale-to-zero endpoints
+                            # (>30m or 0=manual) within their idle window — updates ONLY
+                            # last_keepalive_at (never last_health_at or last_invoked_at).
+                            needs_keepalive = active_always_on or (
+                                ep.lifecycle_mode == "scale_to_zero"
+                                and (ep.idle_ttl_seconds == 0 or ep.idle_ttl_seconds > 1800)
+                            )
                             if (
                                 not should_sleep
                                 and not startup_probed_ok
-                                and active_always_on
+                                and needs_keepalive
                                 and ep.state == "warm"
                             ):
                                 last_act = max(
@@ -6955,6 +7643,14 @@ class EndpointManager:
                         ep.provider_runtime_id or ep.session_name
                     ):
                         if self._inflight.get(cand.id, 0) > 0:
+                            continue
+                        bg_wake = self._async_wake_tasks.get(cand.id)
+                        if (
+                            ep.state == "warming"
+                            and not include_warming
+                            and bg_wake is not None
+                            and not bg_wake.done()
+                        ):
                             continue
                         should_sleep = True
                         allow_reclaimed = ep.state in ("stopping", "error")

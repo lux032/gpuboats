@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Plus, ShieldCheck, X } from '@phosphor-icons/react';
-import type { AcceleratorTierSpec } from '../lib/api';
+import type { AcceleratorPreflightItem, AcceleratorTierSpec } from '../lib/api';
 import type { Locale } from '../lib/i18n';
 
 export interface HuntingStrategyTemplate {
@@ -43,6 +43,39 @@ export const HUNTING_STRATEGY_TEMPLATES: readonly HuntingStrategyTemplate[] = [
   },
 ];
 
+export const ENDPOINT_HUNTING_TEMPLATES: readonly HuntingStrategyTemplate[] = [
+  {
+    id: 'ep-lightweight',
+    zh: '轻量省钱 (L4 → T4)',
+    en: 'Budget (L4 → T4)',
+    tiers: [
+      { accelerator: 'L4', high_mem: false },
+      { accelerator: 'T4', high_mem: false },
+    ],
+  },
+  {
+    id: 'ep-balanced-large',
+    zh: '中大卡均衡 (A100 → L4)',
+    en: 'Balanced (A100 → L4)',
+    tiers: [
+      { accelerator: 'A100', high_mem: false },
+      { accelerator: 'A100', high_mem: true },
+      { accelerator: 'L4', high_mem: false },
+    ],
+  },
+  {
+    id: 'ep-flagship',
+    zh: '旗舰大卡抢占 (G4 → H100 → A100)',
+    en: 'Flagship (G4 → H100 → A100)',
+    tiers: [
+      { accelerator: 'G4', high_mem: true },
+      { accelerator: 'H100', high_mem: true },
+      { accelerator: 'A100', high_mem: false },
+      { accelerator: 'A100', high_mem: true },
+    ],
+  },
+];
+
 interface HuntingLadderEditorProps {
   locale: Locale;
   availableAccelerators: string[];
@@ -60,6 +93,8 @@ interface HuntingLadderEditorProps {
   disabled?: boolean;
   readOnlyNotice?: string;
   activeAccelerator?: string | null;
+  templates?: readonly HuntingStrategyTemplate[];
+  tierCompatibilityMap?: Record<string, AcceleratorPreflightItem>;
 }
 
 const BACKOFF_PRESETS: ReadonlyArray<{ labelZh: string; labelEn: string; values: number[] }> = [
@@ -86,6 +121,8 @@ export function HuntingLadderEditor({
   disabled = false,
   readOnlyNotice,
   activeAccelerator,
+  templates = HUNTING_STRATEGY_TEMPLATES,
+  tierCompatibilityMap,
 }: HuntingLadderEditorProps) {
   const isZh = locale === 'zh';
   const addableGpus = Array.from(
@@ -98,7 +135,13 @@ export function HuntingLadderEditor({
 
   const matchTemplateTiers = (tpl: HuntingStrategyTemplate): AcceleratorTierSpec[] =>
     tpl.tiers
-      .filter((t) => addableGpus.includes(t.accelerator.toUpperCase()))
+      .filter((t) => {
+        const acc = t.accelerator.toUpperCase();
+        if (!addableGpus.includes(acc)) return false;
+        const compat = tierCompatibilityMap?.[acc];
+        if (compat && compat.status === 'incompatible') return false;
+        return true;
+      })
       .map((t) => ({
         accelerator: t.accelerator.toUpperCase(),
         high_mem: supportsHighMem && t.accelerator.toUpperCase() !== 'CPU' ? t.high_mem : false,
@@ -177,7 +220,7 @@ export function HuntingLadderEditor({
       {!disabled && (
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-[11px] text-muted">{isZh ? '快捷策略：' : 'Presets:'}</span>
-          {HUNTING_STRATEGY_TEMPLATES.map((tpl) => {
+          {templates.map((tpl) => {
             const matchedCount = matchTemplateTiers(tpl).length;
             return (
               <button
@@ -188,8 +231,8 @@ export function HuntingLadderEditor({
                 title={
                   matchedCount === 0
                     ? isZh
-                      ? '当前算力平台无匹配该策略的 GPU 档位'
-                      : 'No matching GPU tiers on this provider'
+                      ? '当前算力平台或所选模型显存无匹配该策略的 GPU 档位'
+                      : 'No compatible GPU tiers for this provider/model'
                     : undefined
                 }
                 className="rounded-lg border border-brand-border/70 bg-brand-soft/45 px-2 py-0.5 text-[11px] font-medium text-brand hover:bg-brand-soft disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
@@ -211,20 +254,29 @@ export function HuntingLadderEditor({
       ) : (
         <div className="space-y-1.5">
           {tiers.map((tier, idx) => {
-            const isCpu = tier.accelerator.toUpperCase() === 'CPU';
+            const accUpper = tier.accelerator.toUpperCase();
+            const isCpu = accUpper === 'CPU';
             const isHit =
               Boolean(activeAccelerator) &&
-              activeAccelerator?.toUpperCase() === tier.accelerator.toUpperCase();
+              activeAccelerator?.toUpperCase() === accUpper;
+            const compat = tierCompatibilityMap?.[accUpper];
+            const isIncompatible = compat?.status === 'incompatible';
+            const isRisky = compat?.status === 'risky';
+            const isClamped = compat?.primary_issue_code === 'CONTEXT_ADAPTIVE_CLAMP';
             return (
               <div
                 key={`${tier.accelerator}-${idx}`}
                 className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
-                  isHit
-                    ? 'border-ok/50 bg-ok/10'
-                    : 'border-hairline bg-surface'
+                  isIncompatible
+                    ? 'border-danger/55 bg-danger-soft/45'
+                    : isHit
+                      ? 'border-ok/50 bg-ok/10'
+                      : isRisky
+                        ? 'border-warn/45 bg-warn-soft/30'
+                        : 'border-hairline bg-surface'
                 }`}
               >
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <span className="font-mono text-[11px] font-semibold text-muted w-5">
                     #{idx + 1}
                   </span>
@@ -252,6 +304,43 @@ export function HuntingLadderEditor({
                       {tier.high_mem ? 'High-RAM' : isZh ? '标准内存' : 'Standard'}
                     </button>
                   )}
+                  {compat && (
+                    <span
+                      title={compat.primary_issue_message ?? undefined}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                        isIncompatible
+                          ? 'bg-danger/15 text-danger'
+                          : isRisky
+                            ? 'bg-warn/15 text-warn'
+                            : isClamped
+                              ? 'bg-brand-soft text-brand'
+                              : 'bg-ok/15 text-ok'
+                      }`}
+                    >
+                      {isIncompatible
+                        ? compat.primary_issue_code === 'OOM'
+                          ? isZh
+                            ? `显存不足 (${compat.usable_vram_gb.toFixed(0)}G)`
+                            : `OOM (${compat.usable_vram_gb.toFixed(0)}G)`
+                          : compat.primary_issue_code || (isZh ? '不兼容' : 'Blocked')
+                        : isClamped && compat.recommended_max_model_len
+                          ? isZh
+                            ? `自适应 ctx ${compat.recommended_max_model_len}`
+                            : `clamp ctx ${compat.recommended_max_model_len}`
+                          : compat.headroom_gb != null
+                            ? isZh
+                              ? `余量 +${compat.headroom_gb.toFixed(1)}G`
+                              : `+${compat.headroom_gb.toFixed(1)}G free`
+                            : isZh
+                              ? '兼容'
+                              : 'Fits'}
+                    </span>
+                  )}
+                  {compat?.cu_per_hour != null && (
+                    <span className="font-mono text-[10px] text-muted tabular">
+                      {compat.cu_per_hour.toFixed(2)} CU/h
+                    </span>
+                  )}
                   {isHit && (
                     <span className="rounded bg-ok/20 px-1.5 py-0.5 text-[10px] font-semibold text-ok">
                       {isZh ? '当前命中' : 'Active'}
@@ -260,7 +349,7 @@ export function HuntingLadderEditor({
                 </div>
 
                 {!disabled && (
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       disabled={idx === 0}
@@ -283,7 +372,9 @@ export function HuntingLadderEditor({
                       type="button"
                       onClick={() => removeTier(idx)}
                       aria-label={isZh ? '移除此档位' : 'Remove tier'}
-                      className="rounded p-1 text-muted hover:bg-subtle hover:text-danger cursor-pointer"
+                      className={`rounded p-1 hover:bg-subtle cursor-pointer ${
+                        isIncompatible ? 'text-danger font-semibold' : 'text-muted hover:text-danger'
+                      }`}
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -309,19 +400,27 @@ export function HuntingLadderEditor({
               <span className="text-[11px] text-muted">
                 {isZh ? '添加档位（最多 8 档）：' : 'Add tier (max 8):'}
               </span>
-              {addableGpus.map((gpu) =>
-                gpu === 'A100' && supportsHighMem ? (
+              {addableGpus.map((gpu) => {
+                const compat = tierCompatibilityMap?.[gpu];
+                const isBlocked = compat?.status === 'incompatible';
+                const compatHint = compat?.primary_issue_message ?? undefined;
+                return gpu === 'A100' && supportsHighMem ? (
                   <span key={gpu} className="inline-flex items-center gap-1.5">
                     <button
                       type="button"
                       disabled={tiers.length >= 8}
                       onClick={() => addTier('A100', false)}
                       title={
-                        isZh
+                        compatHint ||
+                        (isZh
                           ? '添加标准 A100（不带 --high-mem，Colab 标准 A100 已有 83.5GB 内存）'
-                          : 'Add standard A100 (without --high-mem)'
+                          : 'Add standard A100 (without --high-mem)')
                       }
-                      className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand disabled:opacity-40 cursor-pointer"
+                      className={`inline-flex items-center gap-0.5 rounded-lg border border-dashed px-2 py-0.5 font-mono text-[11px] disabled:opacity-40 cursor-pointer ${
+                        isBlocked
+                          ? 'border-danger/45 bg-danger-soft/25 text-danger/80 hover:border-danger'
+                          : 'border-hairline bg-surface text-secondary hover:border-brand hover:text-brand'
+                      }`}
                     >
                       <Plus className="h-3 w-3" />
                       {isZh ? 'A100 标准' : 'A100 Std'}
@@ -331,11 +430,16 @@ export function HuntingLadderEditor({
                       disabled={tiers.length >= 8}
                       onClick={() => addTier('A100', true)}
                       title={
-                        isZh
+                        compatHint ||
+                        (isZh
                           ? '添加高内存 A100（带 --high-mem）'
-                          : 'Add High-RAM A100 (with --high-mem)'
+                          : 'Add High-RAM A100 (with --high-mem)')
                       }
-                      className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand disabled:opacity-40 cursor-pointer"
+                      className={`inline-flex items-center gap-0.5 rounded-lg border border-dashed px-2 py-0.5 font-mono text-[11px] disabled:opacity-40 cursor-pointer ${
+                        isBlocked
+                          ? 'border-danger/45 bg-danger-soft/25 text-danger/80 hover:border-danger'
+                          : 'border-hairline bg-surface text-secondary hover:border-brand hover:text-brand'
+                      }`}
                     >
                       <Plus className="h-3 w-3" />
                       A100 High-RAM
@@ -347,13 +451,19 @@ export function HuntingLadderEditor({
                     type="button"
                     disabled={tiers.length >= 8}
                     onClick={() => addTier(gpu)}
-                    className="inline-flex items-center gap-0.5 rounded-lg border border-dashed border-hairline bg-surface px-2 py-0.5 font-mono text-[11px] text-secondary hover:border-brand hover:text-brand disabled:opacity-40 cursor-pointer"
+                    title={compatHint}
+                    className={`inline-flex items-center gap-0.5 rounded-lg border border-dashed px-2 py-0.5 font-mono text-[11px] disabled:opacity-40 cursor-pointer ${
+                      isBlocked
+                        ? 'border-danger/45 bg-danger-soft/25 text-danger/80 hover:border-danger'
+                        : 'border-hairline bg-surface text-secondary hover:border-brand hover:text-brand'
+                    }`}
                   >
                     <Plus className="h-3 w-3" />
                     {gpu}
+                    {isBlocked ? (isZh ? ' (不兼容)' : ' (OOM)') : ''}
                   </button>
-                )
-              )}
+                );
+              })}
             </>
           )}
         </div>

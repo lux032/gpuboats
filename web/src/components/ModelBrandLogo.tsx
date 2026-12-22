@@ -159,7 +159,13 @@ export function resolveLogoKeyForModelId(modelId: string): ModelLogoKey {
   if (lower.startsWith('ace-music/') || lower.includes('ace-step')) return 'acemusic';
   if (lower.startsWith('wan-ai/') || lower.includes('wan2.')) return 'wanai';
   if (lower.startsWith('jdopensource/') || lower.includes('joyai')) return 'joyai';
-  if (lower.startsWith('openmoss-team/') || lower.startsWith('openmoss/') || lower.includes('moss-vl')) {
+  if (
+    lower.startsWith('openmoss-team/') ||
+    lower.startsWith('openmoss/') ||
+    lower.includes('moss-vl') ||
+    lower.includes('moss-image') ||
+    lower.includes('moss_image')
+  ) {
     return 'openmoss';
   }
   if (lower.startsWith('gander-omni/') || lower.includes('gander')) return 'gander';

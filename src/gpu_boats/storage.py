@@ -327,7 +327,9 @@ CREATE TABLE IF NOT EXISTS media_custom_models (
     id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     media_kind TEXT NOT NULL DEFAULT 'image' CHECK(media_kind IN ('image','video')),
-    family TEXT NOT NULL CHECK(family IN ('anima','sdxl','qwen_image','minimax_h3_image')),
+    family TEXT NOT NULL CHECK(
+        family IN ('anima','sdxl','qwen_image','minimax_h3_image','moss_image')
+    ),
     primary_repo_id TEXT NOT NULL,
     primary_repo_file TEXT NOT NULL,
     primary_subdir TEXT NOT NULL,
@@ -345,7 +347,9 @@ CREATE TABLE IF NOT EXISTS media_custom_models (
 CREATE TABLE IF NOT EXISTS media_custom_loras (
     id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
-    family TEXT NOT NULL CHECK(family IN ('anima','sdxl','qwen_image','minimax_h3_image')),
+    family TEXT NOT NULL CHECK(
+        family IN ('anima','sdxl','qwen_image','minimax_h3_image','moss_image')
+    ),
     source_type TEXT NOT NULL DEFAULT 'huggingface'
         CHECK(source_type IN ('huggingface','url','upload')),
     repo_id TEXT NOT NULL,
@@ -1465,6 +1469,128 @@ class Storage:
             await conn.execute("ALTER TABLE media_custom_loras ADD COLUMN object_key TEXT")
         if "sha256" not in ml_cols:
             await conn.execute("ALTER TABLE media_custom_loras ADD COLUMN sha256 TEXT")
+        # Idempotent schema upgrade: atomically allow family='moss_image' in custom media tables
+        cur_mm_sql = await conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='media_custom_models'"
+        )
+        mm_sql_row = await cur_mm_sql.fetchone()
+        await cur_mm_sql.close()
+        mm_sql_str = str(mm_sql_row[0]) if mm_sql_row and mm_sql_row[0] else ""
+        cur_ml_sql = await conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='media_custom_loras'"
+        )
+        ml_sql_row = await cur_ml_sql.fetchone()
+        await cur_ml_sql.close()
+        ml_sql_str = str(ml_sql_row[0]) if ml_sql_row and ml_sql_row[0] else ""
+
+        moss_mig_parts: list[str] = []
+        if mm_sql_str and "'moss_image'" not in mm_sql_str:
+            moss_mig_parts.append(
+                """
+                CREATE TABLE media_custom_models_moss_migrated (
+                    id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    media_kind TEXT NOT NULL DEFAULT 'image'
+                        CHECK(media_kind IN ('image','video')),
+                    family TEXT NOT NULL CHECK(family IN (
+                        'anima','sdxl','qwen_image','minimax_h3_image','moss_image'
+                    )),
+                    primary_repo_id TEXT NOT NULL,
+                    primary_repo_file TEXT NOT NULL,
+                    primary_subdir TEXT NOT NULL,
+                    primary_filename TEXT NOT NULL,
+                    size_gib REAL NOT NULL DEFAULT 6.5,
+                    supported_modes_json TEXT NOT NULL DEFAULT '["txt2img","img2img"]',
+                    defaults_json TEXT NOT NULL DEFAULT '{}',
+                    min_gpu_tier TEXT NOT NULL DEFAULT 'T4',
+                    description TEXT NOT NULL DEFAULT '',
+                    owner_id TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO media_custom_models_moss_migrated (
+                    id, display_name, media_kind, family, primary_repo_id, primary_repo_file,
+                    primary_subdir, primary_filename, size_gib, supported_modes_json,
+                    defaults_json, min_gpu_tier, description, owner_id, created_at, updated_at
+                )
+                SELECT
+                    id, display_name, media_kind, family, primary_repo_id, primary_repo_file,
+                    primary_subdir, primary_filename, size_gib, supported_modes_json,
+                    defaults_json, min_gpu_tier, description, owner_id, created_at, updated_at
+                FROM media_custom_models;
+                DROP TABLE media_custom_models;
+                ALTER TABLE media_custom_models_moss_migrated RENAME TO media_custom_models;
+                """
+            )
+        if ml_sql_str and "'moss_image'" not in ml_sql_str:
+            moss_mig_parts.append(
+                """
+                CREATE TABLE media_custom_loras_moss_migrated (
+                    id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    family TEXT NOT NULL CHECK(family IN (
+                        'anima','sdxl','qwen_image','minimax_h3_image','moss_image'
+                    )),
+                    source_type TEXT NOT NULL DEFAULT 'huggingface'
+                        CHECK(source_type IN ('huggingface','url','upload')),
+                    repo_id TEXT NOT NULL,
+                    repo_file TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    source_url TEXT,
+                    object_key TEXT,
+                    sha256 TEXT,
+                    size_gib REAL NOT NULL DEFAULT 0.25,
+                    default_strength REAL NOT NULL DEFAULT 0.8,
+                    compatibility_note TEXT NOT NULL DEFAULT '',
+                    owner_id TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO media_custom_loras_moss_migrated (
+                    id, display_name, family, source_type, repo_id, repo_file, filename,
+                    source_url, object_key, sha256, size_gib, default_strength,
+                    compatibility_note, owner_id, created_at, updated_at
+                )
+                SELECT
+                    id, display_name, family, source_type, repo_id, repo_file, filename,
+                    source_url, object_key, sha256, size_gib, default_strength,
+                    compatibility_note, owner_id, created_at, updated_at
+                FROM media_custom_loras;
+                DROP TABLE media_custom_loras;
+                ALTER TABLE media_custom_loras_moss_migrated RENAME TO media_custom_loras;
+                """
+            )
+        if moss_mig_parts:
+            await conn.commit()
+            moss_mig_script = "BEGIN;\n" + "\n".join(moss_mig_parts) + "\nCOMMIT;\n"
+
+            async def _restore_fk_and_rollback() -> None:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK;")
+                await conn.execute("PRAGMA foreign_keys=ON;")
+
+            active_exc: BaseException | None = None
+            try:
+                await conn.execute("PRAGMA foreign_keys=OFF;")
+                await conn.executescript(moss_mig_script)
+            except BaseException as exc:
+                active_exc = exc
+                raise
+            finally:
+                cleanup_task = asyncio.ensure_future(_restore_fk_and_rollback())
+                cleanup_cancelled = False
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        cleanup_cancelled = True
+                        continue
+                if not cleanup_task.cancelled():
+                    cleanup_exc = cleanup_task.exception()
+                    if cleanup_exc is not None and active_exc is None:
+                        raise cleanup_exc
+                if cleanup_cancelled and active_exc is None:
+                    raise asyncio.CancelledError
         # Backfill job_staged_refs for pre-upgrade active jobs referencing staged_uploads (N-02)
         cur_bf = await conn.execute(
             """
@@ -4680,6 +4806,39 @@ class Storage:
             await upd.close()
             await conn.commit()
         return changed
+
+    async def atomic_recover_draining_endpoint(
+        self,
+        endpoint_id: str,
+        *,
+        expected_epoch: int,
+        expected_runtime_id: str | None = None,
+    ) -> ModelEndpointRecord | None:
+        """Atomically restore a circuit-breaker draining endpoint to warm after grace probe."""
+        now = now_ms()
+        async with self._write_tx() as conn:
+            upd = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET state = 'warm',
+                    health_failures = 0,
+                    last_error = NULL,
+                    last_health_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND state = 'draining'
+                  AND lease_epoch = ?
+                  AND provider_runtime_id IS NOT NULL
+                  AND (? IS NULL OR provider_runtime_id = ?)
+                """,
+                (now, now, endpoint_id, expected_epoch, expected_runtime_id, expected_runtime_id),
+            )
+            changed = upd.rowcount > 0
+            await upd.close()
+            await conn.commit()
+        if not changed:
+            return None
+        return await self.get_endpoint(endpoint_id)
 
     async def atomic_touch_and_meter_warm_endpoint(
         self,

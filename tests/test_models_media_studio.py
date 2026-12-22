@@ -163,3 +163,42 @@ def test_media_generation_task_record_defaults() -> None:
     assert task.media_kind == "image"
     assert task.progress_step == 0
     assert task.progress_total == 0
+
+
+def test_create_custom_moss_image_model_and_lora_validation() -> None:
+    req = CreateCustomMediaModelRequest(
+        id="moss-base-int8",
+        display_name="MOSS-Image Base INT8",
+        family="moss_image",
+        primary_repo_id="Comfy-Org/MOSS-Image",
+        primary_repo_file="diffusion_models/moss_image_base_int8_convrot.safetensors",
+        size_gib=5.04,
+        supported_modes=["txt2img", "img2img"],
+        default_width=1024,
+        default_height=1536,
+        default_steps=25,
+        default_cfg=2.5,
+    )
+    assert req.family == "moss_image"
+    assert req.supported_modes == ["txt2img", "img2img"]
+
+    with pytest.raises(ValidationError):
+        CreateCustomMediaModelRequest(
+            id="bad-moss-mode",
+            display_name="Bad MOSS Mode",
+            family="moss_image",
+            primary_repo_id="Comfy-Org/MOSS-Image",
+            primary_repo_file="diffusion_models/moss_image_base_int8_convrot.safetensors",
+            supported_modes=["txt2img", "edit"],
+        )
+
+    lora = CreateCustomMediaLoraRequest(
+        id="moss-asian-utopian",
+        display_name="MOSS Asian Portrait",
+        family="moss_image",
+        repo_id="artist/moss-loras",
+        repo_file="asian_utopian.safetensors",
+        default_strength=0.75,
+    )
+    assert lora.family == "moss_image"
+

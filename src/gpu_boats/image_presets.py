@@ -10,20 +10,23 @@ from typing import Any, Literal
 
 ImageMode = Literal["txt2img", "img2img", "edit"]
 MediaKind = Literal["image", "video"]
-ImageFamily = Literal["anima", "sdxl", "qwen_image", "minimax_h3_image"]
+ImageFamily = Literal["anima", "sdxl", "qwen_image", "minimax_h3_image", "moss_image"]
 PresetSource = Literal["builtin", "custom"]
 AcceleratorFitStatus = Literal["recommended", "compatible", "risky", "incompatible"]
 
 COMFYUI_VERIFIED_REF = "v0.49.0"
 MINIMAX_H3_CLIP_TYPE = "minimax"
 MINIMAX_H3_CANVAS_MULTIPLE = 32
+MOSS_IMAGE_CLIP_TYPE = "moss_image"
+MOSS_IMAGE_CANVAS_MULTIPLE = 16
+TILED_VAE_PIXEL_THRESHOLD = 4_200_000
 MAX_REFERENCE_IMAGES = 4
 MAX_LORAS_PER_REQUEST = 4
 MIN_LORA_STRENGTH = -2.0
 MAX_LORA_STRENGTH = 2.0
 
 SUPPORTED_MEDIA_FAMILIES: frozenset[str] = frozenset(
-    {"anima", "sdxl", "qwen_image", "minimax_h3_image"}
+    {"anima", "sdxl", "qwen_image", "minimax_h3_image", "moss_image"}
 )
 ALLOWED_COMFY_ASSET_SUBDIRS: frozenset[str] = frozenset(
     {"checkpoints", "diffusion_models", "text_encoders", "vae", "loras"}
@@ -43,12 +46,14 @@ COMFYUI_BASE_REQUIRED_NODES: frozenset[str] = frozenset(
         "TextEncodeQwenImageEdit",
         "EmptyLatentImage",
         "EmptySD3LatentImage",
+        "EmptyFlux2LatentImage",
         "LoadImage",
         "ImageScale",
         "VAEEncode",
         "RepeatLatentBatch",
         "KSampler",
         "VAEDecode",
+        "VAEDecodeTiled",
         "SaveImage",
     }
 )
@@ -74,6 +79,7 @@ COMFYUI_FAMILY_REQUIRED_NODES: dict[str, frozenset[str]] = {
             "EmptySD3LatentImage",
             "KSampler",
             "VAEDecode",
+            "VAEDecodeTiled",
             "SaveImage",
         }
     ),
@@ -88,6 +94,7 @@ COMFYUI_FAMILY_REQUIRED_NODES: dict[str, frozenset[str]] = {
             "EmptySD3LatentImage",
             "KSampler",
             "VAEDecode",
+            "VAEDecodeTiled",
             "SaveImage",
         }
     ),
@@ -103,6 +110,21 @@ COMFYUI_FAMILY_REQUIRED_NODES: dict[str, frozenset[str]] = {
             "RepeatLatentBatch",
             "KSampler",
             "VAEDecode",
+            "VAEDecodeTiled",
+            "SaveImage",
+        }
+    ),
+    "moss_image": frozenset(
+        {
+            "UNETLoader",
+            "CLIPLoader",
+            "VAELoader",
+            "LoraLoaderModelOnly",
+            "CLIPTextEncode",
+            "EmptyFlux2LatentImage",
+            "KSampler",
+            "VAEDecode",
+            "VAEDecodeTiled",
             "SaveImage",
         }
     ),
@@ -415,6 +437,7 @@ class ImageWeightAsset:
     filename: str
     size_gib: float
     shared: bool = False  # Shared encoders/VAE preserved during LRU checkpoint eviction
+    sha256: str | None = None  # Optional verified LFS SHA-256 for cross-repo cache dedup
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,6 +507,11 @@ _QWEN_IMAGE_SHARED_ASSETS: tuple[ImageWeightAsset, ...] = (
     ),
 )
 
+# Verified LFS SHA-256 shared by Comfy-Org/Qwen3.5 and Comfy-Org/MOSS-Image
+_QWEN35_9B_W4A8_GPTQ_SHA256 = (
+    "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c"
+)
+
 # Shared Qwen3-VL-32B text encoder aligns filenames with Comfy-Org/MiniMax-H3 (Phase 2 video)
 # so image + video hot-swap on one warm GPU reuses the 15-25 GiB text encoder without re-download.
 MINIMAX_H3_PROMPT_EXPANDER_ASSET = ImageWeightAsset(
@@ -493,6 +521,7 @@ MINIMAX_H3_PROMPT_EXPANDER_ASSET = ImageWeightAsset(
     filename="qwen3.5_9b_w4a8_gptq.safetensors",
     size_gib=6.84,
     shared=True,
+    sha256=_QWEN35_9B_W4A8_GPTQ_SHA256,
 )
 
 
@@ -534,9 +563,35 @@ _MINIMAX_H3_IMAGE_SHARED_BLACKWELL: tuple[ImageWeightAsset, ...] = (
     ),
 )
 
+# Preserves Comfy-Org/MOSS-Image repo provenance while sharing verified content SHA-256
+# with MINIMAX_H3_PROMPT_EXPANDER_ASSET for cross-repo remote cache deduplication.
+_MOSS_IMAGE_SHARED_ASSETS: tuple[ImageWeightAsset, ...] = (
+    ImageWeightAsset(
+        repo_id="Comfy-Org/MOSS-Image",
+        repo_file="text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+        subdir="text_encoders",
+        filename="qwen3.5_9b_w4a8_gptq.safetensors",
+        size_gib=6.84,
+        shared=True,
+        sha256=_QWEN35_9B_W4A8_GPTQ_SHA256,
+    ),
+    ImageWeightAsset(
+        repo_id="Comfy-Org/MOSS-Image",
+        repo_file="vae/flux2-vae_small.safetensors",
+        subdir="vae",
+        filename="flux2-vae_small.safetensors",
+        size_gib=0.23,
+        shared=True,
+    ),
+)
+
 _DEFAULT_ANIME_NEGATIVE = (
     "worst quality, low quality, normal quality, bad anatomy, bad hands, extra digits, "
     "missing fingers, blurry, jpeg artifacts, watermark, signature, text"
+)
+
+_DEFAULT_MOSS_NEGATIVE = (
+    "worst quality, low quality, bad anatomy, watermark, jpeg artifacts"
 )
 
 CURATED_IMAGE_PRESETS: tuple[ImagePresetSpec, ...] = (
@@ -717,6 +772,46 @@ CURATED_IMAGE_PRESETS: tuple[ImagePresetSpec, ...] = (
             ),
         ),
     ),
+    ImagePresetSpec(
+        id="moss-image-sft",
+        display_name="MOSS-Image SFT",
+        family="moss_image",
+        primary_repo_id="Comfy-Org/MOSS-Image",
+        supported_modes=("txt2img", "img2img"),
+        default_width=1024,
+        default_height=1536,
+        default_steps=25,
+        default_cfg=2.5,
+        default_sampler="er_sde",
+        default_scheduler="simple",
+        default_negative_prompt=_DEFAULT_MOSS_NEGATIVE,
+        recommended_sizes=(
+            "1024x1536",
+            "1344x1792",
+            "1536x2048",
+            "1536x1536",
+            "2048x2048",
+            "1536x1024",
+        ),
+        weights_gib=12.11,
+        min_gpu_tier="L4",
+        t4_risky=True,
+        description=(
+            "OpenMOSS 5B DiT (Apache 2.0, native 1.5K-2K photorealistic portraits & "
+            "natural skin texture; Qwen3.5-9B bilingual encoder, L4/A100/G4 recommended)."
+        ),
+        assets=(
+            *_MOSS_IMAGE_SHARED_ASSETS,
+            ImageWeightAsset(
+                repo_id="Comfy-Org/MOSS-Image",
+                repo_file="diffusion_models/moss_image_sft_int8_convrot.safetensors",
+                subdir="diffusion_models",
+                filename="moss_image_sft_int8_convrot.safetensors",
+                size_gib=5.04,
+                shared=False,
+            ),
+        ),
+    ),
 )
 
 _PRESET_BY_ID: dict[str, ImagePresetSpec] = {p.id: p for p in CURATED_IMAGE_PRESETS}
@@ -724,6 +819,7 @@ _PRESET_BY_REPO: dict[str, ImagePresetSpec] = {}
 for _p in CURATED_IMAGE_PRESETS:
     _PRESET_BY_REPO.setdefault(_p.primary_repo_id.lower(), _p)
 _PRESET_BY_REPO.setdefault("minimaxai/minimax-h3-image", _PRESET_BY_ID["minimax-h3-image"])
+_PRESET_BY_REPO.setdefault("openmoss-team/moss-image-sft", _PRESET_BY_ID["moss-image-sft"])
 
 
 def is_blackwell_accelerator(accelerator: str | None) -> bool:
@@ -745,6 +841,8 @@ def family_shared_assets(
         if is_blackwell_accelerator(accelerator):
             return _MINIMAX_H3_IMAGE_SHARED_BLACKWELL
         return _MINIMAX_H3_IMAGE_SHARED_DEFAULT
+    if family == "moss_image":
+        return _MOSS_IMAGE_SHARED_ASSETS
     return ()
 
 
@@ -877,6 +975,29 @@ def build_custom_model_preset(
         blocked = ("CPU", "MPS")
         max_refs = 1
         rec_sizes = ("1024x1024", "896x1152", "1152x896")
+    elif family == "moss_image":
+        modes = supported_modes or ("txt2img", "img2img")
+        w, h, s, c = default_width or 1024, default_height or 1536, default_steps or 25, (
+            2.5 if default_cfg is None else default_cfg
+        )
+        sampler, sched = default_sampler or "er_sde", default_scheduler or "simple"
+        neg = (
+            _DEFAULT_MOSS_NEGATIVE
+            if default_negative_prompt is None
+            else default_negative_prompt
+        )
+        tier = min_gpu_tier or "L4"
+        t4_risky = True
+        blocked = ("CPU", "MPS")
+        max_refs = 1
+        rec_sizes = (
+            "1024x1536",
+            "1344x1792",
+            "1536x2048",
+            "1536x1536",
+            "2048x2048",
+            "1536x1024",
+        )
     elif family == "anima":
         modes = supported_modes or ("txt2img", "img2img")
         w, h, s, c = default_width or 896, default_height or 1152, default_steps or 28, (
@@ -986,6 +1107,7 @@ def serialize_image_preset(
                 "filename": a.filename,
                 "size_gib": a.size_gib,
                 "shared": a.shared,
+                **({"sha256": a.sha256} if a.sha256 else {}),
             }
             for a in resolved_assets
         ],
@@ -1174,7 +1296,7 @@ def build_comfyui_api_workflow(
         }
         return graph
 
-    # Split-component DiT families: anima, qwen_image, minimax_h3_image
+    # Split-component DiT families: anima, qwen_image, minimax_h3_image, moss_image
     unet_file = _primary_asset(resolved_assets).filename
     clip_file = _asset_by_subdir(spec.id, resolved_assets, "text_encoders").filename
     vae_file = _asset_by_subdir(spec.id, resolved_assets, "vae").filename
@@ -1182,6 +1304,8 @@ def build_comfyui_api_workflow(
         clip_type = MINIMAX_H3_CLIP_TYPE
     elif spec.family == "qwen_image":
         clip_type = "qwen_image"
+    elif spec.family == "moss_image":
+        clip_type = MOSS_IMAGE_CLIP_TYPE
     else:
         clip_type = "cosmos"
 
@@ -1216,6 +1340,7 @@ def build_comfyui_api_workflow(
         # Verified against Comfy-Org/ComfyUI@v0.49.0 comfy_extras/nodes_minimax_h3.py
         aligned_w = _align_multiple(w, MINIMAX_H3_CANVAS_MULTIPLE)
         aligned_h = _align_multiple(h, MINIMAX_H3_CANVAS_MULTIPLE)
+        use_tiled_vae = (aligned_w * aligned_h) > TILED_VAE_PIXEL_THRESHOLD
         cond_inputs: dict[str, Any] = {
             "clip": ["2", 0],
             "vae": ["3", 0],
@@ -1250,6 +1375,7 @@ def build_comfyui_api_workflow(
         else:
             latent_ref = ["4", 1]
     elif mode == "edit" and spec.family == "qwen_image":
+        use_tiled_vae = (w * h) > TILED_VAE_PIXEL_THRESHOLD
         graph["10"] = {
             "class_type": "LoadImage",
             "inputs": {"image": ref_names[0]},
@@ -1285,6 +1411,9 @@ def build_comfyui_api_workflow(
         neg_ref = ["5", 0]
         latent_ref = ["6", 0]
     else:
+        lat_w = _align_multiple(w, MOSS_IMAGE_CANVAS_MULTIPLE) if spec.family == "moss_image" else w
+        lat_h = _align_multiple(h, MOSS_IMAGE_CANVAS_MULTIPLE) if spec.family == "moss_image" else h
+        use_tiled_vae = (lat_w * lat_h) > TILED_VAE_PIXEL_THRESHOLD
         graph["4"] = {
             "class_type": "CLIPTextEncode",
             "inputs": {"text": prompt, "clip": ["2", 0]},
@@ -1296,9 +1425,14 @@ def build_comfyui_api_workflow(
         pos_ref = ["4", 0]
         neg_ref = ["5", 0]
         if mode == "txt2img":
+            empty_node = (
+                "EmptyFlux2LatentImage"
+                if spec.family == "moss_image"
+                else "EmptySD3LatentImage"
+            )
             graph["6"] = {
-                "class_type": "EmptySD3LatentImage",
-                "inputs": {"width": w, "height": h, "batch_size": batch_size},
+                "class_type": empty_node,
+                "inputs": {"width": lat_w, "height": lat_h, "batch_size": batch_size},
             }
             latent_ref = ["6", 0]
         else:
@@ -1311,8 +1445,8 @@ def build_comfyui_api_workflow(
                 "inputs": {
                     "image": ["10", 0],
                     "upscale_method": "lanczos",
-                    "width": w,
-                    "height": h,
+                    "width": lat_w,
+                    "height": lat_h,
                     "crop": "center",
                 },
             }
@@ -1341,10 +1475,23 @@ def build_comfyui_api_workflow(
             "denoise": effective_denoise,
         },
     }
-    graph["8"] = {
-        "class_type": "VAEDecode",
-        "inputs": {"samples": ["7", 0], "vae": ["3", 0]},
-    }
+    if use_tiled_vae:
+        graph["8"] = {
+            "class_type": "VAEDecodeTiled",
+            "inputs": {
+                "samples": ["7", 0],
+                "vae": ["3", 0],
+                "tile_size": 1024,
+                "overlap": 64,
+                "temporal_size": 64,
+                "temporal_overlap": 8,
+            },
+        }
+    else:
+        graph["8"] = {
+            "class_type": "VAEDecode",
+            "inputs": {"samples": ["7", 0], "vae": ["3", 0]},
+        }
     graph["9"] = {
         "class_type": "SaveImage",
         "inputs": {"images": ["8", 0], "filename_prefix": filename_prefix},

@@ -33,7 +33,7 @@ async def test_image_studio_full_lifecycle_and_persistent_gallery(tmp_path: Path
             base_url="https://test",
             headers={"Authorization": f"Bearer {admin_key}"},
         ) as client:
-            # 1. List curated presets (including MiniMax H3-Image)
+            # 1. List curated presets (including MiniMax H3-Image and MOSS-Image SFT)
             presets_res = await client.get("/api/v1/image-presets")
             assert presets_res.status_code == 200
             preset_ids = [p["id"] for p in presets_res.json()]
@@ -43,6 +43,7 @@ async def test_image_studio_full_lifecycle_and_persistent_gallery(tmp_path: Path
                 "wai-illustrious",
                 "qwen-image-2.1",
                 "minimax-h3-image",
+                "moss-image-sft",
             ]
 
             # 2. Register account and create image endpoint

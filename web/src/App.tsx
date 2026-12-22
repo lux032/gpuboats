@@ -608,7 +608,18 @@ export const App: React.FC = () => {
     queryKey: ['endpoints', sessionKey],
     queryFn: () => client.listEndpoints(),
     enabled,
-    refetchInterval: 5000,
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      return list.some(
+        (e) =>
+          e.state === 'hunting' ||
+          e.state === 'warming' ||
+          e.state === 'draining' ||
+          e.state === 'stopping'
+      )
+        ? 3000
+        : 5000;
+    },
     refetchIntervalInBackground: false,
   });
 
@@ -1530,6 +1541,7 @@ export const App: React.FC = () => {
                   client={client}
                   locale={locale}
                   hasAdminScope={canManageEndpoints}
+                  isAdmin={hasAdminScope}
                   accounts={accounts}
                   providers={providers}
                   endpoints={endpoints.filter((e) => !e.studio_managed)}
