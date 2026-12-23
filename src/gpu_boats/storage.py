@@ -5432,6 +5432,7 @@ class Storage:
                     )
                     new_daily = round(used_today + daily_delta_after_final, 6)
 
+            clear_hunting_flag = 1 if target_state != "hunting" else 0
             if clear_runtime:
                 upd = await conn.execute(
                     """
@@ -5445,10 +5446,18 @@ class Storage:
                         last_health_at = ?,
                         daily_estimated_cu = ?,
                         daily_cu_date = ?,
-                        hunting_started_at = COALESCE(?, hunting_started_at),
-                        hunting_attempts = COALESCE(?, hunting_attempts),
-                        next_hunt_at = COALESCE(?, next_hunt_at),
-                        hunting_status_detail = COALESCE(?, hunting_status_detail),
+                        hunting_started_at = CASE
+                            WHEN ? THEN NULL ELSE COALESCE(?, hunting_started_at)
+                        END,
+                        hunting_attempts = CASE
+                            WHEN ? THEN 0 ELSE COALESCE(?, hunting_attempts)
+                        END,
+                        next_hunt_at = CASE
+                            WHEN ? THEN NULL ELSE COALESCE(?, next_hunt_at)
+                        END,
+                        hunting_status_detail = CASE
+                            WHEN ? THEN NULL ELSE COALESCE(?, hunting_status_detail)
+                        END,
                         last_error = ?,
                         updated_at = ?
                     WHERE id = ? AND lease_epoch = ?
@@ -5458,9 +5467,13 @@ class Storage:
                         ts,
                         new_daily,
                         effective_date,
+                        clear_hunting_flag,
                         hunting_started_at,
+                        clear_hunting_flag,
                         hunting_attempts,
+                        clear_hunting_flag,
                         next_hunt_at,
+                        clear_hunting_flag,
                         hunting_status_detail,
                         last_error,
                         ts,
@@ -5478,6 +5491,12 @@ class Storage:
                         last_health_at = ?,
                         daily_estimated_cu = ?,
                         daily_cu_date = ?,
+                        hunting_started_at = CASE WHEN ? THEN NULL ELSE hunting_started_at END,
+                        hunting_attempts = CASE WHEN ? THEN 0 ELSE hunting_attempts END,
+                        next_hunt_at = CASE WHEN ? THEN NULL ELSE next_hunt_at END,
+                        hunting_status_detail = CASE
+                            WHEN ? THEN NULL ELSE hunting_status_detail
+                        END,
                         last_error = ?,
                         updated_at = ?
                     WHERE id = ? AND lease_epoch = ?
@@ -5489,6 +5508,10 @@ class Storage:
                         ts,
                         new_daily,
                         effective_date,
+                        clear_hunting_flag,
+                        clear_hunting_flag,
+                        clear_hunting_flag,
+                        clear_hunting_flag,
                         last_error,
                         ts,
                         endpoint_id,
@@ -5664,6 +5687,7 @@ class Storage:
                 return ("global_capacity", ep)
 
             new_lease_epoch = ep.lease_epoch + 1
+            reset_hunting = 0 if allow_from_hunting else 1
             upd = await conn.execute(
                 """
                 UPDATE model_endpoints
@@ -5673,10 +5697,27 @@ class Storage:
                     provider_mode = ?,
                     last_health_at = ?,
                     last_error = NULL,
+                    pause_reason = CASE WHEN ? THEN NULL ELSE pause_reason END,
+                    hunting_started_at = CASE WHEN ? THEN NULL ELSE hunting_started_at END,
+                    hunting_attempts = CASE WHEN ? THEN 0 ELSE hunting_attempts END,
+                    next_hunt_at = CASE WHEN ? THEN NULL ELSE next_hunt_at END,
+                    hunting_status_detail = CASE WHEN ? THEN NULL ELSE hunting_status_detail END,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (new_lease_epoch, session_name, provider_mode, now, now, endpoint_id),
+                (
+                    new_lease_epoch,
+                    session_name,
+                    provider_mode,
+                    now,
+                    reset_hunting,
+                    reset_hunting,
+                    reset_hunting,
+                    reset_hunting,
+                    reset_hunting,
+                    now,
+                    endpoint_id,
+                ),
             )
             await upd.close()
             # Atomically reserve min_startup_cu in account_cu_ledger in the SAME tx so concurrent

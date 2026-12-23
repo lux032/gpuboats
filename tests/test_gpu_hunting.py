@@ -1160,4 +1160,188 @@ async def test_codex_async_wake_pre_alloc_orphan_shutdown_and_bootstrap_cancel(
         await store.close()
 
 
+@pytest.mark.asyncio
+async def test_scheduled_and_manual_hunt_ignore_stale_hunting_timestamp_and_clear_pause_reason(
+    tmp_path: Path,
+) -> None:
+    """Regression: stale hunting_started_at & pause_reason from an earlier session must NEVER
+    cause a freshly triggered scheduled/manual hunt to time out immediately on round 1, and
+    all sleep/settle/acknowledge_stopped exits must clear hunting metadata."""
+    from datetime import UTC, datetime
+
+    from gpu_boats.models import HuntingConfig, StudioScheduleConfig
+    from gpu_boats.providers.base import ProviderCapacityError
+    from gpu_boats.storage import now_ms
+
+    store, mock, mgr, _settings = await _make_env(tmp_path, hunting_sleep_scale=0.005)
+    create_calls = 0
+    orig_create = mock.create_runtime
+
+    async def _miss_first_then_succeed(
+        account_id: str,
+        session_name: str,
+        accelerator: str,
+        *,
+        job_id: str = "",
+        high_mem: bool = False,
+        fast_fail: bool = False,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        nonlocal create_calls
+        create_calls += 1
+        if create_calls == 1:
+            raise ProviderCapacityError("A100 HTTP 503 capacity temporarily unavailable")
+        return await orig_create(
+            account_id,
+            session_name,
+            accelerator,
+            job_id=job_id,
+            high_mem=high_mem,
+            fast_fail=fast_fail,
+        )
+
+    mock.create_runtime = _miss_first_then_succeed  # type: ignore[method-assign]
+    try:
+        ep = await store.create_endpoint(
+            endpoint_id="ep-stale-hunt-reg",
+            name="Stale Hunt Regression",
+            capability="llm",
+            engine="llamacpp",
+            account_id="acc-1",
+            model_name="org/qwen-reg",
+            model_revision=None,
+            quantization="auto",
+            accelerator="A100",
+            accelerator_fallback=[AcceleratorTierSpec(accelerator="A100", high_mem=False)],
+            hunting_config=HuntingConfig(
+                enabled=True,
+                inter_tier_cooldown_seconds=5,
+                round_backoff_seconds=[15, 20, 30],
+                max_duration_seconds=3600,
+            ),
+            schedule_config=StudioScheduleConfig(
+                enabled=True,
+                timezone="Asia/Singapore",
+                repeat="once",
+                time_hhmm="08:50",
+                once_date="2026-12-23",
+                behavior="hunt",
+            ),
+            idle_ttl_seconds=7200,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+
+        # 1. Seed 12-hour-old stale hunting_started_at + stale pause_reason='hunt_timeout'
+        stale_ts = now_ms() - 12 * 3600 * 1000
+        await store.update_endpoint_config(ep.id, pause_reason="hunt_timeout")
+        await store.update_endpoint_hunting_state(
+            ep.id,
+            state="sleeping",
+            clear_runtime=True,
+            hunting_started_at=stale_ts,
+            hunting_attempts=10,
+            hunting_status_detail="Round 10 missed (A100)",
+        )
+        seeded = await store.get_endpoint(ep.id)
+        assert seeded is not None
+        assert seeded.hunting_started_at == stale_ts
+        assert seeded.pause_reason == "hunt_timeout"
+
+        # 2. Scheduled wake fires at 08:50 SGT (= 00:50 UTC): must reset stale timestamp & pause
+        before_trigger = now_ms()
+        triggered = await mgr.tick_scheduled_wakes(
+            now_utc=datetime(2026, 12, 23, 0, 50, 5, tzinfo=UTC)
+        )
+        assert triggered == 1
+
+        # Wait for Round 1 (503 -> hunting with fresh timestamp) -> Round 2 (succeeds -> warm!)
+        saw_fresh_hunting = False
+        for _ in range(120):
+            cur = await store.get_endpoint(ep.id)
+            assert cur is not None
+            if cur.state == "hunting":
+                assert cur.hunting_started_at is not None
+                assert cur.hunting_started_at >= before_trigger
+                assert cur.pause_reason is None
+                saw_fresh_hunting = True
+            if cur.state == "warm":
+                break
+            await asyncio.sleep(0.02)
+
+        warmed = await store.get_endpoint(ep.id)
+        assert warmed is not None
+        assert warmed.state == "warm", (
+            f"Expected warm after round 2, got state={warmed.state} err={warmed.last_error}"
+        )
+        assert warmed.pause_reason is None
+        assert warmed.hunting_started_at is None
+        assert create_calls >= 2
+        assert saw_fresh_hunting or create_calls == 2
+
+        # 3. _sleep_unlocked clears any lingering hunting metadata when sleeping from warm
+        await store.update_endpoint_hunting_state(
+            ep.id,
+            state="warm",
+            hunting_started_at=stale_ts,
+            hunting_attempts=7,
+            hunting_status_detail="stale detail",
+        )
+        slept = await mgr.sleep(ep.id)
+        assert slept.state == "sleeping"
+        assert slept.hunting_started_at is None
+        assert slept.hunting_attempts == 0
+        assert slept.hunting_status_detail is None
+
+        # 4. atomic_settle_endpoint_lifecycle(target_state='sleeping') clears hunting metadata
+        await store.update_endpoint_state(
+            ep.id,
+            state="warming",
+            session_name="ep-pre-cancel",
+            bump_epoch=True,
+        )
+        await store.update_endpoint_hunting_state(
+            ep.id,
+            state="warming",
+            hunting_started_at=stale_ts,
+            hunting_attempts=5,
+        )
+        ep_pre = await store.get_endpoint(ep.id)
+        assert ep_pre is not None
+        settled = await store.atomic_settle_endpoint_lifecycle(
+            ep.id,
+            lease_epoch=ep_pre.lease_epoch,
+            rate_per_hr=0.0,
+            min_cu=0.0,
+            target_state="sleeping",
+            clear_runtime=True,
+            last_error="GPU wake cancelled",
+        )
+        assert settled is not None
+        assert settled.hunting_started_at is None
+        assert settled.hunting_attempts == 0
+
+        # 5. acknowledge_stopped clears hunting metadata too
+        await store.update_endpoint_state(
+            ep.id,
+            state="error",
+            session_name="ep-orphan-ack",
+            bump_epoch=True,
+        )
+        await store.update_endpoint_hunting_state(
+            ep.id,
+            state="error",
+            hunting_started_at=stale_ts,
+            hunting_attempts=9,
+        )
+        acked = await mgr.acknowledge_stopped(ep.id, note="Verified absent in console")
+        assert acked.state == "sleeping"
+        assert acked.hunting_started_at is None
+        assert acked.hunting_attempts == 0
+    finally:
+        await mgr.shutdown()
+        await store.close()
+
+
+
 

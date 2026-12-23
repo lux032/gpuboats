@@ -4461,7 +4461,14 @@ class EndpointManager:
                                     "Untracked unnamed remote session present during hunting check"
                                 )
                     now_h = now_ms()
-                    started_h = hunting_started_ms or ep.hunting_started_at or now_h
+                    started_h = (
+                        hunting_started_ms
+                        or reserved_ep.hunting_started_at
+                        or ep.hunting_started_at
+                        or now_h
+                        if from_hunting
+                        else now_h
+                    )
                     b_idx = min(max(0, round_num - 1), len(hunt_cfg.round_backoff_seconds) - 1)
                     next_backoff_s = hunt_cfg.round_backoff_seconds[b_idx]
                     next_hunt_ts = now_h + int(next_backoff_s * 1000 * self._hunting_sleep_scale)
@@ -5413,6 +5420,7 @@ class EndpointManager:
             ep.id,
             state="sleeping",
             clear_runtime=True,
+            clear_hunting=True,
             clear_error=True,
         )
         if updated is None:
@@ -5502,6 +5510,7 @@ class EndpointManager:
                 ep.id,
                 state="sleeping",
                 clear_runtime=True,
+                clear_hunting=True,
                 health_failures=0,
                 last_error=f"ACKNOWLEDGED_STOPPED: {note}"[:500],
                 bump_epoch=True,
