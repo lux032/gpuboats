@@ -37,7 +37,7 @@ async def test_fresh_storage_image_endpoint_hunting_and_gallery_crud(tmp_path: P
                 AcceleratorTierSpec(accelerator="A100", high_mem=True),
                 AcceleratorTierSpec(accelerator="T4", high_mem=False),
             ],
-            hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=5),
+            hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=15),
             idle_ttl_seconds=600,
             max_session_seconds=3600,
             max_daily_cu=20.0,

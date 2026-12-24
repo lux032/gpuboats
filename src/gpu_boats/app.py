@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import json
 import logging
+import math
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,8 @@ from gpu_boats.providers import (
     MockIsolatedProvider,
     MockProvider,
     ModalProvider,
+    PreCreateValidationError,
+    ProviderRateLimitError,
     ProviderRegistry,
     RunPodProvider,
     SSHProvider,
@@ -35,7 +40,7 @@ from gpu_boats.providers import (
 from gpu_boats.scheduler import Scheduler
 from gpu_boats.security import AuthCrypto, CredentialVault, SingleInstanceLock
 from gpu_boats.services import ControlPlaneServices, ServiceError
-from gpu_boats.storage import Storage
+from gpu_boats.storage import Storage, now_ms
 from gpu_boats.templates import TemplateRegistry
 from gpu_boats.webhooks import WebhookDispatcher
 
@@ -501,8 +506,88 @@ def create_app(
                     registry.register("mock", mock_prov)
                     registry.register("colab", mock_prov)
                 else:
+
+                    async def _colab_assign_gate(
+                        account_id: str,
+                        accelerator: str,
+                        endpoint_id: str | None,
+                        cancel_event: asyncio.Event | None,
+                    ) -> None:
+                        rl_status, c1h, c24h, next_avail_ms = (
+                            await storage.atomic_try_record_assign_attempt(
+                                account_id,
+                                endpoint_id=endpoint_id,
+                                accelerator=accelerator,
+                                limit_1h=cfg.colab_assign_limit_1h,
+                                limit_24h=cfg.colab_assign_limit_24h,
+                                min_spacing_seconds=cfg.colab_assign_min_spacing_seconds,
+                            )
+                        )
+                        if rl_status == "min_spacing" and next_avail_ms is not None:
+                            wait_s = max(0.0, (next_avail_ms - now_ms()) / 1000.0)
+                            if wait_s > 0:
+                                if cancel_event is not None:
+                                    try:
+                                        await asyncio.wait_for(
+                                            cancel_event.wait(), timeout=wait_s
+                                        )
+                                        raise PreCreateValidationError(
+                                            "Cancelled while waiting for Colab assign spacing"
+                                        )
+                                    except TimeoutError:
+                                        pass
+                                else:
+                                    await asyncio.sleep(wait_s)
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise PreCreateValidationError(
+                                    "Cancelled while waiting for Colab assign spacing"
+                                )
+                            rl_status, c1h, c24h, next_avail_ms = (
+                                await storage.atomic_try_record_assign_attempt(
+                                    account_id,
+                                    endpoint_id=endpoint_id,
+                                    accelerator=accelerator,
+                                    limit_1h=cfg.colab_assign_limit_1h,
+                                    limit_24h=cfg.colab_assign_limit_24h,
+                                    min_spacing_seconds=cfg.colab_assign_min_spacing_seconds,
+                                )
+                            )
+                        if rl_status != "allowed":
+                            retry_s = (
+                                max(1, math.ceil((next_avail_ms - now_ms()) / 1000.0))
+                                if next_avail_ms is not None
+                                else 60
+                            )
+                            next_iso = (
+                                datetime.fromtimestamp(next_avail_ms / 1000.0, tz=UTC).strftime(
+                                    "%H:%M:%S UTC"
+                                )
+                                if next_avail_ms is not None
+                                else "soon"
+                            )
+                            raise ProviderRateLimitError(
+                                f"Colab anti-abuse assign rate limit reached for account "
+                                f"'{account_id}' ({c1h}/{cfg.colab_assign_limit_1h} in 1h, "
+                                f"{c24h}/{cfg.colab_assign_limit_24h} in 24h; "
+                                f"next available at {next_iso})",
+                                account_id=account_id,
+                                reason=rl_status,
+                                count_1h=c1h,
+                                limit_1h=cfg.colab_assign_limit_1h,
+                                count_24h=c24h,
+                                limit_24h=cfg.colab_assign_limit_24h,
+                                next_available_at_ms=next_avail_ms,
+                                retry_after_seconds=retry_s,
+                            )
+
                     registry.register(
-                        "colab", ColabProvider(vault, cfg.log_dir, colab_bin=cfg.colab_bin)
+                        "colab",
+                        ColabProvider(
+                            vault,
+                            cfg.log_dir,
+                            colab_bin=cfg.colab_bin,
+                            assign_gate=_colab_assign_gate,
+                        ),
                     )
                 _register_builtin_cloud_providers(registry)
 

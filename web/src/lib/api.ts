@@ -59,7 +59,31 @@ export interface AccountRecord {
   billing_unit?: string | null;
   voucher_balance?: number | null;
   max_monthly_cu: number | null;
+  assign_proxy_configured?: boolean;
+  assign_proxy_hint?: string | null;
+  assign_attempts_1h?: number;
+  assign_limit_1h?: number | null;
+  assign_attempts_24h?: number;
+  assign_limit_24h?: number | null;
+  assign_next_available_at?: number | null;
   created_at: number;
+}
+
+export interface RemoteSessionInfo {
+  endpoint_id: string;
+  local_name: string | null;
+  hardware: string;
+  accelerator: string;
+  shape: string;
+  high_mem: boolean;
+  external: boolean;
+  bound_endpoint_id: string | null;
+  bound_endpoint_name: string | null;
+  bound_job_id: string | null;
+  adoptable: boolean;
+  compatible: boolean | null;
+  recommended_max_model_len: number | null;
+  incompatibility_reason: string | null;
 }
 
 export interface UsageSnapshot {
@@ -204,7 +228,9 @@ export type EndpointPauseReason =
   | 'kill_switch'
   | 'self_heal_exhausted'
   | 'account_inactive'
-  | 'hunt_timeout';
+  | 'hunt_timeout'
+  | 'anti_abuse_guard'
+  | 'hunt_rate_limited';
 
 export type EndpointCapabilityKind = 'embedding' | 'rerank' | 'llm' | 'image';
 export type EndpointEngineKind = 'auto' | 'vllm' | 'llamacpp' | 'strata' | 'magnitude' | 'comfyui';
@@ -330,6 +356,7 @@ export interface MediaStudioRuntimeResponse {
   accelerator: string;
   active_accelerator: string | null;
   active_high_mem: boolean;
+  adopted_external?: boolean;
   accelerator_fallback: AcceleratorTierSpec[];
   hunting_config: HuntingConfig;
   hunting_started_at: number | null;
@@ -705,6 +732,7 @@ export interface ModelEndpointRecord {
   lease_epoch: number;
   provider_runtime_id: string | null;
   session_name: string | null;
+  adopted_external?: boolean;
   provider_mode?: string;
   worker_port: number;
   warmed_at: number | null;
@@ -1234,6 +1262,30 @@ export class ApiClient {
     });
   }
 
+  updateAccountProxy(
+    accountId: string,
+    assignProxyUrl: string | null
+  ): Promise<AccountRecord> {
+    return this.request(`/api/v1/accounts/${encodeURIComponent(accountId)}/proxy`, {
+      method: 'PATCH',
+      body: JSON.stringify({ assign_proxy_url: assignProxyUrl }),
+    });
+  }
+
+  listAccountRemoteSessions(
+    accountId: string,
+    opts?: { endpointId?: string }
+  ): Promise<RemoteSessionInfo[]> {
+    const qs = opts?.endpointId
+      ? `?endpoint_id=${encodeURIComponent(opts.endpointId)}`
+      : '';
+    return this.request(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/remote-sessions${qs}`,
+      undefined,
+      { timeoutMs: 35_000 }
+    );
+  }
+
   listTemplates(): Promise<TemplateInfo[]> {
     return this.request('/api/v1/templates');
   }
@@ -1528,9 +1580,29 @@ export class ApiClient {
     );
   }
 
-  sleepEndpoint(endpointId: string): Promise<ModelEndpointRecord> {
+  adoptEndpoint(
+    endpointId: string,
+    remoteEndpointId: string,
+    opts?: { wait?: boolean }
+  ): Promise<ModelEndpointRecord> {
+    const qs = opts?.wait ? '?wait=true' : '?wait=false';
     return this.request(
-      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/sleep`,
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/adopt${qs}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ remote_endpoint_id: remoteEndpointId }),
+      },
+      { timeoutMs: opts?.wait ? 240_000 : 35_000 }
+    );
+  }
+
+  sleepEndpoint(
+    endpointId: string,
+    opts?: { detachOnly?: boolean }
+  ): Promise<ModelEndpointRecord> {
+    const qs = opts?.detachOnly ? '?detach_only=true' : '';
+    return this.request(
+      `/api/v1/endpoints/${encodeURIComponent(endpointId)}/sleep${qs}`,
       { method: 'POST' },
       { timeoutMs: 120_000 }
     );
@@ -1747,9 +1819,25 @@ export class ApiClient {
     );
   }
 
-  sleepMediaStudioRuntime(): Promise<MediaStudioRuntimeResponse> {
+  adoptMediaStudioRuntime(
+    remoteEndpointId: string,
+    opts?: { wait?: boolean }
+  ): Promise<MediaStudioRuntimeResponse> {
+    const qs = opts?.wait ? '?wait=true' : '?wait=false';
     return this.request(
-      '/api/v1/media-studio/runtime/sleep',
+      `/api/v1/media-studio/runtime/adopt${qs}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ remote_endpoint_id: remoteEndpointId }),
+      },
+      { timeoutMs: opts?.wait ? 240_000 : 35_000 }
+    );
+  }
+
+  sleepMediaStudioRuntime(opts?: { detachOnly?: boolean }): Promise<MediaStudioRuntimeResponse> {
+    const qs = opts?.detachOnly ? '?detach_only=true' : '';
+    return this.request(
+      `/api/v1/media-studio/runtime/sleep${qs}`,
       { method: 'POST' },
       { timeoutMs: 120_000 }
     );

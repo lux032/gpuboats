@@ -659,6 +659,7 @@ async def test_task_3_1_to_3_3_always_on_vault_keepalive_reclamation_and_self_he
         run_root=tmp_path / "run",
         provider_mode="colab",
         endpoint_keepalive_interval_seconds=60,
+        colab_assign_min_spacing_seconds=0,
     )
     storage = Storage(cfg.db_path)
     await storage.open()
@@ -963,7 +964,10 @@ async def test_task_4_1_and_4_2_worker_script_and_openai_translation_client_comp
             return ExecResult(0, "", "")
 
     cfg_4xx = Settings(
-        data_dir=tmp_path / "d4xx", run_root=tmp_path / "r4xx", provider_mode="colab"
+        data_dir=tmp_path / "d4xx",
+        run_root=tmp_path / "r4xx",
+        provider_mode="colab",
+        colab_assign_min_spacing_seconds=0,
     )
     store_4xx = Storage(cfg_4xx.db_path)
     await store_4xx.open()
@@ -1456,6 +1460,7 @@ async def test_codex_p1_p2_lifecycle_cors_webhook_and_preflight_regressions(
         run_root=tmp_path / "life-run",
         provider_mode="colab",
         endpoint_keepalive_interval_seconds=60,
+        colab_assign_min_spacing_seconds=0,
     )
     storage = Storage(cfg.db_path)
     await storage.open()

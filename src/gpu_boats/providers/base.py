@@ -86,6 +86,51 @@ class ProviderCapacityError(RuntimeError):
         self.entitlement_rejected = entitlement_rejected
 
 
+class ProviderAbuseGuardError(RuntimeError):
+    """Raised when the provider signals a fatal anti-abuse block, rapid-503 circuit trip,
+    or HTTP 412 slot-cap rejection where retrying would risk account suspension."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "outcome_5",
+        confirmed_no_runtime: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.confirmed_no_runtime = confirmed_no_runtime
+
+
+class ProviderRateLimitError(RuntimeError):
+    """Raised before dispatching a remote allocation when per-account assign limits are met."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        account_id: str,
+        reason: str = "limit_1h",
+        count_1h: int = 0,
+        limit_1h: int = 10,
+        count_24h: int = 0,
+        limit_24h: int = 40,
+        next_available_at_ms: int | None = None,
+        retry_after_seconds: int = 60,
+        confirmed_no_runtime: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.account_id = account_id
+        self.reason = reason
+        self.count_1h = count_1h
+        self.limit_1h = limit_1h
+        self.count_24h = count_24h
+        self.limit_24h = limit_24h
+        self.next_available_at_ms = next_available_at_ms
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        self.confirmed_no_runtime = confirmed_no_runtime
+
+
 class ComputeProvider(Protocol):
     def capabilities(self) -> ProviderCapabilities: ...
 

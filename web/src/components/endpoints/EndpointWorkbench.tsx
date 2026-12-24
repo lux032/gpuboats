@@ -170,8 +170,8 @@ export const EndpointWorkbench: React.FC<EndpointWorkbenchProps> = ({
   ]);
   const [huntEnabled, setHuntEnabled] = useState(true);
   const [huntMaxSeconds, setHuntMaxSeconds] = useState(3600);
-  const [interTierCooldownSeconds, setInterTierCooldownSeconds] = useState(5);
-  const [roundBackoffSeconds, setRoundBackoffSeconds] = useState<number[]>([60, 120, 180]);
+  const [interTierCooldownSeconds, setInterTierCooldownSeconds] = useState(15);
+  const [roundBackoffSeconds, setRoundBackoffSeconds] = useState<number[]>([90, 180, 300, 600]);
 
   // Section 4: Unified Idle Sleep, Dynamic Daily CU Guardrail & Schedule
   const [sleepSeconds, setSleepSeconds] = useState<number>(1800);
@@ -961,15 +961,15 @@ export const EndpointWorkbench: React.FC<EndpointWorkbenchProps> = ({
         hunting_config: {
           enabled: huntEnabled,
           inter_tier_cooldown_seconds: Math.max(
-            3,
-            Math.min(60, Math.round(interTierCooldownSeconds) || 5)
+            10,
+            Math.min(120, Math.round(interTierCooldownSeconds) || 15)
           ),
           round_backoff_seconds:
             roundBackoffSeconds.length > 0
               ? roundBackoffSeconds.map((v) =>
-                  Math.max(15, Math.min(3600, Math.round(v) || 15))
+                  Math.max(60, Math.min(3600, Math.round(v) || 90))
                 )
-              : [60, 120, 180],
+              : [90, 180, 300, 600],
           max_duration_seconds: huntMaxSeconds,
         },
         schedule_config: schedulePayload,

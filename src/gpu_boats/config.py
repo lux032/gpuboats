@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     max_warm_endpoints_per_account: int = 2
     max_total_warm_endpoints: int = 4
     endpoint_keepalive_interval_seconds: int = 480
+    colab_assign_limit_1h: int = 10
+    colab_assign_limit_24h: int = 40
+    colab_assign_min_spacing_seconds: int = 30
     altcha_enabled: bool = True
     session_ttl_hours: int = 168
     cookie_secure: Literal["auto", "always", "never"] = "auto"

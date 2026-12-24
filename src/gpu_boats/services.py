@@ -20,7 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from gpu_boats.config import Settings
-from gpu_boats.endpoints import EndpointError, EndpointManager, compute_next_schedule_run
+from gpu_boats.endpoints import (
+    EndpointError,
+    EndpointManager,
+    compute_next_schedule_run,
+    resolve_effective_max_model_len,
+)
 from gpu_boats.estimator import (
     estimate_model_fit,
     get_cu_rate_per_hour,
@@ -40,6 +45,7 @@ from gpu_boats.models import (
     AccountRecord,
     AccountStatus,
     AdminResetPasswordRequest,
+    AdoptEndpointRequest,
     AltchaChallengeResponse,
     ApiKeyRecord,
     ArtifactRecord,
@@ -96,6 +102,7 @@ from gpu_boats.models import (
     ModelEndpointRecord,
     ModelPresetInfo,
     PrewarmProgressSnapshot,
+    RemoteSessionInfo,
     RunTemplateRequest,
     RuntimeRecord,
     RuntimeState,
@@ -105,6 +112,7 @@ from gpu_boats.models import (
     TelegramNotificationConfig,
     TelegramTestResponse,
     TemplateInfo,
+    UpdateAccountProxyRequest,
     UpdateEndpointRequest,
     UpdateStudioExternalApiRequest,
     UpdateTelegramNotificationRequest,
@@ -115,6 +123,7 @@ from gpu_boats.models import (
     WebhookDeliveryRecord,
     WebhookRecord,
     WebhookTestResponse,
+    mask_proxy_url,
     sanitize_safetensors_filename,
     validate_safetensors_file,
 )
@@ -1108,9 +1117,38 @@ class ControlPlaneServices:
             ep, tail=tail, refresh_remote=refresh_remote
         )
 
-    async def sleep_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
+    async def sleep_endpoint(
+        self, endpoint_id: str, *, detach_only: bool = False
+    ) -> ModelEndpointRecord:
         try:
-            return await self._require_endpoints().sleep(endpoint_id)
+            return await self._require_endpoints().sleep(endpoint_id, detach_only=detach_only)
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def list_account_remote_sessions(
+        self, account_id: str, *, endpoint_id: str | None = None
+    ) -> list[RemoteSessionInfo]:
+        try:
+            return await self._require_endpoints().list_remote_sessions(
+                account_id, endpoint_id=endpoint_id
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def adopt_endpoint(
+        self,
+        endpoint_id: str,
+        req: AdoptEndpointRequest,
+        *,
+        wait: bool = False,
+    ) -> ModelEndpointRecord:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        try:
+            return await self._require_endpoints().adopt_endpoint(
+                endpoint_id, req.remote_endpoint_id, wait=wait
+            )
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc
 
@@ -1150,11 +1188,15 @@ class ControlPlaneServices:
                     if item.get("accelerator_fit") != "incompatible"
                 ]
             )
+        eff_ctx = resolve_effective_max_model_len(ep)
         return EndpointModelsResponse(
             data=[
                 EndpointModelItem(
                     id=ep.model_name,
                     created=max(0, ep.created_at // 1000),
+                    max_model_len=eff_ctx,
+                    active_accelerator=ep.active_accelerator,
+                    state=ep.state,
                 )
             ]
         )
@@ -1201,6 +1243,7 @@ class ControlPlaneServices:
             accelerator=ep.accelerator,
             active_accelerator=ep.active_accelerator,
             active_high_mem=ep.active_high_mem,
+            adopted_external=ep.adopted_external,
             accelerator_fallback=list(ep.accelerator_fallback),
             hunting_config=ep.hunting_config,
             hunting_started_at=ep.hunting_started_at,
@@ -1426,12 +1469,27 @@ class ControlPlaneServices:
         woken = await self.wake_endpoint(ep.id)
         return self._endpoint_to_studio_runtime(woken)
 
-    async def sleep_media_studio_runtime(self) -> MediaStudioRuntimeResponse:
+    async def sleep_media_studio_runtime(
+        self, *, detach_only: bool = False
+    ) -> MediaStudioRuntimeResponse:
         ep = await self._resolve_studio_runtime_endpoint()
         if ep is None:
             return MediaStudioRuntimeResponse(configured=False)
-        slept = await self.sleep_endpoint(ep.id)
+        slept = await self.sleep_endpoint(ep.id, detach_only=detach_only)
         return self._endpoint_to_studio_runtime(slept)
+
+    async def adopt_media_studio_runtime(
+        self, req: AdoptEndpointRequest, *, wait: bool = False
+    ) -> MediaStudioRuntimeResponse:
+        ep = await self._resolve_studio_runtime_endpoint()
+        if ep is None:
+            raise ServiceError(
+                "STUDIO_RUNTIME_NOT_CONFIGURED",
+                "Configure the Media Studio compute engine before adopting a browser GPU",
+                status_code=400,
+            )
+        adopted = await self.adopt_endpoint(ep.id, req, wait=wait)
+        return self._endpoint_to_studio_runtime(adopted)
 
     # --- External OpenAI-Compatible Image API & Per-Deploy Random API Key ---
 
@@ -3713,8 +3771,96 @@ class ControlPlaneServices:
                 raise
         return account
 
+    async def _read_proxy_status(self, account_id: str) -> tuple[bool, str | None]:
+        """Load proxy configured/hint off-loop, isolating corrupt Vault entries per account."""
+        if self.vault is None:
+            return (False, None)
+        vault = self.vault
+
+        def _load() -> tuple[bool, str | None]:
+            try:
+                proxy_url = vault.load_account_egress_proxy(account_id)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to decrypt Colab egress proxy for account '%s': %s",
+                    account_id,
+                    LogSanitizer().sanitize_line(str(exc)),
+                )
+                return (vault.has_account_egress_proxy(account_id), "[vault error]")
+            return (bool(proxy_url), mask_proxy_url(proxy_url))
+
+        return await asyncio.to_thread(_load)
+
+    async def _enrich_account(
+        self,
+        acc: AccountRecord,
+        *,
+        usage_override: tuple[int, int, int | None] | None = None,
+    ) -> AccountRecord:
+        if acc.provider != "colab":
+            return acc
+        proxy_configured, proxy_hint = await self._read_proxy_status(acc.id)
+        if usage_override is not None:
+            c1h, c24h, next_avail = usage_override
+        else:
+            c1h, c24h, next_avail = await self.storage.get_account_assign_usage(
+                acc.id,
+                limit_1h=self.settings.colab_assign_limit_1h,
+                limit_24h=self.settings.colab_assign_limit_24h,
+                min_spacing_seconds=self.settings.colab_assign_min_spacing_seconds,
+            )
+        return acc.model_copy(
+            update={
+                "assign_proxy_configured": proxy_configured,
+                "assign_proxy_hint": proxy_hint,
+                "assign_attempts_1h": c1h,
+                "assign_limit_1h": self.settings.colab_assign_limit_1h,
+                "assign_attempts_24h": c24h,
+                "assign_limit_24h": self.settings.colab_assign_limit_24h,
+                "assign_next_available_at": next_avail,
+            }
+        )
+
     async def list_accounts(self) -> list[AccountRecord]:
-        return await self.storage.list_accounts()
+        accounts = await self.storage.list_accounts()
+        colab_ids = [a.id for a in accounts if a.provider == "colab"]
+        usage_map = await self.storage.get_accounts_assign_usage_batch(
+            colab_ids,
+            limit_1h=self.settings.colab_assign_limit_1h,
+            limit_24h=self.settings.colab_assign_limit_24h,
+            min_spacing_seconds=self.settings.colab_assign_min_spacing_seconds,
+        )
+        return [
+            await self._enrich_account(a, usage_override=usage_map.get(a.id))
+            for a in accounts
+        ]
+
+    async def update_account_proxy(
+        self, account_id: str, req: UpdateAccountProxyRequest
+    ) -> AccountRecord:
+        acc = await self.storage.get_account(account_id)
+        if acc is None:
+            raise ServiceError(
+                "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
+            )
+        if acc.provider != "colab":
+            raise ServiceError(
+                "PROVIDER_PROXY_UNSUPPORTED",
+                f"Egress proxy configuration is only supported for Colab accounts, "
+                f"not '{acc.provider}'",
+                status_code=400,
+            )
+        if self.vault is None:
+            raise ServiceError(
+                "VAULT_UNAVAILABLE",
+                "Credential vault is unavailable; cannot persist encrypted proxy URL",
+                status_code=503,
+            )
+        if req.assign_proxy_url:
+            self.vault.save_account_egress_proxy(account_id, req.assign_proxy_url)
+        else:
+            self.vault.delete_account_egress_proxy(account_id)
+        return await self._enrich_account(acc)
 
     async def sync_account_usage(self, account_id: str) -> UsageSnapshot:
         acc = await self.storage.get_account(account_id)

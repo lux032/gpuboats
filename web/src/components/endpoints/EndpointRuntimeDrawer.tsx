@@ -2,6 +2,8 @@ import {
   CaretDown,
   CircleNotch,
   Clock,
+  Globe,
+  LinkBreak,
   MoonStars,
   Play,
   SlidersHorizontal,
@@ -37,6 +39,7 @@ import {
   type Locale,
 } from '../../lib/i18n';
 import { useFocusTrap } from '../../lib/useFocusTrap';
+import { AdoptColabSessionModal } from '../AdoptColabSessionModal';
 import { ENDPOINT_HUNTING_TEMPLATES, HuntingLadderEditor } from '../HuntingLadderEditor';
 import { Badge, Button } from '../ui/primitives';
 import { EndpointLiveLogsPanel } from './EndpointLiveLogsPanel';
@@ -88,7 +91,6 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
   const isZh = locale === 'zh';
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const editSectionRef = useRef<HTMLDivElement | null>(null);
-  useFocusTrap(dialogRef, open && Boolean(endpoint));
 
   // Edit form state
   const [editSleepSeconds, setEditSleepSeconds] = useState(1800);
@@ -101,8 +103,8 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
   const [editFallbackTiers, setEditFallbackTiers] = useState<AcceleratorTierSpec[]>([]);
   const [editHuntEnabled, setEditHuntEnabled] = useState(true);
   const [editHuntMaxSeconds, setEditHuntMaxSeconds] = useState(3600);
-  const [editInterTierCooldown, setEditInterTierCooldown] = useState(5);
-  const [editRoundBackoff, setEditRoundBackoff] = useState<number[]>([60, 120, 180]);
+  const [editInterTierCooldown, setEditInterTierCooldown] = useState(15);
+  const [editRoundBackoff, setEditRoundBackoff] = useState<number[]>([90, 180, 300, 600]);
   const [editMaxModelLen, setEditMaxModelLen] = useState('');
   const [editNGpuLayers, setEditNGpuLayers] = useState(-1);
   const [editParallelSlots, setEditParallelSlots] = useState(2);
@@ -128,6 +130,10 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
   const [saving, setSaving] = useState(false);
   const [powerBusy, setPowerBusy] = useState(false);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [adoptModalOpen, setAdoptModalOpen] = useState(false);
+  const [confirmDetach, setConfirmDetach] = useState(false);
+
+  useFocusTrap(dialogRef, open && Boolean(endpoint) && !adoptModalOpen);
 
   // Hydrate when drawer opens for an endpoint
   useEffect(() => {
@@ -146,13 +152,16 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
     );
     setEditHuntEnabled(Boolean(endpoint.hunting_config?.enabled));
     setEditHuntMaxSeconds(endpoint.hunting_config?.max_duration_seconds ?? 3600);
-    setEditInterTierCooldown(endpoint.hunting_config?.inter_tier_cooldown_seconds ?? 5);
+    setEditInterTierCooldown(
+      Math.max(10, endpoint.hunting_config?.inter_tier_cooldown_seconds ?? 15)
+    );
     setEditRoundBackoff(
       endpoint.hunting_config?.round_backoff_seconds &&
         endpoint.hunting_config.round_backoff_seconds.length > 0
-        ? [...endpoint.hunting_config.round_backoff_seconds]
-        : [60, 120, 180]
+        ? endpoint.hunting_config.round_backoff_seconds.map((v) => Math.max(60, v))
+        : [90, 180, 300, 600]
     );
+    setConfirmDetach(false);
     setEditMaxModelLen(endpoint.max_model_len ? String(endpoint.max_model_len) : '');
     const cfg = (endpoint.engine_config ?? {}) as LlamaCppEngineConfig;
     setEditNGpuLayers(typeof cfg.n_gpu_layers === 'number' ? cfg.n_gpu_layers : -1);
@@ -186,15 +195,15 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
     return () => window.clearInterval(timer);
   }, [open, schedEnabled, schedTz]);
 
-  // Close on Escape
+  // Close on Escape (only when nested Adopt modal is not active)
   useEffect(() => {
-    if (!open) return;
+    if (!open || adoptModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving && !powerBusy && !recoveryBusy) onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, saving, powerBusy, recoveryBusy, onClose]);
+  }, [open, adoptModalOpen, saving, powerBusy, recoveryBusy, onClose]);
 
   const backingAccount = useMemo(
     () => (endpoint ? accounts.find((a) => a.id === endpoint.account_id) ?? null : null),
@@ -377,11 +386,11 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
 
   const normalizedHuntCfg = {
     enabled: editHuntEnabled,
-    inter_tier_cooldown_seconds: Math.max(3, Math.min(60, Math.round(editInterTierCooldown) || 5)),
+    inter_tier_cooldown_seconds: Math.max(10, Math.min(120, Math.round(editInterTierCooldown) || 15)),
     round_backoff_seconds:
       editRoundBackoff.length > 0
-        ? editRoundBackoff.map((v) => Math.max(15, Math.min(3600, Math.round(v) || 15)))
-        : [60, 120, 180],
+        ? editRoundBackoff.map((v) => Math.max(60, Math.min(3600, Math.round(v) || 90)))
+        : [90, 180, 300, 600],
     max_duration_seconds: editHuntMaxSeconds,
   };
   const persistedHuntCfg = {
@@ -447,24 +456,29 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
     }
   };
 
-  const handleSleep = async () => {
+  const handleSleep = async (detachOnly = false) => {
     setPowerBusy(true);
+    setConfirmDetach(false);
     try {
-      const updated = await client.sleepEndpoint(endpoint.id);
+      const updated = await client.sleepEndpoint(endpoint.id, { detachOnly });
       onEndpointUpdated?.(updated);
       onNotify(
         'ok',
-        curState === 'hunting'
+        detachOnly
           ? isZh
-            ? `已取消 ${endpoint.id} 后台蹲卡（0 CU）`
-            : `Cancelled GPU hunt for ${endpoint.id} (0 CU).`
-          : curState === 'warming'
+            ? `已停止远端推理进程并解绑 ${endpoint.id}（浏览器 Colab 卡已保留，请记得手动断开）`
+            : `Detached ${endpoint.id} without terminating the browser Colab VM.`
+          : curState === 'hunting'
             ? isZh
-              ? `已中止 ${endpoint.id} 启动并释放（0 CU）`
-              : `Aborted wake for ${endpoint.id} (0 CU).`
-            : isZh
-              ? `端点 ${endpoint.id} 已休眠释放（0 CU）`
-              : `Endpoint ${endpoint.id} slept (0 CU).`
+              ? `已取消 ${endpoint.id} 后台蹲卡（0 CU）`
+              : `Cancelled GPU hunt for ${endpoint.id} (0 CU).`
+            : curState === 'warming'
+              ? isZh
+                ? `已中止 ${endpoint.id} 启动并释放（0 CU）`
+                : `Aborted wake for ${endpoint.id} (0 CU).`
+              : isZh
+                ? `端点 ${endpoint.id} 已休眠释放（0 CU）`
+                : `Endpoint ${endpoint.id} slept (0 CU).`
       );
       await onRefresh();
     } catch (err) {
@@ -472,6 +486,18 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
     } finally {
       setPowerBusy(false);
     }
+  };
+
+  const handleAdoptBrowserSession = async (remoteEndpointId: string) => {
+    const updated = await client.adoptEndpoint(endpoint.id, remoteEndpointId, { wait: false });
+    onEndpointUpdated?.(updated);
+    onNotify(
+      'ok',
+      isZh
+        ? `已接管浏览器会话 (${remoteEndpointId})，正在部署 Worker，请查看下方实时日志`
+        : `Adopted browser session (${remoteEndpointId}); deploying worker — watch live logs below.`
+    );
+    await onRefresh();
   };
 
   const handleAcknowledgeStopped = async () => {
@@ -695,6 +721,11 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
                   {endpoint.active_accelerator || endpoint.accelerator}
                   {endpoint.active_high_mem ? ' (High-RAM)' : ''}
                 </span>
+                {endpoint.adopted_external && (
+                  <Badge tone="brand" mono={false}>
+                    {isZh ? '外部接管' : 'Adopted'}
+                  </Badge>
+                )}
                 {effectiveCtx != null && (
                   <Badge tone={isCtxClamped ? 'brand' : 'neutral'}>
                     {isCtxClamped
@@ -786,6 +817,33 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
               </div>
             )}
 
+            {(endpoint.pause_reason === 'anti_abuse_guard' ||
+              endpoint.pause_reason === 'hunt_rate_limited') && (
+              <div
+                data-testid="ep-antiban-banner"
+                className={`rounded-lg border p-2.5 space-y-1.5 text-xs ${
+                  endpoint.pause_reason === 'anti_abuse_guard'
+                    ? 'border-danger/45 bg-danger-soft/65 text-danger'
+                    : 'border-warn/45 bg-warn/10 text-warn'
+                }`}
+              >
+                <div className="font-semibold">
+                  {endpoint.pause_reason === 'anti_abuse_guard'
+                    ? isZh
+                      ? '🚨 已触发反滥用防封熔断（同账号所有蹲卡已停止）'
+                      : '🚨 Anti-Abuse Circuit Breaker Triggered (Account Halted)'
+                    : isZh
+                      ? '🛡️ 已触发账号级防封限频（10次/小时 · 40次/24小时）'
+                      : '🛡️ Account Assign Rate Limit Reached (10/hr · 40/24h)'}
+                </div>
+                <p className="text-[11.5px] leading-relaxed opacity-90">
+                  {isZh
+                    ? '为保护付费 Colab 账号不被风控封禁，建议暂停 CLI 自动蹲卡，直接在浏览器连上 Colab GPU 后点下方「接管浏览器会话」（0 次 assign）。'
+                    : 'To protect your Colab account, avoid rapid CLI retries and use "Adopt Browser Session" after connecting in the Colab web UI (0 assign calls).'}
+                </p>
+              </div>
+            )}
+
             {/* Power Actions */}
             {hasUnsavedChanges && curState === 'sleeping' && (
               <p className="text-[11px] text-warn">
@@ -827,6 +885,23 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
                 </Button>
               )}
 
+              {(curState === 'sleeping' ||
+                curState === 'hunting' ||
+                (curState === 'error' && !endpoint.provider_runtime_id)) &&
+                hasAdminScope &&
+                backingAccount?.provider === 'colab' && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-testid="ep-drawer-adopt-btn"
+                    disabled={powerBusy || recoveryBusy || saving || isBackingAccountInactive}
+                    onClick={() => setAdoptModalOpen(true)}
+                  >
+                    <Globe className="h-3.5 w-3.5 text-brand" />
+                    {isZh ? '接管浏览器会话' : 'Adopt Browser Session'}
+                  </Button>
+                )}
+
               {(curState === 'warm' || curState === 'hunting' || curState === 'warming') &&
                 hasAdminScope && (
                   <Button
@@ -834,7 +909,7 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
                     size="sm"
                     data-testid="ep-drawer-sleep-btn"
                     disabled={powerBusy || saving || recoveryBusy}
-                    onClick={() => void handleSleep()}
+                    onClick={() => void handleSleep(false)}
                   >
                     <MoonStars className="h-3.5 w-3.5" />
                     {curState === 'hunting'
@@ -850,12 +925,68 @@ export const EndpointRuntimeDrawer: React.FC<EndpointRuntimeDrawerProps> = ({
                             ? '暂停常驻 (0 CU)'
                             : 'Pause Always-On (0 CU)'
                           : isZh
-                            ? '立即休眠 (0 CU)'
-                            : 'Sleep (0 CU)'}
+                            ? '立即休眠释放 (0 CU)'
+                            : 'Sleep & Release (0 CU)'}
+                  </Button>
+                )}
+
+              {curState === 'warm' &&
+                hasAdminScope &&
+                backingAccount?.provider === 'colab' &&
+                !confirmDetach && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid="ep-drawer-detach-btn"
+                    disabled={powerBusy || saving || recoveryBusy}
+                    onClick={() => setConfirmDetach(true)}
+                  >
+                    <LinkBreak className="h-3.5 w-3.5" />
+                    {isZh ? '仅解绑保留卡' : 'Detach Only'}
                   </Button>
                 )}
             </div>
+
+            {confirmDetach && curState === 'warm' && (
+              <div className="rounded-lg border border-warn/45 bg-warn/10 p-2.5 space-y-2 text-[11.5px] text-warn">
+                <p>
+                  {isZh
+                    ? '仅停止远端推理进程并解绑 GPU.Boats，不会关闭 Colab 运行时；之后 Google 会继续按小时扣 CU，直到你在浏览器手动断开。确定仅解绑吗？'
+                    : 'Stops only the GPU.Boats worker and keeps the Colab VM running (Colab will keep billing CU until you disconnect it manually). Continue?'}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-testid="ep-drawer-detach-confirm-btn"
+                    disabled={powerBusy}
+                    onClick={() => void handleSleep(true)}
+                  >
+                    {isZh ? '确认仅解绑 (保留卡)' : 'Confirm Detach'}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={powerBusy}
+                    onClick={() => setConfirmDetach(false)}
+                  >
+                    {isZh ? '取消' : 'Cancel'}
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
+
+          <AdoptColabSessionModal
+            open={adoptModalOpen}
+            onClose={() => setAdoptModalOpen(false)}
+            client={client}
+            locale={locale}
+            accountId={endpoint.account_id}
+            endpointId={endpoint.id}
+            targetLabel={endpoint.name}
+            onAdopt={handleAdoptBrowserSession}
+          />
 
           {/* LIVE DEPLOY & HUNTING LOGS */}
           <EndpointLiveLogsPanel

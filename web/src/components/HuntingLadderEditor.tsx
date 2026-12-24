@@ -98,10 +98,10 @@ interface HuntingLadderEditorProps {
 }
 
 const BACKOFF_PRESETS: ReadonlyArray<{ labelZh: string; labelEn: string; values: number[] }> = [
-  { labelZh: '单卡快蹲 (15/20/30s)', labelEn: 'Fast Single (15/20/30s)', values: [15, 20, 30] },
-  { labelZh: '积极 (60/60/90s)', labelEn: 'Active (60/60/90s)', values: [60, 60, 90] },
+  { labelZh: '保号推荐 (90/180/300/600s)', labelEn: 'Safe Rec (90/180/300/600s)', values: [90, 180, 300, 600] },
   { labelZh: '标准 (60/120/180s)', labelEn: 'Standard (60/120/180s)', values: [60, 120, 180] },
-  { labelZh: '温和 (120/180/300s)', labelEn: 'Gentle (120/180/300s)', values: [120, 180, 300] },
+  { labelZh: '温和 (120/240/480s)', labelEn: 'Gentle (120/240/480s)', values: [120, 240, 480] },
+  { labelZh: '极保守 (180/300/600s)', labelEn: 'Ultra-Safe (180/300/600s)', values: [180, 300, 600] },
 ];
 
 export function HuntingLadderEditor({
@@ -114,9 +114,9 @@ export function HuntingLadderEditor({
   onChangeHuntEnabled,
   huntMaxSeconds,
   onChangeHuntMaxSeconds,
-  interTierCooldownSeconds = 5,
+  interTierCooldownSeconds = 15,
   onChangeInterTierCooldownSeconds,
-  roundBackoffSeconds = [60, 120, 180],
+  roundBackoffSeconds = [90, 180, 300, 600],
   onChangeRoundBackoffSeconds,
   disabled = false,
   readOnlyNotice,
@@ -494,8 +494,8 @@ export function HuntingLadderEditor({
               <span
                 title={
                   isZh
-                    ? '同一轮内从高档卡切换到下一档卡的冷却时间（3~60秒）'
-                    : 'Cooldown between consecutive tiers in one round (3-60s)'
+                    ? '同一轮内从高档卡切换到下一档卡的防封冷却时间（10~120秒）'
+                    : 'Anti-abuse cooldown between consecutive tiers in one round (10-120s)'
                 }
               >
                 {isZh ? '切档间隔（秒）' : 'Tier Gap (s)'}
@@ -503,13 +503,13 @@ export function HuntingLadderEditor({
               <input
                 type="number"
                 disabled={disabled || !onChangeInterTierCooldownSeconds}
-                min={3}
-                max={60}
+                min={10}
+                max={120}
                 step={1}
                 value={interTierCooldownSeconds}
                 onChange={(e) =>
                   onChangeInterTierCooldownSeconds?.(
-                    Math.max(3, Math.min(60, Math.round(Number(e.target.value) || 5)))
+                    Math.max(10, Math.min(120, Math.round(Number(e.target.value) || 15)))
                   )
                 }
                 className="h-7 w-20 rounded-lg border border-hairline bg-surface px-2 font-mono text-xs text-ink disabled:opacity-60"
@@ -520,7 +520,11 @@ export function HuntingLadderEditor({
           {onChangeRoundBackoffSeconds ? (
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <span>{isZh ? '整轮无卡退避（秒）' : 'Round Backoff (s)'}</span>
+                <span>
+                  {isZh
+                    ? '整轮无卡退避（秒 · 自动叠加 ±20% 随机抖动）'
+                    : 'Round Backoff (s · auto ±20% jitter)'}
+                </span>
                 <div className="flex flex-wrap items-center gap-1">
                   {BACKOFF_PRESETS.map((p) => {
                     const active =
@@ -544,54 +548,57 @@ export function HuntingLadderEditor({
                   })}
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {[0, 1, 2].map((idx) => {
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {[0, 1, 2, 3].map((idx) => {
+                  const defaults = [90, 180, 300, 600];
                   const val =
                     roundBackoffSeconds[idx] ??
                     roundBackoffSeconds[roundBackoffSeconds.length - 1] ??
-                    180;
+                    defaults[idx];
                   return (
                     <label
                       key={idx}
                       className="flex items-center justify-between gap-1 rounded-lg border border-hairline bg-surface px-2 py-1"
                     >
                       <span className="text-[10px] text-muted">
-                        {idx < 2
+                        {idx < 3
                           ? isZh
                             ? `第${idx + 1}轮后`
                             : `R${idx + 1}`
                           : isZh
-                            ? '第3轮+'
-                            : 'R3+'}
+                            ? '第4轮+'
+                            : 'R4+'}
                       </span>
                       <input
                         type="number"
                         disabled={disabled}
-                        min={15}
+                        min={60}
                         max={3600}
-                        step={5}
+                        step={10}
                         value={val}
                         onChange={(e) => {
                           const parsed = Math.round(Number(e.target.value));
                           const nextVal = Number.isFinite(parsed)
                             ? Math.min(3600, Math.max(0, parsed))
-                            : 15;
-                          const next = [
-                            roundBackoffSeconds[0] ?? 60,
-                            roundBackoffSeconds[1] ?? 120,
-                            roundBackoffSeconds[2] ?? 180,
-                          ];
+                            : 60;
+                          const next = [...roundBackoffSeconds];
+                          const fillFallback =
+                            next[next.length - 1] ?? defaults[idx] ?? 600;
+                          while (next.length <= idx) {
+                            next.push(fillFallback);
+                          }
                           next[idx] = nextVal;
                           onChangeRoundBackoffSeconds(next);
                         }}
                         onBlur={() => {
-                          const clamped = Math.max(15, Math.min(3600, Math.round(val) || 15));
+                          const clamped = Math.max(60, Math.min(3600, Math.round(val) || 60));
                           if (clamped !== val) {
-                            const next = [
-                              roundBackoffSeconds[0] ?? 60,
-                              roundBackoffSeconds[1] ?? 120,
-                              roundBackoffSeconds[2] ?? 180,
-                            ];
+                            const next = [...roundBackoffSeconds];
+                            const fillFallback =
+                              next[next.length - 1] ?? defaults[idx] ?? 600;
+                            while (next.length <= idx) {
+                              next.push(fillFallback);
+                            }
                             next[idx] = clamped;
                             onChangeRoundBackoffSeconds(next);
                           }
@@ -602,6 +609,11 @@ export function HuntingLadderEditor({
                   );
                 })}
               </div>
+              <p className="text-[10.5px] text-muted">
+                {isZh
+                  ? '防封保护：切档间隔 ≥10s、退避 ≥60s；同账号自动执行全局 10次/小时、40次/天硬限频与 outcome:5 秒熔断。'
+                  : 'Anti-ban guard: tier gap >=10s, backoff >=60s; account-wide 10/hr & 40/24h assign caps and outcome:5 circuit breaker active.'}
+              </p>
             </div>
           ) : (
             <span>

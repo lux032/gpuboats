@@ -37,6 +37,7 @@ from gpu_boats.models import (
     TERMINAL_JOB_STATUSES,
     AccountRecord,
     AdminResetPasswordRequest,
+    AdoptEndpointRequest,
     AltchaChallengeResponse,
     ApiKeyRecord,
     ArtifactRecord,
@@ -88,6 +89,7 @@ from gpu_boats.models import (
     MediaStudioRuntimeResponse,
     ModelEndpointRecord,
     ModelPresetInfo,
+    RemoteSessionInfo,
     RunTemplateRequest,
     RuntimeRecord,
     StudioExternalApiResponse,
@@ -95,6 +97,7 @@ from gpu_boats.models import (
     TelegramNotificationConfig,
     TelegramTestResponse,
     TemplateInfo,
+    UpdateAccountProxyRequest,
     UpdateEndpointRequest,
     UpdateStudioExternalApiRequest,
     UpdateTelegramNotificationRequest,
@@ -1068,6 +1071,33 @@ async def unfreeze_account(
     return await services.unfreeze_account(account_id)
 
 
+@router.patch("/api/v1/accounts/{account_id}/proxy", response_model=AccountRecord)
+async def update_account_proxy(
+    request: Request,
+    account_id: str,
+    req: UpdateAccountProxyRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("admin")],
+) -> AccountRecord:
+    if req.assign_proxy_url:
+        _ip, is_https, is_loopback, _trusted = _extract_client_context(request, services)
+        _require_transport_security(services, is_https=is_https, is_loopback=is_loopback)
+    return await services.update_account_proxy(account_id, req)
+
+
+@router.get(
+    "/api/v1/accounts/{account_id}/remote-sessions",
+    response_model=list[RemoteSessionInfo],
+)
+async def list_account_remote_sessions(
+    account_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+    endpoint_id: Annotated[str | None, Query()] = None,
+) -> list[RemoteSessionInfo]:
+    return await services.list_account_remote_sessions(account_id, endpoint_id=endpoint_id)
+
+
 @router.get("/api/v1/templates", response_model=list[TemplateInfo])
 async def list_templates(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
@@ -1560,13 +1590,25 @@ async def get_endpoint_logs(
     )
 
 
+@router.post("/api/v1/endpoints/{endpoint_id}/adopt", response_model=ModelEndpointRecord)
+async def adopt_endpoint(
+    endpoint_id: str,
+    req: AdoptEndpointRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+    wait: Annotated[bool, Query()] = False,
+) -> ModelEndpointRecord:
+    return await services.adopt_endpoint(endpoint_id, req, wait=wait)
+
+
 @router.post("/api/v1/endpoints/{endpoint_id}/sleep", response_model=ModelEndpointRecord)
 async def sleep_endpoint(
     endpoint_id: str,
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+    detach_only: Annotated[bool, Query()] = False,
 ) -> ModelEndpointRecord:
-    return await services.sleep_endpoint(endpoint_id)
+    return await services.sleep_endpoint(endpoint_id, detach_only=detach_only)
 
 
 @router.post(
@@ -1937,12 +1979,23 @@ async def wake_media_studio_runtime_route(
     return await services.wake_media_studio_runtime()
 
 
+@router.post("/api/v1/media-studio/runtime/adopt", response_model=MediaStudioRuntimeResponse)
+async def adopt_media_studio_runtime_route(
+    req: AdoptEndpointRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+    wait: Annotated[bool, Query()] = False,
+) -> MediaStudioRuntimeResponse:
+    return await services.adopt_media_studio_runtime(req, wait=wait)
+
+
 @router.post("/api/v1/media-studio/runtime/sleep", response_model=MediaStudioRuntimeResponse)
 async def sleep_media_studio_runtime_route(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+    detach_only: Annotated[bool, Query()] = False,
 ) -> MediaStudioRuntimeResponse:
-    return await services.sleep_media_studio_runtime()
+    return await services.sleep_media_studio_runtime(detach_only=detach_only)
 
 
 @router.get("/api/v1/media-studio/external-api", response_model=StudioExternalApiResponse)

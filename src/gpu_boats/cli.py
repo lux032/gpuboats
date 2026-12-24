@@ -161,6 +161,89 @@ def unfreeze_account(
         _handle_response(c.post(f"/api/v1/accounts/{seg}/unfreeze"), as_json)
 
 
+@accounts_app.command("remote-sessions")
+def list_account_remote_sessions(
+    account_id: str,
+    endpoint_id: Annotated[str | None, typer.Option("--endpoint")] = None,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List live remote Colab sessions on an account (read-only, zero assign)."""
+    with _client(base_url, api_key) as c:
+        seg = _safe_path_seg(account_id, "account_id")
+        params = {"endpoint_id": endpoint_id} if endpoint_id else None
+        _handle_response(c.get(f"/api/v1/accounts/{seg}/remote-sessions", params=params), as_json)
+
+
+@accounts_app.command("proxy")
+def set_account_proxy(
+    account_id: str,
+    proxy_url: Annotated[
+        str | None,
+        typer.Option(
+            "--url",
+            envvar="GPU_BOATS_PROXY_URL",
+            help=(
+                "Outbound proxy URL (http/https/socks5/socks5h). Prefer interactive hidden "
+                "prompt, --stdin, or GPU_BOATS_PROXY_URL over passing credentials in argv."
+            ),
+        ),
+    ] = None,
+    from_stdin: Annotated[
+        bool,
+        typer.Option("--stdin", help="Read outbound proxy URL from stdin (avoids shell history)"),
+    ] = False,
+    clear: Annotated[bool, typer.Option("--clear", help="Clear existing egress proxy")] = False,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Configure or clear the Vault-encrypted Colab egress proxy for an account."""
+    if clear and (proxy_url is not None or from_stdin):
+        typer.echo("Error: --clear cannot be combined with --url or --stdin.", err=True)
+        raise typer.Exit(code=2)
+    resolved_url: str | None
+    if clear:
+        resolved_url = None
+    elif from_stdin:
+        raw = sys.stdin.read()
+        if raw.endswith("\r\n"):
+            raw = raw[:-2]
+        elif raw.endswith("\n"):
+            raw = raw[:-1]
+        if not raw:
+            typer.echo(
+                "Error: --stdin received empty input; use --clear to remove proxy.", err=True
+            )
+            raise typer.Exit(code=2)
+        resolved_url = raw
+    elif proxy_url is not None:
+        if "@" in proxy_url and not os.environ.get("GPU_BOATS_PROXY_URL"):
+            typer.echo(
+                "Warning: passing proxy credentials via --url exposes them in shell history / ps; "
+                "prefer interactive prompt, --stdin, or GPU_BOATS_PROXY_URL.",
+                err=True,
+            )
+        resolved_url = proxy_url
+    else:
+        if not sys.stdin.isatty():
+            typer.echo(
+                "Error: provide --stdin, GPU_BOATS_PROXY_URL, or --clear in non-interactive mode.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        entered = getpass.getpass("Colab egress proxy URL (input hidden): ")
+        if not entered:
+            typer.echo("Error: empty proxy URL; use --clear to remove an existing proxy.", err=True)
+            raise typer.Exit(code=2)
+        resolved_url = entered
+    payload = {"assign_proxy_url": resolved_url}
+    with _client(base_url, api_key) as c:
+        seg = _safe_path_seg(account_id, "account_id")
+        _handle_response(c.patch(f"/api/v1/accounts/{seg}/proxy", json=payload), as_json)
+
+
 @accounts_app.command("auth")
 def auth_colab_account(
     account_id: str,
@@ -544,17 +627,55 @@ def wake_endpoint(
         _handle_response(c.post(f"/api/v1/endpoints/{seg}/wake"), as_json)
 
 
-@endpoints_app.command("sleep")
-def sleep_endpoint(
+@endpoints_app.command("adopt")
+def adopt_endpoint(
     endpoint_id: str,
+    remote_endpoint_id: str,
+    wait: Annotated[bool, typer.Option("--wait/--no-wait")] = False,
+    timeout: float = typer.Option(
+        900.0, "--timeout", help="HTTP wait timeout in seconds when --wait is enabled"
+    ),
     base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
     api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Put a warm model endpoint to sleep (releases GPU and pauses always-on)."""
+    """Adopt an active browser-allocated Colab runtime into an endpoint (zero assign)."""
+    with _client(base_url, api_key, timeout=timeout) as c:
+        seg = _safe_path_seg(endpoint_id, "endpoint_id")
+        _handle_response(
+            c.post(
+                f"/api/v1/endpoints/{seg}/adopt",
+                params={"wait": str(wait).lower()},
+                json={"remote_endpoint_id": remote_endpoint_id},
+            ),
+            as_json,
+        )
+
+
+@endpoints_app.command("sleep")
+def sleep_endpoint(
+    endpoint_id: str,
+    detach_only: Annotated[
+        bool,
+        typer.Option(
+            "--detach-only",
+            help="Stop remote worker and unbind locally without terminating the Colab VM",
+        ),
+    ] = False,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Put a warm model endpoint to sleep (releases GPU by default, or --detach-only)."""
     with _client(base_url, api_key, timeout=180.0) as c:
         seg = _safe_path_seg(endpoint_id, "endpoint_id")
-        _handle_response(c.post(f"/api/v1/endpoints/{seg}/sleep"), as_json)
+        _handle_response(
+            c.post(
+                f"/api/v1/endpoints/{seg}/sleep",
+                params={"detach_only": str(detach_only).lower()},
+            ),
+            as_json,
+        )
 
 
 @mcp_app.command("serve")

@@ -12,6 +12,7 @@ from gpu_boats.providers.base import (
     ComputeProvider,
     ExecResult,
     PreCreateValidationError,
+    ProviderAbuseGuardError,
     ProviderCapabilities,
     ProviderCapacityError,
     RemoteSession,
@@ -36,6 +37,9 @@ class MockProvider:
         unavailable_accelerators: set[str] | None = None,
         fail_create_remaining: dict[str, int] | None = None,
         fail_create_error: str | None = None,
+        fail_create_abuse_reason: str | None = None,
+        fail_detach_alias: str | None = None,
+        fail_detach_worker: str | None = None,
     ) -> None:
         self.log_dir = log_dir
         self.cu_balance = cu_balance
@@ -50,7 +54,13 @@ class MockProvider:
             k.upper(): int(v) for k, v in (fail_create_remaining or {}).items()
         }
         self.fail_create_error = fail_create_error
+        self.fail_create_abuse_reason = fail_create_abuse_reason
+        self.fail_detach_alias = fail_detach_alias
+        self.fail_detach_worker = fail_detach_worker
         self.create_calls: list[dict[str, Any]] = []
+        self.adopt_calls: list[dict[str, Any]] = []
+        self.detach_calls: list[dict[str, Any]] = []
+        self.stop_calls: list[dict[str, Any]] = []
         # account_id -> {endpoint_id: RemoteSession}
         self._sessions: dict[str, dict[str, RemoteSession]] = {}
 
@@ -65,15 +75,77 @@ class MockProvider:
         )
 
     def inject_external_session(
-        self, account_id: str, endpoint_id: str, *, local_name: str | None = None
+        self,
+        account_id: str,
+        endpoint_id: str,
+        *,
+        local_name: str | None = None,
+        hardware: str = "T4",
+        shape: str = "Standard",
     ) -> None:
         """Simulate an untracked `[?]` or external session on the remote backend."""
         self._sessions.setdefault(account_id, {})[endpoint_id] = RemoteSession(
             local_name=local_name,
             endpoint_id=endpoint_id,
-            hardware="T4",
-            shape="Standard",
+            hardware=hardware,
+            shape=shape,
         )
+
+    async def adopt_runtime(
+        self,
+        account_id: str,
+        session_name: str,
+        remote_endpoint_id: str,
+    ) -> RemoteSession:
+        self.adopt_calls.append(
+            {
+                "account_id": account_id,
+                "session_name": session_name,
+                "remote_endpoint_id": remote_endpoint_id,
+            }
+        )
+        acct_map = self._sessions.get(account_id, {})
+        sess = acct_map.get(remote_endpoint_id)
+        if sess is None:
+            raise PreCreateValidationError(
+                f"Remote mock session '{remote_endpoint_id}' not found on account '{account_id}'"
+            )
+        adopted = RemoteSession(
+            local_name=session_name,
+            endpoint_id=sess.endpoint_id,
+            hardware=sess.hardware,
+            shape=sess.shape,
+        )
+        acct_map[remote_endpoint_id] = adopted
+        return adopted
+
+    async def detach_session_alias(
+        self,
+        account_id: str,
+        session_name: str,
+        *,
+        remote_endpoint_id: str | None = None,
+    ) -> None:
+        self.detach_calls.append(
+            {
+                "account_id": account_id,
+                "session_name": session_name,
+                "remote_endpoint_id": remote_endpoint_id,
+            }
+        )
+        if self.fail_detach_alias:
+            raise RuntimeError(self.fail_detach_alias)
+        acct_map = self._sessions.get(account_id, {})
+        for ep_id, sess in list(acct_map.items()):
+            if sess.local_name == session_name and (
+                remote_endpoint_id is None or ep_id == remote_endpoint_id
+            ):
+                acct_map[ep_id] = RemoteSession(
+                    local_name=None,
+                    endpoint_id=sess.endpoint_id,
+                    hardware=sess.hardware,
+                    shape=sess.shape,
+                )
 
     def _write_log(self, job_id: str | None, line: str) -> None:
         if not job_id:
@@ -141,6 +213,12 @@ class MockProvider:
                 pass
         else:
             await asyncio.sleep(self.create_delay)
+        if self.fail_create_abuse_reason:
+            raise ProviderAbuseGuardError(
+                f"Simulated Colab anti-abuse guard ({self.fail_create_abuse_reason})",
+                reason=self.fail_create_abuse_reason,
+                confirmed_no_runtime=True,
+            )
         if self.fail_create_error:
             raise RuntimeError(self.fail_create_error)
         if acc in self.unavailable_accelerators:
@@ -259,6 +337,9 @@ class MockProvider:
         *,
         job_id: str | None = None,
     ) -> ExecResult:
+        self.stop_calls.append(
+            {"account_id": account_id, "session_or_endpoint": session_or_endpoint}
+        )
         if self.fail_stop:
             self._write_log(job_id, f"[mock] Failed to stop {session_or_endpoint}")
             return ExecResult(returncode=1, stdout="", stderr="mock_stop_error")

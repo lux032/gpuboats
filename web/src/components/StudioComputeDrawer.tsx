@@ -7,8 +7,10 @@ import {
   CircleNotch,
   Clock,
   Copy,
+  Globe,
   Info,
   Lightning,
+  LinkBreak,
   MoonStars,
   PaperPlaneTilt,
   Play,
@@ -38,6 +40,7 @@ import {
   type Locale,
 } from '../lib/i18n';
 import { useFocusTrap } from '../lib/useFocusTrap';
+import { AdoptColabSessionModal } from './AdoptColabSessionModal';
 import { HUNTING_STRATEGY_TEMPLATES, HuntingLadderEditor } from './HuntingLadderEditor';
 import { Badge, Button } from './ui/primitives';
 
@@ -129,7 +132,6 @@ export function StudioComputeDrawer({
 }: StudioComputeDrawerProps) {
   const isZh = locale === 'zh';
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useFocusTrap(dialogRef, open);
 
   const gpuAccounts = useMemo(
     () =>
@@ -150,10 +152,14 @@ export function StudioComputeDrawer({
   ]);
   const [huntEnabled, setHuntEnabled] = useState(true);
   const [huntMaxSeconds, setHuntMaxSeconds] = useState(3600);
-  const [interTierCooldownSeconds, setInterTierCooldownSeconds] = useState(5);
-  const [roundBackoffSeconds, setRoundBackoffSeconds] = useState<number[]>([60, 120, 180]);
+  const [interTierCooldownSeconds, setInterTierCooldownSeconds] = useState(15);
+  const [roundBackoffSeconds, setRoundBackoffSeconds] = useState<number[]>([90, 180, 300, 600]);
   const [maxDailyCu, setMaxDailyCu] = useState(35);
   const [idleTtlSeconds, setIdleTtlSeconds] = useState(7200);
+  const [adoptModalOpen, setAdoptModalOpen] = useState(false);
+  const [confirmDetach, setConfirmDetach] = useState(false);
+
+  useFocusTrap(dialogRef, open && !adoptModalOpen);
 
   // Live Deploy & Model Logs Panel state
   const [logsOpen, setLogsOpen] = useState(false);
@@ -207,13 +213,16 @@ export function StudioComputeDrawer({
       );
       setHuntEnabled(Boolean(runtime.hunting_config?.enabled));
       setHuntMaxSeconds(runtime.hunting_config?.max_duration_seconds ?? 3600);
-      setInterTierCooldownSeconds(runtime.hunting_config?.inter_tier_cooldown_seconds ?? 5);
+      setInterTierCooldownSeconds(
+        Math.max(10, runtime.hunting_config?.inter_tier_cooldown_seconds ?? 15)
+      );
       setRoundBackoffSeconds(
         runtime.hunting_config?.round_backoff_seconds &&
           runtime.hunting_config.round_backoff_seconds.length > 0
-          ? [...runtime.hunting_config.round_backoff_seconds]
-          : [60, 120, 180]
+          ? runtime.hunting_config.round_backoff_seconds.map((v) => Math.max(60, v))
+          : [90, 180, 300, 600]
       );
+      setConfirmDetach(false);
       setMaxDailyCu(runtime.max_daily_cu ?? 35);
       setIdleTtlSeconds(runtime.idle_ttl_seconds ?? 7200);
       const sc = runtime.schedule_config;
@@ -243,8 +252,8 @@ export function StudioComputeDrawer({
       );
       setHuntEnabled(true);
       setHuntMaxSeconds(3600);
-      setInterTierCooldownSeconds(5);
-      setRoundBackoffSeconds([60, 120, 180]);
+      setInterTierCooldownSeconds(15);
+      setRoundBackoffSeconds([90, 180, 300, 600]);
       setMaxDailyCu(35);
       setIdleTtlSeconds(7200);
       setSchedEnabled(false);
@@ -338,15 +347,15 @@ export function StudioComputeDrawer({
     return () => window.clearInterval(timer);
   }, [open, schedTz]);
 
-  // Close on Escape
+  // Close on Escape (only when nested Adopt modal is not active)
   useEffect(() => {
-    if (!open) return;
+    if (!open || adoptModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving && !powerBusy && !recoveryBusy) onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, saving, powerBusy, recoveryBusy, onClose]);
+  }, [open, adoptModalOpen, saving, powerBusy, recoveryBusy, onClose]);
 
   const backingAccount = useMemo(
     () => (runtime?.account_id ? accounts.find((a) => a.id === runtime.account_id) ?? null : null),
@@ -454,15 +463,15 @@ export function StudioComputeDrawer({
           : {
               enabled: huntEnabled,
               inter_tier_cooldown_seconds: Math.max(
-                3,
-                Math.min(60, Math.round(interTierCooldownSeconds) || 5)
+                10,
+                Math.min(120, Math.round(interTierCooldownSeconds) || 15)
               ),
               round_backoff_seconds:
                 roundBackoffSeconds.length > 0
                   ? roundBackoffSeconds.map((v) =>
-                      Math.max(15, Math.min(3600, Math.round(v) || 15))
+                      Math.max(60, Math.min(3600, Math.round(v) || 90))
                     )
-                  : [60, 120, 180],
+                  : [90, 180, 300, 600],
               max_duration_seconds: huntMaxSeconds,
             },
         max_daily_cu: Math.max(1, Math.min(500, Number(maxDailyCu) || 35)),
@@ -514,26 +523,43 @@ export function StudioComputeDrawer({
     }
   };
 
-  const handleSleep = async () => {
+  const handleSleep = async (detachOnly = false) => {
     setPowerBusy(true);
+    setConfirmDetach(false);
     try {
-      await client.sleepMediaStudioRuntime();
+      await client.sleepMediaStudioRuntime({ detachOnly });
       await onSaved();
       onNotify(
         'ok',
-        runtime?.state === 'hunting'
+        detachOnly
           ? isZh
-            ? '已取消后台蹲卡（0 CU）'
-            : 'Cancelled GPU hunting (0 CU).'
-          : isZh
-            ? '已释放 GPU 并休眠回 0 CU，画廊作品永久保留'
-            : 'Released GPU to 0 CU. Gallery remains intact.'
+            ? '已停止 ComfyUI 进程并解绑画室（浏览器 Colab 卡已保留，请记得手动断开）'
+            : 'Detached Studio without terminating the browser Colab VM.'
+          : runtime?.state === 'hunting'
+            ? isZh
+              ? '已取消后台蹲卡（0 CU）'
+              : 'Cancelled GPU hunting (0 CU).'
+            : isZh
+              ? '已释放 GPU 并休眠回 0 CU，画廊作品永久保留'
+              : 'Released GPU to 0 CU. Gallery remains intact.'
       );
     } catch (err) {
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
       setPowerBusy(false);
     }
+  };
+
+  const handleAdoptBrowserSession = async (remoteEndpointId: string) => {
+    await client.adoptMediaStudioRuntime(remoteEndpointId, { wait: false });
+    setLogsOpen(true);
+    await onSaved();
+    onNotify(
+      'ok',
+      isZh
+        ? `画室已接管浏览器会话 (${remoteEndpointId})，正在部署 ComfyUI，请查看下方实时日志`
+        : `Studio adopted browser session (${remoteEndpointId}); deploying ComfyUI.`
+    );
   };
 
   const handleAcknowledgeStopped = async () => {
@@ -712,6 +738,11 @@ export function StudioComputeDrawer({
                     {runtime.active_accelerator || runtime.accelerator}
                     {runtime.active_high_mem ? ' (High-RAM)' : ''}
                   </span>
+                )}
+                {runtime?.adopted_external && (
+                  <Badge tone="brand" mono={false}>
+                    {isZh ? '外部接管' : 'Adopted'}
+                  </Badge>
                 )}
               </div>
               {runtime?.configured && (
@@ -901,12 +932,29 @@ export function StudioComputeDrawer({
                         : 'Wake GPU'}
                   </Button>
                 )}
+                {(curState === 'sleeping' ||
+                  curState === 'hunting' ||
+                  (curState === 'error' &&
+                    Boolean(runtime?.last_error?.includes('browser VM preserved')))) &&
+                  canManageEndpoints &&
+                  backingAccount?.provider === 'colab' && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      data-testid="studio-adopt-btn"
+                      disabled={powerBusy || recoveryBusy || isBackingAccountFrozen}
+                      onClick={() => setAdoptModalOpen(true)}
+                    >
+                      <Globe className="h-3.5 w-3.5 text-brand" />
+                      {isZh ? '接管浏览器会话' : 'Adopt Browser Session'}
+                    </Button>
+                  )}
                 {(curState === 'warm' || curState === 'hunting') && canManageEndpoints && (
                   <Button
                     variant="secondary"
                     size="sm"
                     disabled={powerBusy}
-                    onClick={() => void handleSleep()}
+                    onClick={() => void handleSleep(false)}
                   >
                     <MoonStars className="h-3.5 w-3.5" />
                     {curState === 'hunting'
@@ -914,13 +962,68 @@ export function StudioComputeDrawer({
                         ? '取消蹲卡 (0 CU)'
                         : 'Cancel Hunt'
                       : isZh
-                        ? '立即休眠 (0 CU)'
-                        : 'Sleep (0 CU)'}
+                        ? '立即休眠释放 (0 CU)'
+                        : 'Sleep & Release (0 CU)'}
                   </Button>
                 )}
+                {curState === 'warm' &&
+                  canManageEndpoints &&
+                  backingAccount?.provider === 'colab' &&
+                  !confirmDetach && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={powerBusy}
+                      onClick={() => setConfirmDetach(true)}
+                    >
+                      <LinkBreak className="h-3.5 w-3.5" />
+                      {isZh ? '仅解绑保留卡' : 'Detach Only'}
+                    </Button>
+                  )}
+              </div>
+            )}
+
+            {confirmDetach && curState === 'warm' && (
+              <div className="rounded-lg border border-warn/45 bg-warn/10 p-2.5 space-y-2 text-[11.5px] text-warn">
+                <p>
+                  {isZh
+                    ? '仅停止远端 ComfyUI 进程并解绑，不会关闭 Colab 运行时；Google 会继续扣 CU，直到你在浏览器手动断开。确定仅解绑吗？'
+                    : 'Stops only ComfyUI and keeps the Colab VM alive (Colab will keep billing CU until disconnected manually). Continue?'}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={powerBusy}
+                    onClick={() => void handleSleep(true)}
+                  >
+                    {isZh ? '确认仅解绑 (保留卡)' : 'Confirm Detach'}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={powerBusy}
+                    onClick={() => setConfirmDetach(false)}
+                  >
+                    {isZh ? '取消' : 'Cancel'}
+                  </Button>
+                </div>
               </div>
             )}
           </div>
+
+          {runtime?.configured && runtime.account_id && (
+            <AdoptColabSessionModal
+              open={adoptModalOpen}
+              onClose={() => setAdoptModalOpen(false)}
+              client={client}
+              locale={locale}
+              accountId={runtime.account_id}
+              endpointId={runtime.runtime_id ?? undefined}
+              targetLabel={runtime.name || (isZh ? '开源极简画室' : 'Media Studio')}
+              onAdopt={handleAdoptBrowserSession}
+            />
+          )}
 
           {/* Collapsible Live Deployment & Model Loading Logs */}
           {runtime?.configured && (

@@ -51,6 +51,7 @@ from gpu_boats.models import (
     UserSessionRecord,
     WebhookDeliveryRecord,
     WebhookRecord,
+    clamp_legacy_hunting_config,
 )
 
 SCHEMA_SQL = """
@@ -272,6 +273,7 @@ CREATE TABLE IF NOT EXISTS model_endpoints (
     lease_epoch INTEGER NOT NULL DEFAULT 0,
     provider_runtime_id TEXT,
     session_name TEXT,
+    adopted_external INTEGER NOT NULL DEFAULT 0,
     provider_mode TEXT NOT NULL DEFAULT 'live',
     worker_port INTEGER NOT NULL DEFAULT 18491,
     warmed_at INTEGER,
@@ -468,6 +470,17 @@ CREATE TABLE IF NOT EXISTS auth_login_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_auth_login_attempts_bucket_time
     ON auth_login_attempts(bucket_key, attempted_at);
+
+CREATE TABLE IF NOT EXISTS account_assign_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    endpoint_id TEXT,
+    accelerator TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_account_assign_events_acc_time
+    ON account_assign_events(account_id, created_at);
 """
 
 
@@ -557,7 +570,7 @@ _ENDPOINT_SELECT_COLS = (
     "model_file, engine_config_json, "
     "accelerator_fallback_json, hunting_config_json, active_accelerator, active_high_mem, "
     "hunting_started_at, hunting_attempts, next_hunt_at, hunting_status_detail, "
-    "schedule_config_json, studio_managed"
+    "schedule_config_json, studio_managed, adopted_external"
 )
 
 _SQL_LIST_SCHEDULED_ENDPOINTS = (
@@ -1432,6 +1445,29 @@ class Storage:
                     await conn.execute("ROLLBACK;")
                 await conn.execute("PRAGMA foreign_keys=ON;")
         # Idempotent image_generations v5b/v6 migration: deleted_at + loras + multi-ref metadata
+        cur_ep_ad = await conn.execute("PRAGMA table_info(model_endpoints)")
+        ep_cols_ad = {str(row[1]) for row in await cur_ep_ad.fetchall()}
+        await cur_ep_ad.close()
+        if "adopted_external" not in ep_cols_ad:
+            await conn.execute(
+                "ALTER TABLE model_endpoints "
+                "ADD COLUMN adopted_external INTEGER NOT NULL DEFAULT 0"
+            )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS account_assign_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                endpoint_id TEXT,
+                accelerator TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_account_assign_events_acc_time "
+            "ON account_assign_events(account_id, created_at)"
+        )
         cur_ig = await conn.execute("PRAGMA table_info(image_generations)")
         ig_cols = {str(row[1]) for row in await cur_ig.fetchall()}
         await cur_ig.close()
@@ -4556,6 +4592,7 @@ class Storage:
         session_name: str | None = None,
         active_accelerator: str | None = None,
         active_high_mem: bool | None = None,
+        adopted_external: bool | None = None,
         clear_runtime: bool = False,
         clear_hunting: bool = False,
         warmed_at: int | None = None,
@@ -4570,6 +4607,7 @@ class Storage:
     ) -> ModelEndpointRecord | None:
         now = now_ms()
         hm_val = None if active_high_mem is None else (1 if active_high_mem else 0)
+        ad_val = None if adopted_external is None else (1 if adopted_external else 0)
         async with self._write_tx() as conn:
             cur = await conn.execute(
                 """
@@ -4591,6 +4629,11 @@ class Storage:
                     active_high_mem = CASE
                         WHEN ? THEN 0
                         WHEN ? IS NULL THEN active_high_mem
+                        ELSE ?
+                    END,
+                    adopted_external = CASE
+                        WHEN ? THEN 0
+                        WHEN ? IS NULL THEN adopted_external
                         ELSE ?
                     END,
                     hunting_started_at = CASE WHEN ? THEN NULL ELSE hunting_started_at END,
@@ -4632,6 +4675,9 @@ class Storage:
                     1 if clear_runtime else 0,
                     hm_val,
                     hm_val,
+                    1 if clear_runtime else 0,
+                    ad_val,
+                    ad_val,
                     1 if clear_hunting else 0,
                     1 if clear_hunting else 0,
                     1 if clear_hunting else 0,
@@ -5442,6 +5488,7 @@ class Storage:
                         session_name = NULL,
                         active_accelerator = NULL,
                         active_high_mem = 0,
+                        adopted_external = 0,
                         warmed_at = NULL,
                         last_health_at = ?,
                         daily_estimated_cu = ?,
@@ -5736,6 +5783,538 @@ class Storage:
         refreshed = await self.get_endpoint(endpoint_id)
         return ("reserved", refreshed)
 
+    async def atomic_try_start_endpoint_adopt(
+        self,
+        endpoint_id: str,
+        *,
+        remote_endpoint_id: str,
+        matched_local_name: str | None = None,
+        session_name: str,
+        accelerator: str,
+        high_mem: bool,
+        max_per_account: int,
+        max_total: int,
+        min_startup_cu: float = 0.0,
+        provider_mode: str = "live",
+    ) -> tuple[str, ModelEndpointRecord | None]:
+        """Atomically verify exclusivity, budgets, and reserve warming for an adopted runtime."""
+        now = now_ms()
+        async with self._write_tx() as conn:
+            cur = await conn.execute(_SQL_GET_ENDPOINT_BY_ID, (endpoint_id,))
+            ep_row = await cur.fetchone()
+            await cur.close()
+            if ep_row is None:
+                return ("not_found", None)
+            ep = self._row_to_endpoint(ep_row)
+            if ep.state == "warm" and ep.provider_runtime_id:
+                return ("warm", ep)
+            if ep.state in ("warming", "draining", "stopping", "error") and (
+                ep.provider_runtime_id or ep.session_name
+            ):
+                return ("cleanup_pending", ep)
+            if ep.state not in ("sleeping", "hunting", "error"):
+                return ("invalid_state", ep)
+
+            # Enforce strict runtime exclusivity across endpoints and active batch runtimes,
+            # matching BOTH provider_runtime_id and local session_name/attempt_token.
+            ep_bind_cur = await conn.execute(
+                """
+                SELECT id FROM model_endpoints
+                WHERE id <> ? AND state <> 'sleeping'
+                  AND (
+                      provider_runtime_id = ?
+                      OR (? IS NOT NULL AND session_name = ?)
+                  )
+                LIMIT 1
+                """,
+                (endpoint_id, remote_endpoint_id, matched_local_name, matched_local_name),
+            )
+            ep_bind_row = await ep_bind_cur.fetchone()
+            await ep_bind_cur.close()
+            if ep_bind_row is not None:
+                return ("already_bound", ep)
+
+            rt_bind_cur = await conn.execute(
+                """
+                SELECT id FROM runtimes
+                WHERE state IN ('creating', 'active', 'stopping', 'unknown')
+                  AND (
+                      provider_runtime_id = ?
+                      OR (? IS NOT NULL AND attempt_token = ?)
+                  )
+                LIMIT 1
+                """,
+                (remote_endpoint_id, matched_local_name, matched_local_name),
+            )
+            rt_bind_row = await rt_bind_cur.fetchone()
+            await rt_bind_cur.close()
+            if rt_bind_row is not None:
+                return ("already_bound", ep)
+
+            # If another endpoint/job on the same account has an unresolved in-flight or
+            # failed create (provider_runtime_id IS NULL), reject adopting an unnamed session
+            # whose local ownership cannot be ruled out.
+            if matched_local_name is None:
+                pend_ep_cur = await conn.execute(
+                    """
+                    SELECT id FROM model_endpoints
+                    WHERE account_id = ? AND id <> ?
+                      AND provider_runtime_id IS NULL
+                      AND session_name IS NOT NULL
+                      AND state IN ('warming', 'stopping', 'error')
+                    LIMIT 1
+                    """,
+                    (ep.account_id, endpoint_id),
+                )
+                pend_ep_row = await pend_ep_cur.fetchone()
+                await pend_ep_cur.close()
+                if pend_ep_row is not None:
+                    return ("ambiguous_ownership", ep)
+
+                pend_rt_cur = await conn.execute(
+                    """
+                    SELECT id FROM runtimes
+                    WHERE account_id = ?
+                      AND provider_runtime_id IS NULL
+                      AND state IN ('creating', 'stopping', 'unknown')
+                    LIMIT 1
+                    """,
+                    (ep.account_id,),
+                )
+                pend_rt_row = await pend_rt_cur.fetchone()
+                await pend_rt_cur.close()
+                if pend_rt_row is not None:
+                    return ("ambiguous_ownership", ep)
+
+            today = time.strftime("%Y-%m-%d", time.gmtime(now / 1000.0))
+            used_today = ep.daily_estimated_cu if ep.daily_cu_date >= today else 0.0
+            if used_today >= ep.max_daily_cu or (used_today + min_startup_cu) > ep.max_daily_cu:
+                return ("daily_budget", ep)
+
+            acc_cur = await conn.execute(
+                "SELECT status, max_monthly_cu FROM accounts WHERE id = ?",
+                (ep.account_id,),
+            )
+            acc_row = await acc_cur.fetchone()
+            await acc_cur.close()
+            if acc_row is None or str(acc_row[0]) != AccountStatus.ACTIVE.value:
+                return ("account_not_active", ep)
+            if acc_row[1] is not None:
+                monthly_cap = float(acc_row[1])
+                since_ms = now - 30 * 86_400 * 1000
+                monthly_used = await self._sum_account_monthly_cu_in_tx(
+                    conn, ep.account_id, since_ms
+                )
+                if monthly_used >= monthly_cap or (monthly_used + min_startup_cu) > monthly_cap:
+                    return ("monthly_budget", ep)
+
+            cnt_acc_cur = await conn.execute(
+                """
+                SELECT COUNT(*) FROM model_endpoints
+                WHERE account_id = ? AND id <> ?
+                  AND (
+                      state IN ('warming', 'warm', 'draining', 'stopping')
+                      OR (
+                          state = 'error'
+                          AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)
+                      )
+                  )
+                """,
+                (ep.account_id, endpoint_id),
+            )
+            acc_active = int((await cnt_acc_cur.fetchone() or (0,))[0])
+            await cnt_acc_cur.close()
+            if acc_active >= max_per_account:
+                return ("account_capacity", ep)
+
+            cnt_tot_cur = await conn.execute(
+                """
+                SELECT COUNT(*) FROM model_endpoints
+                WHERE id <> ?
+                  AND (
+                      state IN ('warming', 'warm', 'draining', 'stopping')
+                      OR (
+                          state = 'error'
+                          AND (provider_runtime_id IS NOT NULL OR session_name IS NOT NULL)
+                      )
+                  )
+                """,
+                (endpoint_id,),
+            )
+            total_active = int((await cnt_tot_cur.fetchone() or (0,))[0])
+            await cnt_tot_cur.close()
+            if total_active >= max_total:
+                return ("global_capacity", ep)
+
+            new_lease_epoch = ep.lease_epoch + 1
+            upd = await conn.execute(
+                """
+                UPDATE model_endpoints
+                SET state = 'warming',
+                    lease_epoch = ?,
+                    provider_runtime_id = ?,
+                    session_name = ?,
+                    active_accelerator = ?,
+                    active_high_mem = ?,
+                    adopted_external = 1,
+                    provider_mode = ?,
+                    last_health_at = ?,
+                    last_error = NULL,
+                    pause_reason = NULL,
+                    hunting_started_at = NULL,
+                    hunting_attempts = 0,
+                    next_hunt_at = NULL,
+                    hunting_status_detail = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_lease_epoch,
+                    remote_endpoint_id,
+                    session_name,
+                    accelerator.upper(),
+                    1 if high_mem else 0,
+                    provider_mode,
+                    now,
+                    now,
+                    endpoint_id,
+                ),
+            )
+            await upd.close()
+            if min_startup_cu > 0.0:
+                await self._record_cu_ledger(
+                    conn,
+                    account_id=ep.account_id,
+                    source_type="endpoint_wake_reserve",
+                    source_id=f"{endpoint_id}:{new_lease_epoch}",
+                    delta_cu=min_startup_cu,
+                    recorded_at=now,
+                )
+            await conn.commit()
+
+        refreshed = await self.get_endpoint(endpoint_id)
+        return ("reserved", refreshed)
+
+    async def list_account_active_bindings(
+        self, account_id: str
+    ) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+        """Return ({provider_runtime_id: (ep_id, ep_name)}, {provider_runtime_id: job_id})."""
+        ep_rt, job_rt, _, _, _ = await self.list_account_ownership_snapshot(account_id)
+        return ep_rt, job_rt
+
+    async def list_account_ownership_snapshot(
+        self, account_id: str, *, exclude_endpoint_id: str | None = None
+    ) -> tuple[
+        dict[str, tuple[str, str]],
+        dict[str, str],
+        dict[str, tuple[str, str]],
+        dict[str, str],
+        bool,
+    ]:
+        """Return active runtime-id bindings, local session-name bindings, and pending flag.
+
+        Returns (ep_rt_map, job_rt_map, ep_sess_map, job_tok_map, has_unresolved_pending).
+        """
+        conn = self._require_conn()
+        ep_cur = await conn.execute(
+            """
+            SELECT provider_runtime_id, session_name, id, name, state
+            FROM model_endpoints
+            WHERE account_id = ?
+              AND state <> 'sleeping'
+            """,
+            (account_id,),
+        )
+        ep_rows = list(await ep_cur.fetchall())
+        await ep_cur.close()
+        ep_rt_map: dict[str, tuple[str, str]] = {}
+        ep_sess_map: dict[str, tuple[str, str]] = {}
+        has_unresolved_pending = False
+        for r in ep_rows:
+            rt_id = str(r[0]) if r[0] else None
+            sess_nm = str(r[1]) if r[1] else None
+            ep_id = str(r[2])
+            ep_name = str(r[3])
+            ep_state = str(r[4])
+            if rt_id:
+                ep_rt_map[rt_id] = (ep_id, ep_name)
+            if sess_nm:
+                ep_sess_map[sess_nm] = (ep_id, ep_name)
+            if (
+                rt_id is None
+                and sess_nm is not None
+                and ep_state in ("warming", "stopping", "error")
+                and (exclude_endpoint_id is None or ep_id != exclude_endpoint_id)
+            ):
+                has_unresolved_pending = True
+
+        rt_cur = await conn.execute(
+            """
+            SELECT provider_runtime_id, attempt_token, job_id, state
+            FROM runtimes
+            WHERE account_id = ?
+              AND state IN ('creating', 'active', 'stopping', 'unknown')
+            """,
+            (account_id,),
+        )
+        rt_rows = list(await rt_cur.fetchall())
+        await rt_cur.close()
+        job_rt_map: dict[str, str] = {}
+        job_tok_map: dict[str, str] = {}
+        for r in rt_rows:
+            rt_id = str(r[0]) if r[0] else None
+            tok = str(r[1]) if r[1] else None
+            job_id = str(r[2]) if r[2] else ""
+            rt_state = str(r[3])
+            if rt_id and job_id:
+                job_rt_map[rt_id] = job_id
+            if tok and job_id:
+                job_tok_map[tok] = job_id
+            if rt_id is None and rt_state in ("creating", "stopping", "unknown"):
+                has_unresolved_pending = True
+
+        return ep_rt_map, job_rt_map, ep_sess_map, job_tok_map, has_unresolved_pending
+
+    async def list_account_endpoints_for_halt(
+        self, account_id: str
+    ) -> list[ModelEndpointRecord]:
+        """List only hunting, non-adopted warming, or queued self-healing endpoints on account."""
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT "  # noqa: S608
+            + _ENDPOINT_SELECT_COLS
+            + " FROM model_endpoints WHERE account_id = ? "
+            "AND ("
+            "  state = 'hunting'"
+            "  OR (state = 'warming' AND adopted_external = 0 AND provider_runtime_id IS NULL)"
+            "  OR (state IN ('sleeping', 'error') "
+            "      AND (keep_warm_active = 1 OR next_rewake_at IS NOT NULL))"
+            ")",
+            (account_id,),
+        )
+        rows = list(await cur.fetchall())
+        await cur.close()
+        return [self._row_to_endpoint(r) for r in rows]
+
+    async def atomic_pause_idle_peers_for_abuse(
+        self,
+        account_id: str,
+        *,
+        exclude_endpoint_id: str,
+        reason_msg: str,
+    ) -> list[ModelEndpointRecord]:
+        """Atomically persist anti_abuse_guard pause on all idle/self-healing peers."""
+        now = now_ms()
+        async with self._write_tx() as conn:
+            sel = await conn.execute(
+                "SELECT id FROM model_endpoints WHERE account_id = ? AND id <> ? "
+                "AND state IN ('sleeping', 'error') "
+                "AND (keep_warm_active = 1 OR next_rewake_at IS NOT NULL)",
+                (account_id, exclude_endpoint_id),
+            )
+            ids = [str(r[0]) for r in await sel.fetchall()]
+            await sel.close()
+            if ids:
+                upd = await conn.execute(
+                    """
+                    UPDATE model_endpoints
+                    SET keep_warm_active = 0,
+                        pause_reason = 'anti_abuse_guard',
+                        rewake_attempts = 0,
+                        next_rewake_at = NULL,
+                        last_error = COALESCE(last_error, ?),
+                        updated_at = ?
+                    WHERE account_id = ? AND id <> ?
+                      AND state IN ('sleeping', 'error')
+                      AND (keep_warm_active = 1 OR next_rewake_at IS NOT NULL)
+                    """,
+                    (reason_msg, now, account_id, exclude_endpoint_id),
+                )
+                await upd.close()
+            await conn.commit()
+        updated: list[ModelEndpointRecord] = []
+        for ep_id in ids:
+            rec = await self.get_endpoint(ep_id)
+            if rec is not None:
+                updated.append(rec)
+        return updated
+
+    @staticmethod
+    def _evaluate_assign_window(
+        stamps: list[int],
+        *,
+        ts: int,
+        limit_1h: int,
+        limit_24h: int,
+        spacing_ms: int,
+    ) -> tuple[str, int, int, int | None]:
+        """Evaluate rolling half-open (ts - window, ts] assign limits consistently."""
+        cutoff_24h = ts - 24 * 3_600_000
+        cutoff_1h = ts - 3_600_000
+        stamps_24h = [t for t in stamps if t > cutoff_24h]
+        stamps_1h = [t for t in stamps_24h if t > cutoff_1h]
+        count_24h = len(stamps_24h)
+        count_1h = len(stamps_1h)
+
+        violated: list[tuple[str, int]] = []
+        if limit_24h > 0 and count_24h >= limit_24h:
+            violated.append(("limit_24h", stamps_24h[count_24h - limit_24h] + 24 * 3_600_000))
+        if limit_1h > 0 and count_1h >= limit_1h:
+            violated.append(("limit_1h", stamps_1h[count_1h - limit_1h] + 3_600_000))
+        if spacing_ms > 0 and stamps_24h:
+            latest = stamps_24h[-1]
+            if (ts - latest) < spacing_ms:
+                violated.append(("min_spacing", latest + spacing_ms))
+
+        if not violated:
+            return ("allowed", count_1h, count_24h, None)
+        # Advertise the latest release timestamp across ALL currently active constraints
+        # so callers never retry at an instant where another cap is still exhausted.
+        max_next_at = max(nxt for _, nxt in violated)
+        # Prefer hard cap status over min_spacing when both are exceeded simultaneously
+        primary_status = next(
+            (st for st, _ in violated if st in ("limit_24h", "limit_1h")),
+            violated[0][0],
+        )
+        return (primary_status, count_1h, count_24h, max_next_at)
+
+    async def atomic_try_record_assign_attempt(
+        self,
+        account_id: str,
+        *,
+        endpoint_id: str | None,
+        accelerator: str,
+        limit_1h: int,
+        limit_24h: int,
+        min_spacing_seconds: int,
+        now_ts: int | None = None,
+    ) -> tuple[str, int, int, int | None]:
+        """Atomically enforce per-account rolling 1h/24h assign caps and min spacing.
+
+        Returns (status, count_1h, count_24h, next_available_at_ms) where status is one of
+        'allowed', 'min_spacing', 'limit_1h', 'limit_24h'.
+        """
+        ts = now_ts if now_ts is not None else now_ms()
+        cutoff_48h = ts - 48 * 3_600_000
+        cutoff_24h = ts - 24 * 3_600_000
+        spacing_ms = max(0, int(min_spacing_seconds)) * 1000
+        async with self._write_tx() as conn:
+            del_cur = await conn.execute(
+                "DELETE FROM account_assign_events WHERE created_at < ?",
+                (cutoff_48h,),
+            )
+            await del_cur.close()
+            cur = await conn.execute(
+                """
+                SELECT created_at FROM account_assign_events
+                WHERE account_id = ? AND created_at > ?
+                ORDER BY created_at ASC
+                """,
+                (account_id, cutoff_24h),
+            )
+            rows = list(await cur.fetchall())
+            await cur.close()
+            stamps = [int(r[0]) for r in rows]
+            status, count_1h, count_24h, next_at = self._evaluate_assign_window(
+                stamps,
+                ts=ts,
+                limit_1h=limit_1h,
+                limit_24h=limit_24h,
+                spacing_ms=spacing_ms,
+            )
+            if status != "allowed":
+                await conn.commit()
+                return (status, count_1h, count_24h, next_at)
+
+            ins_cur = await conn.execute(
+                """
+                INSERT INTO account_assign_events (account_id, endpoint_id, accelerator, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (account_id, endpoint_id, accelerator.upper(), ts),
+            )
+            await ins_cur.close()
+            await conn.commit()
+            return ("allowed", count_1h + 1, count_24h + 1, None)
+
+    async def get_account_assign_usage(
+        self,
+        account_id: str,
+        *,
+        limit_1h: int,
+        limit_24h: int,
+        min_spacing_seconds: int,
+        now_ts: int | None = None,
+    ) -> tuple[int, int, int | None]:
+        """Return read-only (attempts_1h, attempts_24h, next_available_at_ms) for an account."""
+        ts = now_ts if now_ts is not None else now_ms()
+        cutoff_24h = ts - 24 * 3_600_000
+        spacing_ms = max(0, int(min_spacing_seconds)) * 1000
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT created_at FROM account_assign_events
+            WHERE account_id = ? AND created_at > ?
+            ORDER BY created_at ASC
+            """,
+            (account_id, cutoff_24h),
+        )
+        rows = list(await cur.fetchall())
+        await cur.close()
+        stamps = [int(r[0]) for r in rows]
+        _, count_1h, count_24h, next_at = self._evaluate_assign_window(
+            stamps,
+            ts=ts,
+            limit_1h=limit_1h,
+            limit_24h=limit_24h,
+            spacing_ms=spacing_ms,
+        )
+        return (count_1h, count_24h, next_at)
+
+    async def get_accounts_assign_usage_batch(
+        self,
+        account_ids: list[str],
+        *,
+        limit_1h: int,
+        limit_24h: int,
+        min_spacing_seconds: int,
+        now_ts: int | None = None,
+    ) -> dict[str, tuple[int, int, int | None]]:
+        """Batch-fetch assign usage for multiple accounts in a single static SQL query."""
+        if not account_ids:
+            return {}
+        ts = now_ts if now_ts is not None else now_ms()
+        cutoff_24h = ts - 24 * 3_600_000
+        spacing_ms = max(0, int(min_spacing_seconds)) * 1000
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT account_id, created_at FROM account_assign_events
+            WHERE created_at > ?
+            ORDER BY created_at ASC
+            """,
+            (cutoff_24h,),
+        )
+        rows = list(await cur.fetchall())
+        await cur.close()
+        wanted = set(account_ids)
+        by_acc: dict[str, list[int]] = {aid: [] for aid in wanted}
+        for r in rows:
+            aid = str(r[0])
+            if aid in by_acc:
+                by_acc[aid].append(int(r[1]))
+        result: dict[str, tuple[int, int, int | None]] = {}
+        for aid in account_ids:
+            _, c1h, c24h, nxt = self._evaluate_assign_window(
+                by_acc.get(aid, []),
+                ts=ts,
+                limit_1h=limit_1h,
+                limit_24h=limit_24h,
+                spacing_ms=spacing_ms,
+            )
+            result[aid] = (c1h, c24h, nxt)
+        return result
+
     async def atomic_update_warming_tier_attempt(
         self,
         endpoint_id: str,
@@ -5888,7 +6467,7 @@ class Storage:
             try:
                 loaded_h = json.loads(raw_hunt)
                 if isinstance(loaded_h, dict):
-                    parsed_hunt = HuntingConfig.model_validate(loaded_h)
+                    parsed_hunt = clamp_legacy_hunting_config(loaded_h)
             except (ValueError, TypeError):
                 parsed_hunt = HuntingConfig()
         raw_sched = row[44] if len(row) > 44 and row[44] is not None else None
@@ -5901,6 +6480,7 @@ class Storage:
             except (ValueError, TypeError):
                 parsed_sched = None
         studio_managed_val = bool(row[45]) if len(row) > 45 and row[45] is not None else False
+        adopted_external_val = bool(row[46]) if len(row) > 46 and row[46] is not None else False
         return ModelEndpointRecord(
             id=str(row[0]),
             name=str(row[1]),
@@ -5937,6 +6517,7 @@ class Storage:
             lease_epoch=int(row[15]),
             provider_runtime_id=str(row[16]) if row[16] is not None else None,
             session_name=str(row[17]) if row[17] is not None else None,
+            adopted_external=adopted_external_val,
             provider_mode=str(row[26]) if len(row) > 26 and row[26] is not None else "live",
             lifecycle_mode=cast(
                 EndpointLifecycleMode,

@@ -25,25 +25,25 @@ def test_accelerator_tier_spec_normalizes_and_blocks_cpu_high_mem() -> None:
 def test_hunting_config_anti_abuse_bounds() -> None:
     cfg = HuntingConfig(
         enabled=True,
-        inter_tier_cooldown_seconds=5,
-        round_backoff_seconds=[60, 120, 180],
+        inter_tier_cooldown_seconds=15,
+        round_backoff_seconds=[90, 180, 300, 600],
         max_duration_seconds=3600,
     )
     assert cfg.enabled is True
 
     with pytest.raises(ValidationError):
-        HuntingConfig(enabled=True, inter_tier_cooldown_seconds=2)
+        HuntingConfig(enabled=True, inter_tier_cooldown_seconds=5)
 
-    cfg_fast = HuntingConfig(
+    cfg_min = HuntingConfig(
         enabled=True,
-        inter_tier_cooldown_seconds=5,
-        round_backoff_seconds=[15, 20, 30],
+        inter_tier_cooldown_seconds=10,
+        round_backoff_seconds=[60, 90, 120],
         max_duration_seconds=3600,
     )
-    assert cfg_fast.round_backoff_seconds == [15, 20, 30]
+    assert cfg_min.round_backoff_seconds == [60, 90, 120]
 
-    with pytest.raises(ValidationError, match="between 15 and 3600"):
-        HuntingConfig(enabled=True, round_backoff_seconds=[10, 120])
+    with pytest.raises(ValidationError, match="between 60 and 3600"):
+        HuntingConfig(enabled=True, round_backoff_seconds=[15, 120])
 
     with pytest.raises(ValidationError):
         HuntingConfig(enabled=True, max_duration_seconds=20000)

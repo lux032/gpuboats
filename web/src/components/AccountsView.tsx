@@ -404,6 +404,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [unfreezingIds, setUnfreezingIds] = useState<Set<string>>(() => new Set());
   const [usageSnapshots, setUsageSnapshots] = useState<Record<string, UsageSnapshot>>({});
   const [expandedAuthAccId, setExpandedAuthAccId] = useState<string | null>(null);
+  const [expandedProxyAccId, setExpandedProxyAccId] = useState<string | null>(null);
+  const [proxyDraftByAcc, setProxyDraftByAcc] = useState<Record<string, string>>({});
+  const [savingProxyAccId, setSavingProxyAccId] = useState<string | null>(null);
   const [copiedTag, setCopiedTag] = useState<string | null>(null);
 
   const accountsPagination = useClientPagination(accounts, 10, TABLE_PAGE_SIZES);
@@ -674,6 +677,29 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     }
   };
 
+  const handleSaveAccountProxy = async (accountIdToUpdate: string, proxyUrl: string | null) => {
+    setSavingProxyAccId(accountIdToUpdate);
+    try {
+      const updated = await client.updateAccountProxy(accountIdToUpdate, proxyUrl);
+      setProxyDraftByAcc((prev) => ({ ...prev, [accountIdToUpdate]: '' }));
+      onNotify(
+        'ok',
+        updated.assign_proxy_configured
+          ? locale === 'zh'
+            ? `已保存 ${accountIdToUpdate} 加密出口代理 (${updated.assign_proxy_hint || 'configured'})`
+            : `Saved encrypted egress proxy for ${accountIdToUpdate} (${updated.assign_proxy_hint || 'configured'})`
+          : locale === 'zh'
+            ? `已清除 ${accountIdToUpdate} 出口代理，恢复直连`
+            : `Cleared egress proxy for ${accountIdToUpdate} (direct mode)`
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify('danger', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingProxyAccId(null);
+    }
+  };
+
   const handleUnfreeze = async (accountIdToUnfreeze: string) => {
     setUnfreezingIds((prev) => {
       const next = new Set(prev);
@@ -877,6 +903,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       : 0;
                     const snapStale = Boolean(snap && snapAgeSec > 900);
                     const authExpanded = expandedAuthAccId === acc.id;
+                    const proxyExpanded = expandedProxyAccId === acc.id;
                     const authCmd = `gpu-boats accounts auth ${acc.id}`;
                     const provInfo = providers.find((p) => p.name === acc.provider);
                     const supportsEndpoints = providerSupportsEndpoints(acc.provider, providers);
@@ -913,6 +940,18 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                                     {locale === 'zh' ? '仅批处理' : 'Batch Only'}
                                   </Badge>
                                 )}
+                                {acc.provider === 'colab' && (
+                                  <Badge
+                                    tone={acc.assign_proxy_configured ? 'brand' : 'neutral'}
+                                    mono={false}
+                                  >
+                                    {acc.assign_proxy_configured
+                                      ? `${locale === 'zh' ? '代理出口' : 'Proxy'}: ${acc.assign_proxy_hint || 'configured'}`
+                                      : locale === 'zh'
+                                        ? '直连出口'
+                                        : 'Direct Egress'}
+                                  </Badge>
+                                )}
                               </div>
 
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-muted tabular">
@@ -928,6 +967,27 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                                     {formatAccountBalance(acc, providers, locale, 2)}
                                   </strong>
                                 </span>
+                                {acc.provider === 'colab' && acc.assign_limit_1h != null && (
+                                  <span
+                                    title={
+                                      locale === 'zh'
+                                        ? '防封保护：账号级 assign 滑动窗口调用计数'
+                                        : 'Anti-ban guard: per-account assign sliding-window usage'
+                                    }
+                                  >
+                                    · {locale === 'zh' ? '防封配额' : 'Assign'}:{' '}
+                                    <strong
+                                      className={
+                                        (acc.assign_attempts_1h ?? 0) >= acc.assign_limit_1h
+                                          ? 'text-danger'
+                                          : 'text-ink'
+                                      }
+                                    >
+                                      {acc.assign_attempts_1h ?? 0}/{acc.assign_limit_1h}
+                                    </strong>{' '}
+                                    (1h) · {acc.assign_attempts_24h ?? 0}/{acc.assign_limit_24h ?? 40} (24h)
+                                  </span>
+                                )}
                                 {snap && (
                                   <>
                                     <span>
@@ -966,6 +1026,22 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                               </Button>
                             )}
 
+                            {acc.provider === 'colab' && hasAdminScope && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                data-testid={`acc-proxy-toggle-${acc.id}`}
+                                onClick={() =>
+                                  setExpandedProxyAccId((cur) =>
+                                    cur === acc.id ? null : acc.id
+                                  )
+                                }
+                              >
+                                <Globe className="h-3.5 w-3.5" />
+                                {locale === 'zh' ? '出口代理' : 'Egress Proxy'}
+                              </Button>
+                            )}
+
                             <Button
                               variant="secondary"
                               size="sm"
@@ -997,6 +1073,64 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                             )}
                           </div>
                         </div>
+
+                        {proxyExpanded && acc.provider === 'colab' && hasAdminScope && (
+                          <div
+                            data-testid={`acc-proxy-panel-${acc.id}`}
+                            className="rounded-xl border border-hairline bg-canvas p-3.5 space-y-2.5 animate-panel"
+                          >
+                            <div className="text-xs text-secondary leading-relaxed">
+                              {locale === 'zh'
+                                ? '可选配置欧/美出口代理（支持 http://、https://、socks5://、socks5h://），仅注入 Colab CLI 子进程，完整代理地址与密码使用 AES-256-GCM 加密存本机 Vault，绝不入库或回显。'
+                                : 'Optional outbound proxy (http/https/socks5/socks5h) injected only into Colab CLI subprocesses. Encrypted in Vault (AES-256-GCM); credentials are never stored in SQLite or returned.'}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                value={proxyDraftByAcc[acc.id] ?? ''}
+                                onChange={(e) =>
+                                  setProxyDraftByAcc((prev) => ({
+                                    ...prev,
+                                    [acc.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder={
+                                  acc.assign_proxy_hint
+                                    ? `${locale === 'zh' ? '已配置' : 'Current'}: ${acc.assign_proxy_hint} (${locale === 'zh' ? '输入新地址覆盖' : 'enter new URL to replace'})`
+                                    : 'socks5h://user:pass@eu-proxy.example.com:1080'
+                                }
+                                className="h-8 flex-1 min-w-[240px] rounded-lg border border-hairline bg-surface px-3 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                              />
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                disabled={
+                                  savingProxyAccId === acc.id ||
+                                  !(proxyDraftByAcc[acc.id] ?? '').trim()
+                                }
+                                onClick={() =>
+                                  void handleSaveAccountProxy(
+                                    acc.id,
+                                    (proxyDraftByAcc[acc.id] ?? '').trim()
+                                  )
+                                }
+                              >
+                                {locale === 'zh' ? '保存代理' : 'Save Proxy'}
+                              </Button>
+                              {acc.assign_proxy_configured && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={savingProxyAccId === acc.id}
+                                  onClick={() => void handleSaveAccountProxy(acc.id, null)}
+                                >
+                                  {locale === 'zh' ? '清除代理 (直连)' : 'Clear (Direct)'}
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        )}
 
                         {authExpanded && (
                           <div className="rounded-xl border border-hairline bg-canvas p-3.5 space-y-2 animate-panel">

@@ -305,7 +305,7 @@ def test_api_telegram_logs_and_hunting_intervals(tmp_path: Path) -> None:
                 ],
                 "hunting_config": {
                     "enabled": True,
-                    "inter_tier_cooldown_seconds": 3,
+                    "inter_tier_cooldown_seconds": 15,
                     "round_backoff_seconds": [60, 60, 90],
                     "max_duration_seconds": 3600,
                 },
@@ -315,7 +315,7 @@ def test_api_telegram_logs_and_hunting_intervals(tmp_path: Path) -> None:
         )
         assert r_up.status_code == 200
         rt_data = r_up.json()
-        assert rt_data["hunting_config"]["inter_tier_cooldown_seconds"] == 3
+        assert rt_data["hunting_config"]["inter_tier_cooldown_seconds"] == 15
         assert rt_data["hunting_config"]["round_backoff_seconds"] == [60, 60, 90]
         assert rt_data["deploy_stage"] == "sleeping"
 

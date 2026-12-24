@@ -272,16 +272,35 @@ class TelegramNotifier:
             and ep.state == "sleeping"
             and (ep.pause_reason is not None or bool(ep.last_error))
         ):
-            if not self._mark_sent(ep.id, ep.lease_epoch, f"error:{ep.state}"):
+            if not self._mark_sent(ep.id, ep.lease_epoch, f"error:{ep.state}:{ep.pause_reason}"):
                 return
             reason = ep.last_error or ep.pause_reason or "算力启动失败或蹲卡超时"
             reason_clean = LogSanitizer().sanitize_line(str(reason))[:300]
-            lines = [
-                "⚠️ GPU.Boats 算力异常 / 蹲卡中止",
-                f"• 引擎: {ep.name}",
-                f"• 状态: {ep.state}",
-                f"• 原因: {reason_clean}",
-            ]
+            if ep.pause_reason == "anti_abuse_guard":
+                lines = [
+                    "🚨 GPU.Boats 反滥用防封熔断触发 (已全账号停手)",
+                    f"• 引擎: {ep.name}",
+                    f"• 账号: {ep.account_id}",
+                    f"• 原因: {reason_clean}",
+                    (
+                        "• 建议: 请立刻停止自动蹲卡, 在浏览器打开 Colab 检查账号状态, "
+                        "改用「接管浏览器会话」."
+                    ),
+                ]
+            elif ep.pause_reason == "hunt_rate_limited":
+                lines = [
+                    "🛡️ GPU.Boats 防封限频暂停蹲卡",
+                    f"• 引擎: {ep.name}",
+                    f"• 账号: {ep.account_id}",
+                    f"• 详情: {reason_clean}",
+                ]
+            else:
+                lines = [
+                    "⚠️ GPU.Boats 算力异常 / 蹲卡中止",
+                    f"• 引擎: {ep.name}",
+                    f"• 状态: {ep.state}",
+                    f"• 原因: {reason_clean}",
+                ]
             self._spawn(self._deliver_if_enabled("error", "\n".join(lines)))
             return
 

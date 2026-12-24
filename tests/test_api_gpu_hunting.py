@@ -64,7 +64,7 @@ async def test_api_gpu_hunting_create_wake_patch_and_cancel(tmp_path: Path) -> N
                         {"accelerator": "A100", "high_mem": True},
                         {"accelerator": "T4", "high_mem": False},
                     ],
-                    "hunting_config": {"enabled": True, "inter_tier_cooldown_seconds": 3},
+                    "hunting_config": {"enabled": True, "inter_tier_cooldown_seconds": 15},
                 },
             )
             assert ep_res.status_code == 201, ep_res.text

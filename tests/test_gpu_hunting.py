@@ -80,7 +80,7 @@ async def test_fallback_ladder_acquires_t4_and_meters_at_t4_rate(tmp_path: Path)
                 AcceleratorTierSpec(accelerator="A100", high_mem=True),
                 AcceleratorTierSpec(accelerator="T4", high_mem=False),
             ],
-            hunting_config=HuntingConfig(enabled=False, inter_tier_cooldown_seconds=3),
+            hunting_config=HuntingConfig(enabled=False, inter_tier_cooldown_seconds=10),
             idle_ttl_seconds=300,
             max_session_seconds=3600,
             max_daily_cu=10.0,
@@ -157,7 +157,7 @@ async def test_background_hunting_succeeds_on_second_round(tmp_path: Path) -> No
             ],
             hunting_config=HuntingConfig(
                 enabled=True,
-                inter_tier_cooldown_seconds=3,
+                inter_tier_cooldown_seconds=10,
                 round_backoff_seconds=[60, 120],
                 max_duration_seconds=1800,
             ),
@@ -208,7 +208,7 @@ async def test_hunting_rejects_invoke_and_cancels_cleanly_at_zero_cu(tmp_path: P
             ],
             hunting_config=HuntingConfig(
                 enabled=True,
-                inter_tier_cooldown_seconds=3,
+                inter_tier_cooldown_seconds=10,
                 round_backoff_seconds=[60],
                 max_duration_seconds=1800,
             ),
@@ -308,7 +308,7 @@ async def test_hunting_times_out_cleanly_with_hunt_timeout(tmp_path: Path) -> No
             accelerator="L4",
             hunting_config=HuntingConfig(
                 enabled=True,
-                inter_tier_cooldown_seconds=3,
+                inter_tier_cooldown_seconds=10,
                 round_backoff_seconds=[60],
                 max_duration_seconds=60,
             ),
@@ -452,7 +452,7 @@ async def test_entitlement_rejected_tier_falls_through_without_freezing_account(
                 AcceleratorTierSpec(accelerator="A100", high_mem=True),
                 AcceleratorTierSpec(accelerator="L4", high_mem=True),
             ],
-            hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=3),
+            hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=10),
             idle_ttl_seconds=3600,
             max_session_seconds=43200,
             max_daily_cu=100.0,
@@ -570,7 +570,7 @@ async def test_mixed_entitlement_rejection_and_capacity_miss_still_hunts(tmp_pat
             ],
             hunting_config=HuntingConfig(
                 enabled=True,
-                inter_tier_cooldown_seconds=3,
+                inter_tier_cooldown_seconds=10,
                 round_backoff_seconds=[60],
                 max_duration_seconds=1800,
             ),
@@ -603,7 +603,7 @@ async def test_colab_http_503_with_401_or_403_in_session_hex_is_capacity_not_aut
     from gpu_boats.security import CredentialVault
 
     vault = CredentialVault(tmp_path / "vault", tmp_path / "master.key", tmp_path / "run")
-    prov = ColabProvider(vault, tmp_path / "logs")
+    prov = ColabProvider(vault, tmp_path / "logs", fast_503_threshold_seconds=0.0)
 
     for hex_sess in ("ep-76ce7e67e6c5-cb7401d8", "ep-76ce7e67e6c5-ab403cde"):
         stderr_503 = (
@@ -768,7 +768,7 @@ async def test_mixed_vram_ladder_persists_tier_caps_and_clamps_context_offline(
                     AcceleratorTierSpec(accelerator="A100", high_mem=False),
                     AcceleratorTierSpec(accelerator="L4", high_mem=False),
                 ],
-                hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=3),
+                hunting_config=HuntingConfig(enabled=True, inter_tier_cooldown_seconds=10),
                 max_model_len=16384,
                 max_daily_cu=120.0,
             )
@@ -1215,8 +1215,8 @@ async def test_scheduled_and_manual_hunt_ignore_stale_hunting_timestamp_and_clea
             accelerator_fallback=[AcceleratorTierSpec(accelerator="A100", high_mem=False)],
             hunting_config=HuntingConfig(
                 enabled=True,
-                inter_tier_cooldown_seconds=5,
-                round_backoff_seconds=[15, 20, 30],
+                inter_tier_cooldown_seconds=10,
+                round_backoff_seconds=[60, 90, 120],
                 max_duration_seconds=3600,
             ),
             schedule_config=StudioScheduleConfig(

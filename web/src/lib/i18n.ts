@@ -79,6 +79,8 @@ const PAUSE_REASON_LABELS: Record<string, { zh: string; en: string }> = {
   self_heal_exhausted: { zh: '自愈 3 次失败已暂停', en: 'Self-Heal Exhausted' },
   account_inactive: { zh: '账号异常已暂停', en: 'Account Inactive' },
   hunt_timeout: { zh: '蹲卡超时已退出 (0 CU)', en: 'Hunt Timed Out (0 CU)' },
+  anti_abuse_guard: { zh: '反滥用防封熔断已停手', en: 'Anti-Abuse Guard Halted' },
+  hunt_rate_limited: { zh: '防封限频暂停蹲卡', en: 'Assign Rate-Limit Paused' },
 };
 
 export function formatEndpointPauseReason(reason: string | null | undefined, locale: Locale): string {

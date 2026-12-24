@@ -240,7 +240,14 @@ async def test_endpoint_bad_json_and_schema_trip_circuit_breaker(tmp_path: Path)
 
     reg = ProviderRegistry()
     reg.register("colab", _BadJsonProvider())
-    mgr = EndpointManager(cfg, storage, reg)
+    mgr = EndpointManager(
+        cfg,
+        storage,
+        reg,
+        failure_dedup_window_seconds=0.0,
+        circuit_breaker_grace_seconds=0.0,
+        circuit_breaker_confirm_probe=False,
+    )
     try:
         await storage.create_account(account_id="acc-1", label="Main", provider="colab")
         ep = await storage.create_endpoint(

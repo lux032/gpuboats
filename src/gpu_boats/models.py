@@ -76,7 +76,101 @@ class AccountRecord(BaseModel):
     billing_unit: str | None = None
     voucher_balance: float | None = None
     max_monthly_cu: float | None = None
+    assign_proxy_configured: bool = False
+    assign_proxy_hint: str | None = None
+    assign_attempts_1h: int = 0
+    assign_limit_1h: int | None = None
+    assign_attempts_24h: int = 0
+    assign_limit_24h: int | None = None
+    assign_next_available_at: int | None = None
     created_at: int
+
+
+_ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+def validate_proxy_url(raw: str) -> str:
+    """Validate an outbound HTTP/HTTPS/SOCKS5 proxy URL and reject unsafe syntax."""
+    if not raw:
+        raise ValueError("Proxy URL must not be empty")
+    if len(raw) > 512:
+        raise ValueError("Proxy URL exceeds maximum length (512)")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Proxy URL must not contain whitespace or control characters")
+    parsed = urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _ALLOWED_PROXY_SCHEMES:
+        raise ValueError(
+            f"Unsupported proxy scheme {parsed.scheme!r}; allowed: http, https, socks5, socks5h"
+        )
+    if not parsed.hostname:
+        raise ValueError("Proxy URL must include a valid hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Proxy URL contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Proxy URL port must be between 1 and 65535")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("Proxy URL must not contain a path, query, or fragment")
+    return raw
+
+
+def mask_proxy_url(raw: str | None) -> str | None:
+    """Return a credential-free scheme://host[:port] hint for UI/API display."""
+    if not raw or not raw.strip():
+        return None
+    try:
+        parsed = urlsplit(raw.strip())
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname
+        if not scheme or not host:
+            return None
+        port = parsed.port
+    except ValueError:
+        return None
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
+
+
+class UpdateAccountProxyRequest(BaseModel):
+    assign_proxy_url: str | None = Field(..., max_length=512)
+
+    @field_validator("assign_proxy_url")
+    @classmethod
+    def _validate_proxy(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return None
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in v):
+            raise ValueError("Proxy URL must not contain whitespace or control characters")
+        return validate_proxy_url(v)
+
+
+class RemoteSessionInfo(BaseModel):
+    """Read-only summary of a live remote Colab runtime session for browser adoption."""
+
+    endpoint_id: str
+    local_name: str | None = None
+    hardware: str
+    accelerator: str
+    shape: str
+    high_mem: bool = False
+    external: bool = True
+    bound_endpoint_id: str | None = None
+    bound_endpoint_name: str | None = None
+    bound_job_id: str | None = None
+    adoptable: bool = True
+    compatible: bool | None = None
+    recommended_max_model_len: int | None = None
+    incompatibility_reason: str | None = None
+
+
+class AdoptEndpointRequest(BaseModel):
+    remote_endpoint_id: str = Field(
+        min_length=3,
+        max_length=128,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*-[a-zA-Z0-9-]+$",
+    )
 
 
 class JobRecord(BaseModel):
@@ -419,6 +513,8 @@ EndpointPauseReason = Literal[
     "self_heal_exhausted",
     "account_inactive",
     "hunt_timeout",
+    "anti_abuse_guard",
+    "hunt_rate_limited",
 ]
 
 _HF_MODEL_NAME_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}/[a-zA-Z0-9._-]{1,128}$"
@@ -470,8 +566,8 @@ class HuntingConfig(BaseModel):
     """Anti-abuse bounded background GPU hunting policy."""
 
     enabled: bool = False
-    inter_tier_cooldown_seconds: int = Field(default=5, ge=3, le=60)
-    round_backoff_seconds: list[int] = Field(default_factory=lambda: [60, 120, 180])
+    inter_tier_cooldown_seconds: int = Field(default=15, ge=10, le=120)
+    round_backoff_seconds: list[int] = Field(default_factory=lambda: [90, 180, 300, 600])
     max_duration_seconds: int = Field(default=1800, ge=60, le=14400)
 
     @field_validator("round_backoff_seconds")
@@ -480,16 +576,49 @@ class HuntingConfig(BaseModel):
         if not (1 <= len(v) <= 8):
             raise ValueError("round_backoff_seconds must contain between 1 and 8 entries")
         for step in v:
-            if not (15 <= step <= 3600):
-                raise ValueError("each round_backoff_seconds entry must be between 15 and 3600")
+            if not (60 <= step <= 3600):
+                raise ValueError("each round_backoff_seconds entry must be between 60 and 3600")
         return v
+
+
+def clamp_legacy_hunting_config(raw: dict[str, Any] | HuntingConfig) -> HuntingConfig:
+    """Safely clamp persisted legacy hunting configs to current anti-abuse floor bounds."""
+    data = raw.model_dump() if isinstance(raw, HuntingConfig) else dict(raw)
+    enabled = bool(data.get("enabled", False))
+    try:
+        inter_raw = int(data.get("inter_tier_cooldown_seconds", 15))
+    except (TypeError, ValueError):
+        inter_raw = 15
+    inter_clamped = max(10, min(120, inter_raw))
+    raw_steps = data.get("round_backoff_seconds")
+    clamped_steps: list[int] = []
+    if isinstance(raw_steps, list):
+        for item in raw_steps[:8]:
+            try:
+                val = int(item)
+            except (TypeError, ValueError):
+                continue
+            clamped_steps.append(max(60, min(3600, val)))
+    if not clamped_steps:
+        clamped_steps = [90, 180, 300, 600]
+    try:
+        max_dur_raw = int(data.get("max_duration_seconds", 1800))
+    except (TypeError, ValueError):
+        max_dur_raw = 1800
+    max_dur = max(60, min(14400, max_dur_raw))
+    return HuntingConfig(
+        enabled=enabled,
+        inter_tier_cooldown_seconds=inter_clamped,
+        round_backoff_seconds=clamped_steps,
+        max_duration_seconds=max_dur,
+    )
 
 
 class UpdateHuntingConfigRequest(BaseModel):
     """Partial PATCH model for hunting policy so toggling `enabled` preserves custom timings."""
 
     enabled: bool | None = None
-    inter_tier_cooldown_seconds: int | None = Field(default=None, ge=3, le=60)
+    inter_tier_cooldown_seconds: int | None = Field(default=None, ge=10, le=120)
     round_backoff_seconds: list[int] | None = None
     max_duration_seconds: int | None = Field(default=None, ge=60, le=14400)
 
@@ -501,12 +630,12 @@ class UpdateHuntingConfigRequest(BaseModel):
         if not (1 <= len(v) <= 8):
             raise ValueError("round_backoff_seconds must contain between 1 and 8 entries")
         for step in v:
-            if not (15 <= step <= 3600):
-                raise ValueError("each round_backoff_seconds entry must be between 15 and 3600")
+            if not (60 <= step <= 3600):
+                raise ValueError("each round_backoff_seconds entry must be between 60 and 3600")
         return v
 
     def merge_into(self, current: HuntingConfig) -> HuntingConfig:
-        data = current.model_dump()
+        data = clamp_legacy_hunting_config(current).model_dump()
         for field_name in self.model_fields_set:
             val = getattr(self, field_name)
             if val is not None:
@@ -798,6 +927,7 @@ class ModelEndpointRecord(BaseModel):
     lease_epoch: int = 0
     provider_runtime_id: str | None = None
     session_name: str | None = None
+    adopted_external: bool = False
     provider_mode: str = "live"
     worker_port: int = 18491
     warmed_at: int | None = None
@@ -1138,6 +1268,7 @@ class MediaStudioRuntimeResponse(BaseModel):
     accelerator: str = "G4"
     active_accelerator: str | None = None
     active_high_mem: bool = False
+    adopted_external: bool = False
     accelerator_fallback: list[AcceleratorTierSpec] = Field(default_factory=list)
     hunting_config: HuntingConfig = Field(default_factory=HuntingConfig)
     hunting_started_at: int | None = None
@@ -1373,6 +1504,9 @@ class EndpointModelItem(BaseModel):
     object: Literal["model"] = "model"
     created: int
     owned_by: str = "gpu-boats"
+    max_model_len: int | None = None
+    active_accelerator: str | None = None
+    state: EndpointState | None = None
 
 
 class EndpointModelsResponse(BaseModel):

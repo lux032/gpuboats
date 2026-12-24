@@ -21,13 +21,46 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import IO, Any, ClassVar
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 KEYRING_BACKEND = "keyrings.alt.file.PlaintextKeyring"
+COLAB_EGRESS_PROXY_NAMESPACE = "colab_egress_proxy"
+
+
+def proxy_secret_tokens(proxy_url: str | None) -> list[str]:
+    """Extract raw/decoded proxy URL and embedded credential substrings for LogSanitizer."""
+    if not proxy_url or not proxy_url.strip():
+        return []
+    cleaned = proxy_url.strip()
+    tokens: list[str] = []
+
+    def _add(val: str | None) -> None:
+        if val and val not in tokens:
+            tokens.append(val)
+
+    _add(cleaned)
+    _add(unquote(cleaned))
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return tokens
+    raw_user = parsed.username
+    raw_pass = parsed.password
+    dec_user = unquote(raw_user) if raw_user else None
+    dec_pass = unquote(raw_pass) if raw_pass else None
+    if raw_user and raw_pass:
+        _add(f"{raw_user}:{raw_pass}")
+    if dec_user and dec_pass:
+        _add(f"{dec_user}:{dec_pass}")
+    _add(raw_pass)
+    _add(dec_pass)
+    _add(raw_user)
+    _add(dec_user)
+    return tokens
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
@@ -343,6 +376,62 @@ class CredentialVault:
         target = self._secret_blob_path(account_id, namespace)
         if target.exists():
             self._secure_rmtree(target)
+
+    def save_account_egress_proxy(self, account_id: str, proxy_url: str) -> Path:
+        """Encrypt a Colab outbound proxy URL into the vault (never stored in SQLite)."""
+        return self.save_account_secret_json(
+            account_id,
+            COLAB_EGRESS_PROXY_NAMESPACE,
+            {"assign_proxy_url": proxy_url.strip()},
+            overwrite=True,
+        )
+
+    def has_account_egress_proxy(self, account_id: str) -> bool:
+        """Return True if an encrypted Colab egress proxy blob exists on disk."""
+        return self._secret_blob_path(account_id, COLAB_EGRESS_PROXY_NAMESPACE).exists()
+
+    def load_account_egress_proxy(self, account_id: str) -> str | None:
+        """Load decrypted Colab outbound proxy URL from the vault, or None if unset."""
+        try:
+            payload = self.load_account_secret_json(account_id, COLAB_EGRESS_PROXY_NAMESPACE)
+        except FileNotFoundError:
+            return None
+        raw = payload.get("assign_proxy_url")
+        return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
+
+    def delete_account_egress_proxy(self, account_id: str) -> None:
+        """Securely remove the encrypted Colab outbound proxy URL for an account."""
+        self.delete_account_secret_json(account_id, COLAB_EGRESS_PROXY_NAMESPACE)
+
+    @asynccontextmanager
+    async def account_lock(
+        self, account_id: str, *, lock_timeout_seconds: float = 30.0
+    ) -> AsyncGenerator[None]:
+        """Acquire the per-account async + flock serialization lock (shared with isolated_env)."""
+        async with self._get_account_lock(account_id):
+            self.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_fp = self._account_lock_file(account_id).open("a+", encoding="utf-8")
+            acquired = False
+            try:
+                lock_deadline = time.monotonic() + max(0.1, lock_timeout_seconds)
+                while True:
+                    try:
+                        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= lock_deadline:
+                            raise VaultLockTimeoutError(
+                                f"Timed out after {lock_timeout_seconds:.1f}s waiting for "
+                                f"account vault lock '{account_id}'"
+                            ) from None
+                        await asyncio.sleep(0.02)
+                yield
+            finally:
+                if acquired:
+                    with suppress(OSError):
+                        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                lock_fp.close()
 
     def load_account_secret_json(self, account_id: str, namespace: str) -> dict[str, Any]:
         """Decrypt a provider credential JSON dict from the vault."""

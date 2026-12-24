@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import math
 import secrets
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from gpu_boats.config import Settings
@@ -26,6 +28,8 @@ from gpu_boats.providers.base import (
     ComputeProvider,
     CreateRolledBackError,
     PreCreateValidationError,
+    ProviderAbuseGuardError,
+    ProviderRateLimitError,
 )
 from gpu_boats.providers.registry import ProviderRegistry
 from gpu_boats.security import CredentialVault, LogSanitizer, safe_resolve_under
@@ -282,6 +286,79 @@ class Scheduler:
                 return
 
             prov = await self._provider_for_account(job.account_id)
+            acc_rec = await self.storage.get_account(job.account_id)
+            if (
+                acc_rec is not None
+                and acc_rec.provider == "colab"
+                and not getattr(prov, "has_assign_gate", False)
+            ):
+                eff_spacing_s = (
+                    0
+                    if (
+                        prov.capabilities().name == "mock"
+                        or self._current_provider_mode() == "mock"
+                    )
+                    else self.settings.colab_assign_min_spacing_seconds
+                )
+                rl_status, c1h, c24h, next_avail_ms = (
+                    await self.storage.atomic_try_record_assign_attempt(
+                        job.account_id,
+                        endpoint_id=None,
+                        accelerator=accelerator,
+                        limit_1h=self.settings.colab_assign_limit_1h,
+                        limit_24h=self.settings.colab_assign_limit_24h,
+                        min_spacing_seconds=eff_spacing_s,
+                    )
+                )
+                if rl_status == "min_spacing" and next_avail_ms is not None:
+                    wait_sp = max(0.0, (next_avail_ms - now_ms()) / 1000.0)
+                    if wait_sp > 0:
+                        try:
+                            await asyncio.wait_for(cancel_ev.wait(), timeout=wait_sp)
+                            final_status = JobStatus.CANCELLED
+                            return
+                        except TimeoutError:
+                            pass
+                    if cancel_ev.is_set():
+                        final_status = JobStatus.CANCELLED
+                        return
+                    rl_status, c1h, c24h, next_avail_ms = (
+                        await self.storage.atomic_try_record_assign_attempt(
+                            job.account_id,
+                            endpoint_id=None,
+                            accelerator=accelerator,
+                            limit_1h=self.settings.colab_assign_limit_1h,
+                            limit_24h=self.settings.colab_assign_limit_24h,
+                            min_spacing_seconds=eff_spacing_s,
+                        )
+                    )
+                if rl_status != "allowed":
+                    retry_s = (
+                        max(1, math.ceil((next_avail_ms - now_ms()) / 1000.0))
+                        if next_avail_ms is not None
+                        else 60
+                    )
+                    next_iso = (
+                        datetime.fromtimestamp(next_avail_ms / 1000.0, tz=UTC).strftime(
+                            "%H:%M:%S UTC"
+                        )
+                        if next_avail_ms is not None
+                        else "soon"
+                    )
+                    raise ProviderRateLimitError(
+                        f"Colab anti-abuse assign rate limit reached for account "
+                        f"'{job.account_id}' ({c1h}/{self.settings.colab_assign_limit_1h} in 1h, "
+                        f"{c24h}/{self.settings.colab_assign_limit_24h} in 24h; "
+                        f"next available at {next_iso})",
+                        account_id=job.account_id,
+                        reason=rl_status,
+                        count_1h=c1h,
+                        limit_1h=self.settings.colab_assign_limit_1h,
+                        count_24h=c24h,
+                        limit_24h=self.settings.colab_assign_limit_24h,
+                        next_available_at_ms=next_avail_ms,
+                        retry_after_seconds=retry_s,
+                    )
             rt = await self.storage.write_ahead_runtime(
                 account_id=job.account_id,
                 job_id=job.id,
@@ -532,6 +609,18 @@ class Scheduler:
             create_never_dispatched = True
             final_status = JobStatus.FAILED
             error_code = "PRE_CREATE_VALIDATION_ERROR"
+            error_message = str(exc)[:500]
+        except ProviderRateLimitError as exc:
+            create_confirmed_clean = True
+            create_never_dispatched = True
+            final_status = JobStatus.FAILED
+            error_code = "HUNT_RATE_LIMITED"
+            error_message = str(exc)[:500]
+        except ProviderAbuseGuardError as exc:
+            create_confirmed_clean = bool(exc.confirmed_no_runtime)
+            create_never_dispatched = False
+            final_status = JobStatus.FAILED
+            error_code = "ANTI_ABUSE_GUARD"
             error_message = str(exc)[:500]
         except CreateRolledBackError as exc:
             # Post-create failure where provider explicitly confirmed remote termination &

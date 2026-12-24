@@ -5,6 +5,7 @@ import {
   Clock,
   Code,
   Copy,
+  Globe,
   Lightning,
   MagnifyingGlass,
   MoonStars,
@@ -32,6 +33,7 @@ import {
   formatEndpointState,
   type Locale,
 } from '../lib/i18n';
+import { AdoptColabSessionModal } from './AdoptColabSessionModal';
 import { ModelBrandLogo, resolveLogoKeyForModelId } from './ModelBrandLogo';
 import { formatEst15MinCu, type EndpointPrefill } from './QuickStartView';
 import { EndpointLiveLogsPanel } from './endpoints/EndpointLiveLogsPanel';
@@ -101,6 +103,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
   // Runtime operations & edit drawer state
   const [drawerEpId, setDrawerEpId] = useState<string | null>(null);
   const [drawerInitialSection, setDrawerInitialSection] = useState<'status' | 'edit'>('status');
+  const [adoptTargetEp, setAdoptTargetEp] = useState<ModelEndpointRecord | null>(null);
 
   // Verified preset picker modal state
   const [modelModalOpen, setModelModalOpen] = useState(false);
@@ -648,6 +651,21 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                       <Badge tone={endpointTone(ep.state)} mono={false}>
                         {formatEndpointState(ep.state, locale)}
                       </Badge>
+                      {ep.adopted_external && (
+                        <Badge tone="brand" mono={false}>
+                          {isZh ? '外部接管' : 'Adopted'}
+                        </Badge>
+                      )}
+                      {ep.lifecycle_mode !== 'always_on' &&
+                        (ep.pause_reason === 'anti_abuse_guard' ||
+                          ep.pause_reason === 'hunt_rate_limited') && (
+                          <Badge
+                            tone={ep.pause_reason === 'anti_abuse_guard' ? 'danger' : 'warn'}
+                            mono={false}
+                          >
+                            {formatEndpointPauseReason(ep.pause_reason, locale)}
+                          </Badge>
+                        )}
                       {isCtxClamped && (
                         <Badge tone="brand">
                           {isZh
@@ -698,6 +716,24 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {hasAdminScope &&
+                    (ep.state === 'sleeping' ||
+                      ep.state === 'hunting' ||
+                      (ep.state === 'error' && !ep.provider_runtime_id)) &&
+                    (!backingAcc || backingAcc.provider === 'colab') &&
+                    !isAccountInactive && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="ep-playground-adopt-btn"
+                        disabled={isEndpointBusy(ep.id)}
+                        onClick={() => setAdoptTargetEp(ep)}
+                      >
+                        <Globe className="h-3.5 w-3.5 text-brand" />
+                        {isZh ? '接管浏览器卡' : 'Adopt Browser GPU'}
+                      </Button>
+                    )}
+
                   {hasAdminScope && (
                     <Button
                       variant="secondary"
@@ -1280,6 +1316,23 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               <Badge tone={endpointTone(ep.state)} mono={false}>
                                 {formatEndpointState(ep.state, locale)}
                               </Badge>
+                              {ep.adopted_external && (
+                                <Badge tone="brand" mono={false}>
+                                  {isZh ? '外部接管' : 'Adopted'}
+                                </Badge>
+                              )}
+                              {ep.lifecycle_mode !== 'always_on' &&
+                                (ep.pause_reason === 'anti_abuse_guard' ||
+                                  ep.pause_reason === 'hunt_rate_limited') && (
+                                  <Badge
+                                    tone={
+                                      ep.pause_reason === 'anti_abuse_guard' ? 'danger' : 'warn'
+                                    }
+                                    mono={false}
+                                  >
+                                    {formatEndpointPauseReason(ep.pause_reason, locale)}
+                                  </Badge>
+                                )}
                               {isCtxClamped && (
                                 <Badge tone="brand">
                                   ctx {ep.max_model_len}→{effectiveCtx}
@@ -1416,6 +1469,24 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                               {isZh ? '编辑' : 'Edit'}
                             </Button>
                           )}
+
+                          {hasAdminScope &&
+                            (ep.state === 'sleeping' ||
+                              ep.state === 'hunting' ||
+                              (ep.state === 'error' && !ep.provider_runtime_id)) &&
+                            (!backingAcc || backingAcc.provider === 'colab') &&
+                            !isAccountInactive && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                data-testid={`ep-adopt-btn-${ep.id}`}
+                                disabled={isEndpointBusy(ep.id)}
+                                onClick={() => setAdoptTargetEp(ep)}
+                              >
+                                <Globe className="h-3.5 w-3.5 text-brand" />
+                                {isZh ? '接管浏览器卡' : 'Adopt Browser GPU'}
+                              </Button>
+                            )}
 
                           {ep.state !== 'warm' &&
                           ep.state !== 'draining' &&
@@ -1737,6 +1808,36 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
           }
         }}
       />
+
+      {adoptTargetEp && (
+        <AdoptColabSessionModal
+          open={Boolean(adoptTargetEp)}
+          onClose={() => setAdoptTargetEp(null)}
+          client={client}
+          locale={locale}
+          accountId={adoptTargetEp.account_id}
+          endpointId={adoptTargetEp.id}
+          targetLabel={`${adoptTargetEp.id} (${adoptTargetEp.model_name})`}
+          onAdopt={async (remoteEndpointId) => {
+            const target = adoptTargetEp;
+            const updated = await client.adoptEndpoint(target.id, remoteEndpointId, {
+              wait: false,
+            });
+            if (lastCreatedEp?.id === target.id) {
+              setLastCreatedEp(updated);
+            }
+            onNotify(
+              'ok',
+              isZh
+                ? `已接管浏览器 Colab 会话 ${remoteEndpointId}，正在后台启动模型引擎（0 assign）`
+                : `Adopted browser Colab session ${remoteEndpointId}; bootstrapping worker (0 assign).`
+            );
+            setAdoptTargetEp(null);
+            await onRefresh();
+            openRuntimeDrawer(updated, 'status');
+          }}
+        />
+      )}
     </div>
   );
 };
