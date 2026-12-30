@@ -2138,6 +2138,8 @@ def _build_comfyui_worker_script(
 
 
 def _resolve_endpoint_engine(ep: ModelEndpointRecord) -> str:
+    if ep.capability == "audio":
+        return "audio"
     if ep.engine != "auto":
         return ep.engine
     if ep.capability == "image":
@@ -2197,6 +2199,9 @@ def _build_remote_worker_script(
 ) -> str:
     """Generate a loopback-only (127.0.0.1) model worker script for Managed Runtime."""
     resolved_engine = _resolve_endpoint_engine(ep)
+    if resolved_engine == "audio":
+        source = Path(__file__).with_name("audio_worker.py.txt").read_text(encoding="utf8")
+        return f"PORT = {ep.worker_port}\n" + source
     if ep.capability == "image" or resolved_engine == "comfyui":
         return _build_comfyui_worker_script(
             ep,
@@ -8397,6 +8402,9 @@ class EndpointManager:
                         status_code=502,
                     )
 
+                response_limit = (
+                    180 * 1024**2 if ep.capability == "audio" else MAX_RESPONSE_BYTES
+                )
                 req_timeout = max(30, int(request_timeout_seconds))
                 caller = tmp_dir / "call.py"
                 caller.write_text(
@@ -8409,7 +8417,7 @@ class EndpointManager:
                     "    tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
                     f"    req_p = base / {req_name!r}\n"
                     f"    resp_p = base / {resp_name!r}\n"
-                    f"    max_b = {MAX_RESPONSE_BYTES}\n"
+                    f"    max_b = {response_limit}\n"
                     f"    req_timeout = {req_timeout}\n"
                     "    done_ev = threading.Event()\n"
                     "    def _hb():\n"
@@ -8484,7 +8492,7 @@ class EndpointManager:
                     if "RESPONSE_TOO_LARGE" in (res.stderr or ""):
                         raise EndpointError(
                             "RESPONSE_TOO_LARGE",
-                            f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
+                            f"Inference response exceeds {response_limit} byte limit",
                             status_code=502,
                         )
                     if record_health:
@@ -8502,13 +8510,13 @@ class EndpointManager:
                     remote_resp,
                     local_resp,
                     job_id=job_id,
-                    max_bytes=MAX_RESPONSE_BYTES,
+                    max_bytes=response_limit,
                 )
                 if dl.returncode != 0 or not local_resp.exists():
                     if "ARTIFACT_TOO_LARGE" in (dl.stderr or ""):
                         raise EndpointError(
                             "RESPONSE_TOO_LARGE",
-                            f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
+                            f"Inference response exceeds {response_limit} byte limit",
                             status_code=502,
                         )
                     if record_health:
@@ -8518,11 +8526,11 @@ class EndpointManager:
                         "Failed to download inference response from runtime",
                         status_code=502,
                     )
-                if local_resp.stat().st_size > MAX_RESPONSE_BYTES:
+                if local_resp.stat().st_size > response_limit:
                     local_resp.unlink(missing_ok=True)
                     raise EndpointError(
                         "RESPONSE_TOO_LARGE",
-                        f"Inference response exceeds {MAX_RESPONSE_BYTES} byte limit",
+                        f"Inference response exceeds {response_limit} byte limit",
                         status_code=502,
                     )
                 try:
@@ -9036,6 +9044,8 @@ class EndpointManager:
                 )
             self._assert_invoke_not_paused(ep)
             if ep.state != "warm" or not ep.provider_runtime_id or needs_token_recycle:
+                if expected_cap == "audio":
+                    raise EndpointError("AUDIO_NOT_READY", "Adopt a GPU first", status_code=503)
                 if not wait:
                     task = asyncio.create_task(self.wake(ep.id))
                     self._bg_tasks.add(task)
@@ -9144,6 +9154,22 @@ class EndpointManager:
             self._inflight[endpoint_id] = rem
             if rem == 0:
                 self._inflight_event(endpoint_id).set()
+
+    async def invoke_audio(
+        self, endpoint_id: str, model: str, wav: bytes
+    ) -> tuple[bytes, dict[str, str]]:
+        if model not in ("stem-fission", "cleaninvert"):
+            raise EndpointError("INVALID_MODEL", "Unknown audio model", status_code=404)
+        async with self._acquire_invoke_lease(
+            endpoint_id, expected_cap="audio", wait=False
+        ) as ep:
+            raw = await self._invoke_remote_json(
+                ep, "/audio/" + model, {"wav": base64.b64encode(wav).decode()},
+                request_timeout_seconds=1800,
+            )
+            return base64.b64decode(raw["wav"], validate=True), {
+                f"X-CUDA-{k}-Bytes": str(int(raw[k])) for k in ("resident", "peak", "reserved")
+            }
 
     async def invoke_embeddings(
         self, endpoint_id: str, req: EndpointEmbeddingsRequest

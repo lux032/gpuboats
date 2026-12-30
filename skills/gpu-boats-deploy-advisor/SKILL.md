@@ -9,7 +9,8 @@ description: >-
   endpoint, adopt a browser-allocated Colab GPU session (zero assign), monitor
   boot logs until warm, or swap models with `detach_only=true` without killing
   the GPU.
-version: 1.0.0
+metadata:
+  version: "1.1.0"
 ---
 
 # GPU.Boats Hardware-Aware Deployment Advisor Skill
@@ -32,6 +33,27 @@ Use whichever interface is available in your agent runtime:
 > proxy credentials in responses or files.
 
 ---
+
+## Confirm idle sleep for each deployment
+
+Before creating, redeploying, adopting or waking an endpoint (including an
+inference call that could wake it), ask the user how long this GPU should
+remain idle before sleep. Include model swaps and reuse of sleeping endpoints.
+If the user explicitly chose a duration for this operation, use that choice
+once. Otherwise wait for their answer before changing the endpoint or GPU.
+Never infer consent from silence, a previous session, the stored value, a
+planner payload or a default such as 30 minutes.
+
+Explain that idle sleep may release even a browser-acquired GPU. Offer a
+duration from 1 minute to 12 hours or disabling idle sleep. Show the current
+session limit and CU budget separately. Disabling idle sleep can keep billing
+active, and session limits, budgets and provider reclamation still apply.
+If another limit would cut the requested time short, flag it before proceeding.
+
+Set `idle_ttl_seconds` explicitly on creation or patch a reused sleeping
+endpoint when needed (60–43200 seconds, or 0 for disabled). Read it back
+with `get_endpoint` before adoption or wake. Stop on a mismatch. Report the
+effective setting to the user. A new deployment requires a fresh choice.
 
 ## End-to-End 6-Step Workflow
 
@@ -82,7 +104,6 @@ Call the planner endpoint with the user's candidate Hugging Face repo IDs (or om
     "target_context_length": 131072,
     "parallel_slots": 1,
     "kv_cache_type": "q8_0",
-    "idle_ttl_seconds": 7200,
     "max_daily_cu": 120.0
   })
   ```
@@ -124,7 +145,8 @@ Before mutating any live GPU or creating a paid endpoint, show a concise compari
 - Any compatible `existing_matching_endpoints` that can be reused instead of creating duplicates
 
 Ask the user to confirm which option to deploy (unless they already gave explicit
-approval to deploy the top recommendation).
+approval to deploy the top recommendation). Confirm idle sleep separately
+for this deployment as described above, even when the model is already chosen.
 
 ### Step 5 — Create/Update & Adopt Non-Blockingly (Never Kill a Live Browser GPU!)
 
@@ -138,8 +160,9 @@ approval to deploy the top recommendation).
      unless the user explicitly wants to terminate the VM and stop CU billing.
 2. **Create or update the endpoint while `sleeping` (0 CU)**:
    - Reuse a matching sleeping endpoint via `update_endpoint(...)` (`PATCH /api/v1/endpoints/{id}`), OR
-   - Create a new sleeping endpoint by passing the chosen candidate's
-     `ready_create_payload` directly to `create_endpoint(...)` (`POST /api/v1/endpoints`).
+   - For a new endpoint, enter the confirmed `idle_ttl_seconds` in the candidate’s
+     `ready_create_payload` before `create_endpoint(...)` (`POST /api/v1/endpoints`).
+   - For either path, verify the stored value before connecting the GPU.
    - Do **not** call `wake_endpoint` when adopting an existing browser GPU — `wake`
      allocates a *new* runtime via `POST /tun/m/assign`.
 3. **Adopt asynchronously (non-blocking)**:

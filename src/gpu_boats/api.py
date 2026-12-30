@@ -1659,6 +1659,35 @@ async def acknowledge_endpoint_stopped(
 
 
 @router.post(
+    "/api/v1/endpoints/{endpoint_id}/audio/{model}",
+    response_class=Response,
+    responses={200: {"content": {"audio/wav": {}}}},
+    openapi_extra={"requestBody": {"required": True, "content": {
+        "audio/wav": {"schema": {"type": "string", "format": "binary"}}
+    }}},
+)
+async def endpoint_audio(
+    endpoint_id: str,
+    model: Literal["stem-fission", "cleaninvert"],
+    request: Request,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:invoke")],
+) -> Response:
+    """Stereo WAV to stereo IEEE FLOAT WAV. Model parameters are fixed."""
+    if request.headers.get("content-type", "").split(";")[0].lower() != "audio/wav":
+        raise ServiceError("INVALID_FORMAT", "Expected audio/wav", status_code=415)
+    data = bytearray()
+    async for part in request.stream():
+        if len(data) + len(part) > 128 * 1024**2:
+            raise ServiceError("TOO_LARGE", "Maximum WAV size is 128 MiB", status_code=413)
+        data.extend(part)
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ServiceError("INVALID_AUDIO", "Expected RIFF WAV", status_code=422)
+    wav, headers = await services.invoke_endpoint_audio(endpoint_id, model, bytes(data))
+    return Response(wav, media_type="audio/wav", headers=headers)
+
+
+@router.post(
     "/api/v1/endpoints/{endpoint_id}/embeddings",
     response_model=EndpointEmbeddingsResponse,
 )

@@ -235,7 +235,7 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_wh_created
 CREATE TABLE IF NOT EXISTS model_endpoints (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm','image')),
+    capability TEXT NOT NULL CHECK(capability IN ('embedding','rerank','llm','image','audio')),
     engine TEXT NOT NULL DEFAULT 'auto'
         CHECK(engine IN ('auto','vllm','llamacpp','strata','magnitude','comfyui')),
     account_id TEXT NOT NULL REFERENCES accounts(id),
@@ -1339,7 +1339,12 @@ class Storage:
         ddl_row_v7 = await cur_ddl_v7.fetchone()
         await cur_ddl_v7.close()
         me_ddl_v7 = str(ddl_row_v7[0]) if ddl_row_v7 and ddl_row_v7[0] else ""
-        if me_ddl_v7 and "43200" not in me_ddl_v7:
+        if "adopted_external" not in ep_cols_v7:
+            await conn.execute(
+                "ALTER TABLE model_endpoints "
+                "ADD COLUMN adopted_external INTEGER NOT NULL DEFAULT 0"
+            )
+        if me_ddl_v7 and ("43200" not in me_ddl_v7 or "'audio'" not in me_ddl_v7):
             await conn.commit()
             await conn.execute("PRAGMA foreign_keys=OFF;")
             try:
@@ -1350,7 +1355,7 @@ class Storage:
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
                         capability TEXT NOT NULL
-                            CHECK(capability IN ('embedding','rerank','llm','image')),
+                            CHECK(capability IN ('embedding','rerank','llm','image','audio')),
                         engine TEXT NOT NULL DEFAULT 'auto'
                             CHECK(engine IN (
                                 'auto','vllm','llamacpp','strata','magnitude','comfyui'
@@ -1390,6 +1395,7 @@ class Storage:
                         lease_epoch INTEGER NOT NULL DEFAULT 0,
                         provider_runtime_id TEXT,
                         session_name TEXT,
+                        adopted_external INTEGER NOT NULL DEFAULT 0,
                         provider_mode TEXT NOT NULL DEFAULT 'live',
                         worker_port INTEGER NOT NULL DEFAULT 18491,
                         warmed_at INTEGER,
@@ -1412,7 +1418,8 @@ class Storage:
                         idle_ttl_seconds, max_session_seconds, max_daily_cu, lifecycle_mode,
                         keep_warm_active, pause_reason, max_model_len, engine_config_json,
                         daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                        provider_runtime_id, session_name, provider_mode, worker_port,
+                        provider_runtime_id, session_name, adopted_external, provider_mode,
+                        worker_port,
                         warmed_at, last_invoked_at, last_health_at, last_keepalive_at,
                         health_failures, rewake_attempts, next_rewake_at, last_error,
                         created_at, updated_at
@@ -1426,7 +1433,8 @@ class Storage:
                         idle_ttl_seconds, max_session_seconds, max_daily_cu, lifecycle_mode,
                         keep_warm_active, pause_reason, max_model_len, engine_config_json,
                         daily_estimated_cu, daily_cu_date, state, lease_epoch,
-                        provider_runtime_id, session_name, provider_mode, worker_port,
+                        provider_runtime_id, session_name, adopted_external, provider_mode,
+                        worker_port,
                         warmed_at, last_invoked_at, last_health_at, last_keepalive_at,
                         health_failures, rewake_attempts, next_rewake_at, last_error,
                         created_at, updated_at
@@ -1445,14 +1453,6 @@ class Storage:
                     await conn.execute("ROLLBACK;")
                 await conn.execute("PRAGMA foreign_keys=ON;")
         # Idempotent image_generations v5b/v6 migration: deleted_at + loras + multi-ref metadata
-        cur_ep_ad = await conn.execute("PRAGMA table_info(model_endpoints)")
-        ep_cols_ad = {str(row[1]) for row in await cur_ep_ad.fetchall()}
-        await cur_ep_ad.close()
-        if "adopted_external" not in ep_cols_ad:
-            await conn.execute(
-                "ALTER TABLE model_endpoints "
-                "ADD COLUMN adopted_external INTEGER NOT NULL DEFAULT 0"
-            )
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS account_assign_events (

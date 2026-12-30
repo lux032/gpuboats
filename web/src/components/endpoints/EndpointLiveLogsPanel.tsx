@@ -33,6 +33,7 @@ function engineDisplayName(
   }
   if (!e || e === 'auto') {
     if (modelFile && modelFile.toLowerCase().endsWith('.gguf')) return 'llama.cpp';
+    if (capability === 'audio') return 'PyTorch Audio';
     if (capability === 'image') return 'ComfyUI';
     return 'vLLM';
   }

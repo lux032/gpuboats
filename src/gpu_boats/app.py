@@ -7,7 +7,8 @@ import importlib.metadata
 import json
 import logging
 import math
-from collections.abc import AsyncGenerator
+import re
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -76,7 +77,7 @@ class _BodySizeLimitMiddleware:
         self.max_image_edit_bytes = max_image_edit_bytes
         self.max_lora_upload_bytes = max_lora_upload_bytes
 
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+    async def __call__(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
@@ -112,7 +113,16 @@ class _BodySizeLimitMiddleware:
             (path.startswith("/api/v1/endpoints/") and path.endswith("/chat/completions"))
             or path == "/v1/chat/completions"
         )
-        if is_lora_upload:
+        is_audio = (
+            scope.get("method") == "POST"
+            and content_type.partition(";")[0].strip() == "audio/wav"
+            and re.fullmatch(
+                r"/api/v1/endpoints/[^/]+/audio/(stem-fission|cleaninvert)", path
+            ) is not None
+        )
+        if is_audio:
+            limit = 128 * 1024**2
+        elif is_lora_upload:
             limit = self.max_lora_upload_bytes
         elif is_image_edit:
             limit = self.max_image_edit_bytes

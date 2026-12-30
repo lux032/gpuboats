@@ -2228,6 +2228,18 @@ class ControlPlaneServices:
             principal=principal,
         )
 
+    async def invoke_endpoint_audio(
+        self, endpoint_id: str, model: str, wav: bytes
+    ) -> tuple[bytes, dict[str, str]]:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", "Endpoint not found", status_code=404)
+        await self._assert_endpoint_allowed(ep)
+        try:
+            return await self._require_endpoints().invoke_audio(endpoint_id, model, wav)
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
     async def invoke_endpoint_embeddings(
         self, endpoint_id: str, req: EndpointEmbeddingsRequest
     ) -> EndpointEmbeddingsResponse:

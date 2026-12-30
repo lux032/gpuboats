@@ -481,7 +481,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
 
   // Preset modal filtering & pagination
   const presetCapCounts = useMemo(() => {
-    const counts = { all: ALL_ENDPOINT_PRESETS.length, embedding: 0, rerank: 0, llm: 0, image: 0 };
+    const counts = { all: ALL_ENDPOINT_PRESETS.length, embedding: 0, rerank: 0, llm: 0, image: 0, audio: 0 };
     for (const p of ALL_ENDPOINT_PRESETS) {
       counts[p.capability] += 1;
     }
@@ -869,6 +869,30 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
             />
 
             {/* Two-Column Stage: Left Live Test | Right Copyable Code */}
+            {ep.capability === 'audio' ? (
+              <div className="grid gap-5 lg:grid-cols-2">
+                {(['stem-fission', 'cleaninvert'] as const).map((model) => {
+                  const url = `${origin}/api/v1/endpoints/${ep.id}/audio/${model}`;
+                  const command = `curl -fS "${url}" -H "Authorization: Bearer $GPU_BOATS_API_KEY" -H "Content-Type: audio/wav" --data-binary @input.wav -o ${model}.wav`;
+                  const target = model === 'stem-fission' ? 'url' : 'code';
+                  return (
+                    <Card key={model} className="p-5 space-y-3 min-w-0">
+                      <h2 className="font-semibold text-ink">
+                        {model === 'stem-fission' ? 'Stem Fission v1-Large · highest · BF16' : 'BS-RoFormer CleanInvert V1 · FP32'}
+                      </h2>
+                      <p className="text-sm text-secondary">
+                        {isZh ? '立体声 WAV 输入，按原采样率及帧数输出 32 位浮点 WAV。' : 'Stereo WAV in, float32 WAV out at the original rate and length.'}
+                      </p>
+                      <code className="block break-all rounded-xl bg-canvas p-3 text-xs">POST {url}</code>
+                      <Button variant="secondary" size="sm" onClick={() => copyText(command, target)}>
+                        <Copy className="h-4 w-4" />
+                        {copiedTarget === target ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制 cURL' : 'Copy cURL')}
+                      </Button>
+                    </Card>
+                  );
+                })}
+              </div>
+            ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               {/* Left: Live Test Console */}
               <Card className="lg:col-span-6 p-5 space-y-4">
@@ -1206,6 +1230,7 @@ export const EndpointsView: React.FC<EndpointsViewProps> = ({
                 </div>
               </Card>
             </div>
+            )}
           </div>
         );
       })()}

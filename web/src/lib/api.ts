@@ -232,7 +232,7 @@ export type EndpointPauseReason =
   | 'anti_abuse_guard'
   | 'hunt_rate_limited';
 
-export type EndpointCapabilityKind = 'embedding' | 'rerank' | 'llm' | 'image';
+export type EndpointCapabilityKind = 'embedding' | 'rerank' | 'llm' | 'image' | 'audio';
 export type EndpointEngineKind = 'auto' | 'vllm' | 'llamacpp' | 'strata' | 'magnitude' | 'comfyui';
 export type ImageGenMode = 'txt2img' | 'img2img' | 'edit';
 

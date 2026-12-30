@@ -441,6 +441,7 @@ export function makeUniqueSlug(baseSlug: string, existing: ModelEndpointRecord[]
 }
 
 export function protocolPath(cap: CapabilityKind): string {
+  if (cap === 'audio') return 'audio/stem-fission';
   if (cap === 'embedding') return 'embeddings';
   if (cap === 'rerank') return 'rerank';
   if (cap === 'image') return 'images/generations';
@@ -448,6 +449,7 @@ export function protocolPath(cap: CapabilityKind): string {
 }
 
 export function protocolLabel(cap: CapabilityKind, locale: Locale): string {
+  if (cap === 'audio') return locale === 'zh' ? '人声分离' : 'Vocal separation';
   if (cap === 'image') {
     return locale === 'zh' ? '图像画室 API' : 'Image Studio API';
   }

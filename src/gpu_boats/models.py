@@ -534,7 +534,7 @@ class WebhookTestResponse(BaseModel):
 
 # --- On-Demand & Always-On Model Endpoints ---
 
-EndpointCapability = Literal["embedding", "rerank", "llm", "image"]
+EndpointCapability = Literal["embedding", "rerank", "llm", "image", "audio"]
 EndpointEngine = Literal["auto", "vllm", "llamacpp", "strata", "magnitude", "comfyui"]
 EndpointState = Literal[
     "sleeping", "hunting", "warming", "warm", "draining", "stopping", "error"

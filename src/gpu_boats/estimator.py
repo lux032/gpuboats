@@ -3065,6 +3065,27 @@ async def preflight_endpoint_model(
         if req.usable_vram_gb is not None
         else _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
     )
+    if req.capability == "audio":
+        supported = (
+            req.model_name == "facebook/stem-fission"
+            and req.engine == "auto"
+            and req.quantization == "auto"
+            and not (req.model_file or req.model_revision)
+            and acc in {"L4", "G4", "A100", "H100"}
+            and usable_vram_gb >= 12
+        )
+        return EndpointPreflightResponse(
+            status="compatible" if supported else "incompatible",
+            capability=req.capability, model_name=req.model_name, accelerator=acc,
+            requested_engine=req.engine, resolved_engine="audio",
+            requested_quantization=req.quantization, recommended_quantization="auto",
+            usable_vram_gb=usable_vram_gb, estimated_total_vram_gb=12,
+            blockers=[] if supported else [EndpointPreflightFinding(
+                code="AUDIO_UNSUPPORTED",
+                message="Use facebook/stem-fission + CleanInvert, auto settings, "
+                "and a BF16 CUDA GPU with 12 GiB available.",
+            )],
+        )
     if req.capability == "image":
         return await _preflight_image_endpoint(
             req, acc=acc, usable_vram_gb=usable_vram_gb, transport=transport

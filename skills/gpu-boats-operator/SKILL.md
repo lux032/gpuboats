@@ -8,10 +8,32 @@ description: >-
   detach-only model swaps), run declarative batch templates, submit custom Python
   compute scripts under a CU budget cap, inspect sanitized logs, or verify clean
   GPU release.
-version: 2.0.0
+metadata:
+  version: "2.1.0"
 ---
 
 # GPU.Boats Operator Skill
+
+## Confirm idle sleep for each deployment
+
+Before creating, redeploying, adopting or waking an endpoint (including an
+inference call that could wake it), ask the user how long this GPU should
+remain idle before sleep. Include model swaps and reuse of sleeping endpoints.
+If the user explicitly chose a duration for this operation, use that choice
+once. Otherwise wait for their answer before changing the endpoint or GPU.
+Never infer consent from silence, a previous session, the stored value, a
+planner payload or a default such as 30 minutes.
+
+Explain that idle sleep may release even a browser-acquired GPU. Offer a
+duration from 1 minute to 12 hours or disabling idle sleep. Show the current
+session limit and CU budget separately. Disabling idle sleep can keep billing
+active, and session limits, budgets and provider reclamation still apply.
+If another limit would cut the requested time short, flag it before proceeding.
+
+Set `idle_ttl_seconds` explicitly on creation or patch a reused sleeping
+endpoint when needed (60–43200 seconds, or 0 for disabled). Read it back
+with `get_endpoint` before adoption or wake. Stop on a mismatch. Report the
+effective setting to the user. A new deployment requires a fresh choice.
 
 ## Operating Principles
 

@@ -28,6 +28,7 @@ site/.cloudflare/
 !uv.lock
 /data/
 /poc_data/
+/music/
 *.log
 
 # OS / Editor
