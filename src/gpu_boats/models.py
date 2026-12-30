@@ -163,6 +163,46 @@ class RemoteSessionInfo(BaseModel):
     compatible: bool | None = None
     recommended_max_model_len: int | None = None
     incompatibility_reason: str | None = None
+    estimated_vram_gb: float | None = None
+    usable_vram_gb: float | None = None
+    estimated_cu_per_hour: float | None = None
+    live_gpu_name: str | None = None
+    live_vram_total_mb: int | None = None
+    live_vram_used_mb: int | None = None
+    live_vram_free_mb: int | None = None
+    live_system_ram_total_mb: int | None = None
+    live_system_ram_available_mb: int | None = None
+    live_free_disk_gb: float | None = None
+
+
+class RemoteSessionHardwareProbeResponse(BaseModel):
+    """Measured (or fallback estimated) hardware inventory for a live remote runtime."""
+
+    account_id: str
+    remote_endpoint_id: str
+    hardware: str
+    accelerator: str
+    shape: str
+    high_mem: bool = False
+    gpu_name: str | None = None
+    gpu_count: int = 1
+    vram_total_mb: int | None = None
+    vram_used_mb: int | None = None
+    vram_free_mb: int | None = None
+    usable_vram_gb: float
+    system_ram_total_mb: int | None = None
+    system_ram_available_mb: int | None = None
+    host_ram_gb: float | None = None
+    free_disk_gb: float | None = None
+    compute_capability: str | None = None
+    supports_bf16: bool = True
+    supports_fp8: bool = False
+    estimated_cu_per_hour: float | None = None
+    probed_live: bool = False
+    bound_endpoint_id: str | None = None
+    adoptable: bool = True
+    probed_at: int
+    notes: list[str] = Field(default_factory=list)
 
 
 class AdoptEndpointRequest(BaseModel):
@@ -685,6 +725,17 @@ class LlamaCppEngineConfig(BaseModel):
     ubatch_size: int = Field(default=256, ge=32, le=2048)
     kv_cache_type: KvCacheType = "f16"
     flash_attn: bool = True
+    # Optional anti-loop sampling & reasoning budget controls (None -> safe worker defaults)
+    top_k: int | None = Field(default=None, ge=0, le=500)
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    repeat_penalty: float | None = Field(default=None, ge=0.5, le=2.0)
+    dry_multiplier: float | None = Field(default=None, ge=0.0, le=4.0)
+    dry_base: float | None = Field(default=None, ge=1.0, le=4.0)
+    dry_allowed_length: int | None = Field(default=None, ge=1, le=64)
+    dry_penalty_last_n: int | None = Field(default=None, ge=-1, le=131_072)
+    reasoning_budget: int | None = Field(default=None, ge=-1, le=32_768)
+    reasoning_budget_message: str | None = Field(default=None, max_length=512)
+    reasoning_preserve: bool | None = None
 
     @field_validator("ubatch_size")
     @classmethod
@@ -693,6 +744,16 @@ class LlamaCppEngineConfig(BaseModel):
         if isinstance(batch, int) and v > batch:
             return batch
         return v
+
+    @field_validator("reasoning_budget_message")
+    @classmethod
+    def _validate_reasoning_budget_message(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if "\x00" in v or "\r" in v or "\n" in v:
+            raise ValueError("reasoning_budget_message must not contain control/newline characters")
+        cleaned = v.strip()
+        return cleaned or None
 
 
 MAX_GGUF_SHARDS = 64
@@ -740,54 +801,44 @@ def normalize_engine_config(
     op_field_count = sum(1 for k in raw if k not in SERVER_OWNED_ENGINE_CONFIG_KEYS)
     if op_field_count > 24:
         raise ValueError("engine_config cannot exceed 24 fields")
+    _llama_core_keys = {
+        "n_gpu_layers",
+        "parallel_slots",
+        "batch_size",
+        "ubatch_size",
+        "kv_cache_type",
+        "flash_attn",
+    }
+    _llama_opt_keys = {
+        "top_k",
+        "min_p",
+        "repeat_penalty",
+        "dry_multiplier",
+        "dry_base",
+        "dry_allowed_length",
+        "dry_penalty_last_n",
+        "reasoning_budget",
+        "reasoning_budget_message",
+        "reasoning_preserve",
+    }
+    _llama_all_op_keys = _llama_core_keys | _llama_opt_keys
     if engine == "llamacpp" or (
-        engine in (None, "auto")
-        and any(
-            k in raw
-            for k in (
-                "n_gpu_layers",
-                "parallel_slots",
-                "batch_size",
-                "ubatch_size",
-                "kv_cache_type",
-                "flash_attn",
-            )
-        )
+        engine in (None, "auto") and any(k in raw for k in _llama_all_op_keys)
     ):
         allowed = {
             k: v
             for k, v in raw.items()
-            if k
-            in {
-                "n_gpu_layers",
-                "parallel_slots",
-                "batch_size",
-                "ubatch_size",
-                "kv_cache_type",
-                "flash_attn",
-                "shard_files",
-                "shard_sizes",
-                "shard_sha256s",
-                "expected_size_bytes",
-                "expected_sha256",
-                "tier_max_model_lens",
-            }
+            if k in (_llama_all_op_keys | SERVER_OWNED_ENGINE_CONFIG_KEYS)
         }
-        core = LlamaCppEngineConfig.model_validate(
-            {
-                k: v
-                for k, v in allowed.items()
-                if k
-                in {
-                    "n_gpu_layers",
-                    "parallel_slots",
-                    "batch_size",
-                    "ubatch_size",
-                    "kv_cache_type",
-                    "flash_attn",
-                }
-            }
-        ).model_dump()
+        validated_llama = LlamaCppEngineConfig.model_validate(
+            {k: v for k, v in allowed.items() if k in _llama_all_op_keys}
+        )
+        dumped_llama = validated_llama.model_dump()
+        core: dict[str, Any] = {
+            k: dumped_llama[k]
+            for k in dumped_llama
+            if k in _llama_core_keys or dumped_llama[k] is not None
+        }
         if "shard_files" in allowed and isinstance(allowed["shard_files"], list):
             if len(allowed["shard_files"]) > MAX_GGUF_SHARDS:
                 raise ValueError(
@@ -1073,6 +1124,8 @@ class EndpointPreflightRequest(BaseModel):
     quantization: EndpointQuantization = "auto"
     engine: EndpointEngine = "auto"
     max_model_len: int | None = Field(default=None, ge=512, le=131_072)
+    usable_vram_gb: float | None = Field(default=None, ge=1.0, le=512.0)
+    host_ram_gb: float | None = Field(default=None, ge=2.0, le=2048.0)
     engine_config: dict[str, Any] | None = None
     fetch_hf: bool = True
 
@@ -1499,6 +1552,94 @@ class EndpointPreflightResponse(BaseModel):
     oom_suggestions: list[str] = Field(default_factory=list)
 
 
+class EndpointHardwarePlanRequest(BaseModel):
+    """Hardware-aware deployment planner request for external AI assistants & CLI."""
+
+    account_id: str | None = Field(default=None, min_length=1, max_length=64)
+    remote_endpoint_id: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=128,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*-[a-zA-Z0-9-]+$",
+    )
+    probe_if_needed: bool = False
+    accelerator: str | None = Field(default=None, pattern=_ACCELERATOR_PATTERN)
+    high_mem: bool = False
+    usable_vram_gb: float | None = Field(default=None, ge=1.0, le=512.0)
+    host_ram_gb: float | None = Field(default=None, ge=2.0, le=2048.0)
+    free_disk_gb: float | None = Field(default=None, ge=1.0, le=10_000.0)
+    capability: EndpointCapability = "llm"
+    candidate_models: list[str] = Field(default_factory=list, max_length=8)
+    target_context_length: int = Field(default=131_072, ge=1024, le=131_072)
+    parallel_slots: int = Field(default=1, ge=1, le=8)
+    kv_cache_type: Literal["f16", "q8_0", "q4_0"] = "q8_0"
+    idle_ttl_seconds: int = Field(default=7200, ge=0, le=43_200)
+    max_daily_cu: float = Field(default=120.0, ge=0.5, le=1000.0)
+    fetch_hf: bool = True
+
+    @field_validator("accelerator", mode="before")
+    @classmethod
+    def _normalize_plan_accelerator(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            cleaned = v.strip().upper()
+            return cleaned or None
+        return v
+
+    @field_validator("candidate_models")
+    @classmethod
+    def _validate_candidate_models(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v:
+            cleaned = _validate_hf_model_name(raw)
+            if cleaned not in out:
+                out.append(cleaned)
+        return out
+
+    @model_validator(mode="after")
+    def _require_hardware_source(self) -> EndpointHardwarePlanRequest:
+        if self.remote_endpoint_id and not self.account_id:
+            raise ValueError("account_id is required when remote_endpoint_id is specified")
+        if not self.remote_endpoint_id and not self.accelerator:
+            raise ValueError(
+                "Either accelerator or (account_id + remote_endpoint_id) must be provided"
+            )
+        return self
+
+
+class EndpointHardwarePlanCandidate(BaseModel):
+    """Ranked hardware-fit deployment plan for one candidate model."""
+
+    model_name: str
+    canonical_model_name: str | None = None
+    fit_status: Literal["compatible", "warning", "risky", "incompatible"]
+    resolved_engine: str
+    recommended_model_file: str | None = None
+    recommended_quant: str | None = None
+    recommended_max_model_len: int | None = None
+    meets_target_context: bool = False
+    estimated_download_gb: float | None = None
+    disk_fit: bool | None = None
+    vram_breakdown: VramBreakdown | None = None
+    recommended_engine_config: dict[str, Any] = Field(default_factory=dict)
+    blockers: list[EndpointPreflightFinding] = Field(default_factory=list)
+    risks: list[EndpointPreflightFinding] = Field(default_factory=list)
+    warnings: list[EndpointPreflightFinding] = Field(default_factory=list)
+    ready_create_payload: dict[str, Any] | None = None
+    summary: str
+
+
+class EndpointHardwarePlanResponse(BaseModel):
+    """Complete hardware-aware recommendation response for external AI agents."""
+
+    hardware_summary: dict[str, Any]
+    target_context_length: int
+    parallel_slots: int
+    kv_cache_type: str
+    candidates: list[EndpointHardwarePlanCandidate] = Field(default_factory=list)
+    existing_matching_endpoints: list[dict[str, Any]] = Field(default_factory=list)
+    next_steps: list[str] = Field(default_factory=list)
+
+
 class EndpointModelItem(BaseModel):
     id: str
     object: Literal["model"] = "model"
@@ -1617,22 +1758,41 @@ class ChatMessage(BaseModel):
 
 
 class EndpointChatRequest(BaseModel):
-    messages: list[ChatMessage] = Field(min_length=1, max_length=256)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=2048)
     model: str | None = None
     max_tokens: int | None = Field(default=None, ge=1, le=32_768)
     max_completion_tokens: int | None = Field(default=None, ge=1, le=32_768)
     temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0, le=500)
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    repeat_penalty: float | None = Field(default=None, ge=0.5, le=2.0)
+    dry_multiplier: float | None = Field(default=None, ge=0.0, le=4.0)
+    dry_base: float | None = Field(default=None, ge=1.0, le=4.0)
+    dry_allowed_length: int | None = Field(default=None, ge=1, le=64)
+    dry_penalty_last_n: int | None = Field(default=None, ge=-1, le=131_072)
     stop: str | list[str] | None = None
     frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     stream: bool = False
     enable_thinking: bool | None = None
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+    reasoning_budget_tokens: int | None = Field(default=None, ge=-1, le=32_768)
+    reasoning_budget_message: str | None = Field(default=None, max_length=512)
     tools: list[dict[str, Any]] | None = Field(default=None, max_length=128)
     tool_choice: str | dict[str, Any] | None = None
     parallel_tool_calls: bool | None = None
     wait: bool = True
+
+    @field_validator("reasoning_budget_message")
+    @classmethod
+    def _validate_chat_reasoning_budget_message(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if "\x00" in v or "\r" in v or "\n" in v:
+            raise ValueError("reasoning_budget_message must not contain control/newline characters")
+        cleaned = v.strip()
+        return cleaned or None
 
     @field_validator("tools")
     @classmethod

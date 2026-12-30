@@ -1354,3 +1354,179 @@ async def test_qwen4_35b_a3b_gguf_routes_to_llamacpp_not_strata() -> None:
     assert _resolve_endpoint_engine(ep_strata) == "strata"
 
 
+def test_llamacpp_anti_loop_sampling_config_chat_payload_and_worker_script() -> None:
+    """Verify DRY, reasoning budget, and sampling controls in models, payload, and worker."""
+    from gpu_boats.endpoints import EndpointManager, _build_remote_worker_script
+    from gpu_boats.models import (
+        ChatMessage,
+        EndpointChatRequest,
+        ModelEndpointRecord,
+        normalize_engine_config,
+    )
+
+    # 1. Backward compatibility: omitting optional anti-loop keys keeps 6 core keys only
+    base_norm = normalize_engine_config(
+        {"parallel_slots": 1, "kv_cache_type": "q8_0"}, engine="llamacpp"
+    )
+    assert set(base_norm.keys()) == {
+        "n_gpu_layers",
+        "parallel_slots",
+        "batch_size",
+        "ubatch_size",
+        "kv_cache_type",
+        "flash_attn",
+    }
+
+    # 2. Optional anti-loop keys validate and persist cleanly
+    full_norm = normalize_engine_config(
+        {
+            "parallel_slots": 1,
+            "kv_cache_type": "q8_0",
+            "top_k": 20,
+            "min_p": 0.01,
+            "repeat_penalty": 1.0,
+            "dry_multiplier": 0.6,
+            "dry_base": 1.75,
+            "dry_allowed_length": 3,
+            "dry_penalty_last_n": 2048,
+            "reasoning_budget": 6144,
+            "reasoning_budget_message": "Stop thinking and answer.",
+            "reasoning_preserve": False,
+        },
+        engine="llamacpp",
+    )
+    assert full_norm["top_k"] == 20
+    assert full_norm["min_p"] == 0.01
+    assert full_norm["dry_multiplier"] == 0.6
+    assert full_norm["dry_penalty_last_n"] == 2048
+    assert full_norm["reasoning_budget"] == 6144
+    assert full_norm["reasoning_budget_message"] == "Stop thinking and answer."
+    assert full_norm["reasoning_preserve"] is False
+
+    # Invalid bounds / control chars rejected
+    with pytest.raises(ValidationError):
+        normalize_engine_config({"reasoning_budget_message": "bad\nnewline"}, engine="llamacpp")
+    with pytest.raises(ValidationError):
+        normalize_engine_config({"dry_multiplier": 9.9}, engine="llamacpp")
+
+    # 3. Chat request accepts and forwards llamacpp sampling + reasoning_budget_tokens
+    chat_req = EndpointChatRequest(
+        messages=[ChatMessage(role="user", content="hello")],
+        temperature=1.0,
+        top_p=0.95,
+        top_k=20,
+        min_p=0.01,
+        repeat_penalty=1.0,
+        presence_penalty=0.0,
+        dry_multiplier=0.6,
+        dry_base=1.75,
+        dry_allowed_length=3,
+        dry_penalty_last_n=2048,
+        enable_thinking=True,
+        reasoning_effort="medium",
+        reasoning_budget_tokens=6144,
+        reasoning_budget_message="Wrap up now.",
+    )
+    payload = EndpointManager._build_chat_payload(chat_req, stream=True)
+    assert payload["temperature"] == 1.0
+    assert payload["top_p"] == 0.95
+    assert payload["top_k"] == 20
+    assert payload["min_p"] == 0.01
+    assert payload["repeat_penalty"] == 1.0
+    assert payload["dry_multiplier"] == 0.6
+    assert payload["dry_base"] == 1.75
+    assert payload["dry_allowed_length"] == 3
+    assert payload["dry_penalty_last_n"] == 2048
+    assert payload["reasoning_budget_tokens"] == 6144
+    assert payload["reasoning_budget_message"] == "Wrap up now."
+
+    with pytest.raises(ValidationError):
+        EndpointChatRequest(
+            messages=[ChatMessage(role="user", content="hi")],
+            reasoning_budget_message="bad\x00null",
+        )
+
+    # Long agentic tool-use sessions (>256 messages) must be accepted up to 2048 messages
+    long_req = EndpointChatRequest(
+        messages=[ChatMessage(role="user", content=f"turn {i}") for i in range(300)]
+    )
+    assert len(long_req.messages) == 300
+    with pytest.raises(ValidationError):
+        EndpointChatRequest(
+            messages=[ChatMessage(role="user", content="x") for _ in range(2049)]
+        )
+
+    # 4. Generated llamacpp worker script compiles and embeds safe --help-gated flags
+    ep_llama = ModelEndpointRecord(
+        id="ep-qwen4-loop",
+        name="Qwen4 Anti-Loop",
+        capability="llm",
+        engine="llamacpp",
+        account_id="acc-1",
+        model_name="sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+        model_file="Qwen4-35B-A3B-Cyber-Q3_K_M.gguf",
+        accelerator="L4",
+        max_model_len=131072,
+        engine_config=full_norm,
+        created_at=1000,
+        updated_at=1000,
+    )
+    worker_src = _build_remote_worker_script(ep_llama)
+    compile(worker_src, "<llamacpp_worker>", "exec")
+    for flag in (
+        "--help",
+        "--top-k",
+        "--min-p",
+        "--dry-multiplier",
+        "--dry-base",
+        "--dry-allowed-length",
+        "--dry-penalty-last-n",
+        "--reasoning-budget",
+        "--reasoning-budget-message",
+        "--no-reasoning-preserve",
+        "reasoning_budget_tokens",
+    ):
+        assert flag in worker_src
+
+
+@pytest.mark.asyncio
+async def test_a100_80gb_preflight_auxiliary_patch_filter_and_401_oom_hints() -> None:
+    """Verify A100 80GB VRAM budget, Unsloth patch/MTP filtering, and accurate 401/OOM hints."""
+    from gpu_boats.estimator import _USABLE_VRAM_GB, preflight_endpoint_model
+    from gpu_boats.gguf_probe import classify_gguf_auxiliary
+    from gpu_boats.models import EndpointPreflightRequest
+
+    assert _USABLE_VRAM_GB["A100"] == 79.0
+    assert (
+        classify_gguf_auxiliary(
+            "patch-unsloth/patch-unsloth-all/Huihui-Qwen3.8-27B-abliterated-patch-all-5.gguf"
+        )
+        == "auxiliary"
+    )
+    assert classify_gguf_auxiliary("MTP/mtp-Qwen3.8-27B-Q4_0.gguf") == "auxiliary"
+    assert classify_gguf_auxiliary("Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf") is None
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if "/api/models/nonexistent-org/missing-90b" in str(req.url):
+            return httpx.Response(401, json={"error": "Unauthorized"})
+        return httpx.Response(404, json={"error": "Not found"})
+
+    pf = await preflight_endpoint_model(
+        EndpointPreflightRequest(
+            model_name="nonexistent-org/missing-90b",
+            capability="llm",
+            accelerator="A100",
+        ),
+        transport=httpx.MockTransport(_handler),
+    )
+    gated_b = next((b for b in pf.blockers if b.code == "MODEL_GATED"), None)
+    assert gated_b is not None
+    assert "does not exist" in gated_b.message
+    oom_b = next((b for b in pf.blockers if b.code == "OOM"), None)
+    assert oom_b is not None
+    assert "upgrade accelerator to L4" not in (oom_b.suggestion or "")
+    assert "G4 (96GB)" in (oom_b.suggestion or "")
+
+
+
+

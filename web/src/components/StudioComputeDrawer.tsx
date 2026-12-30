@@ -544,6 +544,7 @@ export function StudioComputeDrawer({
               : 'Released GPU to 0 CU. Gallery remains intact.'
       );
     } catch (err) {
+      await onSaved();
       onNotify('danger', err instanceof Error ? err.message : String(err));
     } finally {
       setPowerBusy(false);
@@ -857,18 +858,66 @@ export function StudioComputeDrawer({
             )}
 
             {(curState === 'error' || curState === 'stopping' || isBackingAccountFrozen) &&
-              runtime?.configured && (
+              runtime?.configured && (() => {
+                const isDetachPreservedError =
+                  curState === 'error' &&
+                  Boolean(
+                    runtime.last_error?.startsWith('DETACH_FAILED') ||
+                      runtime.last_error?.startsWith('DETACH_ALIAS_FAILED') ||
+                      runtime.last_error?.startsWith('adopt_rollback_incomplete')
+                  );
+                return (
                 <div className="rounded-lg border border-danger/35 bg-danger-soft/75 p-2.5 space-y-2 text-xs text-danger">
                   <div className="font-semibold">
-                    {isZh ? '需要核查恢复（安全防漏计费保护）' : 'Recovery Required (Fail-Closed Guard)'}
+                    {isDetachPreservedError
+                      ? isZh
+                        ? '仅解绑未完成（已保留绑定，未关闭浏览器卡）'
+                        : 'Detach Incomplete (Binding Retained · Browser VM Preserved)'
+                      : isZh
+                        ? '需要核查恢复（安全防漏计费保护）'
+                        : 'Recovery Required (Fail-Closed Guard)'}
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-danger/90">
-                    {isZh
-                      ? '请确认 Colab 控制台无运行中的遗留实例后，点击下方按钮恢复引擎休眠或解冻账号；若账号无 G4 权限，恢复后可在下方移除 G4 档位再抢卡。'
-                      : 'After confirming no running session remains in the provider console, restore the engine to sleeping and/or unfreeze the account below.'}
+                    {isDetachPreservedError
+                      ? isZh
+                        ? '后台不会自动关闭你的浏览器 Colab 卡。你可以点击下方「重试仅解绑保留卡」，或「强制停机释放 (0 CU)」；若已在浏览器手动断开，点「确认已停机并恢复」。'
+                        : 'GPU.Boats will not auto-terminate your browser Colab VM. Retry Detach Only, Force Stop & Release (0 CU), or Confirm Stopped if disconnected in Colab.'
+                      : isZh
+                        ? '请确认 Colab 控制台无运行中的遗留实例后，点击下方按钮恢复引擎休眠或解冻账号；若账号无 G4 权限，恢复后可在下方移除 G4 档位再抢卡。'
+                        : 'After confirming no running session remains in the provider console, restore the engine to sleeping and/or unfreeze the account below.'}
                   </p>
                   {canManageEndpoints && (
                     <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {isDetachPreservedError && backingAccount?.provider === 'colab' && (
+                        <>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={recoveryBusy || powerBusy}
+                            onClick={() => void handleSleep(true)}
+                          >
+                            {powerBusy ? (
+                              <CircleNotch className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <LinkBreak className="h-3.5 w-3.5" />
+                            )}
+                            {isZh ? '重试仅解绑保留卡' : 'Retry Detach Only'}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={recoveryBusy || powerBusy}
+                            onClick={() => void handleSleep(false)}
+                          >
+                            {powerBusy ? (
+                              <CircleNotch className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <MoonStars className="h-3.5 w-3.5" />
+                            )}
+                            {isZh ? '强制停机释放 (0 CU)' : 'Force Stop & Release (0 CU)'}
+                          </Button>
+                        </>
+                      )}
                       {(curState === 'error' || curState === 'stopping') && (
                         <Button
                           variant="secondary"
@@ -900,7 +949,8 @@ export function StudioComputeDrawer({
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
             {runtime?.configured && (
               <div className="flex flex-wrap items-center gap-2 pt-1">

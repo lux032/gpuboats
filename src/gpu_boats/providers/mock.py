@@ -63,6 +63,8 @@ class MockProvider:
         self.stop_calls: list[dict[str, Any]] = []
         # account_id -> {endpoint_id: RemoteSession}
         self._sessions: dict[str, dict[str, RemoteSession]] = {}
+        # (account_id, endpoint_id) -> simulated hardware telemetry dict
+        self._hardware_probes: dict[tuple[str, str], dict[str, Any]] = {}
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -82,6 +84,7 @@ class MockProvider:
         local_name: str | None = None,
         hardware: str = "T4",
         shape: str = "Standard",
+        hardware_probe: dict[str, Any] | None = None,
     ) -> None:
         """Simulate an untracked `[?]` or external session on the remote backend."""
         self._sessions.setdefault(account_id, {})[endpoint_id] = RemoteSession(
@@ -90,6 +93,16 @@ class MockProvider:
             hardware=hardware,
             shape=shape,
         )
+        if hardware_probe is not None:
+            self._hardware_probes[(account_id, endpoint_id)] = dict(hardware_probe)
+
+    async def probe_runtime_hardware(
+        self,
+        account_id: str,
+        remote_endpoint_id: str,
+    ) -> dict[str, Any] | None:
+        """Return injected simulated hardware telemetry for tests."""
+        return self._hardware_probes.get((account_id, remote_endpoint_id))
 
     async def adopt_runtime(
         self,

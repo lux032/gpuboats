@@ -30,6 +30,8 @@ from gpu_boats.models import (
     AcceleratorFit,
     AcceleratorPreflightItem,
     AuxiliaryFileInfo,
+    EndpointCapability,
+    EndpointHardwarePlanCandidate,
     EndpointPreflightFinding,
     EndpointPreflightRequest,
     EndpointPreflightResponse,
@@ -43,6 +45,7 @@ from gpu_boats.models import (
     VerificationStatus,
     VramBreakdown,
     normalize_engine_config,
+    strip_server_integrity_keys,
 )
 
 logger = logging.getLogger(__name__)
@@ -103,7 +106,7 @@ ACCELERATOR_SPECS: tuple[AcceleratorSpec, ...] = (
         "L4", 24.0, ESTIMATED_CU_PER_HOUR["L4"], supports_fp8=True, supports_bf16=True
     ),
     AcceleratorSpec(
-        "A100", 40.0, ESTIMATED_CU_PER_HOUR["A100"], supports_fp8=False, supports_bf16=True
+        "A100", 80.0, ESTIMATED_CU_PER_HOUR["A100"], supports_fp8=False, supports_bf16=True
     ),
     AcceleratorSpec(
         "G4", 96.0, ESTIMATED_CU_PER_HOUR["G4"], supports_fp8=True, supports_bf16=True
@@ -141,7 +144,7 @@ _USABLE_VRAM_GB: dict[str, float] = {
     "RTX4090": 22.5,
     "A40": 45.0,
     "L40S": 45.0,
-    "A100": 39.5,
+    "A100": 79.0,
     "G4": 94.0,
     "PRO6000": 94.0,
     "RTXPRO6000": 94.0,
@@ -2201,6 +2204,7 @@ def _evaluate_accelerator_matrix(
     selected_gguf_weights_gb: float | None,
     selected_gguf_ram_gb: float = 0.0,
     kv_cache_layers: int | None = None,
+    primary_usable_vram_gb: float | None = None,
 ) -> list[AcceleratorPreflightItem]:
     """Evaluate all candidate accelerators in memory after a single HF/GGUF fetch."""
     candidates: list[str] = []
@@ -2219,7 +2223,11 @@ def _evaluate_accelerator_matrix(
 
     matrix: list[AcceleratorPreflightItem] = []
     for cand_acc in candidates:
-        cand_vram = _USABLE_VRAM_GB.get(cand_acc, 15.0 if cand_acc == "T4" else 16.0)
+        cand_vram = (
+            primary_usable_vram_gb
+            if cand_acc == primary_acc and primary_usable_vram_gb is not None
+            else _USABLE_VRAM_GB.get(cand_acc, 15.0 if cand_acc == "T4" else 16.0)
+        )
         try:
             cu_rate: float | None = get_cu_rate_per_hour(cand_acc)
             est_daily: float | None = round(cu_rate * 24.0, 1)
@@ -3052,7 +3060,11 @@ async def preflight_endpoint_model(
 ) -> EndpointPreflightResponse:
     """Run live Hugging Face + hardware compatibility pre-flight for a model endpoint."""
     acc = req.accelerator.strip().upper()
-    usable_vram_gb = _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
+    usable_vram_gb = (
+        float(req.usable_vram_gb)
+        if req.usable_vram_gb is not None
+        else _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
+    )
     if req.capability == "image":
         return await _preflight_image_endpoint(
             req, acc=acc, usable_vram_gb=usable_vram_gb, transport=transport
@@ -3152,14 +3164,27 @@ async def preflight_endpoint_model(
             )
         elif api_status in (401, 403) or bool(hf_meta.get("gated")):
             gated = True
+            if api_status == 401 and not bool(hf_meta.get("gated")):
+                gated_msg = (
+                    f"Repository '{req.model_name}' returned HTTP 401 from Hugging Face "
+                    "(gated/private requiring HF_TOKEN, or repository ID does not exist on "
+                    "huggingface.co)."
+                )
+                gated_hint = (
+                    "Verify the exact public 'org/model' slug on huggingface.co "
+                    "(Ollama names may differ), or use an ungated public repository."
+                )
+            else:
+                gated_msg = (
+                    f"Repository '{req.model_name}' requires Hugging Face authentication "
+                    "(gated or private), which is not supported without HF_TOKEN."
+                )
+                gated_hint = "Use an ungated public repository (e.g. Qwen2.5, Hy-MT3, BGE-M3)."
             blockers.append(
                 EndpointPreflightFinding(
                     code="MODEL_GATED",
-                    message=(
-                        f"Repository '{req.model_name}' requires Hugging Face authentication "
-                        "(gated or private), which is not supported without HF_TOKEN."
-                    ),
-                    suggestion="Use an ungated public repository (e.g. Qwen2.5, Hy-MT3, BGE-M3).",
+                    message=gated_msg,
+                    suggestion=gated_hint,
                 )
             )
 
@@ -3952,7 +3977,7 @@ async def preflight_endpoint_model(
                     _bucket_max_model_len(
                         v_max_tok,
                         native_max=native_max_pos,
-                        cap=8192 if acc == "T4" else 32768,
+                        cap=max(8192 if acc == "T4" else 32768, req.max_model_len or 0),
                     )
                     if v_max_tok >= 2048
                     else None
@@ -4164,7 +4189,19 @@ async def preflight_endpoint_model(
                             ),
                         )
                     )
-                    if acc == "T4" and sel_ram_gb >= 10.0:
+                    if req.host_ram_gb is not None:
+                        if sel_ram_gb + 8.0 > req.host_ram_gb:
+                            risks.append(
+                                EndpointPreflightFinding(
+                                    code="HOST_RAM_HIGH_MEM_REQUIRED",
+                                    message=(
+                                        f"Host RAM table (~{sel_ram_gb:.1f} GiB) + OS headroom "
+                                        f"exceeds measured host RAM ({req.host_ram_gb:.1f} GiB)."
+                                    ),
+                                    suggestion="Enable High-RAM or choose a smaller model.",
+                                )
+                            )
+                    elif acc == "T4" and sel_ram_gb >= 10.0 and not req.high_mem:
                         risks.append(
                             EndpointPreflightFinding(
                                 code="HOST_RAM_HIGH_MEM_REQUIRED",
@@ -4298,11 +4335,25 @@ async def preflight_endpoint_model(
                         (estimated_weights_gb + eager_overhead_gb + 0.8) / gpu_util, 1
                     )
                     estimated_total_vram_gb = min_needed
+                    if usable_vram_gb < 22.5:
+                        upgrade_hint = "Or upgrade accelerator to L4 (24GB) or higher"
+                        upgrade_clause = "or upgrade accelerator to L4."
+                    elif usable_vram_gb < 79.0:
+                        upgrade_hint = "Or upgrade accelerator to A100/H100 (80GB) or G4 (96GB)"
+                        upgrade_clause = "or upgrade accelerator to A100/H100 (80GB) or G4 (96GB)."
+                    elif usable_vram_gb < 94.0:
+                        upgrade_hint = (
+                            "Or upgrade accelerator to G4 (96GB) or use a smaller quantization"
+                        )
+                        upgrade_clause = "or upgrade accelerator to G4 (96GB)."
+                    else:
+                        upgrade_hint = "Use a smaller quantization or reduce context length"
+                        upgrade_clause = "or choose a smaller quantization."
                     oom_suggestions.extend(
                         [
                             "Use a <=4B FP16 model, a pre-quantized AWQ/GPTQ repo, "
                             "or a GGUF repo (auto-routed to llama.cpp)",
-                            "Or upgrade accelerator to L4 (24GB) or higher",
+                            upgrade_hint,
                         ]
                     )
                     vram_breakdown = VramBreakdown(
@@ -4326,7 +4377,7 @@ async def preflight_endpoint_model(
                             ),
                             suggestion=(
                                 "Use a <=4B FP16 model, a pre-quantized '*-AWQ'/'*-GPTQ' repo, "
-                                "a '*-GGUF' repo with llama.cpp, or upgrade accelerator to L4."
+                                f"a '*-GGUF' repo with llama.cpp, {upgrade_clause}"
                             ),
                         )
                     )
@@ -4477,6 +4528,7 @@ async def preflight_endpoint_model(
         selected_gguf_weights_gb=selected_gguf_weights_gb,
         selected_gguf_ram_gb=selected_gguf_ram_gb,
         kv_cache_layers=kv_cache_layers,
+        primary_usable_vram_gb=usable_vram_gb if req.usable_vram_gb is not None else None,
     )
 
     return EndpointPreflightResponse(
@@ -4726,3 +4778,297 @@ async def estimate_model_fit(
         suggestion=suggestion,
         notes=notes,
     )
+
+
+def _practical_gguf_rank(quant_type: str) -> int:
+    """Rank GGUF quantizations favoring Q8_0 over F16/BF16/F32 for speed & download size."""
+    q = quant_type.upper()
+    if q in ("F16", "BF16", "F32"):
+        return 92
+    return quant_quality_rank(q)
+
+
+def _derive_slug_and_name(model_name: str) -> tuple[str, str]:
+    tail = model_name.rsplit("/", 1)[-1].strip()
+    display = tail[:64] or "Model Endpoint"
+    raw_slug = re.sub(r"[^a-z0-9]+", "-", tail.lower()).strip("-")
+    slug = f"ep-{raw_slug}"[:56].rstrip("-")
+    if len(slug) < 4:
+        slug = "ep-model"
+    return slug, display
+
+
+def default_planner_models(capability: EndpointCapability) -> list[str]:
+    """Return curated default candidate model IDs when caller omits candidate_models."""
+    out: list[str] = []
+    for preset in MODEL_PRESETS:
+        matches = (
+            (capability == "llm" and preset.category == "llm")
+            or (
+                capability == "embedding"
+                and preset.category == "rag"
+                and preset.recommended_template == "embedding-batch"
+            )
+            or (
+                capability == "rerank"
+                and preset.category == "rag"
+                and preset.recommended_template == "rerank-batch"
+            )
+        )
+        if matches and "/" in preset.id and preset.id not in out:
+            out.append(preset.id)
+        if len(out) >= 6:
+            break
+    return out
+
+
+async def plan_models_for_hardware(
+    *,
+    candidate_models: list[str],
+    accelerator: str,
+    usable_vram_gb: float,
+    high_mem: bool = False,
+    host_ram_gb: float | None = None,
+    free_disk_gb: float | None = None,
+    capability: EndpointCapability = "llm",
+    target_context_length: int = 131_072,
+    parallel_slots: int = 1,
+    kv_cache_type: Literal["f16", "q8_0", "q4_0"] = "q8_0",
+    account_id: str | None = None,
+    idle_ttl_seconds: int = 7200,
+    max_daily_cu: float = 120.0,
+    fetch_hf: bool = True,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[EndpointHardwarePlanCandidate]:
+    """Evaluate and rank candidate models against measured/target GPU hardware."""
+    models_to_eval = list(candidate_models) or default_planner_models(capability)
+    acc = accelerator.strip().upper()
+    sem = asyncio.Semaphore(4)
+    base_llama_cfg: dict[str, Any] = {
+        "n_gpu_layers": -1,
+        "parallel_slots": parallel_slots,
+        "batch_size": 2048 if usable_vram_gb >= 45.0 else 512,
+        "ubatch_size": 512 if usable_vram_gb >= 45.0 else 256,
+        "kv_cache_type": kv_cache_type,
+        "flash_attn": True,
+    }
+
+    def _disk_ok(size_gb: float | None) -> bool | None:
+        if free_disk_gb is None or size_gb is None:
+            return None
+        return (size_gb * 1.12 + 4.0) <= free_disk_gb
+
+    async def _eval_one(model_name: str) -> EndpointHardwarePlanCandidate:
+        async with sem:
+            pf = await preflight_endpoint_model(
+                EndpointPreflightRequest(
+                    model_name=model_name,
+                    capability=capability,
+                    accelerator=acc,
+                    high_mem=high_mem,
+                    max_model_len=target_context_length if capability == "llm" else None,
+                    usable_vram_gb=usable_vram_gb,
+                    host_ram_gb=host_ram_gb,
+                    engine_config=base_llama_cfg if capability == "llm" else None,
+                    fetch_hf=fetch_hf,
+                ),
+                transport=transport,
+            )
+
+            chosen_variant: GgufVariantInfo | None = None
+            if pf.resolved_engine == "llamacpp" and pf.gguf_variants:
+                complete_vars = [
+                    v
+                    for v in pf.gguf_variants
+                    if v.shards_complete and v.shard_count <= MAX_GGUF_SHARDS
+                ]
+                disk_ok_vars = [v for v in complete_vars if _disk_ok(v.size_gb) is not False]
+                pool = disk_ok_vars or complete_vars
+                target_fit_vars = [
+                    v
+                    for v in pool
+                    if v.compatible
+                    and (v.recommended_max_model_len or 0) >= target_context_length
+                ]
+                if target_fit_vars:
+                    chosen_variant = max(
+                        target_fit_vars,
+                        key=lambda v: (
+                            _practical_gguf_rank(v.quant_type),
+                            v.headroom_gb if v.headroom_gb is not None else -999.0,
+                        ),
+                    )
+                else:
+                    compat_vars = [v for v in pool if v.compatible]
+                    if compat_vars:
+                        chosen_variant = max(
+                            compat_vars,
+                            key=lambda v: (
+                                (v.recommended_max_model_len or 0) >= 32_768,
+                                min(target_context_length, v.recommended_max_model_len or 0),
+                                _practical_gguf_rank(v.quant_type),
+                            ),
+                        )
+                    elif pool:
+                        chosen_variant = min(pool, key=lambda v: v.size_gb)
+
+                if chosen_variant is not None:
+                    desired_ctx = (
+                        min(target_context_length, chosen_variant.recommended_max_model_len)
+                        if chosen_variant.recommended_max_model_len
+                        else target_context_length
+                    )
+                    if (
+                        chosen_variant.model_file != pf.selected_model_file
+                        or (pf.blockers and desired_ctx < target_context_length)
+                    ):
+                        pf = await preflight_endpoint_model(
+                            EndpointPreflightRequest(
+                                model_name=model_name,
+                                model_file=chosen_variant.model_file,
+                                capability=capability,
+                                accelerator=acc,
+                                high_mem=high_mem,
+                                max_model_len=desired_ctx,
+                                usable_vram_gb=usable_vram_gb,
+                                host_ram_gb=host_ram_gb,
+                                engine_config=base_llama_cfg,
+                                fetch_hf=fetch_hf,
+                            ),
+                            transport=transport,
+                        )
+            elif (
+                capability == "llm"
+                and pf.blockers
+                and pf.recommended_max_model_len is not None
+                and 2048 <= pf.recommended_max_model_len < target_context_length
+            ):
+                pf = await preflight_endpoint_model(
+                    EndpointPreflightRequest(
+                        model_name=model_name,
+                        capability=capability,
+                        accelerator=acc,
+                        high_mem=high_mem,
+                        max_model_len=pf.recommended_max_model_len,
+                        usable_vram_gb=usable_vram_gb,
+                        host_ram_gb=host_ram_gb,
+                        fetch_hf=fetch_hf,
+                    ),
+                    transport=transport,
+                )
+
+            blockers = list(pf.blockers)
+            risks = list(pf.risks)
+            warnings = list(pf.warnings)
+
+            sel_var = chosen_variant
+            if sel_var is None and pf.selected_model_file and pf.gguf_variants:
+                sel_var = next(
+                    (v for v in pf.gguf_variants if v.model_file == pf.selected_model_file), None
+                )
+            est_dl_gb = sel_var.size_gb if sel_var is not None else pf.estimated_weights_gb
+            d_fit = _disk_ok(est_dl_gb)
+            if d_fit is False and free_disk_gb is not None and est_dl_gb is not None:
+                blockers.append(
+                    EndpointPreflightFinding(
+                        code="DISK_INSUFFICIENT",
+                        message=(
+                            f"Model download (~{est_dl_gb:.1f} GiB) exceeds safe free disk "
+                            f"space ({free_disk_gb:.1f} GiB available)."
+                        ),
+                        suggestion="Choose a smaller quantization or free disk space on the VM.",
+                    )
+                )
+
+            if blockers:
+                fit_status: Literal["compatible", "warning", "risky", "incompatible"] = (
+                    "incompatible"
+                )
+            elif risks:
+                fit_status = "risky"
+            elif warnings:
+                fit_status = "warning"
+            else:
+                fit_status = "compatible"
+
+            rec_ctx = pf.recommended_max_model_len
+            meets_target = (
+                fit_status != "incompatible"
+                and rec_ctx is not None
+                and rec_ctx >= target_context_length
+            )
+            rec_quant = sel_var.quant_type if sel_var is not None else pf.detected_quantization
+            rec_file = pf.selected_model_file
+            clean_eng_cfg = strip_server_integrity_keys(pf.recommended_engine_config)
+            if pf.resolved_engine == "llamacpp":
+                clean_eng_cfg = {**base_llama_cfg, **clean_eng_cfg}
+
+            ready_payload: dict[str, Any] | None = None
+            if fit_status != "incompatible":
+                slug, display_name = _derive_slug_and_name(model_name)
+                ready_payload = {
+                    "id": slug,
+                    "name": display_name,
+                    "capability": capability,
+                    "engine": pf.resolved_engine,
+                    "account_id": account_id or "<account_id>",
+                    "model_name": model_name,
+                    "model_file": rec_file,
+                    "quantization": "auto",
+                    "accelerator": acc,
+                    "accelerator_fallback": [{"accelerator": acc, "high_mem": high_mem}],
+                    "max_model_len": rec_ctx,
+                    "engine_config": clean_eng_cfg or None,
+                    "idle_ttl_seconds": idle_ttl_seconds,
+                    "max_session_seconds": 43_200,
+                    "max_daily_cu": max_daily_cu,
+                    "allow_risky_deploy": fit_status == "risky",
+                }
+
+            bd = pf.vram_breakdown
+            if fit_status == "incompatible":
+                reason = blockers[0].message if blockers else "Incompatible with target hardware"
+                summary = f"INCOMPATIBLE: {reason}"
+            else:
+                q_lbl = rec_quant or pf.resolved_engine
+                dl_lbl = f" ({est_dl_gb:.1f} GiB)" if est_dl_gb is not None else ""
+                ctx_lbl = f"{rec_ctx // 1024}K ctx" if rec_ctx else "default ctx"
+                vram_lbl = (
+                    f"{bd.total_vram_gb:.1f}/{bd.usable_vram_gb:.1f} GiB VRAM "
+                    f"(+{bd.headroom_gb:.1f} GiB free)"
+                    if bd is not None
+                    else f"fits {acc}"
+                )
+                summary = f"{q_lbl}{dl_lbl} · {ctx_lbl} · {vram_lbl}"
+
+            return EndpointHardwarePlanCandidate(
+                model_name=model_name,
+                canonical_model_name=pf.canonical_model_name,
+                fit_status=fit_status,
+                resolved_engine=pf.resolved_engine,
+                recommended_model_file=rec_file,
+                recommended_quant=rec_quant,
+                recommended_max_model_len=rec_ctx,
+                meets_target_context=meets_target,
+                estimated_download_gb=round(est_dl_gb, 2) if est_dl_gb is not None else None,
+                disk_fit=d_fit,
+                vram_breakdown=bd,
+                recommended_engine_config=clean_eng_cfg,
+                blockers=blockers,
+                risks=risks,
+                warnings=warnings,
+                ready_create_payload=ready_payload,
+                summary=summary,
+            )
+
+    evaluated = list(await asyncio.gather(*(_eval_one(m) for m in models_to_eval)))
+    status_order = {"compatible": 0, "warning": 1, "risky": 2, "incompatible": 3}
+    evaluated.sort(
+        key=lambda c: (
+            status_order[c.fit_status],
+            0 if c.meets_target_context else 1,
+            -_practical_gguf_rank(c.recommended_quant or ""),
+            -(c.recommended_max_model_len or 0),
+        )
+    )
+    return evaluated

@@ -995,8 +995,9 @@ async def test_codex_gate4_utc_midnight_split_and_atomic_wake_finalize(
         assert ep_after_c.daily_estimated_cu == pytest.approx(0.0653, abs=0.005)
 
         # 3) Future UTC midnight split (23:00 -> 01:00 UTC next day: 2h total, 1h in new day)
-        day1_23h = 1798498800 * 1000  # 2026-12-28T23:00:00Z
-        day2_01h = day1_23h + 7_200_000  # 2026-12-29T01:00:00Z
+        future_day_start = ((now_ms() // 86_400_000) + 10) * 86_400_000
+        day1_23h = future_day_start + 23 * 3_600_000
+        day2_01h = day1_23h + 7_200_000
         ep = await storage.atomic_finalize_endpoint_wake(
             "ep-utc",
             provider_runtime_id="mock-rt-utc",

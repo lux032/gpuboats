@@ -176,6 +176,23 @@ def list_account_remote_sessions(
         _handle_response(c.get(f"/api/v1/accounts/{seg}/remote-sessions", params=params), as_json)
 
 
+@accounts_app.command("probe-session")
+def probe_account_remote_session(
+    account_id: str,
+    remote_endpoint_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Probe exact live GPU model, VRAM, RAM, and disk on a remote Colab session."""
+    with _client(base_url, api_key, timeout=60.0) as c:
+        acc_seg = _safe_path_seg(account_id, "account_id")
+        rt_seg = _safe_path_seg(remote_endpoint_id, "remote_endpoint_id")
+        _handle_response(
+            c.post(f"/api/v1/accounts/{acc_seg}/remote-sessions/{rt_seg}/probe"), as_json
+        )
+
+
 @accounts_app.command("proxy")
 def set_account_proxy(
     account_id: str,
@@ -676,6 +693,127 @@ def sleep_endpoint(
             ),
             as_json,
         )
+
+
+@endpoints_app.command("show")
+def show_endpoint(
+    endpoint_id: str,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show full configuration and live runtime state for one model endpoint."""
+    with _client(base_url, api_key) as c:
+        seg = _safe_path_seg(endpoint_id, "endpoint_id")
+        _handle_response(c.get(f"/api/v1/endpoints/{seg}"), as_json)
+
+
+@endpoints_app.command("logs")
+def endpoint_logs(
+    endpoint_id: str,
+    tail: Annotated[int, typer.Option("--tail")] = 120,
+    refresh_remote: Annotated[bool, typer.Option("--refresh-remote")] = False,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Fetch sanitized deployment and remote engine logs for a model endpoint."""
+    with _client(base_url, api_key, timeout=45.0) as c:
+        seg = _safe_path_seg(endpoint_id, "endpoint_id")
+        _handle_response(
+            c.get(
+                f"/api/v1/endpoints/{seg}/logs",
+                params={
+                    "tail": tail,
+                    "refresh_remote": str(refresh_remote).lower(),
+                },
+            ),
+            as_json,
+        )
+
+
+@endpoints_app.command("preflight")
+def preflight_endpoint_cli(
+    model_name: str,
+    accelerator: Annotated[str, typer.Option("--accelerator")] = "A100",
+    capability: Annotated[str, typer.Option("--capability")] = "llm",
+    engine: Annotated[str, typer.Option("--engine")] = "auto",
+    model_file: Annotated[str | None, typer.Option("--model-file")] = None,
+    max_model_len: Annotated[int | None, typer.Option("--max-model-len")] = None,
+    usable_vram_gb: Annotated[float | None, typer.Option("--usable-vram-gb")] = None,
+    host_ram_gb: Annotated[float | None, typer.Option("--host-ram-gb")] = None,
+    high_mem: Annotated[bool, typer.Option("--high-mem")] = False,
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Run Hugging Face & measured-VRAM preflight for a candidate model."""
+    body: dict[str, Any] = {
+        "model_name": model_name,
+        "accelerator": accelerator.upper(),
+        "capability": capability,
+        "engine": engine,
+        "high_mem": high_mem,
+    }
+    if model_file is not None:
+        body["model_file"] = model_file
+    if max_model_len is not None:
+        body["max_model_len"] = max_model_len
+    if usable_vram_gb is not None:
+        body["usable_vram_gb"] = usable_vram_gb
+    if host_ram_gb is not None:
+        body["host_ram_gb"] = host_ram_gb
+    with _client(base_url, api_key, timeout=45.0) as c:
+        _handle_response(c.post("/api/v1/endpoints/preflight", json=body), as_json)
+
+
+@endpoints_app.command("plan")
+def plan_endpoint_cli(
+    account_id: Annotated[str | None, typer.Option("--account")] = None,
+    remote_session: Annotated[str | None, typer.Option("--remote-session")] = None,
+    probe: Annotated[bool, typer.Option("--probe/--no-probe")] = False,
+    accelerator: Annotated[str | None, typer.Option("--accelerator")] = None,
+    high_mem: Annotated[bool, typer.Option("--high-mem")] = False,
+    usable_vram_gb: Annotated[float | None, typer.Option("--usable-vram-gb")] = None,
+    host_ram_gb: Annotated[float | None, typer.Option("--host-ram-gb")] = None,
+    free_disk_gb: Annotated[float | None, typer.Option("--free-disk-gb")] = None,
+    models: Annotated[
+        str | None,
+        typer.Option("--models", help="Comma-separated Hugging Face model IDs to rank"),
+    ] = None,
+    capability: Annotated[str, typer.Option("--capability")] = "llm",
+    target_ctx: Annotated[int, typer.Option("--target-ctx")] = 131_072,
+    slots: Annotated[int, typer.Option("--slots")] = 1,
+    kv_cache: Annotated[str, typer.Option("--kv-cache")] = "q8_0",
+    base_url: Annotated[str, typer.Option(envvar="GPU_BOATS_URL")] = "http://127.0.0.1:8000",
+    api_key: Annotated[str, typer.Option(envvar="GPU_BOATS_API_KEY")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Rank candidate models for a live GPU card/VRAM and emit ready create payloads."""
+    cand_list = [m.strip() for m in (models or "").split(",") if m.strip()]
+    body: dict[str, Any] = {
+        "probe_if_needed": probe,
+        "high_mem": high_mem,
+        "capability": capability,
+        "candidate_models": cand_list,
+        "target_context_length": target_ctx,
+        "parallel_slots": slots,
+        "kv_cache_type": kv_cache,
+    }
+    if account_id is not None:
+        body["account_id"] = account_id
+    if remote_session is not None:
+        body["remote_endpoint_id"] = remote_session
+    if accelerator is not None:
+        body["accelerator"] = accelerator.upper()
+    if usable_vram_gb is not None:
+        body["usable_vram_gb"] = usable_vram_gb
+    if host_ram_gb is not None:
+        body["host_ram_gb"] = host_ram_gb
+    if free_disk_gb is not None:
+        body["free_disk_gb"] = free_disk_gb
+    with _client(base_url, api_key, timeout=60.0) as c:
+        _handle_response(c.post("/api/v1/endpoints/plan-for-hardware", json=body), as_json)
 
 
 @mcp_app.command("serve")

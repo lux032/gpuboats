@@ -2602,7 +2602,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     T4: { vram: '16GB', noteZh: '轻量高性价比', noteEn: 'Lightweight & economical' },
     L4: { vram: '24GB', noteZh: '主力多模态与中大模型', noteEn: 'Balanced multimodal & mid LLMs' },
     G4: { vram: '96GB', noteZh: '96GB 突发旗舰性价比之王', noteEn: '96GB burst flagship value' },
-    A100: { vram: '40GB', noteZh: '高带宽 BF16/4-bit 突发', noteEn: 'High-bandwidth BF16/4-bit burst' },
+    A100: { vram: '80GB', noteZh: '80GB 高带宽 BF16/长上下文旗舰', noteEn: '80GB high-bandwidth BF16/long-ctx flagship' },
     H100: { vram: '80GB', noteZh: '极速旗舰算力', noteEn: 'Maximum throughput burst' },
     CPU: { vram: 'RAM', noteZh: '纯 CPU 零 GPU 消耗', noteEn: 'CPU-only lightweight run' },
   };
@@ -2624,7 +2624,7 @@ export const QuickStartView: React.FC<QuickStartViewProps> = ({
     const isCpu = accelerator === 'CPU';
     const cap =
       matchedEstimateAcc?.vram_gb ??
-      (isCpu ? 12 : accelerator === 'T4' ? 16 : accelerator === 'L4' ? 24 : accelerator === 'G4' ? 96 : accelerator === 'A100' ? 40 : 80);
+      (isCpu ? 12 : accelerator === 'T4' ? 16 : accelerator === 'L4' ? 24 : accelerator === 'G4' ? 96 : 80);
     const pct = used !== null && cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
     const blocked = blockedAccelerators.has(accelerator);
     return { used, cap, pct, blocked, isCpu };

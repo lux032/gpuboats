@@ -29,7 +29,13 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ValidationError
 
 from gpu_boats.config import Settings
-from gpu_boats.estimator import _USABLE_VRAM_GB, get_cu_rate_per_hour, preflight_endpoint_model
+from gpu_boats.estimator import (
+    _USABLE_VRAM_GB,
+    ACCELERATOR_SPECS,
+    get_cu_rate_per_hour,
+    plan_models_for_hardware,
+    preflight_endpoint_model,
+)
 from gpu_boats.image_presets import (
     MAX_LORAS_PER_REQUEST,
     MAX_OUTPUT_IMAGE_DIM,
@@ -58,6 +64,8 @@ from gpu_boats.models import (
     EndpointEmbeddingItem,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointHardwarePlanRequest,
+    EndpointHardwarePlanResponse,
     EndpointImageDataItem,
     EndpointImageGenerationRequest,
     EndpointImageGenerationResponse,
@@ -74,6 +82,7 @@ from gpu_boats.models import (
     MediaStudioRuntimeLogsResponse,
     ModelEndpointRecord,
     PrewarmProgressSnapshot,
+    RemoteSessionHardwareProbeResponse,
     RemoteSessionInfo,
     StudioScheduleConfig,
     UpdateEndpointRequest,
@@ -169,6 +178,13 @@ def compute_next_schedule_run(
 
 def _is_active_always_on(ep: ModelEndpointRecord) -> bool:
     return ep.lifecycle_mode == "always_on" and ep.keep_warm_active
+
+
+def _is_detach_preserved_error(ep: ModelEndpointRecord) -> bool:
+    err = (ep.last_error or "").strip()
+    return err.startswith(
+        ("DETACH_FAILED", "DETACH_ALIAS_FAILED", "adopt_rollback_incomplete")
+    )
 
 
 def _effective_accelerator(ep: ModelEndpointRecord) -> str:
@@ -383,6 +399,8 @@ def _build_comfyui_worker_script(
     acc = _effective_accelerator(ep)
     presets_payload = [serialize_image_preset(p, accelerator=acc) for p in list_image_presets()]
     worker_cfg = {
+        "endpoint_id": ep.id,
+        "lease_epoch": ep.lease_epoch,
         "capability": "image",
         "engine": "comfyui",
         "port": ep.worker_port,
@@ -546,11 +564,51 @@ def _build_comfyui_worker_script(
             "",
             "def _stop_comfy():",
             "    global _comfy_proc, _active_subproc",
-            "    _terminate_proc_group(_active_subproc, wait_s=3.0)",
+            "    _terminate_proc_group(_active_subproc, wait_s=2.0)",
             "    _active_subproc = None",
-            "    _terminate_proc_group(_comfy_proc, wait_s=5.0)",
+            "    _terminate_proc_group(_comfy_proc, wait_s=4.0)",
             "    _comfy_proc = None",
+            "    _clear_engine_meta()",
             "atexit.register(_stop_comfy)",
+            "",
+            "ENGINE_META_FILE = BASE_DIR / '.gpuboats_ep_engine.meta.json'",
+            "",
+            "def _read_proc_start_ticks(p):",
+            "    try:",
+            "        st = Path(f'/proc/{p}/stat').read_text(encoding='utf-8')",
+            "        rp = st.rfind(')')",
+            "        if rp >= 0:",
+            "            fields = st[rp + 2:].split()",
+            "            if len(fields) > 19:",
+            "                return fields[19]",
+            "    except OSError:",
+            "        pass",
+            "    return None",
+            "",
+            "def _write_engine_meta(proc):",
+            "    if proc is None:",
+            "        return",
+            "    try:",
+            "        obj = {",
+            "            'pid': proc.pid,",
+            "            'pgid': os.getpgid(proc.pid),",
+            "            'start_ticks': _read_proc_start_ticks(proc.pid),",
+            "            'endpoint_id': _CFG.get('endpoint_id'),",
+            "            'lease_epoch': _CFG.get('lease_epoch'),",
+            "        }",
+            "        tmp_path = BASE_DIR / '.gpuboats_ep_engine.meta.json.tmp'",
+            "        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+            "        with os.fdopen(fd, 'w', encoding='utf-8') as fp:",
+            "            json.dump(obj, fp)",
+            "        os.replace(tmp_path, ENGINE_META_FILE)",
+            "    except Exception:",
+            "        pass",
+            "",
+            "def _clear_engine_meta():",
+            "    try:",
+            "        ENGINE_META_FILE.unlink(missing_ok=True)",
+            "    except Exception:",
+            "        pass",
             "",
             "def _handle_shutdown_signal(signum, _frame):",
             "    _stop_comfy()",
@@ -772,6 +830,7 @@ def _build_comfyui_worker_script(
             "    _comfy_proc = subprocess.Popen(",
             "        cmd, cwd=str(COMFY_DIR), env=comfy_env, start_new_session=True",
             "    )",
+            "    _write_engine_meta(_comfy_proc)",
             "    deadline = time.monotonic() + 240",
             "    while time.monotonic() < deadline:",
             "        if _comfy_proc.poll() is not None:",
@@ -2070,6 +2129,7 @@ def _build_comfyui_worker_script(
             "    if isinstance(PREWARM_PRESET, dict) and PREWARM_PRESET.get('id'):",
             "        threading.Thread(target=_run_prewarm, daemon=True).start()",
             "    _srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)",
+            "    _srv.daemon_threads = True",
             "    _srv.serve_forever()",
             "finally:",
             "    _stop_comfy()",
@@ -2145,6 +2205,8 @@ def _build_remote_worker_script(
         )
     eff_max_model_len, _ = _effective_max_model_len(ep)
     worker_cfg = {
+        "endpoint_id": ep.id,
+        "lease_epoch": ep.lease_epoch,
         "capability": ep.capability,
         "engine": resolved_engine,
         "model_name": ep.model_name,
@@ -2506,10 +2568,50 @@ def _build_remote_worker_script(
         "            return cand",
         "    raise RuntimeError(f'Missing {name} binary after install')",
         "",
+        "ENGINE_META_FILE = BASE_DIR / '.gpuboats_ep_engine.meta.json'",
+        "",
+        "def _read_proc_start_ticks(p):",
+        "    try:",
+        "        st = Path(f'/proc/{p}/stat').read_text(encoding='utf-8')",
+        "        rp = st.rfind(')')",
+        "        if rp >= 0:",
+        "            fields = st[rp + 2:].split()",
+        "            if len(fields) > 19:",
+        "                return fields[19]",
+        "    except OSError:",
+        "        pass",
+        "    return None",
+        "",
+        "def _write_engine_meta(proc):",
+        "    if proc is None:",
+        "        return",
+        "    try:",
+        "        obj = {",
+        "            'pid': proc.pid,",
+        "            'pgid': os.getpgid(proc.pid),",
+        "            'start_ticks': _read_proc_start_ticks(proc.pid),",
+        "            'endpoint_id': _WORKER_CFG.get('endpoint_id'),",
+        "            'lease_epoch': _WORKER_CFG.get('lease_epoch'),",
+        "        }",
+        "        tmp_path = BASE_DIR / '.gpuboats_ep_engine.meta.json.tmp'",
+        "        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "        with os.fdopen(fd, 'w', encoding='utf-8') as fp:",
+        "            json.dump(obj, fp)",
+        "        os.replace(tmp_path, ENGINE_META_FILE)",
+        "    except Exception:",
+        "        pass",
+        "",
+        "def _clear_engine_meta():",
+        "    try:",
+        "        ENGINE_META_FILE.unlink(missing_ok=True)",
+        "    except Exception:",
+        "        pass",
+        "",
         "def _cleanup_engine():",
         "    global _engine_proc",
         "    proc = _engine_proc",
         "    if proc is None:",
+        "        _clear_engine_meta()",
         "        return",
         "    _engine_proc = None",
         "    if proc.poll() is None:",
@@ -2521,7 +2623,7 @@ def _build_remote_worker_script(
         "            except Exception:",
         "                pass",
         "        try:",
-        "            proc.wait(timeout=5)",
+        "            proc.wait(timeout=4)",
         "        except Exception:",
         "            try:",
         "                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)",
@@ -2531,9 +2633,10 @@ def _build_remote_worker_script(
         "                except Exception:",
         "                    pass",
         "            try:",
-        "                proc.wait(timeout=3)",
+        "                proc.wait(timeout=2)",
         "            except Exception:",
         "                pass",
+        "    _clear_engine_meta()",
         "",
         "atexit.register(_cleanup_engine)",
         "",
@@ -2616,6 +2719,15 @@ def _build_remote_worker_script(
         "        ubatch_sz = min(batch_sz, max(32, int(ENGINE_CFG.get('ubatch_size', 256))))",
         "        kv_type = str(ENGINE_CFG.get('kv_cache_type') or 'f16').lower()",
         "        flash_attn = bool(ENGINE_CFG.get('flash_attn', True)) or kv_type != 'f16'",
+        "        _help_txt = ''",
+        "        try:",
+        "            _hres = subprocess.run(",
+        "                [llama_bin, '--help'],",
+        "                capture_output=True, text=True, timeout=10, env=_llama_env(lib_dirs),",
+        "            )",
+        "            _help_txt = (_hres.stdout or '') + '\\n' + (_hres.stderr or '')",
+        "        except Exception:",
+        "            _help_txt = ''",
         "        cmd = [",
         "            llama_bin,",
         "            '--host', '127.0.0.1',",
@@ -2635,6 +2747,59 @@ def _build_remote_worker_script(
         "        ]",
         "        if flash_attn:",
         "            cmd.extend(['--flash-attn', 'on'])",
+        "        # Anti-loop sampling & reasoning-budget defaults (checked against --help)",
+        "        _top_k = ENGINE_CFG.get('top_k')",
+        "        if _top_k is None:",
+        "            _top_k = 20",
+        "        if '--top-k' in _help_txt:",
+        "            cmd.extend(['--top-k', str(int(_top_k))])",
+        "        _min_p = ENGINE_CFG.get('min_p')",
+        "        if _min_p is None:",
+        "            _min_p = 0.01",
+        "        if '--min-p' in _help_txt:",
+        "            cmd.extend(['--min-p', str(float(_min_p))])",
+        "        _rep_pen = ENGINE_CFG.get('repeat_penalty')",
+        "        if _rep_pen is not None and '--repeat-penalty' in _help_txt:",
+        "            cmd.extend(['--repeat-penalty', str(float(_rep_pen))])",
+        "        _dry_mult = ENGINE_CFG.get('dry_multiplier')",
+        "        if _dry_mult is None:",
+        "            _dry_mult = 0.6",
+        "        if float(_dry_mult) > 0.0 and '--dry-multiplier' in _help_txt:",
+        "            _db_raw = ENGINE_CFG.get('dry_base')",
+        "            _da_raw = ENGINE_CFG.get('dry_allowed_length')",
+        "            _dl_raw = ENGINE_CFG.get('dry_penalty_last_n')",
+        "            _dry_base = float(1.75 if _db_raw is None else _db_raw)",
+        "            _dry_allow = int(3 if _da_raw is None else _da_raw)",
+        "            _dry_last = int(2048 if _dl_raw is None else _dl_raw)",
+        "            cmd.extend(['--dry-multiplier', str(float(_dry_mult))])",
+        "            if '--dry-base' in _help_txt:",
+        "                cmd.extend(['--dry-base', str(_dry_base)])",
+        "            if '--dry-allowed-length' in _help_txt:",
+        "                cmd.extend(['--dry-allowed-length', str(_dry_allow)])",
+        "            if '--dry-penalty-last-n' in _help_txt:",
+        "                cmd.extend(['--dry-penalty-last-n', str(_dry_last)])",
+        "        _r_budget = ENGINE_CFG.get('reasoning_budget')",
+        "        if _r_budget is None:",
+        "            _r_budget = 6144",
+        "        if '--reasoning-budget' in _help_txt:",
+        "            cmd.extend(['--reasoning-budget', str(int(_r_budget))])",
+        "            _r_msg = ENGINE_CFG.get('reasoning_budget_message')",
+        "            if _r_msg is None:",
+        "                _r_msg = (",
+        "                    'Thinking budget reached. Stop repeating and output the final '",
+        "                    'answer or tool call now.'",
+        "                )",
+        "            if (",
+        "                int(_r_budget) > 0",
+        "                and _r_msg",
+        "                and '--reasoning-budget-message' in _help_txt",
+        "            ):",
+        "                cmd.extend(['--reasoning-budget-message', str(_r_msg)])",
+        "        _r_preserve = ENGINE_CFG.get('reasoning_preserve')",
+        "        if _r_preserve is None:",
+        "            _r_preserve = False",
+        "        if not bool(_r_preserve) and '--no-reasoning-preserve' in _help_txt:",
+        "            cmd.append('--no-reasoning-preserve')",
         "        _engine_proc = subprocess.Popen(",
         "            cmd,",
         "            stdout=subprocess.PIPE,",
@@ -2642,6 +2807,7 @@ def _build_remote_worker_script(
         "            start_new_session=True,",
         "            env=_llama_env(lib_dirs),",
         "        )",
+        "        _write_engine_meta(_engine_proc)",
         "        if _engine_proc.stdout is not None:",
         "            threading.Thread(",
         "                target=_drain_engine_pipe, args=(_engine_proc.stdout,), daemon=True",
@@ -2684,6 +2850,7 @@ def _build_remote_worker_script(
         "            health_url = 'http://127.0.0.1:10100/inference/v1/models'",
         "            _engine_base_url = 'http://127.0.0.1:10100/inference/v1'",
         "        _engine_proc = subprocess.Popen(cmd, start_new_session=True)",
+        "        _write_engine_meta(_engine_proc)",
         "        try:",
         "            _wait_loopback_health(health_url, _engine_proc, timeout_s=420)",
         "        except BaseException:",
@@ -2721,6 +2888,7 @@ def _build_remote_worker_script(
         "        elif QUANT == 'bf16':",
         "            cmd.extend(['--dtype', 'bfloat16'])",
         "        _engine_proc = subprocess.Popen(cmd, start_new_session=True)",
+        "        _write_engine_meta(_engine_proc)",
         "        _engine_base_url = f'http://127.0.0.1:{vllm_port}/v1'",
         "        try:",
         "            _wait_loopback_health(",
@@ -2867,6 +3035,15 @@ def _build_remote_worker_script(
         "                ):",
         "                    if body.get(opt_k) is not None:",
         "                        chat_payload[opt_k] = body[opt_k]",
+        "                if ENGINE == 'llamacpp':",
+        "                    for llama_k in (",
+        "                        'top_k', 'min_p', 'repeat_penalty',",
+        "                        'dry_multiplier', 'dry_base',",
+        "                        'dry_allowed_length', 'dry_penalty_last_n',",
+        "                        'reasoning_budget_tokens', 'reasoning_budget_message',",
+        "                    ):",
+        "                        if body.get(llama_k) is not None:",
+        "                            chat_payload[llama_k] = body[llama_k]",
         "                ct_kwargs = {}",
         "                if body.get('enable_thinking') is not None:",
         "                    et_val = bool(body['enable_thinking'])",
@@ -2944,6 +3121,7 @@ def _build_remote_worker_script(
         "",
         "_load_model()",
         "srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)",
+        "srv.daemon_threads = True",
         "try:",
         "    srv.serve_forever()",
         "finally:",
@@ -3046,6 +3224,9 @@ class EndpointManager:
         self._worker_telemetry: dict[str, dict[str, Any]] = {}
         self._last_remote_refresh_mono: dict[str, float] = {}
         self._unverified_startup_endpoints: set[str] = set()
+        self._startup_verify_failures: dict[str, int] = {}
+        self._remote_hw_cache: dict[tuple[str, str], RemoteSessionHardwareProbeResponse] = {}
+        self._remote_hw_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._inflight: dict[str, int] = {}
         self._inflight_zero: dict[str, asyncio.Event] = {}
         self._inflight_tasks: dict[str, set[asyncio.Task[Any]]] = {}
@@ -5332,14 +5513,34 @@ class EndpointManager:
                 "log_path = base / 'gpuboats_ep_worker.log'\n"
                 "pid_path = base / '.gpuboats_ep_worker.pid'\n"
                 "meta_path = base / '.gpuboats_ep_worker.meta.json'\n"
-                "logf = open(str(log_path), 'ab')\n"
+                "eng_meta_path = base / '.gpuboats_ep_engine.meta.json'\n"
                 "worker_py = str(base / 'gpuboats_ep_worker.py')\n"
                 "def _pid_alive(p):\n"
                 "    try:\n"
+                "        wpid, _ = os.waitpid(p, os.WNOHANG)\n"
+                "        if wpid == p:\n"
+                "            return False\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    try:\n"
+                "        st = pathlib.Path(f'/proc/{p}/stat').read_text(encoding='utf-8')\n"
+                "        rp = st.rfind(')')\n"
+                "        if rp >= 0:\n"
+                "            fields = st[rp + 2:].split()\n"
+                "            if fields and fields[0] in ('Z', 'X', 'x'):\n"
+                "                return False\n"
+                "    except FileNotFoundError:\n"
+                "        if pathlib.Path('/proc').is_dir():\n"
+                "            return False\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    try:\n"
                 "        os.kill(p, 0)\n"
                 "        return True\n"
-                "    except OSError:\n"
+                "    except ProcessLookupError:\n"
                 "        return False\n"
+                "    except PermissionError:\n"
+                "        return True\n"
                 "def _proc_matches_worker(p):\n"
                 "    try:\n"
                 "        cmd = pathlib.Path(f'/proc/{p}/cmdline').read_bytes()\n"
@@ -5371,45 +5572,84 @@ class EndpointManager:
                 "            existing_pid = cand\n"
                 "    except Exception:\n"
                 "        existing_pid = None\n"
-                "proc = None\n"
+                "spawned_pid = None\n"
+                "spawned_ticks = None\n"
                 "if existing_pid is None:\n"
+                "    eng_meta_path.unlink(missing_ok=True)\n"
                 "    env = dict(os.environ)\n"
                 "    env['PYTHONSAFEPATH'] = '1'\n"
-                "    proc = subprocess.Popen([sys.executable, '-u', worker_py], "
-                "stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, "
-                "cwd=str(base), env=env)\n"
-                "    pid_path.write_text(str(proc.pid), encoding='utf-8')\n"
+                "    _spawn_code = (\n"
+                "        'import json, os, pathlib, subprocess, sys\\n'\n"
+                "        'logf = open(sys.argv[2], \"ab\")\\n'\n"
+                "        'p = subprocess.Popen([sys.executable, \"-u\", sys.argv[1]], '\n"
+                "        'stdin=subprocess.DEVNULL, stdout=logf, '\n"
+                "        'stderr=subprocess.STDOUT, start_new_session=True, cwd=sys.argv[3])\\n'\n"
+                "        'ticks = None\\n'\n"
+                "        'try:\\n'\n"
+                "        '    st = pathlib.Path(f\"/proc/{p.pid}/stat\").read_text(\"utf-8\")\\n'\n"
+                "        '    rp = st.rfind(\")\")\\n'\n"
+                "        '    if rp >= 0:\\n'\n"
+                "        '        fs = st[rp + 2:].split()\\n'\n"
+                "        '        if len(fs) > 19: ticks = fs[19]\\n'\n"
+                "        'except OSError:\\n'\n"
+                "        '    pass\\n'\n"
+                "        'try:\\n'\n"
+                "        '    pg = os.getpgid(p.pid)\\n'\n"
+                "        'except OSError:\\n'\n"
+                "        '    pg = p.pid\\n'\n"
+                "        'print(json.dumps({\"pid\": p.pid, \"pgid\": pg, '\n"
+                "        '\"start_ticks\": ticks}), flush=True)\\n'\n"
+                "    )\n"
+                "    _hres = subprocess.run(\n"
+                "        [\n"
+                "            sys.executable, '-c', _spawn_code,\n"
+                "            worker_py, str(log_path), str(base),\n"
+                "        ],\n"
+                "        capture_output=True,\n"
+                "        text=True,\n"
+                "        check=True,\n"
+                "        env=env,\n"
+                "    )\n"
+                "    _info = json.loads(_hres.stdout.strip().splitlines()[-1])\n"
+                "    spawned_pid = int(_info['pid'])\n"
+                "    spawned_ticks = _info.get('start_ticks')\n"
+                "    pid_path.write_text(str(spawned_pid), encoding='utf-8')\n"
                 "    meta_obj = {\n"
-                "        'pid': proc.pid,\n"
-                "        'pgid': os.getpgid(proc.pid),\n"
+                "        'pid': spawned_pid,\n"
+                "        'pgid': int(_info.get('pgid') or spawned_pid),\n"
                 f"        'endpoint_id': {ep.id!r},\n"
                 f"        'lease_epoch': {ep.lease_epoch!r},\n"
                 f"        'worker_port': {ep.worker_port!r},\n"
                 "        'worker_py': worker_py,\n"
-                "        'start_ticks': _proc_start_ticks(proc.pid),\n"
+                "        'start_ticks': spawned_ticks,\n"
                 "    }\n"
-                "    mfd = os.open(meta_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+                "    meta_tmp = base / '.gpuboats_ep_worker.meta.json.tmp'\n"
+                "    mfd = os.open(meta_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
                 "    with os.fdopen(mfd, 'w', encoding='utf-8') as mfp:\n"
                 "        json.dump(meta_obj, mfp)\n"
+                "    os.replace(meta_tmp, meta_path)\n"
                 "def _dump_log():\n"
                 "    try:\n"
-                "        logf.flush()\n"
-                "        txt = log_path.read_text("
-                "encoding='utf-8', errors='replace')[-2000:]\n"
-                "        if txt.strip():\n"
-                "            print(txt, file=sys.stderr)\n"
+                "        if log_path.exists():\n"
+                "            txt = log_path.read_text(\n"
+                "                encoding='utf-8', errors='replace')[-2000:]\n"
+                "            if txt.strip():\n"
+                "                print(txt, file=sys.stderr)\n"
                 "    except Exception:\n"
                 "        pass\n"
                 "t0 = time.monotonic()\n"
                 "last_beat = t0\n"
                 f"deadline = t0 + {boot_deadline_s}\n"
                 "while time.monotonic() < deadline:\n"
-                "    if proc is not None:\n"
-                "        rc = proc.poll()\n"
-                "        if rc is not None:\n"
-                "            print(f'WORKER_EXITED:{rc}', file=sys.stderr)\n"
+                "    if spawned_pid is not None:\n"
+                "        _alive_now = _pid_alive(spawned_pid)\n"
+                "        _ticks_now = _proc_start_ticks(spawned_pid) if _alive_now else None\n"
+                "        if (not _alive_now) or (\n"
+                "            spawned_ticks is not None and _ticks_now != spawned_ticks\n"
+                "        ):\n"
+                "            print('WORKER_EXITED:1', file=sys.stderr)\n"
                 "            _dump_log()\n"
-                "            raise SystemExit(rc or 1)\n"
+                "            raise SystemExit(1)\n"
                 "    elif existing_pid is not None and not _pid_alive(existing_pid):\n"
                 "        print('WORKER_EXITED:1', file=sys.stderr)\n"
                 "        _dump_log()\n"
@@ -5428,11 +5668,16 @@ class EndpointManager:
                 "                raise SystemExit(0)\n"
                 "    except Exception:\n"
                 "        time.sleep(1)\n"
-                "if proc is not None:\n"
+                "if spawned_pid is not None and _pid_alive(spawned_pid) and (\n"
+                "    spawned_ticks is None or _proc_start_ticks(spawned_pid) == spawned_ticks\n"
+                ") and _proc_matches_worker(spawned_pid):\n"
                 "    try:\n"
-                "        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)\n"
+                "        os.killpg(os.getpgid(spawned_pid), signal.SIGTERM)\n"
                 "    except Exception:\n"
-                "        proc.terminate()\n"
+                "        try:\n"
+                "            os.kill(spawned_pid, signal.SIGTERM)\n"
+                "        except Exception:\n"
+                "            pass\n"
                 f"print('WORKER_TIMEOUT:{boot_deadline_s}s', file=sys.stderr)\n"
                 "_dump_log()\n"
                 "raise SystemExit(1)\n",
@@ -5632,6 +5877,8 @@ class EndpointManager:
         high_mem: bool,
         *,
         allow_hf_fetch: bool = True,
+        usable_vram_gb: float | None = None,
+        host_ram_gb: float | None = None,
     ) -> tuple[bool, int | None, str | None]:
         """Check whether an adopted remote GPU can run ep and return safe max_model_len."""
         acc = accelerator.strip().upper()
@@ -5654,7 +5901,7 @@ class EndpointManager:
 
         eng_cfg = ep.engine_config or {}
         tier_caps = eng_cfg.get("tier_max_model_lens")
-        if isinstance(tier_caps, dict) and acc in tier_caps:
+        if usable_vram_gb is None and isinstance(tier_caps, dict) and acc in tier_caps:
             try:
                 cap_val = int(tier_caps[acc])
             except (TypeError, ValueError):
@@ -5680,6 +5927,8 @@ class EndpointManager:
                     quantization=cast(EndpointQuantization, ep.quantization),
                     engine=ep.engine,
                     max_model_len=ctx_target,
+                    usable_vram_gb=usable_vram_gb,
+                    host_ram_gb=host_ram_gb,
                     engine_config=eng_cfg or None,
                     fetch_hf=fetch_hf,
                 )
@@ -5698,7 +5947,11 @@ class EndpointManager:
             pf = None
 
         exp_bytes = eng_cfg.get("expected_size_bytes")
-        usable_gb = _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
+        usable_gb = (
+            float(usable_vram_gb)
+            if usable_vram_gb is not None
+            else _USABLE_VRAM_GB.get(acc, 15.0 if acc == "T4" else 16.0)
+        )
         has_exp_bytes = isinstance(exp_bytes, (int, float)) and exp_bytes > 0
         if has_exp_bytes:
             size_gb = float(exp_bytes) / (1024.0**3)
@@ -5789,7 +6042,9 @@ class EndpointManager:
         ) = await self.storage.list_account_ownership_snapshot(
             account_id, exclude_endpoint_id=endpoint_id
         )
-        fit_cache: dict[tuple[str, bool], tuple[bool, int | None, str | None]] = {}
+        fit_cache: dict[tuple[str, bool, float | None], tuple[bool, int | None, str | None]] = {}
+        spec_by_acc = {s.name.upper(): s for s in ACCELERATOR_SPECS}
+        now_ts = now_ms()
         results: list[RemoteSessionInfo] = []
         for sess in remote_sessions:
             norm_acc = normalize_colab_hardware(sess.hardware)
@@ -5802,6 +6057,58 @@ class EndpointManager:
             )
             ambiguous = sess.local_name is None and has_unresolved_pending
             is_bound = bound_ep is not None or bound_job is not None
+
+            cached_hw = self._remote_hw_cache.get((account_id, sess.endpoint_id))
+            if cached_hw is not None and (now_ts - cached_hw.probed_at) > 300_000:
+                cached_hw = None
+            live_gpu_name = cached_hw.gpu_name if cached_hw else None
+            live_vram_total_mb = cached_hw.vram_total_mb if cached_hw else None
+            live_vram_used_mb = cached_hw.vram_used_mb if cached_hw else None
+            live_vram_free_mb = cached_hw.vram_free_mb if cached_hw else None
+            live_ram_total_mb = cached_hw.system_ram_total_mb if cached_hw else None
+            live_ram_avail_mb = cached_hw.system_ram_available_mb if cached_hw else None
+            live_free_disk_gb = cached_hw.free_disk_gb if cached_hw else None
+
+            if bound_ep is not None:
+                telem = self._worker_telemetry.get(bound_ep[0])
+                if isinstance(telem, dict):
+                    gv = telem.get("gpu_vram")
+                    if isinstance(gv, dict):
+                        if isinstance(gv.get("gpu"), str) and gv["gpu"].strip():
+                            live_gpu_name = gv["gpu"].strip()
+                        if isinstance(gv.get("total_mb"), int) and gv["total_mb"] > 0:
+                            live_vram_total_mb = gv["total_mb"]
+                        if isinstance(gv.get("used_mb"), int) and gv["used_mb"] >= 0:
+                            live_vram_used_mb = gv["used_mb"]
+                        if (
+                            live_vram_total_mb is not None
+                            and live_vram_used_mb is not None
+                            and live_vram_free_mb is None
+                        ):
+                            live_vram_free_mb = max(0, live_vram_total_mb - live_vram_used_mb)
+                    if isinstance(telem.get("free_disk_gb"), (int, float)):
+                        live_free_disk_gb = round(float(telem["free_disk_gb"]), 2)
+
+            spec = spec_by_acc.get(norm_acc)
+            est_vram_gb = (
+                round(live_vram_total_mb / 1024.0, 1)
+                if live_vram_total_mb is not None and live_vram_total_mb > 0
+                else (spec.vram_gb if spec is not None else None)
+            )
+            usable_vram_gb = (
+                cached_hw.usable_vram_gb
+                if cached_hw is not None
+                else (
+                    round(max(1.0, (live_vram_total_mb / 1024.0) - 1.0), 1)
+                    if live_vram_total_mb is not None and live_vram_total_mb > 0
+                    else _USABLE_VRAM_GB.get(norm_acc)
+                )
+            )
+            try:
+                est_cu_hr: float | None = get_cu_rate_per_hour(norm_acc)
+            except ValueError:
+                est_cu_hr = None
+
             compatible: bool | None = None
             rec_len: int | None = None
             incompat_reason: str | None = None
@@ -5811,10 +6118,26 @@ class EndpointManager:
                     "wait for it to settle before adopting an unnamed session"
                 )
             elif ep is not None and not is_bound:
-                cache_key = (norm_acc, hm)
+                probed_vram_override = (
+                    cached_hw.usable_vram_gb
+                    if cached_hw is not None and cached_hw.probed_live
+                    else None
+                )
+                probed_ram_override = (
+                    cached_hw.host_ram_gb
+                    if cached_hw is not None and cached_hw.probed_live
+                    else None
+                )
+                cache_key = (norm_acc, hm, probed_vram_override)
                 cached_fit = fit_cache.get(cache_key)
                 if cached_fit is None:
-                    cached_fit = await self._evaluate_adopted_hardware_fit(ep, norm_acc, hm)
+                    cached_fit = await self._evaluate_adopted_hardware_fit(
+                        ep,
+                        norm_acc,
+                        hm,
+                        usable_vram_gb=probed_vram_override,
+                        host_ram_gb=probed_ram_override,
+                    )
                     fit_cache[cache_key] = cached_fit
                 compatible, rec_len, incompat_reason = cached_fit
             adoptable = (not is_bound) and (not ambiguous) and (compatible is not False)
@@ -5834,9 +6157,515 @@ class EndpointManager:
                     compatible=compatible,
                     recommended_max_model_len=rec_len,
                     incompatibility_reason=incompat_reason,
+                    estimated_vram_gb=est_vram_gb,
+                    usable_vram_gb=usable_vram_gb,
+                    estimated_cu_per_hour=est_cu_hr,
+                    live_gpu_name=live_gpu_name,
+                    live_vram_total_mb=live_vram_total_mb,
+                    live_vram_used_mb=live_vram_used_mb,
+                    live_vram_free_mb=live_vram_free_mb,
+                    live_system_ram_total_mb=live_ram_total_mb,
+                    live_system_ram_available_mb=live_ram_avail_mb,
+                    live_free_disk_gb=live_free_disk_gb,
                 )
             )
         return results
+
+    async def probe_remote_session_hardware(
+        self,
+        account_id: str,
+        remote_endpoint_id: str,
+    ) -> RemoteSessionHardwareProbeResponse:
+        """Probe exact GPU model, VRAM, host RAM, and free disk on a live remote session.
+
+        Uses zero POST /tun/m/assign calls. For unbound browser sessions, creates an ephemeral
+        local alias, runs a read-only 1s hardware query, and deterministically detaches the alias
+        (shutting down the temporary probe kernel) in `finally`.
+        """
+        cleaned_remote_id = remote_endpoint_id.strip()
+        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*-[a-zA-Z0-9-]+$", cleaned_remote_id):
+            raise EndpointError(
+                "INVALID_REQUEST",
+                f"Invalid remote_endpoint_id '{remote_endpoint_id}'",
+                status_code=400,
+            )
+        acc = await self.storage.get_account(account_id)
+        if acc is None:
+            raise EndpointError(
+                "ACCOUNT_NOT_FOUND", f"Account '{account_id}' not found", status_code=404
+            )
+        provider = self.providers.get(acc.provider)
+        caps = provider.capabilities()
+        if not (caps.supports_endpoints and caps.supports_session_list):
+            raise EndpointError(
+                "PROVIDER_ADOPTION_UNSUPPORTED",
+                f"Provider '{acc.provider}' does not support remote session probing",
+                status_code=400,
+            )
+
+        lock_key = (account_id, cleaned_remote_id)
+        probe_lock = self._remote_hw_locks.setdefault(lock_key, asyncio.Lock())
+        async with probe_lock:
+            try:
+                remote_sessions = await provider.list_sessions(account_id)
+            except Exception as exc:
+                raise EndpointError(
+                    "PROVIDER_CHECK_FAILED",
+                    f"Failed to query remote sessions: {_sanitize_error_text(str(exc))}",
+                    status_code=502,
+                ) from exc
+
+            matched = next(
+                (s for s in remote_sessions if s.endpoint_id == cleaned_remote_id), None
+            )
+            if matched is None:
+                raise EndpointError(
+                    "REMOTE_SESSION_NOT_FOUND",
+                    f"Remote session '{cleaned_remote_id}' was not found on account "
+                    f"'{account_id}'",
+                    status_code=404,
+                )
+
+            norm_acc = normalize_colab_hardware(matched.hardware)
+            hm = is_colab_high_mem_shape(matched.shape)
+            (
+                ep_rt_binds,
+                job_rt_binds,
+                ep_sess_binds,
+                job_tok_binds,
+                has_unresolved_pending,
+            ) = await self.storage.list_account_ownership_snapshot(account_id)
+            bound_ep = ep_rt_binds.get(matched.endpoint_id) or (
+                ep_sess_binds.get(matched.local_name) if matched.local_name else None
+            )
+            bound_job = job_rt_binds.get(matched.endpoint_id) or (
+                job_tok_binds.get(matched.local_name) if matched.local_name else None
+            )
+            is_bound = bound_ep is not None or bound_job is not None
+            ambiguous = matched.local_name is None and has_unresolved_pending
+            adoptable = (not is_bound) and (not ambiguous)
+
+            raw_probe: dict[str, Any] | None = None
+            probed_live = False
+            notes: list[str] = []
+
+            if caps.name == "mock":
+                mock_probe_fn = getattr(provider, "probe_runtime_hardware", None)
+                if callable(mock_probe_fn):
+                    res_mock = await mock_probe_fn(account_id, cleaned_remote_id)
+                    if isinstance(res_mock, dict):
+                        raw_probe = res_mock
+                        probed_live = True
+                if raw_probe is None:
+                    spec_m = next((s for s in ACCELERATOR_SPECS if s.name == norm_acc), None)
+                    tot_mb = int((spec_m.vram_gb if spec_m else 16.0) * 1024)
+                    raw_probe = {
+                        "gpu_name": f"Mock {norm_acc}",
+                        "gpu_count": 1,
+                        "vram_total_mb": tot_mb,
+                        "vram_used_mb": 0,
+                        "vram_free_mb": tot_mb,
+                        "system_ram_total_mb": 167_000 if hm else 52_000,
+                        "system_ram_available_mb": 160_000 if hm else 48_000,
+                        "free_disk_gb": 210.0,
+                        "compute_capability": (
+                            "8.0" if norm_acc == "A100" else ("8.9" if norm_acc == "L4" else "7.5")
+                        ),
+                    }
+                    probed_live = True
+            else:
+                probe_session_name: str | None = None
+                created_ephemeral_alias = False
+                if bound_ep is not None:
+                    bound_rec = await self.storage.get_endpoint(bound_ep[0])
+                    if bound_rec is not None and bound_rec.session_name:
+                        probe_session_name = bound_rec.session_name
+                if probe_session_name is None and matched.local_name:
+                    probe_session_name = matched.local_name
+                if probe_session_name is None:
+                    adopt_fn = getattr(provider, "adopt_runtime", None)
+                    detach_fn = getattr(provider, "detach_session_alias", None)
+                    if callable(adopt_fn) and callable(detach_fn):
+                        probe_session_name = f"probe-{secrets.token_hex(4)}"
+                        try:
+                            await adopt_fn(account_id, probe_session_name, cleaned_remote_id)
+                            created_ephemeral_alias = True
+                        except Exception as exc:
+                            notes.append(
+                                f"Ephemeral probe bind failed: {_sanitize_error_text(str(exc))}"
+                            )
+                            probe_session_name = None
+
+                if probe_session_name is not None:
+                    probe_src = (
+                        "def _gpuboats_hw_probe():\n"
+                        "    import json, shutil, subprocess\n"
+                        "    out = {}\n"
+                        "    try:\n"
+                        "        r = subprocess.run(\n"
+                        "            ['nvidia-smi', '--query-gpu=name,memory.total,memory.used,"
+                        "memory.free,compute_cap', '--format=csv,noheader,nounits'],\n"
+                        "            capture_output=True, text=True, timeout=8,\n"
+                        "        )\n"
+                        "        if r.returncode == 0:\n"
+                        "            lines = [ln.strip() for ln in r.stdout.splitlines() "
+                        "if ln.strip()]\n"
+                        "            if lines:\n"
+                        "                parts = [p.strip() for p in lines[0].split(',')]\n"
+                        "                out['gpu_count'] = len(lines)\n"
+                        "                if len(parts) >= 1 and parts[0]:\n"
+                        "                    out['gpu_name'] = parts[0]\n"
+                        "                if len(parts) >= 4:\n"
+                        "                    out['vram_total_mb'] = int(float(parts[1]))\n"
+                        "                    out['vram_used_mb'] = int(float(parts[2]))\n"
+                        "                    out['vram_free_mb'] = int(float(parts[3]))\n"
+                        "                if len(parts) >= 5 and parts[4]:\n"
+                        "                    out['compute_capability'] = parts[4]\n"
+                        "    except Exception:\n"
+                        "        pass\n"
+                        "    try:\n"
+                        "        with open('/proc/meminfo', 'r', encoding='utf-8') as f:\n"
+                        "            for line in f:\n"
+                        "                if line.startswith('MemTotal:'):\n"
+                        "                    out['system_ram_total_mb'] = "
+                        "int(line.split()[1]) // 1024\n"
+                        "                elif line.startswith('MemAvailable:'):\n"
+                        "                    out['system_ram_available_mb'] = "
+                        "int(line.split()[1]) // 1024\n"
+                        "    except Exception:\n"
+                        "        pass\n"
+                        "    try:\n"
+                        "        du = shutil.disk_usage('/content')\n"
+                        "        out['free_disk_gb'] = round(du.free / (1024**3), 2)\n"
+                        "    except Exception:\n"
+                        "        try:\n"
+                        "            du = shutil.disk_usage('/')\n"
+                        "            out['free_disk_gb'] = round(du.free / (1024**3), 2)\n"
+                        "        except Exception:\n"
+                        "            pass\n"
+                        "    print('HW_PROBE_JSON:' + json.dumps(out))\n"
+                        "_gpuboats_hw_probe()\n"
+                        "del _gpuboats_hw_probe\n"
+                        "try:\n"
+                        "    _ih_ref = globals().get('_ih')\n"
+                        "    if isinstance(_ih_ref, list) and _ih_ref:\n"
+                        "        _ih_ref[-1] = ''\n"
+                        "except Exception:\n"
+                        "    pass\n"
+                    )
+                    try:
+                        with tempfile.TemporaryDirectory(prefix="boats-hw-probe-") as tmp:
+                            script_p = Path(tmp) / "hw_probe.py"
+                            script_p.write_text(probe_src, encoding="utf-8")
+                            res = await provider.execute_script(
+                                account_id,
+                                probe_session_name,
+                                script_p,
+                                job_id=f"hw-probe-{uuid.uuid4().hex[:8]}",
+                                timeout_seconds=25,
+                            )
+                        if res.returncode == 0:
+                            for line in (res.stdout or "").splitlines():
+                                if line.startswith("HW_PROBE_JSON:"):
+                                    parsed = json.loads(line[len("HW_PROBE_JSON:") :].strip())
+                                    if isinstance(parsed, dict):
+                                        raw_probe = parsed
+                                        probed_live = True
+                                    break
+                        else:
+                            notes.append(
+                                "Live hardware probe command exited non-zero; "
+                                "using estimated accelerator profile."
+                            )
+                    except Exception as exc:
+                        notes.append(
+                            f"Live hardware probe failed ({_sanitize_error_text(str(exc))}); "
+                            "using estimated accelerator profile."
+                        )
+                    finally:
+                        if created_ephemeral_alias:
+                            detach_fn = getattr(provider, "detach_session_alias", None)
+                            if callable(detach_fn):
+                                with suppress(Exception):
+                                    await detach_fn(
+                                        account_id,
+                                        probe_session_name,
+                                        remote_endpoint_id=cleaned_remote_id,
+                                    )
+
+            spec_map = {s.name.upper(): s for s in ACCELERATOR_SPECS}
+            spec = spec_map.get(norm_acc)
+            vram_total_mb = (
+                int(raw_probe["vram_total_mb"])
+                if raw_probe and isinstance(raw_probe.get("vram_total_mb"), (int, float))
+                else None
+            )
+            vram_used_mb = (
+                int(raw_probe["vram_used_mb"])
+                if raw_probe and isinstance(raw_probe.get("vram_used_mb"), (int, float))
+                else None
+            )
+            vram_free_mb = (
+                int(raw_probe["vram_free_mb"])
+                if raw_probe and isinstance(raw_probe.get("vram_free_mb"), (int, float))
+                else None
+            )
+            sys_ram_total_mb = (
+                int(raw_probe["system_ram_total_mb"])
+                if raw_probe and isinstance(raw_probe.get("system_ram_total_mb"), (int, float))
+                else None
+            )
+            sys_ram_avail_mb = (
+                int(raw_probe["system_ram_available_mb"])
+                if raw_probe and isinstance(raw_probe.get("system_ram_available_mb"), (int, float))
+                else None
+            )
+            free_disk_gb = (
+                round(float(raw_probe["free_disk_gb"]), 2)
+                if raw_probe and isinstance(raw_probe.get("free_disk_gb"), (int, float))
+                else None
+            )
+            gpu_name = (
+                str(raw_probe["gpu_name"]).strip()
+                if raw_probe and isinstance(raw_probe.get("gpu_name"), str)
+                else None
+            )
+            gpu_count = (
+                max(1, int(raw_probe["gpu_count"]))
+                if raw_probe and isinstance(raw_probe.get("gpu_count"), (int, float))
+                else 1
+            )
+            cc_str = (
+                str(raw_probe["compute_capability"]).strip()
+                if raw_probe and isinstance(raw_probe.get("compute_capability"), str)
+                else None
+            )
+            cc_float: float | None = None
+            if cc_str:
+                with suppress(ValueError):
+                    cc_float = float(cc_str)
+
+            if vram_total_mb is not None and vram_total_mb > 0:
+                usable_vram_gb = round(max(1.0, (vram_total_mb / 1024.0) - 1.0), 1)
+            else:
+                usable_vram_gb = _USABLE_VRAM_GB.get(norm_acc, 15.0 if norm_acc == "T4" else 16.0)
+            host_ram_gb = (
+                round(sys_ram_total_mb / 1024.0, 1)
+                if sys_ram_total_mb is not None and sys_ram_total_mb > 0
+                else None
+            )
+            supports_bf16 = (
+                cc_float >= 8.0
+                if cc_float is not None
+                else (spec.supports_bf16 if spec is not None else norm_acc != "T4")
+            )
+            supports_fp8 = (
+                cc_float >= 8.9
+                if cc_float is not None
+                else (spec.supports_fp8 if spec is not None else False)
+            )
+            try:
+                est_cu_hr: float | None = get_cu_rate_per_hour(norm_acc)
+            except ValueError:
+                est_cu_hr = None
+
+            probe_resp = RemoteSessionHardwareProbeResponse(
+                account_id=account_id,
+                remote_endpoint_id=cleaned_remote_id,
+                hardware=matched.hardware,
+                accelerator=norm_acc,
+                shape=matched.shape,
+                high_mem=hm,
+                gpu_name=gpu_name,
+                gpu_count=gpu_count,
+                vram_total_mb=vram_total_mb,
+                vram_used_mb=vram_used_mb,
+                vram_free_mb=vram_free_mb,
+                usable_vram_gb=usable_vram_gb,
+                system_ram_total_mb=sys_ram_total_mb,
+                system_ram_available_mb=sys_ram_avail_mb,
+                host_ram_gb=host_ram_gb,
+                free_disk_gb=free_disk_gb,
+                compute_capability=cc_str,
+                supports_bf16=supports_bf16,
+                supports_fp8=supports_fp8,
+                estimated_cu_per_hour=est_cu_hr,
+                probed_live=probed_live,
+                bound_endpoint_id=bound_ep[0] if bound_ep is not None else None,
+                adoptable=adoptable,
+                probed_at=now_ms(),
+                notes=notes,
+            )
+            self._remote_hw_cache[lock_key] = probe_resp
+            return probe_resp
+
+    async def plan_endpoint_for_hardware(
+        self,
+        req: EndpointHardwarePlanRequest,
+        *,
+        transport: Any | None = None,
+    ) -> EndpointHardwarePlanResponse:
+        """Evaluate candidate models and existing endpoints against exact GPU hardware."""
+        acc = req.accelerator
+        high_mem = req.high_mem
+        usable_vram_gb = req.usable_vram_gb
+        host_ram_gb = req.host_ram_gb
+        free_disk_gb = req.free_disk_gb
+        gpu_name: str | None = None
+        probed_live = False
+        est_cu_hr: float | None = None
+        remote_ep_id = req.remote_endpoint_id
+
+        if remote_ep_id and req.account_id:
+            cached = self._remote_hw_cache.get((req.account_id, remote_ep_id))
+            if cached is not None and (now_ms() - cached.probed_at) > 300_000:
+                cached = None
+            if cached is None and req.probe_if_needed:
+                cached = await self.probe_remote_session_hardware(req.account_id, remote_ep_id)
+            if cached is not None:
+                acc = acc or cached.accelerator
+                high_mem = cached.high_mem
+                usable_vram_gb = (
+                    usable_vram_gb if usable_vram_gb is not None else cached.usable_vram_gb
+                )
+                host_ram_gb = host_ram_gb if host_ram_gb is not None else cached.host_ram_gb
+                free_disk_gb = free_disk_gb if free_disk_gb is not None else cached.free_disk_gb
+                gpu_name = cached.gpu_name
+                probed_live = cached.probed_live
+                est_cu_hr = cached.estimated_cu_per_hour
+            else:
+                sessions = await self.list_remote_sessions(req.account_id)
+                matched = next((s for s in sessions if s.endpoint_id == remote_ep_id), None)
+                if matched is None:
+                    raise EndpointError(
+                        "REMOTE_SESSION_NOT_FOUND",
+                        f"Remote session '{remote_ep_id}' was not found on account "
+                        f"'{req.account_id}'",
+                        status_code=404,
+                    )
+                acc = acc or matched.accelerator
+                high_mem = matched.high_mem
+                usable_vram_gb = (
+                    usable_vram_gb if usable_vram_gb is not None else matched.usable_vram_gb
+                )
+                if host_ram_gb is None and matched.live_system_ram_total_mb:
+                    host_ram_gb = round(matched.live_system_ram_total_mb / 1024.0, 1)
+                free_disk_gb = (
+                    free_disk_gb if free_disk_gb is not None else matched.live_free_disk_gb
+                )
+                gpu_name = matched.live_gpu_name
+                est_cu_hr = matched.estimated_cu_per_hour
+
+        if not acc:
+            raise EndpointError(
+                "INVALID_REQUEST",
+                "Could not determine target accelerator; provide accelerator or remote_endpoint_id",
+                status_code=400,
+            )
+        eff_acc = acc.strip().upper()
+        eff_vram = (
+            float(usable_vram_gb)
+            if usable_vram_gb is not None
+            else _USABLE_VRAM_GB.get(eff_acc, 15.0 if eff_acc == "T4" else 16.0)
+        )
+        if est_cu_hr is None:
+            with suppress(ValueError):
+                est_cu_hr = get_cu_rate_per_hour(eff_acc)
+
+        candidates = await plan_models_for_hardware(
+            candidate_models=req.candidate_models,
+            accelerator=eff_acc,
+            usable_vram_gb=eff_vram,
+            high_mem=high_mem,
+            host_ram_gb=host_ram_gb,
+            free_disk_gb=free_disk_gb,
+            capability=req.capability,
+            target_context_length=req.target_context_length,
+            parallel_slots=req.parallel_slots,
+            kv_cache_type=req.kv_cache_type,
+            account_id=req.account_id,
+            idle_ttl_seconds=req.idle_ttl_seconds,
+            max_daily_cu=req.max_daily_cu,
+            fetch_hf=req.fetch_hf,
+            transport=transport,
+        )
+
+        existing_matches: list[dict[str, Any]] = []
+        if req.account_id:
+            all_eps = await self.storage.list_endpoints()
+            for ep in all_eps:
+                if ep.account_id != req.account_id or ep.capability != req.capability:
+                    continue
+                compat, rec_ctx, reason = await self._evaluate_adopted_hardware_fit(
+                    ep,
+                    eff_acc,
+                    high_mem,
+                    allow_hf_fetch=req.fetch_hf,
+                    usable_vram_gb=eff_vram,
+                    host_ram_gb=host_ram_gb,
+                )
+                existing_matches.append(
+                    {
+                        "endpoint_id": ep.id,
+                        "name": ep.name,
+                        "state": ep.state,
+                        "model_name": ep.model_name,
+                        "model_file": ep.model_file,
+                        "compatible": compat,
+                        "recommended_max_model_len": rec_ctx,
+                        "incompatibility_reason": reason,
+                    }
+                )
+
+        next_steps: list[str] = []
+        if not probed_live and remote_ep_id and req.account_id:
+            next_steps.append(
+                f"Optional: call POST /api/v1/accounts/{req.account_id}/remote-sessions/"
+                f"{remote_ep_id}/probe to measure exact live nvidia-smi VRAM & free disk."
+            )
+        if any(c.fit_status != "incompatible" for c in candidates):
+            if remote_ep_id:
+                next_steps.append(
+                    "Create a sleeping endpoint with a candidate's ready_create_payload via "
+                    "POST /api/v1/endpoints (or reuse a compatible sleeping endpoint above), then "
+                    f"call POST /api/v1/endpoints/{{endpoint_id}}/adopt?wait=false with "
+                    f"remote_endpoint_id='{remote_ep_id}'."
+                )
+            else:
+                next_steps.append(
+                    "Create a sleeping endpoint with ready_create_payload via "
+                    "POST /api/v1/endpoints, then adopt a browser GPU session or wake."
+                )
+            next_steps.append(
+                "Poll GET /api/v1/endpoints/{endpoint_id} and GET /api/v1/endpoints/"
+                "{endpoint_id}/logs until state == 'warm'."
+            )
+        else:
+            next_steps.append(
+                "No candidate fits this hardware at the requested context; retry with smaller "
+                "models, lower target_context_length, or kv_cache_type='q4_0'."
+            )
+
+        return EndpointHardwarePlanResponse(
+            hardware_summary={
+                "account_id": req.account_id,
+                "remote_endpoint_id": remote_ep_id,
+                "accelerator": eff_acc,
+                "gpu_name": gpu_name,
+                "high_mem": high_mem,
+                "usable_vram_gb": eff_vram,
+                "host_ram_gb": host_ram_gb,
+                "free_disk_gb": free_disk_gb,
+                "estimated_cu_per_hour": est_cu_hr,
+                "probed_live": probed_live,
+            },
+            target_context_length=req.target_context_length,
+            parallel_slots=req.parallel_slots,
+            kv_cache_type=req.kv_cache_type,
+            candidates=candidates,
+            existing_matching_endpoints=existing_matches,
+            next_steps=next_steps,
+        )
 
     async def _terminate_remote_worker_only(
         self,
@@ -5864,8 +6693,27 @@ class EndpointManager:
                 f"worker_port = {ep.worker_port!r}\n"
                 "pid_path = base / '.gpuboats_ep_worker.pid'\n"
                 "meta_path = base / '.gpuboats_ep_worker.meta.json'\n"
+                "eng_meta_path = base / '.gpuboats_ep_engine.meta.json'\n"
                 "tok_path = base / '.gpuboats_ep_token'\n"
                 "def _pid_alive(p):\n"
+                "    try:\n"
+                "        wpid, _ = os.waitpid(p, os.WNOHANG)\n"
+                "        if wpid == p:\n"
+                "            return False\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    try:\n"
+                "        st = pathlib.Path(f'/proc/{p}/stat').read_text(encoding='utf-8')\n"
+                "        rp = st.rfind(')')\n"
+                "        if rp >= 0:\n"
+                "            fields = st[rp + 2:].split()\n"
+                "            if fields and fields[0] in ('Z', 'X', 'x'):\n"
+                "                return False\n"
+                "    except FileNotFoundError:\n"
+                "        if pathlib.Path('/proc').is_dir():\n"
+                "            return False\n"
+                "    except OSError:\n"
+                "        pass\n"
                 "    try:\n"
                 "        os.kill(p, 0)\n"
                 "        return True\n"
@@ -5873,6 +6721,40 @@ class EndpointManager:
                 "        return False\n"
                 "    except PermissionError:\n"
                 "        return True\n"
+                "def _terminate_pid(p, term_wait_s=8.0, kill_wait_s=3.0):\n"
+                "    my_pgid = os.getpgrp()\n"
+                "    try:\n"
+                "        pgid = os.getpgid(p)\n"
+                "    except ProcessLookupError:\n"
+                "        pgid = None\n"
+                "    if pgid is not None and pgid == p and pgid != my_pgid:\n"
+                "        try:\n"
+                "            os.killpg(pgid, signal.SIGTERM)\n"
+                "        except ProcessLookupError:\n"
+                "            pass\n"
+                "    else:\n"
+                "        try:\n"
+                "            os.kill(p, signal.SIGTERM)\n"
+                "        except ProcessLookupError:\n"
+                "            pass\n"
+                "    deadline = time.monotonic() + term_wait_s\n"
+                "    while time.monotonic() < deadline and _pid_alive(p):\n"
+                "        time.sleep(0.15)\n"
+                "    if _pid_alive(p):\n"
+                "        if pgid is not None and pgid == p and pgid != my_pgid:\n"
+                "            try:\n"
+                "                os.killpg(pgid, signal.SIGKILL)\n"
+                "            except ProcessLookupError:\n"
+                "                pass\n"
+                "        else:\n"
+                "            try:\n"
+                "                os.kill(p, signal.SIGKILL)\n"
+                "            except ProcessLookupError:\n"
+                "                pass\n"
+                "        kill_deadline = time.monotonic() + kill_wait_s\n"
+                "        while time.monotonic() < kill_deadline and _pid_alive(p):\n"
+                "            time.sleep(0.1)\n"
+                "    return not _pid_alive(p)\n"
                 "def _proc_cmdline_is_worker(p):\n"
                 "    try:\n"
                 "        raw = pathlib.Path(f'/proc/{p}/cmdline').read_bytes()\n"
@@ -5946,39 +6828,7 @@ class EndpointManager:
                 "    if _proc_cmdline_is_worker(target_pid) and ticks_ok:\n"
                 "        verified_pid = target_pid\n"
                 "if verified_pid is not None:\n"
-                "    my_pgid = os.getpgrp()\n"
-                "    try:\n"
-                "        pgid = os.getpgid(verified_pid)\n"
-                "    except ProcessLookupError:\n"
-                "        pgid = None\n"
-                "    if pgid is not None and pgid == verified_pid and pgid != my_pgid:\n"
-                "        try:\n"
-                "            os.killpg(pgid, signal.SIGTERM)\n"
-                "        except ProcessLookupError:\n"
-                "            pass\n"
-                "    else:\n"
-                "        try:\n"
-                "            os.kill(verified_pid, signal.SIGTERM)\n"
-                "        except ProcessLookupError:\n"
-                "            pass\n"
-                "    deadline = time.monotonic() + 5.0\n"
-                "    while time.monotonic() < deadline and _pid_alive(verified_pid):\n"
-                "        time.sleep(0.2)\n"
-                "    if _pid_alive(verified_pid):\n"
-                "        if pgid is not None and pgid == verified_pid and pgid != my_pgid:\n"
-                "            try:\n"
-                "                os.killpg(pgid, signal.SIGKILL)\n"
-                "            except ProcessLookupError:\n"
-                "                pass\n"
-                "        else:\n"
-                "            try:\n"
-                "                os.kill(verified_pid, signal.SIGKILL)\n"
-                "            except ProcessLookupError:\n"
-                "                pass\n"
-                "        kill_deadline = time.monotonic() + 2.0\n"
-                "        while time.monotonic() < kill_deadline and _pid_alive(verified_pid):\n"
-                "            time.sleep(0.1)\n"
-                "    if _pid_alive(verified_pid):\n"
+                "    if not _terminate_pid(verified_pid, term_wait_s=8.0, kill_wait_s=3.0):\n"
                 "        print(f'DETACH_ERROR: worker pid {verified_pid} refused to exit', "
                 "file=sys.stderr)\n"
                 "        raise SystemExit(1)\n"
@@ -5990,7 +6840,38 @@ class EndpointManager:
                 "    print('DETACH_ERROR: worker /healthz still responding after signal', "
                 "file=sys.stderr)\n"
                 "    raise SystemExit(1)\n"
-                "for fp in (tok_path, pid_path, meta_path):\n"
+                "if eng_meta_path.exists():\n"
+                "    try:\n"
+                "        emeta = json.loads(eng_meta_path.read_text(encoding='utf-8'))\n"
+                "    except Exception as exc:\n"
+                "        print(\n"
+                "            f'DETACH_ERROR: corrupt engine metadata: {exc}',\n"
+                "            file=sys.stderr,\n"
+                "        )\n"
+                "        raise SystemExit(1)\n"
+                "    if emeta.get('endpoint_id') not in (None, expected_ep):\n"
+                "        print(\n"
+                "            'DETACH_ERROR: engine metadata belongs to another endpoint',\n"
+                "            file=sys.stderr,\n"
+                "        )\n"
+                "        raise SystemExit(1)\n"
+                "    if emeta.get('lease_epoch') not in (None, expected_epoch):\n"
+                "        print(\n"
+                "            'DETACH_ERROR: engine metadata belongs to another lease epoch',\n"
+                "            file=sys.stderr,\n"
+                "        )\n"
+                "        raise SystemExit(1)\n"
+                "    ep_cand = emeta.get('pid')\n"
+                "    ep_ticks = emeta.get('start_ticks')\n"
+                "    if isinstance(ep_cand, int) and ep_cand > 1 and _pid_alive(ep_cand):\n"
+                "        if ep_ticks is None or _proc_start_ticks(ep_cand) == ep_ticks:\n"
+                "            if not _terminate_pid(ep_cand, term_wait_s=4.0, kill_wait_s=2.0):\n"
+                "                print(\n"
+                "                    f'DETACH_ERROR: engine pid {ep_cand} refused to exit',\n"
+                "                    file=sys.stderr,\n"
+                "                )\n"
+                "                raise SystemExit(1)\n"
+                "for fp in (tok_path, pid_path, meta_path, eng_meta_path):\n"
                 "    try:\n"
                 "        fp.unlink(missing_ok=True)\n"
                 "    except OSError as exc:\n"
@@ -6011,7 +6892,7 @@ class EndpointManager:
                     session_name,
                     stop_script,
                     job_id=job_id,
-                    timeout_seconds=30,
+                    timeout_seconds=45,
                 )
             except Exception as exc:
                 return (False, f"execute_script failed: {_sanitize_error_text(str(exc))}")
@@ -6133,8 +7014,23 @@ class EndpointManager:
                     status_code=409,
                 )
 
+            cached_hw = self._remote_hw_cache.get((ep.account_id, matched.endpoint_id))
+            if cached_hw is not None and (now_ms() - cached_hw.probed_at) > 300_000:
+                cached_hw = None
             compatible, rec_ctx, incompat_reason = await self._evaluate_adopted_hardware_fit(
-                ep, acc, high_mem
+                ep,
+                acc,
+                high_mem,
+                usable_vram_gb=(
+                    cached_hw.usable_vram_gb
+                    if cached_hw is not None and cached_hw.probed_live
+                    else None
+                ),
+                host_ram_gb=(
+                    cached_hw.host_ram_gb
+                    if cached_hw is not None and cached_hw.probed_live
+                    else None
+                ),
             )
             if not compatible:
                 raise EndpointError(
@@ -6509,6 +7405,7 @@ class EndpointManager:
             if paused_pre is not None:
                 ep = paused_pre
         self._unverified_startup_endpoints.discard(ep.id)
+        self._startup_verify_failures.pop(ep.id, None)
         await self._cancel_hunting_task(ep.id)
         # If an async wake reserved 'warming' but has NOT yet attempted any provider allocation,
         # settle at 0 CU directly without calling remote stop/verification (prevents false
@@ -7373,33 +8270,48 @@ class EndpointManager:
             with tempfile.TemporaryDirectory(prefix="boats-ep-fast-") as tmp:
                 caller = Path(tmp) / "call_inline.py"
                 caller.write_text(
-                    "import base64, json, os, pathlib, sys, urllib.error, urllib.request\n"
-                    "base = pathlib.Path(\n"
-                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
-                    ")\n"
-                    "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
-                    f"data = base64.b64decode({b64_payload!r})\n"
-                    "hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok, "
+                    "def _gpuboats_call():\n"
+                    "    import base64, json, os, pathlib, sys, urllib.error, urllib.request\n"
+                    "    base = pathlib.Path(\n"
+                    f"        os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
+                    "    )\n"
+                    "    tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+                    f"    data = base64.b64decode({b64_payload!r})\n"
+                    "    hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok, "
                     f"'X-Request-Id': {req_id!r}}}\n"
-                    f"url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
-                    "req = urllib.request.Request(url, data=data, headers=hdrs, method='POST')\n"
-                    "try:\n"
-                    "    with urllib.request.urlopen(req, timeout=150) as r:\n"
-                    f"        raw_out = r.read({MAX_RESPONSE_BYTES} + 1)\n"
-                    f"        if len(raw_out) > {MAX_RESPONSE_BYTES}:\n"
-                    "            sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
-                    "            sys.exit(2)\n"
-                    "        enc = base64.b64encode(raw_out).decode('ascii')\n"
-                    "        print('GPUBOATS_JSON_B64:' + enc, flush=True)\n"
-                    "except urllib.error.HTTPError as he:\n"
-                    "    if he.code in (400, 422):\n"
-                    "        err_txt = he.read(4096).decode('utf-8', errors='replace')\n"
-                    "        err_b = json.dumps({'__gpuboats_client_error__': he.code, "
+                    f"    url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
+                    "    req = urllib.request.Request(\n"
+                    "        url, data=data, headers=hdrs, method='POST'\n"
+                    "    )\n"
+                    "    try:\n"
+                    "        with urllib.request.urlopen(req, timeout=150) as r:\n"
+                    f"            raw_out = r.read({MAX_RESPONSE_BYTES} + 1)\n"
+                    f"            if len(raw_out) > {MAX_RESPONSE_BYTES}:\n"
+                    "                sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
+                    "                sys.exit(2)\n"
+                    "            enc = base64.b64encode(raw_out).decode('ascii')\n"
+                    "            print('GPUBOATS_JSON_B64:' + enc, flush=True)\n"
+                    "    except urllib.error.HTTPError as he:\n"
+                    "        if he.code in (400, 422):\n"
+                    "            err_txt = he.read(4096).decode('utf-8', errors='replace')\n"
+                    "            err_b = json.dumps({'__gpuboats_client_error__': he.code, "
                     "'message': err_txt}).encode('utf-8')\n"
-                    "        print('GPUBOATS_JSON_B64:' + base64.b64encode(err_b).decode('ascii'), "
-                    "flush=True)\n"
-                    "    else:\n"
-                    "        raise\n",
+                    "            print('GPUBOATS_JSON_B64:' + base64.b64encode(err_b)"
+                    ".decode('ascii'), flush=True)\n"
+                    "        else:\n"
+                    "            raise\n"
+                    "try:\n"
+                    "    _gpuboats_call()\n"
+                    "finally:\n"
+                    "    del _gpuboats_call\n"
+                    "    try:\n"
+                    "        _gip = get_ipython()  # type: ignore[name-defined]\n"
+                    "        if _gip is not None:\n"
+                    "            _ih_l = _gip.user_ns.get('_ih')\n"
+                    "            if isinstance(_ih_l, list) and len(_ih_l) > 8:\n"
+                    "                del _ih_l[:-4]\n"
+                    "    except Exception:\n"
+                    "        pass\n",
                     encoding="utf-8",
                 )
                 res = await stream_fn(
@@ -7488,56 +8400,70 @@ class EndpointManager:
                 req_timeout = max(30, int(request_timeout_seconds))
                 caller = tmp_dir / "call.py"
                 caller.write_text(
-                    "import json, os, pathlib, sys, threading, time, urllib.error, urllib.request\n"
-                    "base = pathlib.Path(\n"
-                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
-                    ")\n"
-                    "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
-                    f"req_p = base / {req_name!r}\n"
-                    f"resp_p = base / {resp_name!r}\n"
-                    f"max_b = {MAX_RESPONSE_BYTES}\n"
-                    f"req_timeout = {req_timeout}\n"
-                    "done_ev = threading.Event()\n"
-                    "def _hb():\n"
-                    "    t0 = time.monotonic()\n"
-                    "    while not done_ev.wait(30.0):\n"
-                    "        print(f'INVOKE_WAIT:{int(time.monotonic() - t0)}s', flush=True)\n"
-                    "if req_timeout > 120:\n"
-                    "    threading.Thread(target=_hb, daemon=True).start()\n"
-                    "try:\n"
-                    "    data = req_p.read_bytes()\n"
-                    "    hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok}\n"
-                    f"    url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
-                    "    req = urllib.request.Request(\n"
-                    "        url, data=data, headers=hdrs, method='POST'\n"
+                    "def _gpuboats_call():\n"
+                    "    import json, os, pathlib, sys, threading, time, urllib.error, "
+                    "urllib.request\n"
+                    "    base = pathlib.Path(\n"
+                    f"        os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                     "    )\n"
+                    "    tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+                    f"    req_p = base / {req_name!r}\n"
+                    f"    resp_p = base / {resp_name!r}\n"
+                    f"    max_b = {MAX_RESPONSE_BYTES}\n"
+                    f"    req_timeout = {req_timeout}\n"
+                    "    done_ev = threading.Event()\n"
+                    "    def _hb():\n"
+                    "        t0 = time.monotonic()\n"
+                    "        while not done_ev.wait(30.0):\n"
+                    "            print(f'INVOKE_WAIT:{int(time.monotonic() - t0)}s', flush=True)\n"
+                    "    if req_timeout > 120:\n"
+                    "        threading.Thread(target=_hb, daemon=True).start()\n"
                     "    try:\n"
-                    "        with urllib.request.urlopen(req, timeout=req_timeout) as r:\n"
-                    "            raw_out = r.read(max_b + 1)\n"
-                    "            if len(raw_out) > max_b:\n"
-                    "                sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
-                    "                sys.exit(2)\n"
-                    "            resp_p.write_bytes(raw_out)\n"
-                    "    except urllib.error.HTTPError as he:\n"
-                    "        if he.code in (400, 422):\n"
-                    "            err_txt = he.read(4096).decode('utf-8', errors='replace')\n"
-                    "            resp_p.write_text(json.dumps({\n"
-                    "                '__gpuboats_client_error__': he.code,\n"
-                    "                'message': err_txt,\n"
-                    "            }), encoding='utf-8')\n"
-                    "        else:\n"
-                    "            raise\n"
-                    "finally:\n"
-                    "    done_ev.set()\n"
-                    "    req_p.unlink(missing_ok=True)\n"
-                    "    now_s = time.time()\n"
-                    "    for stale in base.glob('gpuboats_ep_*_*.json'):\n"
+                    "        data = req_p.read_bytes()\n"
+                    "        hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok}\n"
+                    f"        url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
+                    "        req = urllib.request.Request(\n"
+                    "            url, data=data, headers=hdrs, method='POST'\n"
+                    "        )\n"
                     "        try:\n"
-                    "            age_s = now_s - stale.stat().st_mtime\n"
-                    "            if stale.name != resp_p.name and age_s > 300:\n"
-                    "                stale.unlink(missing_ok=True)\n"
-                    "        except OSError:\n"
-                    "            pass\n",
+                    "            with urllib.request.urlopen(req, timeout=req_timeout) as r:\n"
+                    "                raw_out = r.read(max_b + 1)\n"
+                    "                if len(raw_out) > max_b:\n"
+                    "                    sys.stderr.write('RESPONSE_TOO_LARGE\\n')\n"
+                    "                    sys.exit(2)\n"
+                    "                resp_p.write_bytes(raw_out)\n"
+                    "        except urllib.error.HTTPError as he:\n"
+                    "            if he.code in (400, 422):\n"
+                    "                err_txt = he.read(4096).decode('utf-8', errors='replace')\n"
+                    "                resp_p.write_text(json.dumps({\n"
+                    "                    '__gpuboats_client_error__': he.code,\n"
+                    "                    'message': err_txt,\n"
+                    "                }), encoding='utf-8')\n"
+                    "            else:\n"
+                    "                raise\n"
+                    "    finally:\n"
+                    "        done_ev.set()\n"
+                    "        req_p.unlink(missing_ok=True)\n"
+                    "        now_s = time.time()\n"
+                    "        for stale in base.glob('gpuboats_ep_*_*.json'):\n"
+                    "            try:\n"
+                    "                age_s = now_s - stale.stat().st_mtime\n"
+                    "                if stale.name != resp_p.name and age_s > 300:\n"
+                    "                    stale.unlink(missing_ok=True)\n"
+                    "            except OSError:\n"
+                    "                pass\n"
+                    "try:\n"
+                    "    _gpuboats_call()\n"
+                    "finally:\n"
+                    "    del _gpuboats_call\n"
+                    "    try:\n"
+                    "        _gip = get_ipython()  # type: ignore[name-defined]\n"
+                    "        if _gip is not None:\n"
+                    "            _ih_l = _gip.user_ns.get('_ih')\n"
+                    "            if isinstance(_ih_l, list) and len(_ih_l) > 8:\n"
+                    "                del _ih_l[:-4]\n"
+                    "    except Exception:\n"
+                    "        pass\n",
                     encoding="utf-8",
                 )
                 res = await provider.execute_script(
@@ -8317,6 +9243,20 @@ class EndpointManager:
         }
         if req.top_p is not None:
             chat_payload["top_p"] = req.top_p
+        if req.top_k is not None:
+            chat_payload["top_k"] = req.top_k
+        if req.min_p is not None:
+            chat_payload["min_p"] = req.min_p
+        if req.repeat_penalty is not None:
+            chat_payload["repeat_penalty"] = req.repeat_penalty
+        if req.dry_multiplier is not None:
+            chat_payload["dry_multiplier"] = req.dry_multiplier
+        if req.dry_base is not None:
+            chat_payload["dry_base"] = req.dry_base
+        if req.dry_allowed_length is not None:
+            chat_payload["dry_allowed_length"] = req.dry_allowed_length
+        if req.dry_penalty_last_n is not None:
+            chat_payload["dry_penalty_last_n"] = req.dry_penalty_last_n
         if req.stop is not None:
             chat_payload["stop"] = req.stop
         if req.frequency_penalty is not None:
@@ -8327,6 +9267,10 @@ class EndpointManager:
             chat_payload["enable_thinking"] = req.enable_thinking
         if req.reasoning_effort is not None:
             chat_payload["reasoning_effort"] = req.reasoning_effort
+        if req.reasoning_budget_tokens is not None:
+            chat_payload["reasoning_budget_tokens"] = req.reasoning_budget_tokens
+        if req.reasoning_budget_message is not None:
+            chat_payload["reasoning_budget_message"] = req.reasoning_budget_message
         if req.tools is not None:
             chat_payload["tools"] = req.tools
         if req.tool_choice is not None:
@@ -8589,7 +9533,7 @@ class EndpointManager:
     ) -> None:
         """Let a completed `colab exec` stream process exit cleanly before escalating cancel."""
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+            await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
             return
         except TimeoutError:
             pass
@@ -8670,10 +9614,12 @@ class EndpointManager:
         remote_req = f"{_REMOTE_CONTENT_DIR}/{req_name}"
         session = ep.session_name or ep.id
         local_cancel = cancel_event or asyncio.Event()
+        exec_cancel = asyncio.Event()
         # Bounded queue propagates backpressure from slow HTTP clients
         queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=64)
         uploaded_attempted = False
         task: asyncio.Task[None] | None = None
+        cancel_bridge_task: asyncio.Task[None] | None = None
 
         try:
             with tempfile.TemporaryDirectory(prefix="boats-ep-stream-") as tmp:
@@ -8703,46 +9649,59 @@ class EndpointManager:
                     import base64
 
                     b64_payload = base64.b64encode(payload_bytes).decode("ascii")
-                    data_loader = f"    data = base64.b64decode({b64_payload!r})\n"
-                    cleanup_line = "    pass\n"
+                    data_loader = f"        data = base64.b64decode({b64_payload!r})\n"
+                    cleanup_line = "        pass\n"
                 else:
-                    data_loader = "    data = req_p.read_bytes()\n"
-                    cleanup_line = "    req_p.unlink(missing_ok=True)\n"
+                    data_loader = "        data = req_p.read_bytes()\n"
+                    cleanup_line = "        req_p.unlink(missing_ok=True)\n"
                 caller.write_text(
-                    "import base64, json, os, pathlib, sys, urllib.error, urllib.request\n"
-                    "base = pathlib.Path(\n"
-                    f"    os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
-                    ")\n"
-                    "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
-                    f"req_p = base / {req_name!r}\n"
-                    "try:\n"
-                    f"{data_loader}"
-                    "    hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok, "
-                    f"'X-Request-Id': {req_id!r}}}\n"
-                    f"    url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
-                    "    req = urllib.request.Request(\n"
-                    "        url, data=data, headers=hdrs, method='POST'\n"
+                    "def _gpuboats_call():\n"
+                    "    import base64, json, os, pathlib, sys, urllib.error, urllib.request\n"
+                    "    base = pathlib.Path(\n"
+                    f"        os.environ.get('GPUBOATS_WORKDIR') or {_REMOTE_CONTENT_DIR!r}\n"
                     "    )\n"
+                    "    tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+                    f"    req_p = base / {req_name!r}\n"
                     "    try:\n"
-                    "        with urllib.request.urlopen(req, timeout=240) as r:\n"
-                    "            for raw in r:\n"
-                    "                line = raw.decode('utf-8', errors='replace').strip()\n"
-                    "                if not line:\n"
-                    "                    continue\n"
-                    "                if line.startswith('data:'):\n"
-                    "                    val = line[5:].strip()\n"
-                    "                    if val == '[DONE]':\n"
-                    "                        print('GPUBOATS_DONE', flush=True)\n"
-                    "                        break\n"
-                    "                    print('GPUBOATS_SSE:' + val, flush=True)\n"
-                    "    except urllib.error.HTTPError as he:\n"
-                    "        err_txt = he.read(2048).decode('utf-8', errors='replace')\n"
-                    "        err_obj = {'status': he.code, 'message': err_txt}\n"
-                    "        print('GPUBOATS_ERR:' + json.dumps(err_obj), flush=True)\n"
-                    "        if he.code >= 500:\n"
-                    "            sys.exit(1)\n"
+                    f"{data_loader}"
+                    "        hdrs = {'Content-Type': 'application/json', 'X-Worker-Token': tok, "
+                    f"'X-Request-Id': {req_id!r}}}\n"
+                    f"        url = 'http://127.0.0.1:{ep.worker_port}{path}'\n"
+                    "        req = urllib.request.Request(\n"
+                    "            url, data=data, headers=hdrs, method='POST'\n"
+                    "        )\n"
+                    "        try:\n"
+                    "            with urllib.request.urlopen(req, timeout=240) as r:\n"
+                    "                for raw in r:\n"
+                    "                    line = raw.decode('utf-8', errors='replace').strip()\n"
+                    "                    if not line:\n"
+                    "                        continue\n"
+                    "                    if line.startswith('data:'):\n"
+                    "                        val = line[5:].strip()\n"
+                    "                        if val == '[DONE]':\n"
+                    "                            print('GPUBOATS_DONE', flush=True)\n"
+                    "                            break\n"
+                    "                        print('GPUBOATS_SSE:' + val, flush=True)\n"
+                    "        except urllib.error.HTTPError as he:\n"
+                    "            err_txt = he.read(2048).decode('utf-8', errors='replace')\n"
+                    "            err_obj = {'status': he.code, 'message': err_txt}\n"
+                    "            print('GPUBOATS_ERR:' + json.dumps(err_obj), flush=True)\n"
+                    "            if he.code >= 500:\n"
+                    "                sys.exit(1)\n"
+                    "    finally:\n"
+                    f"{cleanup_line}"
+                    "try:\n"
+                    "    _gpuboats_call()\n"
                     "finally:\n"
-                    f"{cleanup_line}",
+                    "    del _gpuboats_call\n"
+                    "    try:\n"
+                    "        _gip = get_ipython()  # type: ignore[name-defined]\n"
+                    "        if _gip is not None:\n"
+                    "            _ih_l = _gip.user_ns.get('_ih')\n"
+                    "            if isinstance(_ih_l, list) and len(_ih_l) > 8:\n"
+                    "                del _ih_l[:-4]\n"
+                    "    except Exception:\n"
+                    "        pass\n",
                     encoding="utf-8",
                 )
 
@@ -8772,7 +9731,7 @@ class EndpointManager:
                             job_id=job_id,
                             on_stdout_line=_on_line,
                             timeout_seconds=260,
-                            cancel_event=local_cancel,
+                            cancel_event=exec_cancel,
                         )
                         await _enqueue(("exit", str(res.returncode)))
                     except Exception:
@@ -8784,8 +9743,14 @@ class EndpointManager:
                         )
                         await _enqueue(("exc", "Streaming transport error; retry request."))
 
-                task = asyncio.create_task(_runner())
+                async def _bridge_cancel() -> None:
+                    await local_cancel.wait()
+                    if not saw_done:
+                        exec_cancel.set()
+
                 saw_done = False
+                task = asyncio.create_task(_runner())
+                cancel_bridge_task = asyncio.create_task(_bridge_cancel())
                 saw_err = False
                 saw_client_err = False
                 outcome_recorded = False
@@ -8864,10 +9829,12 @@ class EndpointManager:
                             )
                         break
         finally:
+            if cancel_bridge_task is not None and not cancel_bridge_task.done():
+                cancel_bridge_task.cancel()
             if saw_done:
                 if task is not None and not task.done():
                     reap_t = asyncio.create_task(
-                        self._reap_finished_stream_task(task, local_cancel)
+                        self._reap_finished_stream_task(task, exec_cancel)
                     )
                     self._cleanup_tasks.add(reap_t)
                     reap_t.add_done_callback(self._cleanup_tasks.discard)
@@ -8875,6 +9842,7 @@ class EndpointManager:
                 was_cancelled = local_cancel.is_set()
                 if task is not None and not task.done():
                     local_cancel.set()
+                    exec_cancel.set()
                     was_cancelled = True
                 if was_cancelled:
                     abort_task = asyncio.create_task(
@@ -8950,6 +9918,7 @@ class EndpointManager:
                     sleep_pause_reason: EndpointPauseReason | None = None
                     allow_reclaimed = False
                     keepalive_cb_tripped = False
+                    reap_detach_only = False
 
                     if ep.state in ("warm", "draining"):
                         # On Control Plane startup (or deferred lock_busy retry), probe remote
@@ -8965,12 +9934,29 @@ class EndpointManager:
                                 tok = await self._load_worker_token(ep, cache=False)
                                 if tok is None:
                                     self._unverified_startup_endpoints.discard(ep.id)
+                                    self._startup_verify_failures.pop(ep.id, None)
                                     should_sleep = True
+                                    allow_reclaimed = True
+                                    if ep.adopted_external:
+                                        vm_still_present = True
+                                        if caps.supports_session_list and ep.provider_runtime_id:
+                                            try:
+                                                live_sess = await provider.list_sessions(
+                                                    ep.account_id
+                                                )
+                                                vm_still_present = any(
+                                                    s.endpoint_id == ep.provider_runtime_id
+                                                    for s in live_sess
+                                                )
+                                            except Exception:
+                                                vm_still_present = True
+                                        reap_detach_only = vm_still_present
                                 else:
                                     probe = await self._probe_remote_healthz(provider, ep, tok)
                                     if probe == "ok":
                                         self._worker_tokens[ep.id] = tok
                                         self._unverified_startup_endpoints.discard(ep.id)
+                                        self._startup_verify_failures.pop(ep.id, None)
                                         await self.storage.update_endpoint_keepalive(
                                             ep.id,
                                             expected_epoch=ep.lease_epoch,
@@ -8981,8 +9967,45 @@ class EndpointManager:
                                     elif probe == "lock_busy":
                                         self._unverified_startup_endpoints.add(ep.id)
                                         continue
+                                    elif ep.adopted_external:
+                                        # Adopted browser VM: never destroy a live user-owned GPU
+                                        # on a single transient startup /healthz flake after
+                                        # Control Plane restart. Defer one reaper tick so transient
+                                        # Colab WS drops recover in place; if still failing, detach
+                                        # only when the VM is still live (clean up normally only
+                                        # when list_sessions confirms the VM is already gone).
+                                        fails = self._startup_verify_failures.get(ep.id, 0) + 1
+                                        self._startup_verify_failures[ep.id] = fails
+                                        if fails < 2:
+                                            self._unverified_startup_endpoints.add(ep.id)
+                                            logger.warning(
+                                                "Startup /healthz probe failed for adopted "
+                                                "endpoint %s (attempt %d/2); deferring one reaper "
+                                                "tick before detach (browser VM preserved)",
+                                                ep.id,
+                                                fails,
+                                            )
+                                            continue
+                                        self._unverified_startup_endpoints.discard(ep.id)
+                                        self._startup_verify_failures.pop(ep.id, None)
+                                        vm_still_present = True
+                                        if caps.supports_session_list and ep.provider_runtime_id:
+                                            try:
+                                                live_sess = await provider.list_sessions(
+                                                    ep.account_id
+                                                )
+                                                vm_still_present = any(
+                                                    s.endpoint_id == ep.provider_runtime_id
+                                                    for s in live_sess
+                                                )
+                                            except Exception:
+                                                vm_still_present = True
+                                        should_sleep = True
+                                        allow_reclaimed = True
+                                        reap_detach_only = vm_still_present
                                     else:
                                         self._unverified_startup_endpoints.discard(ep.id)
+                                        self._startup_verify_failures.pop(ep.id, None)
                                         should_sleep = True
                                         allow_reclaimed = True
 
@@ -9110,6 +10133,11 @@ class EndpointManager:
                     ):
                         if self._inflight.get(cand.id, 0) > 0:
                             continue
+                        if ep.state == "error" and _is_detach_preserved_error(ep):
+                            # Detach / adoption rollback failed while preserving the external
+                            # browser Colab VM. Never auto-call destructive `colab stop`;
+                            # keep the binding retained for explicit operator retry/release.
+                            continue
                         bg_wake = self._async_wake_tasks.get(cand.id)
                         if (
                             ep.state == "warming"
@@ -9118,6 +10146,8 @@ class EndpointManager:
                             and not bg_wake.done()
                         ):
                             continue
+                        if ep.state == "warming" and ep.adopted_external:
+                            reap_detach_only = True
                         should_sleep = True
                         allow_reclaimed = ep.state in ("stopping", "error")
 
@@ -9127,6 +10157,7 @@ class EndpointManager:
                             now_ts=ep_ts,
                             pause_reason=sleep_pause_reason,
                             allow_reclaimed_absence=allow_reclaimed,
+                            detach_only=reap_detach_only,
                             circuit_breaker_tripped=keepalive_cb_tripped,
                         )
                         reaped += 1

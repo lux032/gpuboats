@@ -298,7 +298,16 @@ def classify_gguf_auxiliary(
         return "imatrix"
     if "lora" in fname or "adapter" in fname:
         return "adapter"
-    if "vocab" in fname or "draft" in fname or "tokenizer" in fname:
+    if (
+        "vocab" in fname
+        or "draft" in fname
+        or "tokenizer" in fname
+        or "/patch" in low
+        or "-patch-" in fname
+        or fname.startswith("patch")
+        or "/mtp/" in low
+        or fname.startswith("mtp-")
+    ):
         return "auxiliary"
     return None
 

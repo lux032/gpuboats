@@ -65,12 +65,14 @@ class _BodySizeLimitMiddleware:
         *,
         max_json_bytes: int,
         max_upload_bytes: int,
+        max_chat_json_bytes: int = 8 * 1024 * 1024,
         max_image_edit_bytes: int = 4 * 16 * 1024 * 1024 + 512 * 1024,
         max_lora_upload_bytes: int = 600 * 1024 * 1024 + 2 * 1024 * 1024,
     ) -> None:
         self.app = app
         self.max_json_bytes = max_json_bytes
         self.max_upload_bytes = max_upload_bytes
+        self.max_chat_json_bytes = max_chat_json_bytes
         self.max_image_edit_bytes = max_image_edit_bytes
         self.max_lora_upload_bytes = max_lora_upload_bytes
 
@@ -106,12 +108,18 @@ class _BodySizeLimitMiddleware:
             or path.endswith("/artifacts")
             or path.endswith("/checkpoints")
         )
+        is_chat_inference = (
+            (path.startswith("/api/v1/endpoints/") and path.endswith("/chat/completions"))
+            or path == "/v1/chat/completions"
+        )
         if is_lora_upload:
             limit = self.max_lora_upload_bytes
         elif is_image_edit:
             limit = self.max_image_edit_bytes
         elif is_upload:
             limit = self.max_upload_bytes
+        elif is_chat_inference:
+            limit = self.max_chat_json_bytes
         else:
             limit = self.max_json_bytes
 

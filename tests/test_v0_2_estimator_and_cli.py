@@ -148,7 +148,7 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
     assert res_q3_omni.source == "preset"
     assert res_q3_omni.recommended_accelerator == "G4"
 
-    # Burst A100 / G4 96GB recommendations
+    # Burst A100 (80GB) / G4 (96GB) recommendations
     res_g4_img = await estimate_model_fit(
         EstimateFitRequest(
             model_id="MiniMaxAI/MiniMax-H3-Image",
@@ -158,7 +158,11 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
             fetch_hf=False,
         )
     )
-    assert res_g4_img.recommended_accelerator == "G4"
+    assert res_g4_img.recommended_accelerator in ("A100", "G4")
+    assert any(
+        a.accelerator == "G4" and a.status in ("fits", "recommended")
+        for a in res_g4_img.accelerators
+    )
 
     res_g4_120b = await estimate_model_fit(
         EstimateFitRequest(
@@ -169,7 +173,11 @@ async def test_estimator_presets_t4_fp8_block_and_hf_mock_transport() -> None:
             fetch_hf=False,
         )
     )
-    assert res_g4_120b.recommended_accelerator == "G4"
+    assert res_g4_120b.recommended_accelerator in ("A100", "G4")
+    assert any(
+        a.accelerator == "G4" and a.status in ("fits", "recommended")
+        for a in res_g4_120b.accelerators
+    )
 
     # Strata/Magnitude tiered offload check: Qwen4-35B-A3B fits T4 (Compact) and L4 (Balanced)
     res_q4_compact = await estimate_model_fit(

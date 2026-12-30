@@ -1854,3 +1854,984 @@ async def test_adopt_hardware_fit_preserves_128k_target_when_kv_fits_and_clamps_
     finally:
         await mgr.shutdown()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_detach_worker_script_handles_zombie_worker_and_orphaned_engine_process(
+    tmp_path: Path,
+) -> None:
+    """Real subprocess regression test for Colab Jupyter-kernel zombie bug & orphan engine cleanup.
+
+    On Colab, ``colab exec`` runs inside a persistent Jupyter kernel that never reaps spawned
+    children. When ``detach_worker.py`` sends SIGTERM to ``gpuboats_ep_worker.py``, the worker
+    exits into Linux ``Z`` (zombie) state. ``os.kill(pid, 0)`` still succeeds on zombies, which
+    previously caused ``DETACH_ERROR: worker pid X refused to exit`` 100% of the time.
+    """
+    import asyncio
+    import dataclasses
+    import json
+    import os
+    import sys
+
+    from gpu_boats.endpoints import EndpointManager
+    from gpu_boats.providers.base import ExecResult, ProviderCapabilities
+    from gpu_boats.providers.mock import MockProvider
+    from gpu_boats.providers.registry import ProviderRegistry
+
+    workdir = tmp_path / "remote_content"
+    workdir.mkdir()
+
+    def _read_start_ticks(pid: int) -> str | None:
+        st = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rp = st.rfind(")")
+        fields = st[rp + 2 :].split()
+        return fields[19] if len(fields) > 19 else None
+
+    def _read_proc_state(pid: int) -> str:
+        st = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        return st[st.rfind(")") + 2 :].split()[0]
+
+    # Create a fake gpuboats_ep_worker.py that exits immediately on SIGTERM WITHOUT
+    # cleaning up its separate-session child engine (simulating worst-case orphan engine).
+    fake_worker_py = workdir / "gpuboats_ep_worker.py"
+    fake_worker_py.write_text(
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "while True:\n"
+        "    time.sleep(0.5)\n",
+        encoding="utf-8",
+    )
+
+    # Simulate Colab's persistent Jupyter kernel: a parent process that spawns
+    # gpuboats_ep_worker.py and intentionally NEVER calls waitpid() on it, so once
+    # detach_worker.py SIGTERMs the worker, Linux holds the worker PID in 'Z' (zombie) state!
+    fake_kernel_py = workdir / "fake_jupyter_kernel.py"
+    fake_kernel_py.write_text(
+        "import json, os, subprocess, sys, time\n"
+        "w = subprocess.Popen(\n"
+        "    [sys.executable, '-u', sys.argv[1]],\n"
+        "    start_new_session=True,\n"
+        "    cwd=sys.argv[2],\n"
+        ")\n"
+        "print(json.dumps({'pid': w.pid, 'pgid': os.getpgid(w.pid)}), flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    class _LocalSubprocColabProvider(MockProvider):
+        def capabilities(self) -> ProviderCapabilities:
+            return dataclasses.replace(super().capabilities(), name="colab")
+
+        async def execute_script(
+            self,
+            account_id: str,
+            session_name: str,
+            local_script: Path,
+            *,
+            job_id: str,
+            env_vars: dict[str, str] | None = None,
+            timeout_seconds: int = 300,
+            cancel_event: asyncio.Event | None = None,
+        ) -> ExecResult:
+            run_env = dict(os.environ)
+            run_env["GPUBOATS_WORKDIR"] = str(workdir)
+            if env_vars:
+                run_env.update(env_vars)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                str(local_script),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=run_env,
+            )
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+            return ExecResult(
+                returncode=proc.returncode or 0,
+                stdout=out_b.decode("utf-8", errors="replace"),
+                stderr=err_b.decode("utf-8", errors="replace"),
+            )
+
+    cfg = Settings(data_dir=tmp_path / "z_data", provider_mode="mock")
+    store = Storage(tmp_path / "z.db")
+    await store.open()
+    prov = _LocalSubprocColabProvider(tmp_path / "logs", create_delay=0.0, exec_delay=0.0)
+    mgr = EndpointManager(cfg, store, ProviderRegistry({"colab": prov, "mock": prov}))
+
+    kernel_proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-u",
+        str(fake_kernel_py),
+        str(fake_worker_py),
+        str(workdir),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert kernel_proc.stdout is not None
+    raw_k = await asyncio.wait_for(kernel_proc.stdout.readline(), timeout=5.0)
+    k_info = json.loads(raw_k.decode("utf-8"))
+    worker_pid = int(k_info["pid"])
+    worker_pgid = int(k_info["pgid"])
+
+    # Spawn an independent separate-session engine child (like llama-server)
+    engine_proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)",
+        start_new_session=True,
+        cwd=str(workdir),
+    )
+    try:
+        await store.create_account(account_id="acc-z", provider="colab", label="Zombie")
+        ep = await store.create_endpoint(
+            endpoint_id="ep-zombie",
+            name="Zombie Test",
+            capability="llm",
+            engine="llamacpp",
+            account_id="acc-z",
+            model_name="org/demo",
+            model_revision=None,
+            model_file=None,
+            quantization="auto",
+            accelerator="L4",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=50.0,
+        )
+        (workdir / ".gpuboats_ep_token").write_text("tok-zombie-123", encoding="utf-8")
+        (workdir / ".gpuboats_ep_worker.pid").write_text(str(worker_pid), encoding="utf-8")
+        (workdir / ".gpuboats_ep_worker.meta.json").write_text(
+            json.dumps(
+                {
+                    "pid": worker_pid,
+                    "pgid": worker_pgid,
+                    "endpoint_id": ep.id,
+                    "lease_epoch": ep.lease_epoch,
+                    "worker_port": ep.worker_port,
+                    "start_ticks": _read_start_ticks(worker_pid),
+                }
+            ),
+            encoding="utf-8",
+        )
+        (workdir / ".gpuboats_ep_engine.meta.json").write_text(
+            json.dumps(
+                {
+                    "pid": engine_proc.pid,
+                    "pgid": os.getpgid(engine_proc.pid),
+                    "endpoint_id": ep.id,
+                    "lease_epoch": ep.lease_epoch,
+                    "start_ticks": _read_start_ticks(engine_proc.pid),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Even though fake_jupyter_kernel NEVER reaps worker_pid (so it enters Linux 'Z'
+        # zombie state where os.kill(pid, 0) still succeeds!), detach MUST succeed and ALSO
+        # terminate the surviving separate-session child engine!
+        ok, msg = await mgr._terminate_remote_worker_only(
+            prov, ep, "sess-zombie", job_id="ep-zombie-detach"
+        )
+        assert ok is True, f"Detach failed unexpectedly: {msg}"
+        assert msg == "DETACHED_VERIFIED"
+        assert not (workdir / ".gpuboats_ep_token").exists()
+        assert not (workdir / ".gpuboats_ep_worker.pid").exists()
+        assert not (workdir / ".gpuboats_ep_worker.meta.json").exists()
+        assert not (workdir / ".gpuboats_ep_engine.meta.json").exists()
+        # Verify worker truly turned into Linux zombie 'Z' under fake_jupyter_kernel!
+        assert _read_proc_state(worker_pid) == "Z"
+        # Orphaned child engine was also cleanly terminated
+        assert await asyncio.wait_for(engine_proc.wait(), timeout=2.0) is not None
+    finally:
+        for p in (kernel_proc, engine_proc):
+            if p.returncode is None:
+                p.kill()
+            await p.wait()
+        await mgr.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_launcher_double_spawn_and_detach_round_trip(tmp_path: Path) -> None:
+    """Real launcher.py -> detached worker -> detach_worker.py round trip."""
+    import asyncio
+    import contextlib
+    import dataclasses
+    import json
+    import os
+    import shutil
+    import socket
+    import sys
+
+    from gpu_boats.endpoints import EndpointManager
+    from gpu_boats.providers.base import ExecResult, ProviderCapabilities
+    from gpu_boats.providers.mock import MockProvider
+    from gpu_boats.providers.registry import ProviderRegistry
+
+    workdir = tmp_path / "remote_launch"
+    workdir.mkdir()
+
+    # Reserve a free localhost port for the tiny HTTP /healthz stub worker
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = int(sock.getsockname()[1])
+
+    stub_worker_src = (
+        "import json, os, signal, sys\n"
+        "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+        "from pathlib import Path\n"
+        "base = Path(os.environ['GPUBOATS_WORKDIR'])\n"
+        "tok = (base / '.gpuboats_ep_token').read_text(encoding='utf-8').strip()\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *a): return\n"
+        "    def do_GET(self):\n"
+        "        if self.path == '/healthz' and self.headers.get('X-Worker-Token') == tok:\n"
+        "            body = json.dumps({'ok': True, 'ppid': os.getppid()}).encode()\n"
+        "            self.send_response(200)\n"
+        "            self.send_header('Content-Type', 'application/json')\n"
+        "            self.send_header('Content-Length', str(len(body)))\n"
+        "            self.end_headers()\n"
+        "            self.wfile.write(body)\n"
+        "        else:\n"
+        "            self.send_response(403)\n"
+        "            self.end_headers()\n"
+        f"srv = ThreadingHTTPServer(('127.0.0.1', {free_port}), H)\n"
+        "srv.daemon_threads = True\n"
+        "srv.serve_forever()\n"
+    )
+
+    class _LocalBootProvider(MockProvider):
+        def capabilities(self) -> ProviderCapabilities:
+            return dataclasses.replace(super().capabilities(), name="colab")
+
+        async def upload(
+            self,
+            account_id: str,
+            session_name: str,
+            local_path: Path,
+            remote_path: str,
+            *,
+            job_id: str,
+        ) -> ExecResult:
+            dest = workdir / Path(remote_path).name
+            if dest.name == "gpuboats_ep_worker.py":
+                dest.write_text(stub_worker_src, encoding="utf-8")
+            else:
+                shutil.copyfile(local_path, dest)
+            return ExecResult(returncode=0, stdout="uploaded", stderr="")
+
+        async def execute_script(
+            self,
+            account_id: str,
+            session_name: str,
+            local_script: Path,
+            *,
+            job_id: str,
+            env_vars: dict[str, str] | None = None,
+            timeout_seconds: int = 300,
+            cancel_event: asyncio.Event | None = None,
+        ) -> ExecResult:
+            run_env = dict(os.environ)
+            run_env["GPUBOATS_WORKDIR"] = str(workdir)
+            if env_vars:
+                run_env.update(env_vars)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                str(local_script),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=run_env,
+            )
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+            return ExecResult(
+                returncode=proc.returncode or 0,
+                stdout=out_b.decode("utf-8", errors="replace"),
+                stderr=err_b.decode("utf-8", errors="replace"),
+            )
+
+    cfg = Settings(data_dir=tmp_path / "l_data", provider_mode="mock")
+    store = Storage(tmp_path / "l.db")
+    await store.open()
+    prov = _LocalBootProvider(tmp_path / "logs", create_delay=0.0, exec_delay=0.0)
+    mgr = EndpointManager(cfg, store, ProviderRegistry({"colab": prov, "mock": prov}))
+    spawned_pid: int | None = None
+    try:
+        await store.create_account(account_id="acc-l", provider="colab", label="Launch")
+        ep = await store.create_endpoint(
+            endpoint_id="ep-launch-rt",
+            name="Launch Roundtrip",
+            capability="llm",
+            engine="llamacpp",
+            account_id="acc-l",
+            model_name="org/demo",
+            model_revision=None,
+            model_file=None,
+            quantization="auto",
+            accelerator="L4",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=50.0,
+        )
+        ep = ep.model_copy(update={"worker_port": free_port})
+        await mgr._bootstrap_remote_worker(
+            prov,
+            ep,
+            "sess-launch",
+            worker_token="tok-launch-123",
+            job_id="ep-launch-boot",
+        )
+        meta = json.loads((workdir / ".gpuboats_ep_worker.meta.json").read_text("utf-8"))
+        spawned_pid = int(meta["pid"])
+        assert spawned_pid > 1
+        assert meta["endpoint_id"] == ep.id
+        assert meta["lease_epoch"] == ep.lease_epoch
+        assert meta["start_ticks"] is not None
+
+        ok, msg = await mgr._terminate_remote_worker_only(
+            prov, ep, "sess-launch", job_id="ep-launch-detach"
+        )
+        assert ok is True, f"Detach failed: {msg}"
+        assert msg == "DETACHED_VERIFIED"
+        assert not (workdir / ".gpuboats_ep_worker.meta.json").exists()
+        assert not (workdir / ".gpuboats_ep_token").exists()
+        spawned_pid = None
+    finally:
+        if spawned_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(spawned_pid, 9)
+        await mgr.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_reap_preserves_browser_vm_on_detach_failed_and_adopted_warming(
+    tmp_path: Path,
+) -> None:
+    """Reaper must never call `colab stop` on detach-failed or interrupted adopted warming."""
+    from gpu_boats.endpoints import EndpointError, EndpointManager
+    from gpu_boats.providers.mock import MockProvider
+    from gpu_boats.providers.registry import ProviderRegistry
+
+    cfg = Settings(data_dir=tmp_path / "r_data", provider_mode="mock")
+    store = Storage(tmp_path / "r.db")
+    await store.open()
+    mock = MockProvider(tmp_path / "logs", create_delay=0.0, exec_delay=0.0)
+    mock.inject_external_session(
+        "acc-r",
+        "gpu-l4-s-preserve-001",
+        local_name=None,
+        hardware="L4",
+        shape="Standard",
+    )
+    mgr = EndpointManager(cfg, store, ProviderRegistry({"colab": mock, "mock": mock}))
+    try:
+        await store.create_account(account_id="acc-r", provider="colab", label="Reap Guard")
+        ep = await store.create_endpoint(
+            endpoint_id="ep-reap-preserve",
+            name="Reap Preserve",
+            capability="image",
+            engine="comfyui",
+            account_id="acc-r",
+            model_name="studio/comfyui",
+            model_revision=None,
+            model_file=None,
+            quantization="auto",
+            accelerator="L4",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        warm = await mgr.adopt_endpoint(ep.id, "gpu-l4-s-preserve-001", wait=True)
+        assert warm.state == "warm" and warm.adopted_external is True
+
+        # 1. Simulate DETACH_FAILED (binding retained in error state)
+        mock.fail_detach_worker = "simulated_zombie_or_blip"
+        with pytest.raises(EndpointError) as exc_det:
+            await mgr.sleep(ep.id, detach_only=True)
+        assert exc_det.value.error_code == "DETACH_FAILED"
+
+        # Background reaper ticks (both regular and startup include_warming=True)
+        # MUST NOT invoke stop_runtime on the user's browser VM!
+        reaped1 = await mgr.reap_stale_endpoints(include_warming=False)
+        reaped2 = await mgr.reap_stale_endpoints(include_warming=True)
+        assert reaped1 == 0
+        assert reaped2 == 0
+        assert len(mock.stop_calls) == 0
+        cur = await store.get_endpoint(ep.id)
+        assert cur is not None
+        assert cur.state == "error"
+        assert cur.provider_runtime_id == "gpu-l4-s-preserve-001"
+        live_sessions = await mock.list_sessions("acc-r")
+        assert any(s.endpoint_id == "gpu-l4-s-preserve-001" for s in live_sessions)
+
+        # Retry detach now succeeds cleanly without calling stop_runtime
+        mock.fail_detach_worker = None
+        detached = await mgr.sleep(ep.id, detach_only=True)
+        assert detached.state == "sleeping"
+        assert len(mock.stop_calls) == 0
+
+        # 2. Simulate Control Plane restart while an adopted endpoint was mid-'warming'
+        # (no live _async_wake_tasks in memory): startup reaper MUST detach-only, never stop!
+        await mock.adopt_runtime("acc-r", "ep-reap-adopt-warm", "gpu-l4-s-preserve-001")
+        await store.update_endpoint_state(
+            ep.id,
+            state="warming",
+            provider_runtime_id="gpu-l4-s-preserve-001",
+            session_name="ep-reap-adopt-warm",
+            adopted_external=True,
+        )
+        reaped_warm = await mgr.reap_stale_endpoints(include_warming=True)
+        assert reaped_warm == 1
+        assert len(mock.stop_calls) == 0
+        assert len(mock.detach_calls) >= 2
+        live_after_warm = await mock.list_sessions("acc-r")
+        assert any(s.endpoint_id == "gpu-l4-s-preserve-001" for s in live_after_warm)
+        final_ep = await store.get_endpoint(ep.id)
+        assert final_ep is not None and final_ep.state == "sleeping"
+    finally:
+        await mgr.shutdown()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_colab_provider_bounded_kernel_pool_reuse_concurrency_eviction_and_detach(
+    tmp_path: Path,
+) -> None:
+    """Verify bounded Colab Jupyter kernel pooling eliminates per-exec kernel leaks.
+
+    Covers:
+    1. Sequential `colab exec` reuses 1 pooled kernel and 1 in-memory proxy token (zero token
+       persisted to disk, zero proxy token leaked in logs).
+    2. Concurrent `colab exec` calls get distinct kernels (zero FIFO deadlock), and kernels
+       beyond `max_pooled_kernels` are immediately shut down via DELETE /api/kernels/{id}.
+    3. Stale/dead pooled kernel (404 / 'appears to be lost (404/401)') auto-evicts and retries
+       transparently on a fresh kernel.
+    4. Timed-out `colab exec` evicts and shuts down the wedged kernel so it cannot jam reuse.
+    5. `detach_session_alias` shuts down all GPU.Boats-tracked kernels before removing alias.
+    """
+    import asyncio
+    import json
+    import os
+    import stat
+
+    from gpu_boats.providers.colab import ColabProvider
+    from gpu_boats.security import CredentialVault
+
+    vault_dir = tmp_path / "vault"
+    run_root = tmp_path / "run"
+    log_dir = tmp_path / "logs"
+    vault = CredentialVault(vault_dir, tmp_path / "master.key", run_root)
+    counter_file = tmp_path / "fake_colab_state.json"
+    counter_file.write_text(
+        json.dumps(
+            {
+                "next_kid": 1,
+                "kernel_creates": [],
+                "token_refreshes": 0,
+                "exec_kernels": [],
+                "dead_kids": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_colab = tmp_path / "fake_colab.py"
+    fake_colab.write_text(
+        "#!/usr/bin/env python3\n"
+        "import fcntl, json, os, pathlib, sys, time\n"
+        f"COUNTER = pathlib.Path({str(counter_file)!r})\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['--auth', 'oauth2']:\n"
+        "    args = args[2:]\n"
+        "cmd = args[0] if args else ''\n"
+        "sess_file = pathlib.Path(os.environ['HOME']) / '.config' / 'colab-cli' / 'sessions.json'\n"
+        "def _bump(fn):\n"
+        "    with open(str(COUNTER) + '.lock', 'a+') as lf:\n"
+        "        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
+        "        data = json.loads(COUNTER.read_text('utf-8'))\n"
+        "        out = fn(data)\n"
+        "        COUNTER.write_text(json.dumps(data), 'utf-8')\n"
+        "        return out\n"
+        "if cmd == 'sessions':\n"
+        "    print('[?] gpu-l4-s-pool-001 | Hardware: L4 | Shape: Standard')\n"
+        "    sys.exit(0)\n"
+        "if cmd == 'exec':\n"
+        "    sname = args[args.index('--session') + 1]\n"
+        "    script_p = pathlib.Path(args[args.index('--file') + 1])\n"
+        "    sdata = json.loads(sess_file.read_text('utf-8'))\n"
+        "    entry = sdata[sname]\n"
+        "    if not entry.get('token') or not entry.get('token_expires_at'):\n"
+        "        def _tok(d):\n"
+        "            d['token_refreshes'] += 1\n"
+        "        _bump(_tok)\n"
+        "        entry['token'] = 'secret-proxy-tok-999999'\n"
+        "        entry['url'] = 'https://8080-gpu-l4-s-pool-001.asia-southeast1.prod.r.colab.dev'\n"
+        "        entry['token_expires_at'] = '2099-01-01T00:00:00Z'\n"
+        "    kid = entry.get('kernel_id')\n"
+        "    dead_now = _bump(lambda d: kid in d.get('dead_kids', []))\n"
+        "    if kid and dead_now:\n"
+        "        sdata.pop(sname, None)\n"
+        "        sess_file.write_text(json.dumps(sdata), 'utf-8')\n"
+        "        print(f\"[colab] Session '{sname}' appears to be lost (404/401). Cleaning up.\")\n"
+        "        sys.exit(1)\n"
+        "    if not kid:\n"
+        "        def _new_k(d):\n"
+        "            k = f'kid-{d[\"next_kid\"]}'\n"
+        "            d['next_kid'] += 1\n"
+        "            d['kernel_creates'].append(k)\n"
+        "            return k\n"
+        "        kid = _bump(_new_k)\n"
+        "        entry['kernel_id'] = kid\n"
+        "        entry['session_id'] = f'sid-{kid}'\n"
+        "    _bump(lambda d: d['exec_kernels'].append(kid))\n"
+        "    sess_file.write_text(json.dumps(sdata), 'utf-8')\n"
+        "    src = script_p.read_text('utf-8')\n"
+        "    if 'SLEEP_LONG' in src:\n"
+        "        time.sleep(5.0)\n"
+        "    elif 'SLEEP_CONC' in src:\n"
+        "        time.sleep(0.35)\n"
+        "    print(f'USED_KID:{kid} TOK_ECHO:{entry[\"token\"]}', flush=True)\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_colab, stat.S_IRWXU)
+
+    shutdown_calls: list[tuple[str, str, str, str | None]] = []
+
+    async def _record_shutdown(
+        url: str, token: str, kid: str, egress_proxy: str | None
+    ) -> None:
+        shutdown_calls.append((url, token, kid, egress_proxy))
+
+    prov = ColabProvider(
+        vault=vault,
+        log_dir=log_dir,
+        colab_bin=str(fake_colab),
+        max_pooled_kernels=2,
+        kernel_shutdown_fn=_record_shutdown,
+    )
+    prov._exec_handshake_retry_base_seconds = 0.0
+
+    # Adopt browser session (starts with kernel_id=None, token="")
+    await prov.adopt_runtime("acc-pool", "sess-pool", "gpu-l4-s-pool-001")
+    script_ok = tmp_path / "ok.py"
+    script_ok.write_text("print('ok')\n", encoding="utf-8")
+
+    # 1. Five sequential `colab exec` calls -> ONLY 1 kernel created & 1 proxy token refresh!
+    for i in range(5):
+        r = await prov.execute_script("acc-pool", "sess-pool", script_ok, job_id=f"seq-{i}")
+        assert r.returncode == 0
+        assert "USED_KID:kid-1" in r.stdout
+
+    st1 = json.loads(counter_file.read_text("utf-8"))
+    assert st1["kernel_creates"] == ["kid-1"]
+    assert st1["token_refreshes"] == 1
+    assert shutdown_calls == []
+
+    # Persistent sessions.json keeps non-secret kernel_id & NEVER persists proxy token!
+    persisted = json.loads(vault.account_sessions_file("acc-pool").read_text("utf-8"))
+    assert persisted["sess-pool"]["kernel_id"] == "kid-1"
+    assert persisted["sess-pool"]["token"] == ""
+    # Proxy token must be redacted from saved subprocess logs
+    seq1_log = (log_dir / "seq-1.log").read_text("utf-8")
+    assert "secret-proxy-tok-999999" not in seq1_log
+
+    # 2. Three concurrent `colab exec` calls -> 3 distinct kernels (zero deadlock), and the
+    # 3rd overflow kernel beyond max_pooled_kernels=2 is immediately shut down on completion!
+    script_conc = tmp_path / "conc.py"
+    script_conc.write_text("# SLEEP_CONC\n", encoding="utf-8")
+    r_conc = await asyncio.gather(
+        prov.execute_script("acc-pool", "sess-pool", script_conc, job_id="conc-0"),
+        prov.execute_script("acc-pool", "sess-pool", script_conc, job_id="conc-1"),
+        prov.execute_script("acc-pool", "sess-pool", script_conc, job_id="conc-2"),
+    )
+    assert all(r.returncode == 0 for r in r_conc)
+    used_concurrent = [
+        line.split("USED_KID:")[1].split()[0]
+        for r in r_conc
+        for line in r.stdout.splitlines()
+        if "USED_KID:" in line
+    ]
+    assert len(set(used_concurrent)) == 3
+    assert len(shutdown_calls) == 1  # Exactly 1 overflow kernel shut down!
+    overflow_kid = shutdown_calls[0][2]
+    assert overflow_kid in used_concurrent
+    assert len(prov._idle_kernels[("acc-pool", "sess-pool")]) == 2
+
+    # 3. Stale pooled kernel (404 / 'appears to be lost (404/401)') auto-evicts and retries!
+    surviving_idle = [k.kernel_id for k in prov._idle_kernels[("acc-pool", "sess-pool")]]
+    st_mut = json.loads(counter_file.read_text("utf-8"))
+    st_mut["dead_kids"] = list(surviving_idle)
+    counter_file.write_text(json.dumps(st_mut), "utf-8")
+
+    r_heal = await prov.execute_script("acc-pool", "sess-pool", script_ok, job_id="heal-1")
+    assert r_heal.returncode == 0
+    healed_kid = next(
+        line.split("USED_KID:")[1].split()[0]
+        for line in r_heal.stdout.splitlines()
+        if "USED_KID:" in line
+    )
+    assert healed_kid not in surviving_idle
+
+    # 4. Timed-out `colab exec` evicts & shuts down the wedged kernel so next call gets fresh one!
+    shutdown_before_to = len(shutdown_calls)
+    script_slow = tmp_path / "slow.py"
+    script_slow.write_text("# SLEEP_LONG\n", encoding="utf-8")
+    r_to = await prov._run_cli(
+        "acc-pool",
+        ["exec", "--session", "sess-pool", "--file", str(script_slow), "--timeout", "1.0"],
+        job_id="timeout-1",
+        cmd_timeout=1.0,
+        concurrent_env=True,
+    )
+    assert r_to.timed_out is True
+    assert len(shutdown_calls) == shutdown_before_to + 1
+    assert shutdown_calls[-1][2] == healed_kid
+    assert all(
+        k.kernel_id != healed_kid for k in prov._idle_kernels.get(("acc-pool", "sess-pool"), ())
+    )
+
+    # 5. Re-warm one pooled kernel, then detach_session_alias shuts down all tracked kernels!
+    r_final = await prov.execute_script("acc-pool", "sess-pool", script_ok, job_id="pre-detach")
+    assert r_final.returncode == 0
+    final_kid = next(
+        line.split("USED_KID:")[1].split()[0]
+        for line in r_final.stdout.splitlines()
+        if "USED_KID:" in line
+    )
+    shutdown_before_det = len(shutdown_calls)
+    await prov.detach_session_alias(
+        "acc-pool", "sess-pool", remote_endpoint_id="gpu-l4-s-pool-001"
+    )
+    deleted_on_detach = {call[2] for call in shutdown_calls[shutdown_before_det:]}
+    assert final_kid in deleted_on_detach
+    persisted_after = json.loads(vault.account_sessions_file("acc-pool").read_text("utf-8"))
+    assert "sess-pool" not in persisted_after
+    assert ("acc-pool", "sess-pool") not in prov._idle_kernels
+    assert ("acc-pool", "sess-pool") not in prov._session_proxy_cache
+
+
+@pytest.mark.asyncio
+async def test_streaming_done_preserves_pooled_kernel_and_delete_sends_bearer_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for two streaming kernel-leak bugs:
+    1. `api.py` `_release_stream()` must NOT set `cancel_event` after `data: [DONE]` so the
+       exiting `colab exec` process returns its healthy kernel to the pool instead of SIGTERMing.
+    2. `ColabProvider._shutdown_remote_kernel` must include `Authorization: Bearer <token>`
+       alongside `X-Colab-Runtime-Proxy-Token` so Jupyter Server accepts DELETE /api/kernels/{id}.
+    """
+    import asyncio
+    from collections.abc import Awaitable, Callable
+
+    import httpx
+
+    from gpu_boats.app import create_app
+    from gpu_boats.providers.base import ExecResult
+    from gpu_boats.providers.colab import ColabProvider
+    from gpu_boats.security import CredentialVault
+
+    # Part 1: Verify real HTTP DELETE headers include Authorization: Bearer + Proxy Token
+    captured_reqs: list[tuple[str, dict[str, str]]] = []
+
+    class _FakeAsyncClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def delete(self, url: str, *, headers: dict[str, str]) -> httpx.Response:
+            captured_reqs.append((url, dict(headers)))
+            return httpx.Response(204)
+
+    vault = CredentialVault(tmp_path / "v", tmp_path / "m.key", tmp_path / "r")
+    prov_del = ColabProvider(vault=vault, log_dir=tmp_path / "l")
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    await prov_del._shutdown_remote_kernel(
+        "https://8080-gpu-a100-hm-euw4a0-demo.europe-west4.prod.r.colab.dev",
+        "proxy-tok-abc",
+        "kid-delete-1",
+    )
+    assert len(captured_reqs) == 1
+    del_url, del_headers = captured_reqs[0]
+    assert del_url.endswith("/api/kernels/kid-delete-1")
+    assert del_headers["Authorization"] == "Bearer proxy-tok-abc"
+    assert del_headers["X-Colab-Runtime-Proxy-Token"] == "proxy-tok-abc"
+    assert del_headers["X-Colab-Client-Agent"] == "colab-cli"
+
+    # Part 2: Streaming `[DONE]` through FastAPI `/chat/completions` must NOT fire cancel_event
+    monkeypatch.undo()
+    cfg = Settings(
+        data_dir=tmp_path / "api_stream_data",
+        provider_mode="mock",
+        bootstrap_api_key="adm-stream-key",
+    )
+    app = create_app(cfg, start_scheduler=False)
+    observed_cancelled: list[bool] = []
+
+    async with app.router.lifespan_context(app):
+        services = app.state.services
+        ep_mgr = services._require_endpoints()
+        mock_prov = services.providers.get("colab")
+        await services.storage.create_account(
+            account_id="acc-s", provider="colab", label="Stream"
+        )
+        ep = await services.storage.create_endpoint(
+            endpoint_id="ep-stream-done",
+            name="Stream Done",
+            capability="llm",
+            engine="llamacpp",
+            account_id="acc-s",
+            model_name="org/demo",
+            model_revision=None,
+            model_file=None,
+            quantization="auto",
+            accelerator="A100",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        await ep_mgr.wake(ep.id)
+
+        async def _fake_stream_exec(
+            account_id: str,
+            session_name: str,
+            local_script: Path,
+            *,
+            job_id: str,
+            on_stdout_line: Callable[[str], Awaitable[None]],
+            timeout_seconds: int = 300,
+            cancel_event: asyncio.Event | None = None,
+        ) -> ExecResult:
+            await on_stdout_line('GPUBOATS_SSE:{"choices":[{"delta":{"content":"hi"}}]}\n')
+            await on_stdout_line("GPUBOATS_DONE\n")
+            # Simulate colab exec taking 150ms after GPUBOATS_DONE to close WS & flush state
+            await asyncio.sleep(0.15)
+            was_cancelled = bool(cancel_event is not None and cancel_event.is_set())
+            observed_cancelled.append(was_cancelled)
+            return ExecResult(
+                returncode=-15 if was_cancelled else 0,
+                stdout="",
+                stderr="",
+                cancelled=was_cancelled,
+            )
+
+        # Force non-mock stream path on the warm endpoint
+        orig_caps = mock_prov.capabilities
+        import dataclasses
+
+        monkeypatch.setattr(
+            mock_prov,
+            "capabilities",
+            lambda: dataclasses.replace(orig_caps(), name="colab"),
+        )
+        monkeypatch.setattr(mock_prov, "execute_script_stream", _fake_stream_exec, raising=False)
+        ep_mgr._worker_tokens[ep.id] = "tok-stream"
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                f"/api/v1/endpoints/{ep.id}/chat/completions",
+                headers={"Authorization": "Bearer adm-stream-key"},
+                json={
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                },
+            )
+            assert resp.status_code == 200
+            assert "data: [DONE]" in resp.text
+
+        # Wait for detached stream reaper to observe _fake_stream_exec clean completion
+        for _ in range(30):
+            if observed_cancelled:
+                break
+            await asyncio.sleep(0.02)
+        assert observed_cancelled == [False]
+
+
+@pytest.mark.asyncio
+async def test_startup_reap_preserves_adopted_warm_browser_vm_on_probe_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup /healthz failure on an adopted warm endpoint must never call `colab stop`.
+
+    1. First startup probe failure defers one reaper tick via `_unverified_startup_endpoints`
+       and recovers in place if the next tick succeeds.
+    2. Persistent startup probe failure while the browser VM is still listed detaches only
+       (browser VM stays alive; zero `stop_runtime` calls).
+    3. Persistent startup probe failure when the browser VM is genuinely gone cleans up to
+       `sleeping` cleanly without sticking in `DETACH_FAILED`.
+    """
+    import dataclasses
+
+    from gpu_boats.endpoints import EndpointManager
+    from gpu_boats.providers.mock import MockProvider
+    from gpu_boats.providers.registry import ProviderRegistry
+
+    cfg = Settings(data_dir=tmp_path / "sr_data", provider_mode="mock")
+    vault = CredentialVault(
+        cfg.data_dir / "vault", cfg.data_dir / "master.key", tmp_path / "sr_run"
+    )
+    store = Storage(tmp_path / "sr.db")
+    await store.open()
+    mock = MockProvider(tmp_path / "logs", create_delay=0.0, exec_delay=0.0)
+    orig_caps = mock.capabilities
+
+    async def _seed_adopted_warm(ep_id: str, rt_id: str) -> None:
+        mock.inject_external_session(
+            "acc-sr", rt_id, local_name=None, hardware="A100", shape="High-RAM"
+        )
+        await store.create_endpoint(
+            endpoint_id=ep_id,
+            name=ep_id,
+            capability="image",
+            engine="comfyui",
+            account_id="acc-sr",
+            model_name="studio/comfyui",
+            model_revision=None,
+            model_file=None,
+            quantization="auto",
+            accelerator="A100",
+            idle_ttl_seconds=3600,
+            max_session_seconds=43200,
+            max_daily_cu=120.0,
+        )
+        init_mgr = EndpointManager(
+            cfg, store, ProviderRegistry({"colab": mock, "mock": mock}), vault=vault
+        )
+        try:
+            warm = await init_mgr.adopt_endpoint(ep_id, rt_id, wait=True)
+            assert warm.state == "warm" and warm.adopted_external is True
+        finally:
+            await init_mgr.shutdown()
+
+    try:
+        await store.create_account(account_id="acc-sr", provider="colab", label="SR")
+
+        # Scenario 1: Transient startup probe failure recovers on second tick (zero stop/detach)
+        await _seed_adopted_warm("ep-sr-recover", "gpu-a100-hm-sr-001")
+        monkeypatch.setattr(
+            mock, "capabilities", lambda: dataclasses.replace(orig_caps(), name="colab")
+        )
+        mgr1 = EndpointManager(
+            cfg, store, ProviderRegistry({"colab": mock, "mock": mock}), vault=vault
+        )
+        probe_seq = iter(["failed", "ok"])
+
+        async def _probe_1(*_a: object, **_kw: object) -> str:
+            return next(probe_seq)
+
+        monkeypatch.setattr(mgr1, "_probe_remote_healthz", _probe_1)
+        try:
+            assert await mgr1.reap_stale_endpoints(include_warming=True) == 0
+            assert "ep-sr-recover" in mgr1._unverified_startup_endpoints
+            assert len(mock.stop_calls) == 0
+            assert len(mock.detach_calls) == 0
+            ep_mid = await store.get_endpoint("ep-sr-recover")
+            assert ep_mid is not None and ep_mid.state == "warm"
+
+            # Next tick succeeds -> endpoint stays warm and token cached
+            assert await mgr1.reap_stale_endpoints(include_warming=False) == 0
+            assert "ep-sr-recover" not in mgr1._unverified_startup_endpoints
+            assert "ep-sr-recover" in mgr1._worker_tokens
+            assert len(mock.stop_calls) == 0
+        finally:
+            await mgr1.shutdown()
+
+        # Scenario 2: Persistent probe failure while browser VM is still alive -> detach only
+        monkeypatch.setattr(mock, "capabilities", orig_caps)
+        await _seed_adopted_warm("ep-sr-detach", "gpu-a100-hm-sr-002")
+        monkeypatch.setattr(
+            mock, "capabilities", lambda: dataclasses.replace(orig_caps(), name="colab")
+        )
+        mgr2 = EndpointManager(
+            cfg, store, ProviderRegistry({"colab": mock, "mock": mock}), vault=vault
+        )
+
+        async def _probe_always_fail(*_a: object, **_kw: object) -> str:
+            return "failed"
+
+        async def _detach_worker_ok(*_a: object, **_kw: object) -> tuple[bool, str | None]:
+            return True, None
+
+        monkeypatch.setattr(mgr2, "_probe_remote_healthz", _probe_always_fail)
+        monkeypatch.setattr(mgr2, "_terminate_remote_worker_only", _detach_worker_ok)
+        # Keep Scenario 1 endpoint sleeping so it does not interfere
+        await store.update_endpoint_state("ep-sr-recover", state="sleeping", clear_runtime=True)
+        try:
+            assert await mgr2.reap_stale_endpoints(include_warming=True) == 0
+            assert len(mock.stop_calls) == 0
+            # Second tick fails again -> detaches without calling stop_runtime!
+            reaped2 = await mgr2.reap_stale_endpoints(include_warming=False)
+            assert reaped2 == 1
+            assert len(mock.stop_calls) == 0
+            assert len(mock.detach_calls) == 1
+            ep_det = await store.get_endpoint("ep-sr-detach")
+            assert ep_det is not None and ep_det.state == "sleeping"
+            sessions_live = await mock.list_sessions("acc-sr")
+            assert any(s.endpoint_id == "gpu-a100-hm-sr-002" for s in sessions_live)
+        finally:
+            await mgr2.shutdown()
+
+        # Scenario 2b: Persistent probe failure AND unreachable detach -> DETACH_FAILED
+        # (binding retained, browser VM still preserved, zero stop_runtime calls even on next tick)
+        monkeypatch.setattr(mock, "capabilities", orig_caps)
+        await _seed_adopted_warm("ep-sr-detach-fail", "gpu-a100-hm-sr-002b")
+        monkeypatch.setattr(
+            mock, "capabilities", lambda: dataclasses.replace(orig_caps(), name="colab")
+        )
+        mgr2b = EndpointManager(
+            cfg, store, ProviderRegistry({"colab": mock, "mock": mock}), vault=vault
+        )
+
+        async def _detach_worker_unreachable(
+            *_a: object, **_kw: object
+        ) -> tuple[bool, str | None]:
+            return False, "jupyter ws unreachable"
+
+        monkeypatch.setattr(mgr2b, "_probe_remote_healthz", _probe_always_fail)
+        monkeypatch.setattr(mgr2b, "_terminate_remote_worker_only", _detach_worker_unreachable)
+        try:
+            assert await mgr2b.reap_stale_endpoints(include_warming=True) == 0
+            assert await mgr2b.reap_stale_endpoints(include_warming=False) == 0
+            assert await mgr2b.reap_stale_endpoints(include_warming=False) == 0
+            assert len(mock.stop_calls) == 0
+            ep_df = await store.get_endpoint("ep-sr-detach-fail")
+            assert ep_df is not None
+            assert ep_df.state == "error"
+            assert "DETACH_FAILED" in (ep_df.last_error or "")
+            assert ep_df.provider_runtime_id == "gpu-a100-hm-sr-002b"
+            await store.update_endpoint_state(
+                "ep-sr-detach-fail", state="sleeping", clear_runtime=True
+            )
+        finally:
+            await mgr2b.shutdown()
+
+        # Scenario 3: Persistent probe failure when remote VM was genuinely reclaimed -> sleeps
+        monkeypatch.setattr(mock, "capabilities", orig_caps)
+        await _seed_adopted_warm("ep-sr-gone", "gpu-a100-hm-sr-003")
+        # Remove the remote VM to simulate Google 12h reclamation during downtime
+        mock._sessions.get("acc-sr", {}).pop("gpu-a100-hm-sr-003", None)
+        monkeypatch.setattr(
+            mock, "capabilities", lambda: dataclasses.replace(orig_caps(), name="colab")
+        )
+        mgr3 = EndpointManager(
+            cfg, store, ProviderRegistry({"colab": mock, "mock": mock}), vault=vault
+        )
+        monkeypatch.setattr(mgr3, "_probe_remote_healthz", _probe_always_fail)
+        try:
+            assert await mgr3.reap_stale_endpoints(include_warming=True) == 0
+            reaped3 = await mgr3.reap_stale_endpoints(include_warming=False)
+            assert reaped3 == 1
+            ep_gone = await store.get_endpoint("ep-sr-gone")
+            assert ep_gone is not None and ep_gone.state == "sleeping"
+            assert ep_gone.provider_runtime_id is None
+        finally:
+            await mgr3.shutdown()
+    finally:
+        await store.close()

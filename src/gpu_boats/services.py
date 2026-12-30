@@ -72,6 +72,8 @@ from gpu_boats.models import (
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointHardwarePlanRequest,
+    EndpointHardwarePlanResponse,
     EndpointImageDataItem,
     EndpointImageGenerationRequest,
     EndpointImageGenerationResponse,
@@ -102,6 +104,7 @@ from gpu_boats.models import (
     ModelEndpointRecord,
     ModelPresetInfo,
     PrewarmProgressSnapshot,
+    RemoteSessionHardwareProbeResponse,
     RemoteSessionInfo,
     RunTemplateRequest,
     RuntimeRecord,
@@ -487,8 +490,25 @@ class ControlPlaneServices:
         hf_transport = getattr(self, "_hf_transport", None)
         return await preflight_endpoint_model(req, transport=hf_transport)
 
+    async def plan_endpoint_for_hardware(
+        self, req: EndpointHardwarePlanRequest
+    ) -> EndpointHardwarePlanResponse:
+        hf_transport = getattr(self, "_hf_transport", None)
+        try:
+            return await self._require_endpoints().plan_endpoint_for_hardware(
+                req, transport=hf_transport
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
     async def list_endpoints(self) -> list[ModelEndpointRecord]:
         return await self.storage.list_endpoints()
+
+    async def get_endpoint(self, endpoint_id: str) -> ModelEndpointRecord:
+        ep = await self.storage.get_endpoint(endpoint_id)
+        if ep is None:
+            raise ServiceError("NOT_FOUND", f"Endpoint '{endpoint_id}' not found", status_code=404)
+        return ep
 
     @staticmethod
     def _principal_owner_id(principal: AuthPrincipal | None) -> str | None:
@@ -1131,6 +1151,16 @@ class ControlPlaneServices:
         try:
             return await self._require_endpoints().list_remote_sessions(
                 account_id, endpoint_id=endpoint_id
+            )
+        except EndpointError as exc:
+            raise self._service_error_from_endpoint(exc) from exc
+
+    async def probe_account_remote_session_hardware(
+        self, account_id: str, remote_endpoint_id: str
+    ) -> RemoteSessionHardwareProbeResponse:
+        try:
+            return await self._require_endpoints().probe_remote_session_hardware(
+                account_id, remote_endpoint_id
             )
         except EndpointError as exc:
             raise self._service_error_from_endpoint(exc) from exc

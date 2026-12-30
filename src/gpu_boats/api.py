@@ -63,6 +63,8 @@ from gpu_boats.models import (
     EndpointChatResponse,
     EndpointEmbeddingsRequest,
     EndpointEmbeddingsResponse,
+    EndpointHardwarePlanRequest,
+    EndpointHardwarePlanResponse,
     EndpointImageGenerationRequest,
     EndpointImageGenerationResponse,
     EndpointModelsResponse,
@@ -89,6 +91,7 @@ from gpu_boats.models import (
     MediaStudioRuntimeResponse,
     ModelEndpointRecord,
     ModelPresetInfo,
+    RemoteSessionHardwareProbeResponse,
     RemoteSessionInfo,
     RunTemplateRequest,
     RuntimeRecord,
@@ -1098,6 +1101,19 @@ async def list_account_remote_sessions(
     return await services.list_account_remote_sessions(account_id, endpoint_id=endpoint_id)
 
 
+@router.post(
+    "/api/v1/accounts/{account_id}/remote-sessions/{remote_endpoint_id}/probe",
+    response_model=RemoteSessionHardwareProbeResponse,
+)
+async def probe_account_remote_session_hardware(
+    account_id: str,
+    remote_endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("endpoints:manage")],
+) -> RemoteSessionHardwareProbeResponse:
+    return await services.probe_account_remote_session_hardware(account_id, remote_endpoint_id)
+
+
 @router.get("/api/v1/templates", response_model=list[TemplateInfo])
 async def list_templates(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
@@ -1531,12 +1547,30 @@ async def preflight_endpoint(
     return await services.preflight_endpoint(req)
 
 
+@router.post("/api/v1/endpoints/plan-for-hardware", response_model=EndpointHardwarePlanResponse)
+async def plan_endpoint_for_hardware(
+    req: EndpointHardwarePlanRequest,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_any_scope("endpoints:manage", "jobs:read")],
+) -> EndpointHardwarePlanResponse:
+    return await services.plan_endpoint_for_hardware(req)
+
+
 @router.get("/api/v1/endpoints", response_model=list[ModelEndpointRecord])
 async def list_endpoints(
     services: Annotated[ControlPlaneServices, Depends(get_services)],
     _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
 ) -> list[ModelEndpointRecord]:
     return await services.list_endpoints()
+
+
+@router.get("/api/v1/endpoints/{endpoint_id}", response_model=ModelEndpointRecord)
+async def get_endpoint(
+    endpoint_id: str,
+    services: Annotated[ControlPlaneServices, Depends(get_services)],
+    _auth: Annotated[AuthPrincipal, require_scope("jobs:read")],
+) -> ModelEndpointRecord:
+    return await services.get_endpoint(endpoint_id)
 
 
 @router.post("/api/v1/endpoints", response_model=ModelEndpointRecord, status_code=201)
@@ -1701,15 +1735,20 @@ async def endpoint_chat_completions(
     stream_handle = await services.invoke_endpoint_chat_stream(
         endpoint_id, req, cancel_event=cancel_event
     )
+    stream_done = False
 
     async def _release_stream() -> None:
-        cancel_event.set()
+        if not stream_done:
+            cancel_event.set()
         with contextlib.suppress(Exception):
             await stream_handle.aclose()
 
     async def _sse_relay() -> AsyncGenerator[str]:
+        nonlocal stream_done
         try:
             async for chunk in stream_handle:
+                if chunk.strip() == "data: [DONE]":
+                    stream_done = True
                 yield chunk
         finally:
             await _release_stream()
